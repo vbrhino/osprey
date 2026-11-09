@@ -265,3 +265,23 @@ fn an_error_in_the_second_batch_fails_the_query_and_stops_the_rest() {
         "nothing arrives after the failure"
     );
 }
+
+// A batch that fails after it began sending rows still owes the grid what it read: those rows are
+// already off the server, and a chunk held back by the batcher would vanish with them.
+#[test]
+#[ignore = "needs MSSQL_TEST_PASSWORD"]
+fn a_batch_that_fails_after_its_rows_still_delivers_them() {
+    let worker = connected_worker();
+    let events = run_query(&worker, "SELECT 1 AS one; RAISERROR('boom', 16, 1)");
+
+    assert_eq!(
+        sequence(&events),
+        ["started(0)", "rows(0)", "failed"],
+        "the row the batcher still holds goes out before the failure"
+    );
+    assert_eq!(chunks(&events), [(0, 1)]);
+    assert!(
+        matches!(events.last(), Some(Event::QueryFailed { message, .. }) if message.contains("boom")),
+        "the failure is the RAISERROR, not a parse error"
+    );
+}
