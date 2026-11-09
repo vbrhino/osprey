@@ -5,10 +5,10 @@ type: build
 complexity: mechanical
 depends_on: [M-08]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -26,8 +26,8 @@ As the developer, I want the live tests to reach only the server I name, so that
 
 ## Acceptance criteria
 
-- [ ] `tests/live.rs` contains no literal port or host
-- [ ] `MSSQL_TEST_HOST=127.0.0.1 MSSQL_TEST_PORT=14330 MSSQL_TEST_PASSWORD=… cargo test --test live -- --ignored` is green (checked by the overseer)
+- [x] `tests/live.rs` contains no literal port or host
+- [x] `MSSQL_TEST_HOST=127.0.0.1 MSSQL_TEST_PORT=14330 MSSQL_TEST_PASSWORD=… cargo test --test live -- --ignored` is green (checked by the overseer)
 
 ## Artifacts
 
@@ -39,3 +39,4 @@ As the developer, I want the live tests to reach only the server I name, so that
 - 2026-11-09 `3-review-plan` — brief written; accept.
 - 2026-11-09 22:20 kanban-flow: implement on local
 - 2026-11-09 22:22 kanban-flow: facets accept after 1 round(s) on local; merged; functional review: overseer
+- 2026-11-09 22:22 overseer: functional accept — no literal host/port; live suite green via MSSQL_TEST_HOST/PORT/PASSWORD on the 14330 container → 6-done
