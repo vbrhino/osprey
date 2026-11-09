@@ -1,0 +1,38 @@
+---
+id: M-15
+title: Live tests take their server from the environment, no default port
+type: build
+complexity: mechanical
+depends_on: [M-08]
+reviews:
+  architecture: pending
+  code-guidelines: pending
+  functional: pending
+  test-coverage: pending
+---
+
+## Story
+
+As the developer, I want the live tests to reach only the server I name, so that they never send logins to whatever happens to listen on localhost:1433 (on this Mac: a tunnel to a client database).
+
+## Scope
+
+- `tests/live.rs`: host and port from `MSSQL_TEST_HOST` / `MSSQL_TEST_PORT`, both required alongside `MSSQL_TEST_PASSWORD`; a test without them fails with a message naming the three variables
+- the file's `//!` doc names the three variables
+
+## Out of scope
+
+- any change under `src/`
+
+## Acceptance criteria
+
+- [ ] `tests/live.rs` contains no literal port or host
+- [ ] `MSSQL_TEST_HOST=127.0.0.1 MSSQL_TEST_PORT=14330 MSSQL_TEST_PASSWORD=… cargo test --test live -- --ignored` is green (checked by the overseer)
+
+## Artifacts
+
+- brief: `.kanban/briefs/M-15.md`
+
+## Log
+
+- 2026-11-09 `1-requirement` — card written after live tests on default port 1433 reached a client server through a local tunnel.
