@@ -1,1 +1,434 @@
 //! UI state of a connection and its latest query, reduced from worker events.
+
+use std::time::Duration;
+
+use crate::db::protocol::Event;
+use crate::model::result::ResultSet;
+
+/// What the latest query is doing.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Status {
+    /// No query has been started yet.
+    #[default]
+    Idle,
+    /// A query is running and streaming rows.
+    Running {
+        /// Rows received so far.
+        rows: u64,
+    },
+    /// The query ran every batch.
+    Done {
+        /// Rows of all its result sets, as the worker counted them.
+        rows: u64,
+        /// Time it took, as the worker measured it.
+        elapsed: Duration,
+    },
+    /// Why the query, or the connection under it, failed.
+    Failed(String),
+}
+
+/// Everything the UI shows about one connection and the query it last started.
+#[derive(Default)]
+pub struct Session {
+    /// Server version line, while connected.
+    pub server: Option<String>,
+    /// Id of the latest query; events of older queries are ignored.
+    pub query_id: u64,
+    /// Result sets of the latest query, by set index.
+    pub sets: Vec<ResultSet>,
+    /// State of the latest query.
+    pub status: Status,
+    /// Why the last connect attempt failed.
+    pub connect_error: Option<String>,
+}
+
+impl Session {
+    /// Starts a query: fresh result sets, `Running`, and a new id to send with `Execute`.
+    pub fn start_query(&mut self) -> u64 {
+        self.query_id += 1;
+        self.sets.clear();
+        self.status = Status::Running { rows: 0 };
+        self.query_id
+    }
+
+    /// True while a query is in flight.
+    pub fn is_running(&self) -> bool {
+        matches!(self.status, Status::Running { .. })
+    }
+
+    /// Applies one worker event; events of any query other than the current one change nothing.
+    pub fn apply(&mut self, ev: Event) {
+        match ev {
+            Event::Connected { server } => {
+                self.server = Some(server);
+                self.connect_error = None;
+            }
+            Event::ConnectFailed { message } => self.connect_error = Some(message),
+            Event::Disconnected => {
+                self.server = None;
+                if self.is_running() {
+                    self.status = Status::Failed("disconnected".to_owned());
+                }
+            }
+            Event::ResultStarted {
+                query_id,
+                set_index,
+                columns,
+            } if query_id == self.query_id => {
+                *self.set_at(set_index) = ResultSet::new(columns);
+            }
+            Event::Rows {
+                query_id,
+                set_index,
+                rows,
+            } if query_id == self.query_id => {
+                self.add_rows(set_index, rows);
+            }
+            Event::QueryDone {
+                query_id,
+                elapsed,
+                total_rows,
+            } if query_id == self.query_id => {
+                self.status = Status::Done {
+                    rows: total_rows,
+                    elapsed,
+                };
+            }
+            Event::QueryFailed { query_id, message } if query_id == self.query_id => {
+                self.status = Status::Failed(message);
+            }
+            // The worker still streams a query the UI already replaced; those events end here.
+            Event::ResultStarted { .. }
+            | Event::Rows { .. }
+            | Event::QueryDone { .. }
+            | Event::QueryFailed { .. } => {}
+        }
+    }
+
+    /// The set at `set_index`, filling any gap before it with empty sets.
+    fn set_at(&mut self, set_index: usize) -> &mut ResultSet {
+        while self.sets.len() <= set_index {
+            self.sets.push(ResultSet::default());
+        }
+        &mut self.sets[set_index]
+    }
+
+    /// Appends a chunk to its set and counts its rows; a set that never got a `ResultStarted`
+    /// takes the columns the chunk carries instead of appending to an empty one.
+    fn add_rows(&mut self, set_index: usize, chunk: ResultSet) {
+        let received = chunk.row_count() as u64;
+        let set = self.set_at(set_index);
+        let too_large = if set.columns().is_empty() {
+            *set = chunk;
+            false
+        } else {
+            set.append(chunk).is_err()
+        };
+        if too_large {
+            self.status = Status::Failed("result too large".to_owned());
+        } else if let Status::Running { rows } = &mut self.status {
+            *rows += received;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::result::ColumnMeta;
+
+    fn columns(count: usize) -> Vec<ColumnMeta> {
+        (0..count)
+            .map(|i| ColumnMeta {
+                name: format!("c{i}"),
+                type_name: "int".to_owned(),
+            })
+            .collect()
+    }
+
+    /// A chunk of `rows` complete rows of `columns(count)` columns, every cell holding `value`.
+    fn chunk(count: usize, rows: usize, value: &str) -> ResultSet {
+        let mut set = ResultSet::new(columns(count));
+        for _ in 0..rows * count {
+            set.push_cell(|text| {
+                text.push_str(value);
+                true
+            })
+            .unwrap();
+        }
+        set
+    }
+
+    // a second query must not inherit the id, the sets or the row count of the one it replaces:
+    // a reused id lets the old query's events back in.
+    #[test]
+    fn start_query_returns_a_new_id_and_clears_the_previous_result() {
+        let mut session = Session::default();
+        assert_eq!(session.status, Status::Idle);
+
+        let first = session.start_query();
+        assert_eq!(first, 1);
+        session.apply(Event::ResultStarted {
+            query_id: first,
+            set_index: 0,
+            columns: columns(2),
+        });
+        session.apply(Event::Rows {
+            query_id: first,
+            set_index: 0,
+            rows: chunk(2, 3, "old"),
+        });
+        assert_eq!(session.status, Status::Running { rows: 3 });
+
+        let second = session.start_query();
+        assert_eq!(second, 2);
+        assert!(session.sets.is_empty());
+        assert_eq!(session.status, Status::Running { rows: 0 });
+    }
+
+    // the worker streams a query for as long as its batches run: without the id guard its late
+    // rows, totals and failure land on top of the query the user started instead.
+    #[test]
+    fn events_of_an_older_query_change_nothing() {
+        let mut session = Session::default();
+        let stale = session.start_query();
+        session.apply(Event::ResultStarted {
+            query_id: stale,
+            set_index: 0,
+            columns: columns(1),
+        });
+        session.apply(Event::Rows {
+            query_id: stale,
+            set_index: 0,
+            rows: chunk(1, 4, "stale"),
+        });
+
+        let current = session.start_query();
+        for event in [
+            Event::ResultStarted {
+                query_id: stale,
+                set_index: 3,
+                columns: columns(1),
+            },
+            Event::Rows {
+                query_id: stale,
+                set_index: 0,
+                rows: chunk(1, 9, "stale"),
+            },
+            Event::QueryDone {
+                query_id: stale,
+                elapsed: Duration::from_millis(5),
+                total_rows: 9,
+            },
+            Event::QueryFailed {
+                query_id: stale,
+                message: "old query died".to_owned(),
+            },
+        ] {
+            session.apply(event);
+            assert!(session.sets.is_empty());
+            assert_eq!(session.status, Status::Running { rows: 0 });
+        }
+
+        session.apply(Event::QueryDone {
+            query_id: current,
+            elapsed: Duration::from_millis(5),
+            total_rows: 0,
+        });
+        assert_eq!(
+            session.status,
+            Status::Done {
+                rows: 0,
+                elapsed: Duration::from_millis(5)
+            }
+        );
+    }
+
+    // a query whose first result set arrives at set_index 2 must not panic and must keep its sets
+    // in server order: indexing straight into an empty vec panics, appending lands them in 0, 1, 2.
+    #[test]
+    fn result_started_creates_the_set_at_its_index() {
+        let mut session = Session::default();
+        let id = session.start_query();
+        session.apply(Event::ResultStarted {
+            query_id: id,
+            set_index: 2,
+            columns: columns(1),
+        });
+        assert_eq!(session.sets.len(), 3);
+        assert!(session.sets[0].columns().is_empty());
+        assert!(session.sets[1].columns().is_empty());
+        assert_eq!(session.sets[2].columns(), columns(1));
+
+        session.apply(Event::ResultStarted {
+            query_id: id,
+            set_index: 1,
+            columns: columns(3),
+        });
+        assert_eq!(session.sets.len(), 3);
+        assert_eq!(session.sets[1].columns(), columns(3));
+        assert_eq!(session.sets[2].columns(), columns(1));
+    }
+
+    // every chunk of a set extends that set and nothing else: appending to the last set instead of
+    // the one named by set_index, or counting chunks instead of rows, misreads the grid and the status line.
+    #[test]
+    fn rows_extend_their_own_set_and_count_towards_running() {
+        let mut session = Session::default();
+        let id = session.start_query();
+        for set_index in 0..2 {
+            session.apply(Event::ResultStarted {
+                query_id: id,
+                set_index,
+                columns: columns(2),
+            });
+        }
+        for (set_index, rows) in [(0, 2), (1, 1), (0, 3)] {
+            session.apply(Event::Rows {
+                query_id: id,
+                set_index,
+                rows: chunk(2, rows, "x"),
+            });
+        }
+
+        assert_eq!(session.sets[0].row_count(), 5);
+        assert_eq!(session.sets[1].row_count(), 1);
+        assert_eq!(session.sets[0].cell(4, 1), Some("x"));
+        assert_eq!(session.status, Status::Running { rows: 6 });
+        assert!(session.is_running());
+    }
+
+    // the status line shows the worker's totals and its clock: rebuilding Done from the rows the
+    // UI happened to receive, or dropping elapsed, shows a query that never ended.
+    #[test]
+    fn query_done_reports_the_totals_of_the_worker() {
+        let mut session = Session::default();
+        let id = session.start_query();
+        session.apply(Event::QueryDone {
+            query_id: id,
+            elapsed: Duration::from_millis(1_234),
+            total_rows: 41,
+        });
+
+        assert_eq!(
+            session.status,
+            Status::Done {
+                rows: 41,
+                elapsed: Duration::from_millis(1_234)
+            }
+        );
+        assert!(!session.is_running());
+    }
+
+    // a query that dies halfway still streamed rows the user can read: clearing the sets, or
+    // reporting the failure as Done, throws the partial result away.
+    #[test]
+    fn query_failed_keeps_the_rows_already_received() {
+        let mut session = Session::default();
+        let id = session.start_query();
+        session.apply(Event::ResultStarted {
+            query_id: id,
+            set_index: 0,
+            columns: columns(1),
+        });
+        session.apply(Event::Rows {
+            query_id: id,
+            set_index: 0,
+            rows: chunk(1, 7, "partial"),
+        });
+
+        session.apply(Event::QueryFailed {
+            query_id: id,
+            message: "Incorrect syntax near 'SELCT'.".to_owned(),
+        });
+        assert_eq!(
+            session.status,
+            Status::Failed("Incorrect syntax near 'SELCT'.".to_owned())
+        );
+        assert_eq!(session.sets[0].row_count(), 7);
+        assert_eq!(session.sets[0].cell(6, 0), Some("partial"));
+    }
+
+    // the connection banner and its error have to follow each other, and a connection lost
+    // mid-query has to end the query instead of leaving it Running forever.
+    #[test]
+    fn connection_events_track_the_server_and_end_a_running_query() {
+        let mut session = Session::default();
+        session.apply(Event::ConnectFailed {
+            message: "tcp connect failed".to_owned(),
+        });
+        assert_eq!(session.server, None);
+        assert_eq!(session.connect_error.as_deref(), Some("tcp connect failed"));
+
+        session.apply(Event::Connected {
+            server: "Microsoft SQL Server 2022".to_owned(),
+        });
+        assert_eq!(session.server.as_deref(), Some("Microsoft SQL Server 2022"));
+        assert_eq!(session.connect_error, None);
+
+        session.start_query();
+        session.apply(Event::Disconnected);
+        assert_eq!(session.server, None);
+        assert_eq!(session.status, Status::Failed("disconnected".to_owned()));
+
+        session.start_query();
+        session.apply(Event::QueryDone {
+            query_id: session.query_id,
+            elapsed: Duration::from_secs(1),
+            total_rows: 3,
+        });
+        session.apply(Event::Disconnected);
+        assert_eq!(
+            session.status,
+            Status::Done {
+                rows: 3,
+                elapsed: Duration::from_secs(1)
+            }
+        );
+    }
+
+    // cell offsets are u32: a chunk that no longer fits the arena has to fail the query, not
+    // wrap the offset and hand the grid garbage. Fills a 4 GiB arena: run with `cargo test -- --ignored`.
+    #[test]
+    #[ignore = "fills a 4 GiB arena"]
+    fn a_result_too_large_fails_the_query() {
+        let limit = u32::MAX as usize;
+        let block = "x".repeat(1 << 26);
+        let mut full = chunk(1, 0, "");
+        full.push_cell(|text| {
+            text.reserve(limit);
+            while text.len() < limit {
+                let rest = limit - text.len();
+                text.push_str(&block[..block.len().min(rest)]);
+            }
+            true
+        })
+        .unwrap();
+
+        let mut session = Session::default();
+        let id = session.start_query();
+        session.apply(Event::ResultStarted {
+            query_id: id,
+            set_index: 0,
+            columns: columns(1),
+        });
+        session.apply(Event::Rows {
+            query_id: id,
+            set_index: 0,
+            rows: full,
+        });
+        assert_eq!(session.status, Status::Running { rows: 1 });
+
+        session.apply(Event::Rows {
+            query_id: id,
+            set_index: 0,
+            rows: chunk(1, 1, "y"),
+        });
+        assert_eq!(
+            session.status,
+            Status::Failed("result too large".to_owned())
+        );
+        assert_eq!(session.sets[0].text_bytes(), limit);
+        assert_eq!(session.sets[0].row_count(), 1);
+    }
+}
