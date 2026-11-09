@@ -44,3 +44,4 @@ As the grid, I want all cell text of a result in one contiguous arena with a NUL
 - 2026-11-09 `1-requirement` — card written.
 - 2026-11-09 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-09 `3-review-plan` — accept: one file, interface fixed in architecture.md, fits local context.
+- 2026-11-09 21:04 kanban-flow: implement on local
