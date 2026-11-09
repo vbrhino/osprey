@@ -5,10 +5,10 @@ type: build
 complexity: mechanical
 depends_on: []
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -30,10 +30,10 @@ As the developer, I want a compiling crate with every dependency pinned and the 
 
 ## Acceptance criteria
 
-- [ ] `cargo build` succeeds; `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` are clean
-- [ ] `Cargo.toml` matches the brief byte for byte in its `[dependencies]` section
-- [ ] every file in the module tree of `architecture.md` (except `examples/`, `tests/`) exists and is declared
-- [ ] `cargo run` opens a window titled `mssql-ui` (checked by the overseer)
+- [x] `cargo build` succeeds; `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` are clean
+- [x] `Cargo.toml` matches the brief byte for byte in its `[dependencies]` section
+- [x] every file in the module tree of `architecture.md` (except `examples/`, `tests/`) exists and is declared
+- [x] `cargo run` opens a window titled `mssql-ui` (checked by the overseer)
 
 ## Artifacts
 
@@ -48,3 +48,4 @@ As the developer, I want a compiling crate with every dependency pinned and the 
 - 2026-11-09 `3-review-plan` — accept: one file, interface fixed in architecture.md, fits local context.
 - 2026-11-09 21:01 kanban-flow: implement on local
 - 2026-11-09 21:04 kanban-flow: facets accept after 1 round(s) on local; merged; functional review: overseer
+- 2026-11-09 overseer: functional accept — Cargo.toml deps identical to brief, full module tree, window opens. → 6-done

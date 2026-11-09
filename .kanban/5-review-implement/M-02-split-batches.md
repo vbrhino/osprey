@@ -44,3 +44,4 @@ As a user running a script, I want `GO` lines to separate batches the way SSMS d
 - 2026-11-09 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-09 `3-review-plan` — accept: one file, interface fixed in architecture.md, fits local context.
 - 2026-11-09 21:04 kanban-flow: implement on local
+- 2026-11-09 21:12 kanban-flow: facets accept after 2 round(s) on local; merged; functional review: overseer
