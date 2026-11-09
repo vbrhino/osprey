@@ -5,6 +5,12 @@ use crate::conn::config::ConnConfig;
 /// Width of the text fields in the form.
 const FIELD_WIDTH: f32 = 240.0;
 
+/// The database to connect to: a blank text box asks for the login's default, the rest is used as typed.
+fn database_from(text: &str) -> Option<String> {
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
 /// The first thing that stops this configuration from connecting, `Ok` when it can be tried.
 pub fn validate(cfg: &ConnConfig) -> Result<(), String> {
     if cfg.host.trim().is_empty() {
@@ -22,12 +28,10 @@ pub fn validate(cfg: &ConnConfig) -> Result<(), String> {
 /// The fields of one connection, with the error of the last rejected submit.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConnectForm {
-    /// What the fields hold; complete and valid only in the value `show` returns.
+    /// What the fields hold, the database box included; complete and valid only in the value `show` returns.
     pub cfg: ConnConfig,
     /// Why the last submit was rejected, shown under the fields until a submit passes.
     pub error: Option<String>,
-    /// The database text box; `cfg.database` only follows it on submit.
-    database: String,
 }
 
 impl ConnectForm {
@@ -44,13 +48,13 @@ impl ConnectForm {
                 encrypt: true,
             },
             error: None,
-            database: String::new(),
         }
     }
 
-    /// Show the form; on a Connect press `Some(cfg)` when `validate` passes, otherwise the reason.
+    /// Show the form; on a Connect press `Some(cfg)` when `validate` passes, otherwise `None` with the
+    /// reason in red.
     pub fn show(&mut self, ui: &mut egui::Ui) -> Option<ConnConfig> {
-        let mut port = self.cfg.port;
+        let mut database = self.cfg.database.clone().unwrap_or_default();
         let mut pressed = false;
 
         egui::Grid::new("connect")
@@ -63,12 +67,12 @@ impl ConnectForm {
                 ui.end_row();
 
                 ui.label("Port");
-                ui.add(egui::DragValue::new(&mut port).range(1..=65535));
+                ui.add(egui::DragValue::new(&mut self.cfg.port).range(1..=65535));
                 ui.end_row();
 
                 ui.label("Database");
                 ui.add(
-                    egui::TextEdit::singleline(&mut self.database)
+                    egui::TextEdit::singleline(&mut database)
                         .desired_width(FIELD_WIDTH)
                         .hint_text("the login's default"),
                 );
@@ -95,12 +99,11 @@ impl ConnectForm {
                 pressed = ui.button("Connect").clicked();
             });
 
-        self.cfg.port = port;
-
         if pressed {
-            self.cfg.database =
-                (!self.database.trim().is_empty()).then(|| self.database.trim().to_owned());
+            self.cfg.database = database_from(&database);
             self.error = validate(&self.cfg).err();
+        } else {
+            self.cfg.database = Some(database);
         }
 
         match &self.error {
@@ -183,6 +186,22 @@ mod tests {
         assert_eq!(validate(&cfg), Ok(()));
     }
 
+    // A blank database box must ask for nothing: Some("") would open a database with no name.
+    #[test]
+    fn a_blank_database_field_asks_for_the_login_default() {
+        assert_eq!(database_from(""), None);
+        assert_eq!(database_from("   "), None);
+    }
+
+    // The name is kept as typed around the padding; an untrimmed name would fail to resolve.
+    #[test]
+    fn a_database_name_keeps_its_inner_spacing() {
+        assert_eq!(
+            database_from(" Wide World Importers "),
+            Some("Wide World Importers".into())
+        );
+    }
+
     // The defaults must be the usual local instance: ConnConfig::default() would give port 0 and no user.
     #[test]
     fn new_starts_from_the_local_defaults() {
@@ -213,9 +232,10 @@ mod tests {
     fn no_press_submits_nothing() {
         let mut form = ConnectForm::new();
         let mut submitted = Some(fixture());
-        egui::__run_test_ui(|ui| {
+        let output = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
             submitted = form.show(ui);
         });
+        output.drop_without_applying_deltas();
         assert_eq!(submitted, None);
         assert_eq!(form.error, None);
     }
