@@ -67,21 +67,10 @@ fn run_query(worker: &WorkerHandle, sql: &str) -> Vec<Event> {
                     break;
                 }
             }
-            Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => break,
+            Err(_) => break,
         }
     }
     events
-}
-
-/// The `set_index` of every `ResultStarted`, in the order the UI got them.
-fn started(events: &[Event]) -> Vec<usize> {
-    events
-        .iter()
-        .filter_map(|event| match event {
-            Event::ResultStarted { set_index, .. } => Some(*set_index),
-            _ => None,
-        })
-        .collect()
 }
 
 /// The `set_index` and row count of every `Rows` chunk, in order.
@@ -95,6 +84,26 @@ fn chunks(events: &[Event]) -> Vec<(usize, usize)> {
             _ => None,
         })
         .collect()
+}
+
+/// The order the UI sees its sets in, consecutive chunks of one set collapsed, so the assertion is
+/// about the order and not about how the server happened to time the chunks:
+/// `started(0) rows(0) started(1) rows(1) done`.
+fn sequence(events: &[Event]) -> Vec<String> {
+    let mut seen: Vec<String> = Vec::new();
+    for event in events {
+        let entry = match event {
+            Event::ResultStarted { set_index, .. } => format!("started({set_index})"),
+            Event::Rows { set_index, .. } => format!("rows({set_index})"),
+            Event::QueryDone { .. } => "done".to_owned(),
+            Event::QueryFailed { .. } => "failed".to_owned(),
+            other => format!("{other:?}"),
+        };
+        if seen.last().is_none_or(|last| *last != entry) {
+            seen.push(entry);
+        }
+    }
+    seen
 }
 
 /// The columns the UI was given for `set_index`.
@@ -128,15 +137,22 @@ fn chunk_of(events: &[Event], set_index: usize) -> &ResultSet {
 }
 
 // One batch of two SELECTs has to reach the UI as two sets numbered 0 and 1: merged into one set,
-// the second query's rows would be shown under the first query's columns.
+// the second SELECT's rows would be shown under the first SELECT's columns.
 #[test]
 #[ignore = "needs MSSQL_TEST_PASSWORD"]
 fn two_selects_in_one_batch_come_as_two_sets() {
     let worker = connected_worker();
-    let events = run_query(&worker, "SELECT 1 AS one; SELECT 'x' AS label");
+    let events = run_query(
+        &worker,
+        "SELECT 1 AS one UNION ALL SELECT 2 UNION ALL SELECT 3; SELECT 'x' AS label",
+    );
 
-    assert_eq!(started(&events), [0, 1], "one set per SELECT");
-    assert_eq!(chunks(&events), [(0, 1), (1, 1)]);
+    assert_eq!(
+        sequence(&events),
+        ["started(0)", "rows(0)", "started(1)", "rows(1)", "done"],
+        "the rows still held by set 0 go out before set 1 is announced"
+    );
+    assert_eq!(chunks(&events), [(0, 3), (1, 1)]);
     assert_eq!(columns_of(&events, 0)[0].name, "one");
     assert_eq!(columns_of(&events, 1)[0].name, "label");
     assert_eq!(
@@ -144,8 +160,23 @@ fn two_selects_in_one_batch_come_as_two_sets() {
         format!("{:?}", ColumnType::Int4),
         "the server type in the driver's own words"
     );
-    assert_eq!(chunk_of(&events, 0).cell(0, 0), Some("1"));
+    assert_eq!(chunk_of(&events, 0).cell(2, 0), Some("3"));
     assert_eq!(chunk_of(&events, 1).cell(0, 0), Some("x"));
+    assert!(matches!(
+        events.last(),
+        Some(Event::QueryDone { total_rows: 4, .. })
+    ));
+}
+
+// `set_index` counts the sets of the query, not of the batch: a counter restarted per batch gives
+// two batches the same set 0 and the UI stacks the second batch's rows onto the first grid.
+#[test]
+#[ignore = "needs MSSQL_TEST_PASSWORD"]
+fn set_index_counts_across_batches() {
+    let worker = connected_worker();
+    let events = run_query(&worker, "SELECT 1 AS a\nGO\nSELECT 2 AS b");
+
+    assert_eq!(chunks(&events), [(0, 1), (1, 1)], "0 and 1, one per batch");
     assert!(matches!(
         events.last(),
         Some(Event::QueryDone { total_rows: 2, .. })
@@ -204,8 +235,9 @@ fn a_null_arrives_as_no_text() {
     assert_eq!(rows.cell(0, 1), Some("7"));
 }
 
-// An error in the middle has to stop the script: a batch that runs after the user was told the
-// query failed puts rows on screen below an error that says there are none.
+// An error in the middle has to stop the script, and the rows read before it have to be on screen
+// when the failure lands: a batch running after the failure, or rows lost to it, both lie to the
+// user about what the grid holds.
 #[test]
 #[ignore = "needs MSSQL_TEST_PASSWORD"]
 fn an_error_in_the_second_batch_fails_the_query_and_stops_the_rest() {
@@ -215,7 +247,12 @@ fn an_error_in_the_second_batch_fails_the_query_and_stops_the_rest() {
         "SELECT 1 AS one\nGO\nSELECT * FROM dbo.NoSuchTableHere\nGO\nSELECT 2 AS two",
     );
 
-    assert_eq!(started(&events), [0], "batch 1 ran, batch 3 did not");
+    assert_eq!(
+        sequence(&events),
+        ["started(0)", "rows(0)", "failed"],
+        "batch 1 delivered its row, batch 3 never ran"
+    );
+    assert_eq!(chunks(&events), [(0, 1)]);
     assert!(
         matches!(events.last(), Some(Event::QueryFailed { message, .. }) if message.contains("NoSuchTableHere")),
         "the user sees the server's own words"

@@ -186,140 +186,116 @@ async fn execute(
 ) -> bool {
     let started = Instant::now();
     let mut set_index = 0;
-    let mut batcher = None;
     let mut total_rows = 0;
-    let mut outcome = Ok(());
 
     for batch in split_batches(&sql) {
-        match run_batch(
-            client,
-            &batch,
-            query_id,
-            &mut set_index,
-            &mut batcher,
-            events,
-            notify,
-        )
-        .await
-        {
+        match run_batch(client, &batch, query_id, &mut set_index, events, notify).await {
             Ok(rows) => total_rows += rows,
+            Err(QueryError::Abandoned) => return false,
             Err(e) => {
-                outcome = Err(e);
-                break;
+                return send(
+                    events,
+                    notify,
+                    Event::QueryFailed {
+                        query_id,
+                        message: e.to_string(),
+                    },
+                );
             }
         }
     }
 
-    // The rows already read belong to the grid the user is looking at, also when the query fails.
-    if let Some(chunk) = batcher.as_mut().and_then(Batcher::flush)
-        && !send(
-            events,
-            notify,
-            Event::Rows {
-                query_id,
-                set_index,
-                rows: chunk,
-            },
-        )
-    {
-        return false;
-    }
-    match outcome {
-        Err(QueryError::Abandoned) => false,
-        Err(e) => send(
-            events,
-            notify,
-            Event::QueryFailed {
-                query_id,
-                message: e.to_string(),
-            },
-        ),
-        Ok(()) => send(
-            events,
-            notify,
-            Event::QueryDone {
-                query_id,
-                elapsed: started.elapsed(),
-                total_rows,
-            },
-        ),
-    }
+    send(
+        events,
+        notify,
+        Event::QueryDone {
+            query_id,
+            elapsed: started.elapsed(),
+            total_rows,
+        },
+    )
 }
 
-/// Streams one batch into the set the batcher holds, opening a new set for every result the server
-/// announces; returns the rows the batch read. `set_index` counts sets across all batches.
+/// Streams one batch to the UI: what the server announces opens a set, its rows go out in chunks,
+/// and a set ends with its batch — the last chunk goes out even when the batch fails. `set_index`
+/// numbers the sets across all batches; the result is the number of rows the batch read.
 async fn run_batch(
     client: &mut Client<Compat<TcpStream>>,
     batch: &str,
     query_id: u64,
     set_index: &mut usize,
-    batcher: &mut Option<Batcher>,
     events: &Sender<Event>,
     notify: &dyn Fn(),
 ) -> Result<u64, QueryError> {
     let mut stream = client.simple_query(batch).await?;
+    let mut open: Option<(usize, Batcher)> = None;
     let mut rows = 0;
 
-    while let Some(item) = stream.try_next().await? {
-        match item {
-            QueryItem::Metadata(meta) => {
-                if let Some(mut previous) = batcher.take() {
-                    if let Some(chunk) = previous.flush()
-                        && !send(
-                            events,
-                            notify,
-                            Event::Rows {
-                                query_id,
-                                set_index: *set_index,
-                                rows: chunk,
-                            },
-                        )
-                    {
-                        return Err(QueryError::Abandoned);
-                    }
-                    *set_index += 1;
-                }
-                let columns = columns_of(meta.columns());
-                if !send(
-                    events,
-                    notify,
-                    Event::ResultStarted {
+    let emit = |event| {
+        if send(events, notify, event) {
+            Ok(())
+        } else {
+            Err(QueryError::Abandoned)
+        }
+    };
+    // What the open set still holds goes out under the index it was announced with.
+    let flush = |set: &mut Option<(usize, Batcher)>| -> Result<(), QueryError> {
+        let Some((index, chunk)) = set
+            .as_mut()
+            .and_then(|(index, batcher)| batcher.flush().map(|chunk| (*index, chunk)))
+        else {
+            return Ok(());
+        };
+        emit(Event::Rows {
+            query_id,
+            set_index: index,
+            rows: chunk,
+        })
+    };
+
+    // Streaming in a block of its own: however it ends — stream end, server error, an oversized
+    // result — the flush below still ships what the open set holds.
+    let streamed: Result<u64, QueryError> = async {
+        while let Some(item) = stream.try_next().await? {
+            match item {
+                QueryItem::Metadata(meta) => {
+                    flush(&mut open)?;
+                    let columns = columns_of(meta.columns());
+                    emit(Event::ResultStarted {
                         query_id,
                         set_index: *set_index,
                         columns: columns.clone(),
-                    },
-                ) {
-                    return Err(QueryError::Abandoned);
+                    })?;
+                    open = Some((*set_index, Batcher::new(columns, CHUNK_ROWS, CHUNK_AGE)));
+                    *set_index += 1;
                 }
-                *batcher = Some(Batcher::new(columns, CHUNK_ROWS, CHUNK_AGE));
-            }
-            QueryItem::Row(row) => {
-                // The server always announces a set before its rows, so a row without one is a
-                // protocol break the driver reports as an error of its own.
-                if let Some(set) = batcher.as_mut() {
+                QueryItem::Row(row) => {
+                    // The server always announces a set before its rows, so a row without one is a
+                    // protocol break the driver reports as an error of its own.
+                    let Some((index, batcher)) = open.as_mut() else {
+                        continue;
+                    };
                     for (_, data) in row.cells() {
-                        set.current().push_cell(|text| write_cell(data, text))?;
+                        batcher.current().push_cell(|text| write_cell(data, text))?;
                     }
                     rows += 1;
-                    if let Some(chunk) = set.row_done(Instant::now())
-                        && !send(
-                            events,
-                            notify,
-                            Event::Rows {
-                                query_id,
-                                set_index: *set_index,
-                                rows: chunk,
-                            },
-                        )
-                    {
-                        return Err(QueryError::Abandoned);
+                    if let Some(chunk) = batcher.row_done(Instant::now()) {
+                        emit(Event::Rows {
+                            query_id,
+                            set_index: *index,
+                            rows: chunk,
+                        })?;
                     }
                 }
             }
         }
+        Ok(rows)
     }
+    .await;
 
-    Ok(rows)
+    // A set ends with its batch: its last chunk goes out now, not when a later batch reports.
+    flush(&mut open)?;
+    streamed
 }
 
 /// The columns of a result set as the UI sees them.
@@ -482,5 +458,15 @@ mod tests {
             worker.events.recv_timeout(ANSWER_WITHIN),
             Err(RecvTimeoutError::Disconnected)
         ));
+    }
+
+    // The card fixes the words for a result set that outgrows the arena; the conversion going to
+    // another variant, or the text changing, is what this catches.
+    #[test]
+    fn an_overlarge_result_says_result_too_large() {
+        assert_eq!(
+            QueryError::from(CapacityError).to_string(),
+            "result too large"
+        );
     }
 }
