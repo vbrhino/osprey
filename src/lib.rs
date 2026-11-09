@@ -1,0 +1,7 @@
+//! Native SQL Server client: streams rows, never blocks the UI, renders only visible rows.
+
+pub mod conn;
+pub mod db;
+pub mod model;
+pub mod sql;
+pub mod ui;
