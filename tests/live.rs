@@ -1,5 +1,6 @@
-//! Live tests against a SQL Server as `sa` on `localhost:1433`, run with
-//! `MSSQL_TEST_PASSWORD=<pw> cargo test --test live -- --ignored`.
+//! Live tests against a SQL Server as `sa`. The server is named entirely by the environment: run
+//! with `MSSQL_TEST_HOST=<host> MSSQL_TEST_PORT=<port> MSSQL_TEST_PASSWORD=<pw>` in front of
+//! `cargo test --test live -- --ignored`.
 
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
@@ -16,31 +17,42 @@ const SILENCE: Duration = Duration::from_millis(500);
 /// The chunk size the worker batches at, `CHUNK_ROWS` in `db::worker`.
 const CHUNK_ROWS: usize = 2_000;
 
-/// The server every test here runs against.
+/// The server every test here runs against, named by the environment so that a test can never hand
+/// its login to whatever happens to listen on a default port.
 fn live_server() -> ConnConfig {
-    ConnConfig {
-        host: "localhost".to_owned(),
-        port: 1433,
-        user: "sa".to_owned(),
-        password: std::env::var("MSSQL_TEST_PASSWORD")
-            .expect("MSSQL_TEST_PASSWORD holds the sa password"),
-        trust_cert: true,
-        ..ConnConfig::default()
+    let host = std::env::var("MSSQL_TEST_HOST").ok();
+    let port = std::env::var("MSSQL_TEST_PORT")
+        .ok()
+        .and_then(|port| port.parse::<u16>().ok());
+    let password = std::env::var("MSSQL_TEST_PASSWORD").ok();
+
+    match (host, port, password) {
+        (Some(host), Some(port), Some(password)) => ConnConfig {
+            host,
+            port,
+            user: "sa".to_owned(),
+            password,
+            trust_cert: true,
+            ..ConnConfig::default()
+        },
+        _ => panic!(
+            "MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD together name the server \
+             these tests run against"
+        ),
     }
 }
 
 /// A DB thread with a live connection.
 fn connected_worker() -> WorkerHandle {
+    let config = live_server();
+    let target = config.display_name();
     let worker = spawn(|| ());
-    worker
-        .commands
-        .send(Command::Connect(live_server()))
-        .unwrap();
+    worker.commands.send(Command::Connect(config)).unwrap();
 
     let event = worker.events.recv_timeout(QUERY_WITHIN).unwrap();
     assert!(
         matches!(event, Event::Connected { server } if !server.is_empty()),
-        "no SQL Server answered as sa on localhost:1433"
+        "no SQL Server answered as {target}"
     );
     worker
 }
@@ -139,7 +151,7 @@ fn chunk_of(events: &[Event], set_index: usize) -> &ResultSet {
 // One batch of two SELECTs has to reach the UI as two sets numbered 0 and 1: merged into one set,
 // the second SELECT's rows would be shown under the first SELECT's columns.
 #[test]
-#[ignore = "needs MSSQL_TEST_PASSWORD"]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
 fn two_selects_in_one_batch_come_as_two_sets() {
     let worker = connected_worker();
     let events = run_query(
@@ -171,7 +183,7 @@ fn two_selects_in_one_batch_come_as_two_sets() {
 // `set_index` counts the sets of the query, not of the batch: a counter restarted per batch gives
 // two batches the same set 0 and the UI stacks the second batch's rows onto the first grid.
 #[test]
-#[ignore = "needs MSSQL_TEST_PASSWORD"]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
 fn set_index_counts_across_batches() {
     let worker = connected_worker();
     let events = run_query(&worker, "SELECT 1 AS a\nGO\nSELECT 2 AS b");
@@ -186,7 +198,7 @@ fn set_index_counts_across_batches() {
 // 100 000 rows have to arrive in chunks of at most CHUNK_ROWS: a single Rows event for the whole
 // query keeps the grid empty until the last row is read, and holds it all twice.
 #[test]
-#[ignore = "needs MSSQL_TEST_PASSWORD"]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
 fn a_hundred_thousand_rows_arrive_in_more_than_one_chunk() {
     let worker = connected_worker();
     let events = run_query(
@@ -224,7 +236,7 @@ fn a_hundred_thousand_rows_arrive_in_more_than_one_chunk() {
 
 // A NULL has to reach the UI as no text at all: an empty string is a value the server never sent.
 #[test]
-#[ignore = "needs MSSQL_TEST_PASSWORD"]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
 fn a_null_arrives_as_no_text() {
     let worker = connected_worker();
     let events = run_query(&worker, "SELECT NULL AS missing, 7 AS present");
@@ -239,7 +251,7 @@ fn a_null_arrives_as_no_text() {
 // when the failure lands: a batch running after the failure, or rows lost to it, both lie to the
 // user about what the grid holds.
 #[test]
-#[ignore = "needs MSSQL_TEST_PASSWORD"]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
 fn an_error_in_the_second_batch_fails_the_query_and_stops_the_rest() {
     let worker = connected_worker();
     let events = run_query(
@@ -269,7 +281,7 @@ fn an_error_in_the_second_batch_fails_the_query_and_stops_the_rest() {
 // A batch that fails after it began sending rows still owes the grid what it read: those rows are
 // already off the server, and a chunk held back by the batcher would vanish with them.
 #[test]
-#[ignore = "needs MSSQL_TEST_PASSWORD"]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
 fn a_batch_that_fails_after_its_rows_still_delivers_them() {
     let worker = connected_worker();
     let events = run_query(&worker, "SELECT 1 AS one; RAISERROR('boom', 16, 1)");
