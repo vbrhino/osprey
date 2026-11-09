@@ -48,3 +48,4 @@ As a user, I want one window where I connect, type SQL, press Cmd/Ctrl+Enter and
 - 2026-11-09 `1-requirement` — card written.
 - 2026-11-09 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-09 `3-review-plan` — accept: one file, interface fixed in architecture.md, fits local context.
+- 2026-11-09 22:10 kanban-flow: implement on local
