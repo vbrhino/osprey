@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use crate::db::protocol::Event;
-use crate::model::result::ResultSet;
+use crate::model::result::{CapacityError, ResultSet};
 
 /// What the latest query is doing.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -56,7 +56,8 @@ impl Session {
         matches!(self.status, Status::Running { .. })
     }
 
-    /// Applies one worker event; events of any query other than the current one change nothing.
+    /// Applies one worker event; events of a replaced query, or of one that already ended in
+    /// `Failed`, change nothing.
     pub fn apply(&mut self, ev: Event) {
         match ev {
             Event::Connected { server } => {
@@ -74,30 +75,31 @@ impl Session {
                 query_id,
                 set_index,
                 columns,
-            } if query_id == self.query_id => {
+            } if self.accepts(query_id) => {
                 *self.set_at(set_index) = ResultSet::new(columns);
             }
             Event::Rows {
                 query_id,
                 set_index,
                 rows,
-            } if query_id == self.query_id => {
+            } if self.accepts(query_id) => {
                 self.add_rows(set_index, rows);
             }
             Event::QueryDone {
                 query_id,
                 elapsed,
                 total_rows,
-            } if query_id == self.query_id => {
+            } if self.accepts(query_id) => {
                 self.status = Status::Done {
                     rows: total_rows,
                     elapsed,
                 };
             }
-            Event::QueryFailed { query_id, message } if query_id == self.query_id => {
+            Event::QueryFailed { query_id, message } if self.accepts(query_id) => {
                 self.status = Status::Failed(message);
             }
-            // The worker still streams a query the UI already replaced; those events end here.
+            // The worker keeps streaming to a query the UI replaced, and to one it gave up on —
+            // it cannot know the UI stopped listening. Those events end here.
             Event::ResultStarted { .. }
             | Event::Rows { .. }
             | Event::QueryDone { .. }
@@ -105,28 +107,36 @@ impl Session {
         }
     }
 
+    /// Whether an event of `query_id` still counts: it belongs to the latest query and that query
+    /// is still running. A query that ended in `Failed` stays failed — its grid is known to be
+    /// incomplete, and a later `QueryDone` would present that grid as a complete result.
+    fn accepts(&self, query_id: u64) -> bool {
+        query_id == self.query_id && self.is_running()
+    }
+
     /// The set at `set_index`, filling any gap before it with empty sets.
     fn set_at(&mut self, set_index: usize) -> &mut ResultSet {
-        while self.sets.len() <= set_index {
-            self.sets.push(ResultSet::default());
+        if set_index >= self.sets.len() {
+            self.sets.resize_with(set_index + 1, ResultSet::default);
         }
         &mut self.sets[set_index]
     }
 
-    /// Appends a chunk to its set and counts its rows; a set that never got a `ResultStarted`
-    /// takes the columns the chunk carries instead of appending to an empty one.
+    /// Appends a chunk to its set and counts its rows.
+    ///
+    /// Defensive: a set with no columns — a gap filled by [`Session::set_at`], which the protocol
+    /// never leaves open — takes the chunk whole, where `append` would shift its offsets against
+    /// a column count that is not its own.
     fn add_rows(&mut self, set_index: usize, chunk: ResultSet) {
         let received = chunk.row_count() as u64;
         let set = self.set_at(set_index);
-        let too_large = if set.columns().is_empty() {
+        if set.columns().is_empty() {
             *set = chunk;
-            false
-        } else {
-            set.append(chunk).is_err()
-        };
-        if too_large {
+        } else if let Err(CapacityError) = set.append(chunk) {
             self.status = Status::Failed("result too large".to_owned());
-        } else if let Status::Running { rows } = &mut self.status {
+            return;
+        }
+        if let Status::Running { rows } = &mut self.status {
             *rows += received;
         }
     }
@@ -270,6 +280,38 @@ mod tests {
         assert_eq!(session.sets[2].columns(), columns(1));
     }
 
+    // a chunk carries its own columns: appending one to a set that never got a `ResultStarted`
+    // shifts its offsets against a column count that is not its own, so such a set takes the chunk.
+    #[test]
+    fn rows_at_a_fresh_set_index_bring_their_own_columns() {
+        let mut session = Session::default();
+        let id = session.start_query();
+        session.apply(Event::ResultStarted {
+            query_id: id,
+            set_index: 2,
+            columns: columns(1),
+        });
+        session.apply(Event::Rows {
+            query_id: id,
+            set_index: 0,
+            rows: chunk(3, 2, "x"),
+        });
+
+        assert_eq!(session.sets.len(), 3);
+        assert_eq!(session.sets[0].columns(), columns(3));
+        assert_eq!(session.sets[0].row_count(), 2);
+        assert_eq!(session.status, Status::Running { rows: 2 });
+
+        session.apply(Event::Rows {
+            query_id: id,
+            set_index: 0,
+            rows: chunk(3, 1, "y"),
+        });
+        assert_eq!(session.sets[0].row_count(), 3);
+        assert_eq!(session.sets[0].cell(2, 0), Some("y"));
+        assert_eq!(session.status, Status::Running { rows: 3 });
+    }
+
     // every chunk of a set extends that set and nothing else: appending to the last set instead of
     // the one named by set_index, or counting chunks instead of rows, misreads the grid and the status line.
     #[test]
@@ -349,6 +391,54 @@ mod tests {
         assert_eq!(session.sets[0].cell(6, 0), Some("partial"));
     }
 
+    // a query the UI gave up on is still being streamed by the worker, which cannot know the UI
+    // stopped: without a terminal Failed, its late rows extend the grid and its QueryDone
+    // relabels that half-read grid as a complete result.
+    #[test]
+    fn a_failed_query_ignores_the_rest_of_its_stream() {
+        let mut session = Session::default();
+        let id = session.start_query();
+        session.apply(Event::ResultStarted {
+            query_id: id,
+            set_index: 0,
+            columns: columns(1),
+        });
+        session.apply(Event::Rows {
+            query_id: id,
+            set_index: 0,
+            rows: chunk(1, 2, "kept"),
+        });
+        session.apply(Event::QueryFailed {
+            query_id: id,
+            message: "server died".to_owned(),
+        });
+
+        for event in [
+            Event::Rows {
+                query_id: id,
+                set_index: 0,
+                rows: chunk(1, 3, "late"),
+            },
+            Event::ResultStarted {
+                query_id: id,
+                set_index: 1,
+                columns: columns(1),
+            },
+            Event::QueryDone {
+                query_id: id,
+                elapsed: Duration::from_secs(9),
+                total_rows: 5,
+            },
+        ] {
+            session.apply(event);
+        }
+
+        assert_eq!(session.status, Status::Failed("server died".to_owned()));
+        assert_eq!(session.sets.len(), 1);
+        assert_eq!(session.sets[0].row_count(), 2);
+        assert_eq!(session.sets[0].cell(1, 0), Some("kept"));
+    }
+
     // the connection banner and its error have to follow each other, and a connection lost
     // mid-query has to end the query instead of leaving it Running forever.
     #[test]
@@ -423,6 +513,25 @@ mod tests {
             query_id: id,
             set_index: 0,
             rows: chunk(1, 1, "y"),
+        });
+        assert_eq!(
+            session.status,
+            Status::Failed("result too large".to_owned())
+        );
+        assert_eq!(session.sets[0].text_bytes(), limit);
+        assert_eq!(session.sets[0].row_count(), 1);
+
+        // the worker never learns of the UI-side failure: its last chunks and its QueryDone
+        // arrive under the same id and must not reopen or relabel the query.
+        session.apply(Event::Rows {
+            query_id: id,
+            set_index: 0,
+            rows: chunk(1, 1, "z"),
+        });
+        session.apply(Event::QueryDone {
+            query_id: id,
+            elapsed: Duration::from_secs(3),
+            total_rows: 2,
         });
         assert_eq!(
             session.status,
