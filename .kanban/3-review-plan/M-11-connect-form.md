@@ -1,0 +1,45 @@
+---
+id: M-11
+title: Connection form
+type: build
+complexity: mechanical
+depends_on: [M-05]
+reviews:
+  architecture: pending
+  code-guidelines: pending
+  functional: pending
+  test-coverage: pending
+---
+
+## Story
+
+As a user, I want a small form for host, port, database, user and password, so that I can connect without writing a connection string.
+
+## Scope
+
+- `src/ui/connect.rs`: `validate`, `ConnectForm`, tests for `validate`
+
+## Out of scope
+
+- saving connections
+- testing the connection from the form
+
+## Acceptance criteria
+
+- [ ] `validate` rejects an empty or whitespace-only host, port 0, and an empty user, each with its own message
+- [ ] `validate` accepts an empty password
+- [ ] `ConnectForm::new()` defaults: host `localhost`, port 1433, user `sa`, trust_cert and encrypt on
+- [ ] the Connect button returns `Some(cfg)` only when `validate` passes, else shows the error in red (checked by the overseer)
+- [ ] an empty database field gives `database: None`
+
+## Artifacts
+
+- brief (= plan): `.kanban/briefs/M-11.md`
+- design: `.kanban/architecture.md`
+- reports: `.kanban/reports/M-11-*.md`
+
+## Log
+
+- 2026-11-09 `1-requirement` — card written.
+- 2026-11-09 `2-plan` — brief written by the overseer (plan = brief).
+- 2026-11-09 `3-review-plan` — accept: one file, interface fixed in architecture.md, fits local context.

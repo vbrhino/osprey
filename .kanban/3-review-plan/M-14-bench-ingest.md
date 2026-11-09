@@ -1,0 +1,44 @@
+---
+id: M-14
+title: Ingest benchmark example
+type: build
+complexity: mechanical
+depends_on: [M-06, M-04]
+reviews:
+  architecture: pending
+  code-guidelines: pending
+  functional: pending
+  test-coverage: pending
+---
+
+## Story
+
+As the developer, I want a repeatable number for the ingest hot path, so that performance-first is a measurement, not a slogan.
+
+## Scope
+
+- `examples/bench_ingest.rs`
+
+## Out of scope
+
+- criterion or any new dependency
+- UI or network
+
+## Acceptance criteria
+
+- [ ] `cargo run --release --example bench_ingest` exits 0 and prints `ingest 1000000 rows x 10 cols: <ms> ms, <MB> MB text, <rows/s> rows/s`
+- [ ] the loop uses `write_cell` on `ColumnData::I32` and `ColumnData::String` values, a `Batcher` (2 000 rows, 50 ms) and `ResultSet::append` into one final set, like the worker does
+- [ ] the final set's `row_count()` is asserted to be 1 000 000
+- [ ] target < 1 000 ms on this machine (checked by the overseer; not a test)
+
+## Artifacts
+
+- brief (= plan): `.kanban/briefs/M-14.md`
+- design: `.kanban/architecture.md`
+- reports: `.kanban/reports/M-14-*.md`
+
+## Log
+
+- 2026-11-09 `1-requirement` — card written.
+- 2026-11-09 `2-plan` — brief written by the overseer (plan = brief).
+- 2026-11-09 `3-review-plan` — accept: one file, interface fixed in architecture.md, fits local context.

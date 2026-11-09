@@ -1,0 +1,4 @@
+{
+  "commands": ["cargo build", "cargo check", "cargo test", "cargo clippy", "cargo fmt", "cargo run --example", "cargo run --release --example", "cargo tree"],
+  "verify": "cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test -q"
+}
