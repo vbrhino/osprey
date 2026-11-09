@@ -7,7 +7,7 @@ use tiberius::{AuthMethod, Config, EncryptionLevel};
 pub struct ConnConfig {
     /// Host name or address of the server.
     pub host: String,
-    /// TCP port the server listens on; 1433 is the default.
+    /// TCP port to connect to; SQL Server's usual port is 1433, `Default` gives 0.
     pub port: u16,
     /// Database to open the session in; the login's default when `None`.
     pub database: Option<String>,
@@ -60,11 +60,18 @@ mod tests {
             host: "db.internal".into(),
             port: 14330,
             database: Some("WideWorldImporters".into()),
-            user: "sa".into(),
-            password: "s3cret".into(),
+            user: "app".into(),
+            password: "pw".into(),
             trust_cert: true,
             encrypt: true,
         }
+    }
+
+    /// `Config` has no getters for auth, database, trust or encryption, so its `Debug` text is the only
+    /// way to observe them; the pinned `=0.13.0` keeps that text stable. The password is redacted there,
+    /// so a wrong password cannot be caught from outside tiberius.
+    fn tiberius_debug(cfg: &ConnConfig) -> String {
+        format!("{:?}", cfg.to_tiberius())
     }
 
     // A dropped host or port setter leaves tiberius on its default localhost:1433.
@@ -78,7 +85,7 @@ mod tests {
     fn display_name_names_the_database() {
         assert_eq!(
             fixture().display_name(),
-            "sa@db.internal:14330/WideWorldImporters"
+            "app@db.internal:14330/WideWorldImporters"
         );
     }
 
@@ -89,6 +96,39 @@ mod tests {
             database: None,
             ..fixture()
         };
-        assert_eq!(cfg.display_name(), "sa@db.internal:14330");
+        assert_eq!(cfg.display_name(), "app@db.internal:14330");
+    }
+
+    // Every setting asked for must reach the Config: tiberius defaults to no auth, no database,
+    // no trust bypass and Required encryption, so only the bypass and the database prove the setters ran.
+    #[test]
+    fn to_tiberius_applies_every_setting_the_config_asks_for() {
+        let debug = tiberius_debug(&fixture());
+        assert!(
+            debug.contains(r#"auth: SqlServer(SqlServerAuth { user: "app""#),
+            "{debug}"
+        );
+        assert!(
+            debug.contains(r#"database: Some("WideWorldImporters")"#),
+            "{debug}"
+        );
+        assert!(debug.contains("bypass: true"), "{debug}");
+        assert!(debug.contains("encryption: Required"), "{debug}");
+    }
+
+    // Settings not asked for must stay off: tiberius already defaults to `encryption: Required`,
+    // so a dropped or hard-coded encryption call and an unconditional trust_cert() both show here.
+    #[test]
+    fn to_tiberius_leaves_the_settings_the_config_does_not_ask_for() {
+        let cfg = ConnConfig {
+            database: None,
+            trust_cert: false,
+            encrypt: false,
+            ..fixture()
+        };
+        let debug = tiberius_debug(&cfg);
+        assert!(debug.contains("database: None"), "{debug}");
+        assert!(debug.contains("bypass: false"), "{debug}");
+        assert!(debug.contains("encryption: Off"), "{debug}");
     }
 }
