@@ -1,0 +1,74 @@
+# Review brief M-07 — facet: test-coverage
+
+You review ONE facet of card M-07. You do not fix anything; you do not commit.
+
+## The card
+## Story
+
+As the UI, I want a background thread that owns the SQL Server connection and talks to me only via channels, so that connecting never freezes the window.
+
+## Scope
+
+- `src/db/worker.rs`: `WorkerHandle`, `spawn`, the command loop, connect/disconnect/shutdown, a stub `execute`
+
+## Out of scope
+
+- running queries (M-08: leave `execute` as a stub that sends `QueryFailed { message: "execute: not implemented" }`)
+- cancel, reconnect, pooling
+
+## Acceptance criteria
+
+- [ ] `Connect` to a closed port (127.0.0.1:1) yields `ConnectFailed` within 5 s
+- [ ] `Execute` while not connected yields `QueryFailed` with the same `query_id` and message `not connected`
+- [ ] `notify` is called once after every event sent
+- [ ] `Shutdown`, or dropping the `commands` sender, ends the thread: `events.recv()` then returns `Err`
+- [ ] on connect success the thread sends `Connected { server }` with the first line of `SELECT @@VERSION` (checked live by the overseer)
+- [ ] connect has a 10 s timeout → `ConnectFailed { message: "connect timeout" }`
+
+
+## What to judge (only this facet)
+
+Judge only this card's commits: `git diff build...HEAD`. For every acceptance criterion and its edge
+cases: is there a test that would FAIL if that behaviour broke? Missing = finding. For every test: which
+plausible bug would it catch? A test that catches none (restates the implementation, asserts trivia,
+tests a private helper, duplicates another test's bug) is a finding just like a missing one. UI drawing
+code (`show*`) is exempt; its pure helpers are not.
+
+## How
+- The change is on this branch: `git log --oneline -5`, `git diff main...HEAD`.
+- You may run `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test -q`.
+
+## This is a re-review (convergence rule)
+Your previous findings are below. Judge ONLY whether they are fixed, and whether the fix introduced a new defect.
+Do not raise new findings about code that did not change since then. Unfixed or newly broken = rework; otherwise accept.
+
+# M-07 review — test-coverage, round 1
+
+Scope: `git diff build...HEAD` = `src/db/worker.rs` only. `cargo fmt --check`, `clippy -D warnings`, `cargo test` (5 worker tests) green.
+
+## AC → test
+
+| AC | Test | Catches a break? |
+|---|---|---|
+| closed port → `ConnectFailed` ≤ 5 s | `connect_to_a_closed_port_reports_connect_failed` | yes |
+| `Execute` unconnected → `QueryFailed{same id, "not connected"}` | `execute_without_a_connection_answers_its_own_query` | yes (id 7 ≠ default, message pinned) |
+| `notify` once per event | `notify_fires_once_per_event` | yes for Execute/Disconnect paths |
+| `Shutdown` ends thread | `shutdown_ends_the_thread` | yes (sender kept alive, so only Shutdown can end it) |
+| dropped `commands` ends thread | `dropping_the_commands_sender_ends_the_thread` | yes |
+| connect success → `Connected{first line of @@VERSION}` | none (live by overseer) | see finding 2 |
+| 10 s timeout → `ConnectFailed{"connect timeout"}` | **none** | see finding 1 |
+
+## Findings
+
+1. `src/db/worker.rs:90` — the connect-timeout branch (`Err(_) => ConnectFailed { "connect timeout" }`) has no test; an AC names it with an exact message. Deleting the `tokio::time::timeout` wrapper, changing the message, or mapping it to `Connected` all pass the suite; without the timeout a black-holed host hangs the worker forever (every later command queues behind it). Cheap fix: pass the timeout into `run`/`handle` (`spawn` keeps `CONNECT_TIMEOUT`), bind a `std::net::TcpListener` on `127.0.0.1:0` that accepts and never answers, connect with ~200 ms, assert `ConnectFailed { message } if message == "connect timeout"`. If parameterising is unwanted, the same listener test at the real 10 s is acceptable, maybe `#[ignore]`d.
+2. `src/db/worker.rs:136` — `version_line` (pure: first line of `@@VERSION`) is untested and the AC's "first line" rule only gets checked live. Taking `&str` (caller does `row.get::<&str,_>(0).unwrap_or_default()`) makes a unit test trivial: multi-line `@@VERSION` sample → first line; empty → `""`. Catches `.lines().last()` / returning the whole string.
+3. `src/db/worker.rs:251` — `notify_fires_once_per_event` counts events but not their kind; a `Disconnect` that sent `ConnectFailed` (or a second `QueryFailed`) still passes, and no other test asserts `Event::Disconnected`. Collect the events and assert `[QueryFailed{1,..}, Disconnected]`.
+4. `src/db/worker.rs:203` — `matches!(event, Event::ConnectFailed { .. })` accepts an empty message; the UI shows this message to the user. Add `if !message.is_empty()` to catch an error mapping that loses the text (e.g. `#[error("")]`).
+
+Finding 1 is an acceptance criterion with no test; 2–4 are small hardening.
+
+VERDICT: rework
+
+## Report
+Findings as a short list: file:line — problem — why it matters. Only actionable findings; no praise.
+Then one line exactly: `VERDICT: accept` or `VERDICT: rework` (rework only for real defects in this facet, not taste).

@@ -1,16 +1,8 @@
----
-id: M-07
-title: DB worker thread: connect, disconnect, shutdown
-type: build
-complexity: hard
-depends_on: [M-06]
-reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
----
+# Review brief M-07 — facet: code-guidelines
 
+You review ONE facet of card M-07. You do not fix anything; you do not commit.
+
+## The card
 ## Story
 
 As the UI, I want a background thread that owns the SQL Server connection and talks to me only via channels, so that connecting never freezes the window.
@@ -33,15 +25,17 @@ As the UI, I want a background thread that owns the SQL Server connection and ta
 - [ ] on connect success the thread sends `Connected { server }` with the first line of `SELECT @@VERSION` (checked live by the overseer)
 - [ ] connect has a 10 s timeout → `ConnectFailed { message: "connect timeout" }`
 
-## Artifacts
 
-- brief (= plan): `.kanban/briefs/M-07.md`
-- design: `.kanban/architecture.md`
-- reports: `.kanban/reports/M-07-*.md`
+## What to judge (only this facet)
 
-## Log
+Judge only this card's commits: `git diff build...HEAD`, against `## Standards` above and the brief's
+Standards section. Idiomatic Rust: borrow instead of clone, no needless `String` allocation on hot paths,
+`match` over chains of `if let`, no dead code, no `#[allow(..)]` to silence clippy.
 
-- 2026-11-09 `1-requirement` — card written.
-- 2026-11-09 `2-plan` — brief written by the overseer (plan = brief).
-- 2026-11-09 `3-review-plan` — accept: one file, interface fixed in architecture.md, fits local context.
-- 2026-11-09 21:40 kanban-flow: implement on local
+## How
+- The change is on this branch: `git log --oneline -5`, `git diff main...HEAD`.
+- You may run `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test -q`.
+
+## Report
+Findings as a short list: file:line — problem — why it matters. Only actionable findings; no praise.
+Then one line exactly: `VERDICT: accept` or `VERDICT: rework` (rework only for real defects in this facet, not taste).
