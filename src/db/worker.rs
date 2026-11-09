@@ -1,17 +1,25 @@
 //! The DB thread: connecting, running batches, streaming rows.
 
 use std::sync::mpsc::{Receiver, Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use tiberius::Client;
+use futures_util::TryStreamExt;
+use tiberius::{Client, Column, QueryItem};
 use tokio::net::TcpStream;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 
 use crate::conn::config::ConnConfig;
-use crate::db::protocol::{Command, Event};
+use crate::db::protocol::{Batcher, Command, Event};
+use crate::model::cell::write_cell;
+use crate::model::result::{CapacityError, ColumnMeta};
+use crate::sql::batch::split_batches;
 
 /// How long one connect attempt may take before the UI is told it timed out.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Rows one `Rows` event carries at most.
+const CHUNK_ROWS: usize = 2_000;
+/// How long a chunk of fewer than [`CHUNK_ROWS`] rows may wait for more of them.
+const CHUNK_AGE: Duration = Duration::from_millis(50);
 
 /// The channels to the DB thread; dropping `commands` ends it, dropping `events` at its next event.
 pub struct WorkerHandle {
@@ -155,22 +163,150 @@ fn version_line(version: &str) -> String {
     version.lines().next().unwrap_or_default().to_owned()
 }
 
-/// Runs one script on an open connection; false means the UI dropped its receiver. M-08 fills this in.
+/// Why a query stopped before its last batch; the message is what the UI shows.
+#[derive(Debug, thiserror::Error)]
+enum QueryError {
+    #[error(transparent)]
+    Driver(#[from] tiberius::error::Error),
+    #[error("result too large")]
+    TooLarge(#[from] CapacityError),
+    /// Nothing is left to report to; the UI went away mid-query.
+    #[error("the UI stopped listening")]
+    Abandoned,
+}
+
+/// Runs every batch of one script on an open connection, streaming its result sets as they arrive;
+/// false means the UI dropped its receiver.
 async fn execute(
-    _client: &mut Client<Compat<TcpStream>>,
+    client: &mut Client<Compat<TcpStream>>,
     query_id: u64,
-    _sql: String,
+    sql: String,
     events: &Sender<Event>,
     notify: &dyn Fn(),
 ) -> bool {
+    let started = Instant::now();
+    let mut set_index = 0;
+    let mut total_rows = 0;
+
+    for batch in split_batches(&sql) {
+        match run_batch(client, &batch, query_id, &mut set_index, events, notify).await {
+            Ok(rows) => total_rows += rows,
+            Err(QueryError::Abandoned) => return false,
+            Err(e) => {
+                return send(
+                    events,
+                    notify,
+                    Event::QueryFailed {
+                        query_id,
+                        message: e.to_string(),
+                    },
+                );
+            }
+        }
+    }
+
     send(
         events,
         notify,
-        Event::QueryFailed {
+        Event::QueryDone {
             query_id,
-            message: "execute: not implemented".to_owned(),
+            elapsed: started.elapsed(),
+            total_rows,
         },
     )
+}
+
+/// Streams one batch to the UI: what the server announces opens a set, its rows go out in chunks,
+/// and a set ends with its batch — the last chunk goes out even when the batch fails. `set_index`
+/// numbers the sets across all batches; the result is the number of rows the batch read.
+async fn run_batch(
+    client: &mut Client<Compat<TcpStream>>,
+    batch: &str,
+    query_id: u64,
+    set_index: &mut usize,
+    events: &Sender<Event>,
+    notify: &dyn Fn(),
+) -> Result<u64, QueryError> {
+    let mut stream = client.simple_query(batch).await?;
+    let mut open: Option<(usize, Batcher)> = None;
+    let mut rows = 0;
+
+    let emit = |event| {
+        if send(events, notify, event) {
+            Ok(())
+        } else {
+            Err(QueryError::Abandoned)
+        }
+    };
+    // What the open set still holds goes out under the index it was announced with.
+    let flush = |set: &mut Option<(usize, Batcher)>| -> Result<(), QueryError> {
+        let Some((index, chunk)) = set
+            .as_mut()
+            .and_then(|(index, batcher)| batcher.flush().map(|chunk| (*index, chunk)))
+        else {
+            return Ok(());
+        };
+        emit(Event::Rows {
+            query_id,
+            set_index: index,
+            rows: chunk,
+        })
+    };
+
+    // Streaming in a block of its own: however it ends — stream end, server error, an oversized
+    // result — the flush below still ships what the open set holds.
+    let streamed: Result<u64, QueryError> = async {
+        while let Some(item) = stream.try_next().await? {
+            match item {
+                QueryItem::Metadata(meta) => {
+                    flush(&mut open)?;
+                    let columns = columns_of(meta.columns());
+                    emit(Event::ResultStarted {
+                        query_id,
+                        set_index: *set_index,
+                        columns: columns.clone(),
+                    })?;
+                    open = Some((*set_index, Batcher::new(columns, CHUNK_ROWS, CHUNK_AGE)));
+                    *set_index += 1;
+                }
+                QueryItem::Row(row) => {
+                    // The server always announces a set before its rows, so a row without one is a
+                    // protocol break the driver reports as an error of its own.
+                    let Some((index, batcher)) = open.as_mut() else {
+                        continue;
+                    };
+                    for (_, data) in row.cells() {
+                        batcher.current().push_cell(|text| write_cell(data, text))?;
+                    }
+                    rows += 1;
+                    if let Some(chunk) = batcher.row_done(Instant::now()) {
+                        emit(Event::Rows {
+                            query_id,
+                            set_index: *index,
+                            rows: chunk,
+                        })?;
+                    }
+                }
+            }
+        }
+        Ok(rows)
+    }
+    .await;
+
+    // A set ends with its batch: its last chunk goes out now, not when a later batch reports.
+    flush(&mut open)?;
+    streamed
+}
+
+/// The columns of a result set as the UI sees them.
+fn columns_of(columns: &[Column]) -> Vec<ColumnMeta> {
+    columns
+        .iter()
+        .map(|column| ColumnMeta {
+            name: column.name().to_owned(),
+            type_name: format!("{:?}", column.column_type()),
+        })
+        .collect()
 }
 
 /// Sends one event, then wakes the UI; false when the UI dropped its receiver.
@@ -322,5 +458,15 @@ mod tests {
             worker.events.recv_timeout(ANSWER_WITHIN),
             Err(RecvTimeoutError::Disconnected)
         ));
+    }
+
+    // The card fixes the words for a result set that outgrows the arena; the conversion going to
+    // another variant, or the text changing, is what this catches.
+    #[test]
+    fn an_overlarge_result_says_result_too_large() {
+        assert_eq!(
+            QueryError::from(CapacityError).to_string(),
+            "result too large"
+        );
     }
 }
