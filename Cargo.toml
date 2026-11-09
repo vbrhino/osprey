@@ -14,5 +14,10 @@ eframe = { version = "=0.37.0", default-features = false, features = ["glow", "d
 egui = "=0.37.0"
 egui_extras = "=0.37.0"
 
+# Examples default to `test = false`: without this their `#[test]`s never reach `cargo test`.
+[[example]]
+name = "bench_ingest"
+test = true
+
 [profile.release]
 debug = 1
