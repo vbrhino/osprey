@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use crate::conn::config::ConnConfig;
 use crate::model::result::{ColumnMeta, ResultSet};
 
-/// A request for the DB thread.
+/// A request for the DB thread. Not `Debug`: a derived `Debug` would print the password of `ConnConfig`.
 pub enum Command {
     /// Open a connection with these settings.
     Connect(ConnConfig),
@@ -13,7 +13,7 @@ pub enum Command {
     Execute {
         /// Identifies this query so the UI can ignore events of older ones.
         query_id: u64,
-        /// The script to run, already split into batches.
+        /// The script to run; the DB thread splits it into batches on `GO`.
         sql: String,
     },
     /// Close the current connection.
@@ -100,34 +100,25 @@ impl Batcher {
         &mut self.current
     }
 
-    /// Marks one row complete; returns the chunk once it is full or old enough, and starts a new one.
+    /// Marks one row complete; returns the chunk once it holds `max_rows` rows or `max_age` has passed
+    /// since its first row, and starts a new one. A chunk smaller than `max_rows` only ages out on a
+    /// later call: the DB thread has to reach another row, or end the set with [`Batcher::flush`].
     pub fn row_done(&mut self, now: Instant) -> Option<ResultSet> {
-        if self.first_row_at.is_none() {
-            self.first_row_at = Some(now);
-        }
-        let old_enough = self
-            .first_row_at
-            .is_some_and(|first| now.saturating_duration_since(first) >= self.max_age);
-        if self.current.row_count() < self.max_rows && !old_enough {
-            return None;
-        }
-        self.first_row_at = None;
-        Some(std::mem::replace(
-            &mut self.current,
-            ResultSet::new(self.columns.clone()),
-        ))
+        let first = *self.first_row_at.get_or_insert(now);
+        let ready = self.current.row_count() >= self.max_rows
+            || now.saturating_duration_since(first) >= self.max_age;
+        ready.then(|| self.take_chunk())
     }
 
     /// Returns the rows of the current chunk, or `None` when it holds no complete row.
     pub fn flush(&mut self) -> Option<ResultSet> {
-        if self.current.row_count() == 0 {
-            return None;
-        }
+        (self.current.row_count() > 0).then(|| self.take_chunk())
+    }
+
+    /// Hands over the current chunk and starts an empty one with a fresh age clock.
+    fn take_chunk(&mut self) -> ResultSet {
         self.first_row_at = None;
-        Some(std::mem::replace(
-            &mut self.current,
-            ResultSet::new(self.columns.clone()),
-        ))
+        std::mem::replace(&mut self.current, ResultSet::new(self.columns.clone()))
     }
 }
 
@@ -179,74 +170,94 @@ mod tests {
         assert_eq!(batch.current().cell(0, 0), Some("y"));
     }
 
-    // an incomplete chunk must still ship once max_age passed since its first row, not before.
+    // an incomplete chunk must ship once max_age passed since its first row, and not one ms earlier.
     #[test]
-    fn row_done_ships_one_row_once_max_age_passed() {
+    fn row_done_ships_an_incomplete_chunk_once_max_age_passed() {
         let mut batch = Batcher::new(columns(), 100, Duration::from_millis(50));
         let t0 = Instant::now();
-        push_rows(&mut batch, 1, "x");
+        push_rows(&mut batch, 1, "a");
         assert_eq!(batch.row_done(t0).map(|chunk| chunk.row_count()), None);
+        push_rows(&mut batch, 1, "b");
         assert_eq!(
             batch
                 .row_done(t0 + Duration::from_millis(49))
-                .map(|c| c.row_count()),
-            None
+                .map(|chunk| chunk.row_count()),
+            None,
+            "49 ms after row a"
         );
         let chunk = batch.row_done(t0 + Duration::from_millis(50)).unwrap();
-        assert_eq!(chunk.row_count(), 1);
-        assert_eq!(chunk.cell(0, 1), Some("x"));
+        assert_eq!(chunk.row_count(), 2);
+        assert_eq!(chunk.cell(0, 0), Some("a"));
+        assert_eq!(chunk.cell(1, 0), Some("b"));
     }
 
     // max_age must be measured from the first row of the current chunk: a clock kept from the
-    // previous flush would ship the very first row of every later chunk immediately.
+    // previous ship would ship the first row of every later chunk at once.
     #[test]
     fn age_clock_starts_at_the_first_row_of_each_chunk() {
         let mut batch = Batcher::new(columns(), 100, Duration::from_millis(50));
         let t0 = Instant::now();
         push_rows(&mut batch, 1, "a");
         assert_eq!(batch.row_done(t0).map(|chunk| chunk.row_count()), None);
-        assert_eq!(
-            batch
-                .row_done(t0 + Duration::from_millis(60))
-                .unwrap()
-                .row_count(),
-            1
-        );
-
         push_rows(&mut batch, 1, "b");
         assert_eq!(
             batch
                 .row_done(t0 + Duration::from_millis(60))
-                .map(|chunk| chunk.row_count()),
-            None
-        );
-        assert_eq!(
-            batch
-                .row_done(t0 + Duration::from_millis(100))
-                .map(|chunk| chunk.row_count()),
-            None,
-            "40 ms after row b, not 100 ms after row a"
-        );
-        assert_eq!(
-            batch
-                .row_done(t0 + Duration::from_millis(110))
                 .unwrap()
                 .row_count(),
-            1
+            2,
+            "shipped by age"
         );
+
+        push_rows(&mut batch, 1, "c");
+        assert_eq!(
+            batch
+                .row_done(t0 + Duration::from_millis(80))
+                .map(|chunk| chunk.row_count()),
+            None,
+            "first row of the new chunk, its clock starts here"
+        );
+        push_rows(&mut batch, 1, "d");
+        assert_eq!(
+            batch
+                .row_done(t0 + Duration::from_millis(120))
+                .map(|chunk| chunk.row_count()),
+            None,
+            "40 ms after row c, not 60 ms after the previous ship"
+        );
+        push_rows(&mut batch, 1, "e");
+        let chunk = batch.row_done(t0 + Duration::from_millis(130)).unwrap();
+        assert_eq!(chunk.row_count(), 3);
+        assert_eq!(chunk.cell(0, 0), Some("c"));
     }
 
-    // the tail of a query must not be lost, and an empty chunk must not be sent as an empty event.
+    // the tail of a query must not be lost, an empty chunk must not be sent, and a flushed chunk
+    // must not hand its age clock to the next one.
     #[test]
-    fn flush_returns_the_remainder_and_none_when_nothing_is_collected() {
-        let mut batch = Batcher::new(columns(), 100, Duration::from_secs(60));
+    fn flush_returns_the_remainder_and_starts_a_fresh_age_clock() {
+        let mut batch = Batcher::new(columns(), 100, Duration::from_millis(50));
+        let t0 = Instant::now();
         assert!(batch.flush().is_none());
-        push_rows(&mut batch, 2, "x");
+
+        push_rows(&mut batch, 1, "x");
+        assert_eq!(batch.row_done(t0).map(|chunk| chunk.row_count()), None);
         let chunk = batch.flush().unwrap();
-        assert_eq!(chunk.row_count(), 2);
-        assert_eq!(chunk.cell(1, 0), Some("x"));
+        assert_eq!(chunk.row_count(), 1);
+        assert_eq!(chunk.cell(0, 0), Some("x"));
         assert!(batch.flush().is_none());
         assert_eq!(batch.current().row_count(), 0);
+
+        push_rows(&mut batch, 1, "y");
+        assert_eq!(
+            batch
+                .row_done(t0 + Duration::from_millis(60))
+                .map(|chunk| chunk.row_count()),
+            None,
+            "60 ms after the flush, 0 ms after row y"
+        );
+        let chunk = batch.flush().unwrap();
+        assert_eq!(chunk.row_count(), 1);
+        assert_eq!(chunk.cell(0, 0), Some("y"));
     }
 
     // every chunk is a fresh result set: without the batcher's columns row_count stays 0 forever.
