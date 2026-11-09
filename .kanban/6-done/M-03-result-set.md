@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [M-01]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -26,12 +26,12 @@ As the grid, I want all cell text of a result in one contiguous arena with a NUL
 
 ## Acceptance criteria
 
-- [ ] cells pushed for 2 columns × 3 rows read back via `cell(row, col)` in row-major order, including multi-byte UTF-8 text
-- [ ] a NULL cell (`write` returns false) reads `None`; an empty string reads `Some("")`
-- [ ] `row_count()` counts complete rows only (5 cells pushed into 2 columns → 2)
-- [ ] `append` keeps every cell and every NULL of both sides, also when `self` holds a cell count that is not a multiple of 64 (bitset shift)
-- [ ] `append` of an empty `ResultSet` leaves `self` unchanged
-- [ ] `push_cell`/`append` return `CapacityError` instead of overflowing when text would exceed `u32::MAX` bytes (checked with `u32::try_from`)
+- [x] cells pushed for 2 columns × 3 rows read back via `cell(row, col)` in row-major order, including multi-byte UTF-8 text
+- [x] a NULL cell (`write` returns false) reads `None`; an empty string reads `Some("")`
+- [x] `row_count()` counts complete rows only (5 cells pushed into 2 columns → 2)
+- [x] `append` keeps every cell and every NULL of both sides, also when `self` holds a cell count that is not a multiple of 64 (bitset shift)
+- [x] `append` of an empty `ResultSet` leaves `self` unchanged
+- [x] `push_cell`/`append` return `CapacityError` instead of overflowing when text would exceed `u32::MAX` bytes (checked with `u32::try_from`)
 
 ## Artifacts
 
@@ -46,3 +46,4 @@ As the grid, I want all cell text of a result in one contiguous arena with a NUL
 - 2026-11-09 `3-review-plan` — accept: one file, interface fixed in architecture.md, fits local context.
 - 2026-11-09 21:04 kanban-flow: implement on local
 - 2026-11-09 21:21 kanban-flow: facets accept after 2 round(s) on local; merged; functional review: overseer
+- 2026-11-09 21:22 overseer: functional accept — arena + bitset per spec, append crosses word boundaries (tested), 4 GiB capacity test run by overseer: green (1.2 s release) → 6-done

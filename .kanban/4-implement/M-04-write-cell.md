@@ -28,10 +28,10 @@ As the DB thread, I want each SQL value formatted once, straight into the arena,
 
 - [ ] NULL of any variant returns false and writes nothing
 - [ ] integers and floats print their `Display` form; `Bit` prints `1`/`0`
-- [ ] `Numeric` prints its exact decimal (e.g. `123.4500` for scale 4)
+- [ ] `Numeric` prints its exact decimal (`123.4500` at scale 4, `123` at scale 0, `-0.50`)
 - [ ] `Guid` prints uppercase hyphenated (`6F9619FF-8B86-D011-B42D-00C04FC964FF`)
 - [ ] `Binary` prints `0x` + uppercase hex, at most the first 1024 bytes, then `…` if longer
-- [ ] dates: datetime `2026-11-09 13:45:00.123`, datetime2 `2026-11-09 13:45:00.1234567` (fraction digits as stored, none if zero), smalldatetime `2026-11-09 13:45`, date `2026-11-09`, time `13:45:00.5`, datetimeoffset with `+01:00` offset
+- [ ] dates: datetime `2026-11-09 13:45:00.123`, datetime2(7) `2026-11-09 13:45:00.1234500` (exactly scale fraction digits, no dot at scale 0), smalldatetime `2026-11-09 13:45`, date `2026-11-09`, time `13:45:00.5`, datetimeoffset with `+01:00` offset
 - [ ] `write_cell` appends to `out` (existing content kept) using `std::fmt::Write`, no intermediate `String`
 
 ## Artifacts
@@ -46,3 +46,4 @@ As the DB thread, I want each SQL value formatted once, straight into the arena,
 - 2026-11-09 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-09 `3-review-plan` — accept: one file, interface fixed in architecture.md, fits local context.
 - 2026-11-09 21:12 kanban-flow: implement on local
+- 2026-11-09 21:22 overseer: AC clarified after round 1 (fraction = column scale, Numeric scale 0). Round 2 brief was already sent; checked at functional review

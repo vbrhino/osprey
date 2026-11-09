@@ -106,3 +106,8 @@ Each finding below was confirmed by mutating a scratch copy: the mutant passes a
 
 
 
+
+### overseer ruling (binding; resolves the "outside this facet" notes)
+- Fraction digits: print exactly the column scale, like SSMS. `datetime2(7)` `.1234500` → `.1234500`; `time(7)` 0 ns → `13:45:00.0000000`; `datetime2(0)` → no dot. `datetime` stays 3 digits. Take the scale from the tiberius value (`DateTime2::time().scale()` / `Time::scale()`), write `increments` zero-padded to `scale` digits. Use no chrono `format` at all: write the fields with `write!(out, "{:04}-{:02}-…")`.
+- `Numeric` scale 0 prints without a dot: `123`. Do not use its `Display`; write `int_part()` / `dec_part()` yourself (mind negative values with int part 0, e.g. `-0.50`).
+- Test each of these.
