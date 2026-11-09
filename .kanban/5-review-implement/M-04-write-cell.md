@@ -47,3 +47,4 @@ As the DB thread, I want each SQL value formatted once, straight into the arena,
 - 2026-11-09 `3-review-plan` — accept: one file, interface fixed in architecture.md, fits local context.
 - 2026-11-09 21:12 kanban-flow: implement on local
 - 2026-11-09 21:22 overseer: AC clarified after round 1 (fraction = column scale, Numeric scale 0). Round 2 brief was already sent; checked at functional review
+- 2026-11-09 21:30 kanban-flow: STOPPED for the overseer: no convergence after 3 rounds (test-coverage)
