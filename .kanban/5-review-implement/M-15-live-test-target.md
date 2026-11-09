@@ -38,3 +38,4 @@ As the developer, I want the live tests to reach only the server I name, so that
 - 2026-11-09 `1-requirement` — card written after live tests on default port 1433 reached a client server through a local tunnel.
 - 2026-11-09 `3-review-plan` — brief written; accept.
 - 2026-11-09 22:20 kanban-flow: implement on local
+- 2026-11-09 22:22 kanban-flow: facets accept after 1 round(s) on local; merged; functional review: overseer
