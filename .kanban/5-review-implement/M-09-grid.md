@@ -44,3 +44,4 @@ As a user, I want to scroll a million-row result smoothly, so that big results a
 - 2026-11-09 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-09 `3-review-plan` — accept: one file, interface fixed in architecture.md, fits local context.
 - 2026-11-09 21:30 kanban-flow: implement on local
+- 2026-11-09 21:36 kanban-flow: facets accept after 2 round(s) on local; merged; functional review: overseer
