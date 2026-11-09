@@ -61,13 +61,20 @@ impl ResultSet {
             return Err(CapacityError);
         };
         let index = self.ends.len();
-        self.set_null(index, null);
+        if null {
+            self.set_null(index);
+        }
         self.ends.push(end);
         Ok(())
     }
 
     /// Text of the cell at `row`, `col`, or `None` when it is NULL; panics when out of range.
     pub fn cell(&self, row: usize, col: usize) -> Option<&str> {
+        assert!(
+            col < self.columns.len(),
+            "column {col} of a result set with {} columns being read at row {row}",
+            self.columns.len()
+        );
         let index = row * self.columns.len() + col;
         let end = self.ends[index] as usize;
         let start = if index == 0 {
@@ -80,6 +87,11 @@ impl ResultSet {
 
     /// Moves every cell of `other` (same column count) to the end of `self`.
     pub fn append(&mut self, other: ResultSet) -> Result<(), CapacityError> {
+        debug_assert_eq!(
+            self.columns.len(),
+            other.columns.len(),
+            "appending a result set with another column count shifts every later cell into the wrong row"
+        );
         let ResultSet {
             text, ends, nulls, ..
         } = other;
@@ -94,7 +106,7 @@ impl ResultSet {
         self.ends.extend(ends.iter().map(|end| end + shift));
         for index in 0..ends.len() {
             if null_bit(&nulls, index) {
-                self.set_null(first + index, true);
+                self.set_null(first + index);
             }
         }
         Ok(())
@@ -105,19 +117,17 @@ impl ResultSet {
         self.text.len()
     }
 
-    /// Grows the bitset to cover `index` and sets its bit when the cell is NULL.
-    fn set_null(&mut self, index: usize, null: bool) {
+    /// Grows the bitset to cover `index` and sets its bit; only NULL cells grow it.
+    fn set_null(&mut self, index: usize) {
         let word = index / 64;
         if word >= self.nulls.len() {
             self.nulls.resize(word + 1, 0);
         }
-        if null {
-            self.nulls[word] |= 1 << (index % 64);
-        }
+        self.nulls[word] |= 1 << (index % 64);
     }
 }
 
-/// Bit `index` of the NULL bitset; a word that was never allocated holds only non-NULL cells.
+/// Bit `index` of the NULL bitset; cells past the last stored word are never NULL.
 fn null_bit(nulls: &[u64], index: usize) -> bool {
     nulls
         .get(index / 64)
@@ -202,32 +212,29 @@ mod tests {
         assert_eq!(ResultSet::default().row_count(), 0);
     }
 
-    // append shifts other's null bits by a cell count that is not a multiple of 64 (word + bit split).
+    // append shifts other's null bits by a cell count that is not a multiple of 64: the carry must reach
+    // the next bitset word, and cells past the last stored word must stay readable as non-NULL.
     #[test]
     fn append_keeps_every_cell_and_null_of_both_sides() {
-        let mut rs = ResultSet::new(columns(2));
         let mut expected: Vec<Option<String>> = Vec::new();
-        for i in 0..70 {
-            if i % 7 == 0 {
-                push(&mut rs, None);
-                expected.push(None);
-            } else {
-                let value = format!("a{i}");
-                push(&mut rs, Some(&value));
-                expected.push(Some(value));
+        let mut fill = |rs: &mut ResultSet, prefix: &str, cells: usize, null: fn(usize) -> bool| {
+            for i in 0..cells {
+                if null(i) {
+                    push(rs, None);
+                    expected.push(None);
+                } else {
+                    let value = format!("{prefix}{i}");
+                    push(rs, Some(&value));
+                    expected.push(Some(value));
+                }
             }
-        }
+        };
+        let mut rs = ResultSet::new(columns(2));
+        fill(&mut rs, "a", 70, |i| i % 7 == 0 || i == 69);
         let mut other = ResultSet::new(columns(2));
-        for i in 0..5 {
-            if i == 2 {
-                push(&mut other, None);
-                expected.push(None);
-            } else {
-                let value = format!("b{i}");
-                push(&mut other, Some(&value));
-                expected.push(Some(value));
-            }
-        }
+        fill(&mut other, "b", 130, |i| {
+            matches!(i, 0 | 57 | 58 | 60 | 120)
+        });
         rs.append(other).unwrap();
         assert_eq!(rs.row_count(), expected.len() / 2);
         for (index, want) in expected.iter().enumerate() {
@@ -237,6 +244,25 @@ mod tests {
                 "cell {index}"
             );
         }
+        assert_eq!(rs.cell(63, 1), None, "last bit of bitset word 1");
+        assert_eq!(
+            rs.cell(64, 0),
+            None,
+            "first bit of word 2: carried from other's last word"
+        );
+        assert_eq!(rs.cell(95, 0), None, "last NULL of other");
+        assert_eq!(rs.cell(99, 1), Some("b129"), "past the last stored word");
+    }
+
+    // a column index past the last column must fail, not silently read the next row's first cell.
+    #[test]
+    #[should_panic]
+    fn cell_with_a_column_out_of_range_panics() {
+        let mut rs = ResultSet::new(columns(2));
+        for value in ["a", "b", "c", "d"] {
+            push(&mut rs, Some(value));
+        }
+        rs.cell(0, 2);
     }
 
     // appending an empty result set must not re-base offsets, clear the arena or touch the bitset.
