@@ -112,8 +112,9 @@ impl<'a> Splitter<'a> {
     }
 
     fn flush(&mut self) {
-        if !self.batch.trim().is_empty() {
-            self.batches.push(self.batch.trim().to_owned());
+        let batch = self.batch.trim();
+        if !batch.is_empty() {
+            self.batches.push(batch.to_owned());
         }
         self.batch.clear();
     }
@@ -169,26 +170,29 @@ mod tests {
         );
     }
 
-    // A multi-line quoted identifier keeps its GO lines.
+    // A multi-line quoted identifier keeps its GO lines, also across an escaped ]].
     #[test]
     fn go_in_a_bracket_identifier_does_not_split() {
-        let script = "SELECT [a\nGO\nb]\nGO\nSELECT 2";
-        assert_eq!(split_batches(script), ["SELECT [a\nGO\nb]", "SELECT 2"]);
+        let script = "SELECT [a]]\nGO\nb]\nGO\nSELECT 2";
+        assert_eq!(split_batches(script), ["SELECT [a]]\nGO\nb]", "SELECT 2"]);
     }
 
-    // A line comment ends at its newline, so the GO line after it still splits.
+    // A line comment hides its apostrophe and ends at its newline, so the GO line after it splits.
     #[test]
     fn go_after_a_line_comment_still_splits() {
-        let script = "SELECT 1 -- one batch\nGO\nSELECT 2";
-        assert_eq!(split_batches(script), ["SELECT 1 -- one batch", "SELECT 2"]);
+        let script = "SELECT 1 -- don't start a string here\nGO\nSELECT 2";
+        assert_eq!(
+            split_batches(script),
+            ["SELECT 1 -- don't start a string here", "SELECT 2"]
+        );
     }
 
-    // CRLF is one line ending: it splits like LF and leaves no CR in the batch.
+    // CRLF is one line ending: it splits like LF and leaves no CR between the lines of a batch.
     #[test]
     fn crlf_splits_like_lf_and_leaves_no_cr() {
         assert_eq!(
-            split_batches("SELECT 1\r\nGO\r\nSELECT 2"),
-            ["SELECT 1", "SELECT 2"]
+            split_batches("SELECT 1\r\nFROM t\r\nGO\r\nSELECT 2"),
+            ["SELECT 1\nFROM t", "SELECT 2"]
         );
     }
 
