@@ -1,17 +1,25 @@
 //! The DB thread: connecting, running batches, streaming rows.
 
 use std::sync::mpsc::{Receiver, Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use tiberius::Client;
+use futures_util::TryStreamExt;
+use tiberius::{Client, Column, QueryItem};
 use tokio::net::TcpStream;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 
 use crate::conn::config::ConnConfig;
-use crate::db::protocol::{Command, Event};
+use crate::db::protocol::{Batcher, Command, Event};
+use crate::model::cell::write_cell;
+use crate::model::result::{CapacityError, ColumnMeta};
+use crate::sql::batch::split_batches;
 
 /// How long one connect attempt may take before the UI is told it timed out.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Rows one `Rows` event carries at most.
+const CHUNK_ROWS: usize = 2_000;
+/// How long a chunk of fewer than [`CHUNK_ROWS`] rows may wait for more of them.
+const CHUNK_AGE: Duration = Duration::from_millis(50);
 
 /// The channels to the DB thread; dropping `commands` ends it, dropping `events` at its next event.
 pub struct WorkerHandle {
@@ -155,22 +163,174 @@ fn version_line(version: &str) -> String {
     version.lines().next().unwrap_or_default().to_owned()
 }
 
-/// Runs one script on an open connection; false means the UI dropped its receiver. M-08 fills this in.
+/// Why a query stopped before its last batch; the message is what the UI shows.
+#[derive(Debug, thiserror::Error)]
+enum QueryError {
+    #[error(transparent)]
+    Driver(#[from] tiberius::error::Error),
+    #[error("result too large")]
+    TooLarge(#[from] CapacityError),
+    /// Nothing is left to report to; the UI went away mid-query.
+    #[error("the UI stopped listening")]
+    Abandoned,
+}
+
+/// Runs every batch of one script on an open connection, streaming its result sets as they arrive;
+/// false means the UI dropped its receiver.
 async fn execute(
-    _client: &mut Client<Compat<TcpStream>>,
+    client: &mut Client<Compat<TcpStream>>,
     query_id: u64,
-    _sql: String,
+    sql: String,
     events: &Sender<Event>,
     notify: &dyn Fn(),
 ) -> bool {
-    send(
-        events,
-        notify,
-        Event::QueryFailed {
+    let started = Instant::now();
+    let mut set_index = 0;
+    let mut batcher = None;
+    let mut total_rows = 0;
+    let mut outcome = Ok(());
+
+    for batch in split_batches(&sql) {
+        match run_batch(
+            client,
+            &batch,
             query_id,
-            message: "execute: not implemented".to_owned(),
-        },
-    )
+            &mut set_index,
+            &mut batcher,
+            events,
+            notify,
+        )
+        .await
+        {
+            Ok(rows) => total_rows += rows,
+            Err(e) => {
+                outcome = Err(e);
+                break;
+            }
+        }
+    }
+
+    // The rows already read belong to the grid the user is looking at, also when the query fails.
+    if let Some(chunk) = batcher.as_mut().and_then(Batcher::flush)
+        && !send(
+            events,
+            notify,
+            Event::Rows {
+                query_id,
+                set_index,
+                rows: chunk,
+            },
+        )
+    {
+        return false;
+    }
+    match outcome {
+        Err(QueryError::Abandoned) => false,
+        Err(e) => send(
+            events,
+            notify,
+            Event::QueryFailed {
+                query_id,
+                message: e.to_string(),
+            },
+        ),
+        Ok(()) => send(
+            events,
+            notify,
+            Event::QueryDone {
+                query_id,
+                elapsed: started.elapsed(),
+                total_rows,
+            },
+        ),
+    }
+}
+
+/// Streams one batch into the set the batcher holds, opening a new set for every result the server
+/// announces; returns the rows the batch read. `set_index` counts sets across all batches.
+async fn run_batch(
+    client: &mut Client<Compat<TcpStream>>,
+    batch: &str,
+    query_id: u64,
+    set_index: &mut usize,
+    batcher: &mut Option<Batcher>,
+    events: &Sender<Event>,
+    notify: &dyn Fn(),
+) -> Result<u64, QueryError> {
+    let mut stream = client.simple_query(batch).await?;
+    let mut rows = 0;
+
+    while let Some(item) = stream.try_next().await? {
+        match item {
+            QueryItem::Metadata(meta) => {
+                if let Some(mut previous) = batcher.take() {
+                    if let Some(chunk) = previous.flush()
+                        && !send(
+                            events,
+                            notify,
+                            Event::Rows {
+                                query_id,
+                                set_index: *set_index,
+                                rows: chunk,
+                            },
+                        )
+                    {
+                        return Err(QueryError::Abandoned);
+                    }
+                    *set_index += 1;
+                }
+                let columns = columns_of(meta.columns());
+                if !send(
+                    events,
+                    notify,
+                    Event::ResultStarted {
+                        query_id,
+                        set_index: *set_index,
+                        columns: columns.clone(),
+                    },
+                ) {
+                    return Err(QueryError::Abandoned);
+                }
+                *batcher = Some(Batcher::new(columns, CHUNK_ROWS, CHUNK_AGE));
+            }
+            QueryItem::Row(row) => {
+                // The server always announces a set before its rows, so a row without one is a
+                // protocol break the driver reports as an error of its own.
+                if let Some(set) = batcher.as_mut() {
+                    for (_, data) in row.cells() {
+                        set.current().push_cell(|text| write_cell(data, text))?;
+                    }
+                    rows += 1;
+                    if let Some(chunk) = set.row_done(Instant::now())
+                        && !send(
+                            events,
+                            notify,
+                            Event::Rows {
+                                query_id,
+                                set_index: *set_index,
+                                rows: chunk,
+                            },
+                        )
+                    {
+                        return Err(QueryError::Abandoned);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(rows)
+}
+
+/// The columns of a result set as the UI sees them.
+fn columns_of(columns: &[Column]) -> Vec<ColumnMeta> {
+    columns
+        .iter()
+        .map(|column| ColumnMeta {
+            name: column.name().to_owned(),
+            type_name: format!("{:?}", column.column_type()),
+        })
+        .collect()
 }
 
 /// Sends one event, then wakes the UI; false when the UI dropped its receiver.
