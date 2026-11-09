@@ -3,7 +3,7 @@
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::Duration;
 
-use tiberius::{Client, Row};
+use tiberius::Client;
 use tokio::net::TcpStream;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 
@@ -13,7 +13,7 @@ use crate::db::protocol::{Command, Event};
 /// How long one connect attempt may take before the UI is told it timed out.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The channels to the DB thread; the thread ends when `commands` or `events` is dropped.
+/// The channels to the DB thread; dropping `commands` ends it, dropping `events` at its next event.
 pub struct WorkerHandle {
     /// Send requests to the DB thread here.
     pub commands: Sender<Command>,
@@ -23,16 +23,24 @@ pub struct WorkerHandle {
 
 /// Starts the DB thread. `notify` is called after every event sent (UI passes ctx.request_repaint).
 pub fn spawn(notify: impl Fn() + Send + 'static) -> WorkerHandle {
+    spawn_with_connect_timeout(notify, CONNECT_TIMEOUT)
+}
+
+/// `spawn`, with `connect_timeout` as the connect budget instead of [`CONNECT_TIMEOUT`].
+fn spawn_with_connect_timeout(
+    notify: impl Fn() + Send + 'static,
+    connect_timeout: Duration,
+) -> WorkerHandle {
     let (commands, cmd_rx) = std::sync::mpsc::channel();
     let (evt_tx, events) = std::sync::mpsc::channel();
-    std::thread::spawn(move || run(cmd_rx, evt_tx, notify));
+    std::thread::spawn(move || run(cmd_rx, evt_tx, notify, connect_timeout));
     WorkerHandle { commands, events }
 }
 
 /// Why a connect attempt failed; the message is what the UI shows the user.
 #[derive(Debug, thiserror::Error)]
 enum ConnectError {
-    #[error("{0}")]
+    #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Driver(#[from] tiberius::error::Error),
@@ -41,13 +49,19 @@ enum ConnectError {
 }
 
 /// Owns the connection until the UI goes away, handling one command at a time.
-fn run(cmd_rx: Receiver<Command>, evt_tx: Sender<Event>, notify: impl Fn() + Send + 'static) {
+fn run(
+    cmd_rx: Receiver<Command>,
+    evt_tx: Sender<Event>,
+    notify: impl Fn() + Send + 'static,
+    connect_timeout: Duration,
+) {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
     {
         Ok(runtime) => runtime,
         Err(e) => {
+            // Deliberate: the thread's last word, and no other Event says it never started.
             send(
                 &evt_tx,
                 &notify,
@@ -61,7 +75,7 @@ fn run(cmd_rx: Receiver<Command>, evt_tx: Sender<Event>, notify: impl Fn() + Sen
 
     let mut client = None;
     while let Ok(cmd) = cmd_rx.recv() {
-        if !runtime.block_on(handle(cmd, &mut client, &evt_tx, &notify)) {
+        if !runtime.block_on(handle(cmd, &mut client, &evt_tx, &notify, connect_timeout)) {
             break;
         }
     }
@@ -73,9 +87,10 @@ async fn handle(
     client: &mut Option<Client<Compat<TcpStream>>>,
     events: &Sender<Event>,
     notify: &dyn Fn(),
+    connect_timeout: Duration,
 ) -> bool {
     match cmd {
-        Command::Connect(cfg) => match tokio::time::timeout(CONNECT_TIMEOUT, connect(&cfg)).await {
+        Command::Connect(cfg) => match tokio::time::timeout(connect_timeout, connect(&cfg)).await {
             Ok(Ok((connected, server))) => {
                 *client = Some(connected);
                 send(events, notify, Event::Connected { server })
@@ -129,17 +144,15 @@ async fn connect(cfg: &ConnConfig) -> Result<(Client<Compat<TcpStream>>, String)
     else {
         return Err(ConnectError::NoVersion);
     };
-    Ok((client, version_line(&row)))
+    let Ok(Some(version)) = row.try_get::<&str, _>(0) else {
+        return Err(ConnectError::NoVersion);
+    };
+    Ok((client, version_line(version)))
 }
 
 /// The first line of `@@VERSION`: the version, without the build and copyright lines below it.
-fn version_line(row: &Row) -> String {
-    row.get::<&str, _>(0)
-        .unwrap_or_default()
-        .lines()
-        .next()
-        .unwrap_or_default()
-        .to_owned()
+fn version_line(version: &str) -> String {
+    version.lines().next().unwrap_or_default().to_owned()
 }
 
 /// Runs one script on an open connection; false means the UI dropped its receiver. M-08 fills this in.
@@ -179,32 +192,33 @@ mod tests {
     /// How long the DB thread may take to answer a command that needs no server.
     const ANSWER_WITHIN: Duration = Duration::from_secs(5);
 
-    fn config_to_a_closed_port() -> ConnConfig {
+    fn config_to(port: u16) -> ConnConfig {
         ConnConfig {
             host: "127.0.0.1".to_owned(),
-            port: 1,
+            port,
             user: "sa".to_owned(),
             password: "pw".to_owned(),
             ..ConnConfig::default()
         }
     }
 
-    // A refused TCP connection has to reach the UI as ConnectFailed: a worker that swallows it
-    // leaves the window waiting for a Connected that never comes.
+    // A refused TCP connection has to reach the UI as a worded ConnectFailed, not be swallowed.
     #[test]
     fn connect_to_a_closed_port_reports_connect_failed() {
         let worker = spawn(|| {});
         worker
             .commands
-            .send(Command::Connect(config_to_a_closed_port()))
+            .send(Command::Connect(config_to(1)))
             .unwrap();
 
         let event = worker.events.recv_timeout(ANSWER_WITHIN).unwrap();
-        assert!(matches!(event, Event::ConnectFailed { .. }));
+        assert!(
+            matches!(event, Event::ConnectFailed { message } if !message.is_empty()),
+            "the UI shows this message to the user"
+        );
     }
 
-    // An Execute before any Connect has to answer under the query_id it was given: the UI drops
-    // every event whose id is not the current query's, so a wrong id means no feedback at all.
+    // The UI drops events of any other query_id, so Execute answers under the id it was given.
     #[test]
     fn execute_without_a_connection_answers_its_own_query() {
         let worker = spawn(|| {});
@@ -222,8 +236,7 @@ mod tests {
         );
     }
 
-    // notify has to fire exactly once per event: zero leaves the window unpainted until something
-    // else repaints it, twice repaints the same event every frame.
+    // notify fires once per event: zero leaves the window unpainted, twice repaints it every frame.
     #[test]
     fn notify_fires_once_per_event() {
         let notified = Arc::new(AtomicUsize::new(0));
@@ -244,16 +257,50 @@ mod tests {
         worker.commands.send(Command::Shutdown).unwrap();
         drop(worker.commands);
 
-        let mut events = 0;
-        while worker.events.recv().is_ok() {
-            events += 1;
+        let mut events = Vec::new();
+        while let Ok(event) = worker.events.recv() {
+            events.push(event);
         }
-        assert_eq!(events, 2);
+        assert_eq!(events.len(), 2);
+        assert!(matches!(events[0], Event::QueryFailed { query_id: 1, .. }));
+        assert!(matches!(events[1], Event::Disconnected));
         assert_eq!(notified.load(Ordering::Relaxed), 2);
     }
 
-    // Shutdown has to leave the loop: a thread that keeps waiting on the channel keeps its
-    // connection open and outlives the window that asked for it.
+    // A server that takes the socket and never answers has to end in "connect timeout": without the
+    // timeout the worker hangs and every later command queues behind it.
+    #[test]
+    fn a_silent_server_times_out_the_connect() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let worker = spawn_with_connect_timeout(|| {}, Duration::from_millis(200));
+        worker
+            .commands
+            .send(Command::Connect(config_to(port)))
+            .unwrap();
+
+        let event = worker.events.recv_timeout(ANSWER_WITHIN).unwrap();
+        assert!(
+            matches!(event, Event::ConnectFailed { message } if message == "connect timeout"),
+            "a silent server has to hit the timeout, not an early error"
+        );
+    }
+
+    // The status bar shows the version only: @@VERSION carries build and copyright lines below it.
+    #[test]
+    fn version_line_keeps_the_first_line_of_the_server_value() {
+        let value = "Microsoft SQL Server 2022 (RTM-CU16) (KB5017553) - 16.0.4125.3 (X64)\n\
+                     \tJun  1 2023 09:51:58\n\
+                     \tCopyright (C) 2022 Microsoft Corporation\n\
+                     \tDeveloper Edition (64-bit) on Windows 10 Pro 10.0 <X64>";
+        assert_eq!(
+            version_line(value),
+            "Microsoft SQL Server 2022 (RTM-CU16) (KB5017553) - 16.0.4125.3 (X64)"
+        );
+        assert_eq!(version_line(""), "");
+    }
+
+    // Shutdown has to leave the loop, or the thread and its connection outlive the window.
     #[test]
     fn shutdown_ends_the_thread() {
         let worker = spawn(|| {});
@@ -265,8 +312,7 @@ mod tests {
         ));
     }
 
-    // Closing the window without sending Shutdown drops the sender; recv() then fails and the
-    // thread has to notice instead of looping on a channel nobody writes to.
+    // A window that closes without Shutdown drops the sender; recv() fails and the thread must notice.
     #[test]
     fn dropping_the_commands_sender_ends_the_thread() {
         let worker = spawn(|| {});
