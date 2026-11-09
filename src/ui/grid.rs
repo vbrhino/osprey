@@ -20,6 +20,7 @@ pub fn column_widths(
     max: f32,
 ) -> Vec<f32> {
     let rows = rs.row_count().min(sample_rows);
+    let null_chars = NULL_TEXT.chars().count();
     rs.columns()
         .iter()
         .enumerate()
@@ -27,8 +28,7 @@ pub fn column_widths(
             let mut chars = column.name.chars().count();
             for row in 0..rows {
                 let cell = rs.cell(row, col);
-                chars =
-                    chars.max(cell.map_or(NULL_TEXT.chars().count(), |text| text.chars().count()));
+                chars = chars.max(cell.map_or(null_chars, |text| text.chars().count()));
             }
             (chars as f32 * char_width).clamp(min, max)
         })
@@ -73,7 +73,7 @@ pub fn show_grid(ui: &mut egui::Ui, rs: &ResultSet, widths: &[f32]) {
                 body.rows(row_height, rs.row_count(), |mut row| {
                     let row_index = row.index();
                     row.col(|ui| {
-                        ui.weak(format!("{}", row_index + 1));
+                        ui.weak((row_index + 1).to_string());
                     });
                     for col in 0..rs.columns().len() {
                         row.col(|ui| match rs.cell(row_index, col) {
@@ -125,6 +125,16 @@ mod tests {
             &[Some("wide cell value"), Some("x")],
         );
         assert_eq!(column_widths(&rs, 10, 1.0, 0.0, 1_000.0), vec![15.0, 18.0]);
+    }
+
+    // each column measures its own cells: a fixed or strided column index moves a width to the wrong column.
+    #[test]
+    fn each_column_measures_its_own_cells() {
+        let rs = table(
+            &["a", "b"],
+            &[Some("xx"), Some("y"), Some("z"), Some("wwwwww")],
+        );
+        assert_eq!(column_widths(&rs, 10, 1.0, 0.0, 1_000.0), vec![2.0, 6.0]);
     }
 
     // width is counted in characters: a byte count makes é and 日 widen a column they should not.
