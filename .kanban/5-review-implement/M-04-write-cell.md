@@ -48,3 +48,4 @@ As the DB thread, I want each SQL value formatted once, straight into the arena,
 - 2026-11-09 21:12 kanban-flow: implement on local
 - 2026-11-09 21:22 overseer: AC clarified after round 1 (fraction = column scale, Numeric scale 0). Round 2 brief was already sent; checked at functional review
 - 2026-11-09 21:30 kanban-flow: STOPPED for the overseer: no convergence after 3 rounds (test-coverage)
+- 2026-11-09 21:31 overseer: round 4 steered on local (one missing test: -123 at scale 0); merged by overseer, verify green
