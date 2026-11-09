@@ -5,10 +5,10 @@ type: build
 complexity: mechanical
 depends_on: [M-05]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -26,11 +26,11 @@ As a user, I want a small form for host, port, database, user and password, so t
 
 ## Acceptance criteria
 
-- [ ] `validate` rejects an empty or whitespace-only host, port 0, and an empty user, each with its own message
-- [ ] `validate` accepts an empty password
-- [ ] `ConnectForm::new()` defaults: host `localhost`, port 1433, user `sa`, trust_cert and encrypt on
-- [ ] the Connect button returns `Some(cfg)` only when `validate` passes, else shows the error in red (checked by the overseer)
-- [ ] an empty database field gives `database: None`
+- [x] `validate` rejects an empty or whitespace-only host, port 0, and an empty user, each with its own message
+- [x] `validate` accepts an empty password
+- [x] `ConnectForm::new()` defaults: host `localhost`, port 1433, user `sa`, trust_cert and encrypt on
+- [x] the Connect button returns `Some(cfg)` only when `validate` passes, else shows the error in red (checked by the overseer)
+- [x] an empty database field gives `database: None`
 
 ## Artifacts
 
@@ -45,3 +45,4 @@ As a user, I want a small form for host, port, database, user and password, so t
 - 2026-11-09 `3-review-plan` — accept: one file, interface fixed in architecture.md, fits local context.
 - 2026-11-09 21:42 kanban-flow: implement on local
 - 2026-11-09 21:50 kanban-flow: facets accept after 2 round(s) on local; merged; functional review: overseer
+- 2026-11-09 21:50 overseer: functional accept — form reads/writes cfg.database directly (prefill-safe); between submits cfg.database may hold Some("") — documented, only the returned cfg is normalised → 6-done
