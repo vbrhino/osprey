@@ -36,3 +36,4 @@ As the developer, I want the live tests to reach only the server I name, so that
 ## Log
 
 - 2026-11-09 `1-requirement` — card written after live tests on default port 1433 reached a client server through a local tunnel.
+- 2026-11-09 `3-review-plan` — brief written; accept.
