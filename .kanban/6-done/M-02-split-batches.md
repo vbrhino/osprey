@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [M-01]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -26,11 +26,11 @@ As a user running a script, I want `GO` lines to separate batches the way SSMS d
 
 ## Acceptance criteria
 
-- [ ] `"SELECT 1\nGO\nSELECT 2"` → `["SELECT 1", "SELECT 2"]`
-- [ ] `go`, `Go` and `  GO  ` (alone on a line, any case, surrounding whitespace) split; `GOTO x` and `SELECT 1 GO` do not
-- [ ] a `GO` line inside a multi-line '…' string (including one with an escaped `''`), a multi-line /* */ comment, or a multi-line [..] identifier does not split
-- [ ] `\r\n` line endings split the same as `\n`, and no `\r` remains in the batches
-- [ ] batches are trimmed; empty or whitespace-only batches (e.g. a trailing GO, `GO\nGO`) are dropped
+- [x] `"SELECT 1\nGO\nSELECT 2"` → `["SELECT 1", "SELECT 2"]`
+- [x] `go`, `Go` and `  GO  ` (alone on a line, any case, surrounding whitespace) split; `GOTO x` and `SELECT 1 GO` do not
+- [x] a `GO` line inside a multi-line '…' string (including one with an escaped `''`), a multi-line /* */ comment, or a multi-line [..] identifier does not split
+- [x] `\r\n` line endings split the same as `\n`, and no `\r` remains in the batches
+- [x] batches are trimmed; empty or whitespace-only batches (e.g. a trailing GO, `GO\nGO`) are dropped
 
 ## Artifacts
 
@@ -45,3 +45,4 @@ As a user running a script, I want `GO` lines to separate batches the way SSMS d
 - 2026-11-09 `3-review-plan` — accept: one file, interface fixed in architecture.md, fits local context.
 - 2026-11-09 21:04 kanban-flow: implement on local
 - 2026-11-09 21:12 kanban-flow: facets accept after 2 round(s) on local; merged; functional review: overseer
+- 2026-11-09 21:12 overseer: functional accept — one-pass state machine, all 5 ACs tested; GO followed by a trailing comment does not split (not in scope) → 6-done
