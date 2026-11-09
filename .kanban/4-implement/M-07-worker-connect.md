@@ -44,3 +44,4 @@ As the UI, I want a background thread that owns the SQL Server connection and ta
 - 2026-11-09 `1-requirement` — card written.
 - 2026-11-09 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-09 `3-review-plan` — accept: one file, interface fixed in architecture.md, fits local context.
+- 2026-11-09 21:40 kanban-flow: implement on local
