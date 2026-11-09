@@ -311,7 +311,7 @@ mod tests {
     }
 
     // A numeric carries its scale: 123.45 in a numeric(9,4) is 123.4500, scale 0 has no point, and
-    // a value below one keeps its sign and its leading zero.
+    // a negative value keeps its sign whether its whole part is -123 or 0.
     #[test]
     fn numeric_keeps_the_stored_scale() {
         let cells = [
@@ -320,6 +320,7 @@ mod tests {
             (Numeric::new_with_scale(-7, 2), "-0.07"),
             (Numeric::new_with_scale(-1_234, 2), "-12.34"),
             (Numeric::new_with_scale(123, 0), "123"),
+            (Numeric::new_with_scale(-123, 0), "-123"),
         ];
         for (value, expected) in &cells {
             let mut out = String::new();
