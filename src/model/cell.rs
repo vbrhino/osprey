@@ -75,26 +75,37 @@ fn write_binary(out: &mut String, value: Option<&[u8]>) -> bool {
     true
 }
 
-/// Appends `numeric`/`decimal` with its stored scale: 123.45 in a `numeric(9,4)` is `123.4500`,
-/// and a scale of 0 has no decimal point, as in SSMS.
+/// Appends `numeric`/`decimal` with exactly its stored scale: 123.45 in a `numeric(9,4)` is
+/// `123.4500`, a scale of 0 has no decimal point. The sign is taken from the value, because the
+/// integer and fractional parts are truncated towards zero (`-0.50`, not `0.50`).
 fn write_numeric(out: &mut String, value: Option<Numeric>) -> bool {
     let Some(value) = value else { return false };
+    let sign = if value.value() < 0 { "-" } else { "" };
+    let whole = value.int_part().unsigned_abs();
     if value.scale() == 0 {
-        let _ = write!(out, "{}", value.int_part());
+        let _ = write!(out, "{sign}{whole}");
     } else {
-        let _ = write!(out, "{value}");
+        let _ = write!(
+            out,
+            "{sign}{whole}.{:0width$}",
+            value.dec_part().unsigned_abs(),
+            width = value.scale() as usize
+        );
     }
     true
 }
 
-/// `datetime`: three fraction digits, the 1/300 s resolution the column stores.
+/// `datetime`: three fraction digits, the 1/300 s resolution the column stores. The nanoseconds
+/// tiberius derives from 1/300 s ticks are rounded, so 2 ticks print `.007` as SSMS does.
 fn write_datetime(out: &mut String, value: Option<time::DateTime>) -> bool {
-    match NaiveDateTime::from_sql(&ColumnData::DateTime(value)) {
+    let Some(value) = value else { return false };
+    match NaiveDateTime::from_sql(&ColumnData::DateTime(Some(value))) {
         Ok(Some(when)) => {
             write_day(out, when.date());
             out.push(' ');
             write_clock(out, when.time());
-            let _ = write!(out, ".{:03}", when.nanosecond() / 1_000_000 % 1000);
+            let millis = (when.nanosecond() % 1_000_000_000 + 500_000) / 1_000_000;
+            let _ = write!(out, ".{millis:03}");
         }
         Ok(None) => return false,
         Err(_) => out.push('?'),
@@ -104,7 +115,8 @@ fn write_datetime(out: &mut String, value: Option<time::DateTime>) -> bool {
 
 /// `smalldatetime`: minutes only, the resolution the column stores.
 fn write_small_datetime(out: &mut String, value: Option<time::SmallDateTime>) -> bool {
-    match NaiveDateTime::from_sql(&ColumnData::SmallDateTime(value)) {
+    let Some(value) = value else { return false };
+    match NaiveDateTime::from_sql(&ColumnData::SmallDateTime(Some(value))) {
         Ok(Some(when)) => {
             write_day(out, when.date());
             let _ = write!(out, " {:02}:{:02}", when.hour(), when.minute());
@@ -115,14 +127,15 @@ fn write_small_datetime(out: &mut String, value: Option<time::SmallDateTime>) ->
     true
 }
 
-/// `datetime2`: the fraction digits it holds, without the trailing zeros of its scale.
+/// `datetime2`: its date and time of day, then exactly `scale` fraction digits.
 fn write_datetime2(out: &mut String, value: Option<time::DateTime2>) -> bool {
-    match NaiveDateTime::from_sql(&ColumnData::DateTime2(value)) {
+    let Some(value) = value else { return false };
+    match NaiveDateTime::from_sql(&ColumnData::DateTime2(Some(value))) {
         Ok(Some(when)) => {
             write_day(out, when.date());
             out.push(' ');
             write_clock(out, when.time());
-            write_fraction(out, when.nanosecond());
+            write_scale_digits(out, value.time());
         }
         Ok(None) => return false,
         Err(_) => out.push('?'),
@@ -132,7 +145,8 @@ fn write_datetime2(out: &mut String, value: Option<time::DateTime2>) -> bool {
 
 /// `date`: a day without a time of day.
 fn write_date(out: &mut String, value: Option<time::Date>) -> bool {
-    match NaiveDate::from_sql(&ColumnData::Date(value)) {
+    let Some(value) = value else { return false };
+    match NaiveDate::from_sql(&ColumnData::Date(Some(value))) {
         Ok(Some(day)) => write_day(out, day),
         Ok(None) => return false,
         Err(_) => out.push('?'),
@@ -140,12 +154,13 @@ fn write_date(out: &mut String, value: Option<time::Date>) -> bool {
     true
 }
 
-/// `time`: a time of day with its fraction digits.
+/// `time`: its time of day, then exactly `scale` fraction digits.
 fn write_time(out: &mut String, value: Option<time::Time>) -> bool {
-    match NaiveTime::from_sql(&ColumnData::Time(value)) {
+    let Some(value) = value else { return false };
+    match NaiveTime::from_sql(&ColumnData::Time(Some(value))) {
         Ok(Some(clock)) => {
             write_clock(out, clock);
-            write_fraction(out, clock.nanosecond());
+            write_scale_digits(out, value);
         }
         Ok(None) => return false,
         Err(_) => out.push('?'),
@@ -153,14 +168,16 @@ fn write_time(out: &mut String, value: Option<time::Time>) -> bool {
     true
 }
 
-/// `datetimeoffset`: the time in its own zone, then that zone's offset from UTC.
+/// `datetimeoffset`: the time in its own zone with exactly `scale` fraction digits, then that
+/// zone's offset from UTC.
 fn write_datetime_offset(out: &mut String, value: Option<time::DateTimeOffset>) -> bool {
-    match DateTime::<FixedOffset>::from_sql(&ColumnData::DateTimeOffset(value)) {
+    let Some(value) = value else { return false };
+    match DateTime::<FixedOffset>::from_sql(&ColumnData::DateTimeOffset(Some(value))) {
         Ok(Some(when)) => {
             write_day(out, when.date_naive());
             out.push(' ');
             write_clock(out, when.time());
-            write_fraction(out, when.nanosecond());
+            write_scale_digits(out, value.datetime2().time());
             out.push(' ');
             write_offset(out, *when.offset());
         }
@@ -186,20 +203,23 @@ fn write_clock(out: &mut String, clock: NaiveTime) {
     );
 }
 
-/// The fraction of a second, leading zeros kept, trailing zeros dropped, nothing for a whole second.
-fn write_fraction(out: &mut String, nano: u32) {
-    let nano = nano % 1_000_000_000;
-    if nano == 0 {
+/// The fraction of a second in exactly the digits the column's scale holds, taken from the wire
+/// increments below the whole second, so a `datetime2(7)` of `.1234500` keeps its zeros. No point
+/// at scale 0, and none for a scale the wire cannot mean.
+fn write_scale_digits(out: &mut String, clock: time::Time) {
+    let scale = clock.scale() as u32;
+    let Some(unit) = 10u64.checked_pow(scale) else {
+        return;
+    };
+    if unit == 1 {
         return;
     }
-    let mark = out.len();
-    let _ = write!(out, ".{nano:09}");
-    let zeros = out[mark..]
-        .bytes()
-        .rev()
-        .take_while(|byte| *byte == b'0')
-        .count();
-    out.truncate(out.len() - zeros);
+    let _ = write!(
+        out,
+        ".{:0width$}",
+        clock.increments() % unit,
+        width = scale as usize
+    );
 }
 
 /// `+01:00`
@@ -225,9 +245,9 @@ mod tests {
     const DAYS_FROM_YEAR_1: u32 = 739_928;
     const DAYS_FROM_1900: i32 = 46_333;
 
-    /// 13:45 at a 10^-7 scale, and the same second plus a fraction, for `time`/`datetime2`.
-    fn seconds_at_scale_7(seconds: u64, fraction: u64) -> Time {
-        Time::new(seconds * 10_000_000 + fraction, 7)
+    /// A `time`/`datetime2` clock value: `seconds` since midnight plus `fraction` at `scale` digits.
+    fn clock(seconds: u64, fraction: u64, scale: u8) -> Time {
+        Time::new(seconds * 10u64.pow(scale as u32) + fraction, scale)
     }
 
     // A NULL is no text at all, in every variant, so the arena keeps the cell empty.
@@ -290,12 +310,15 @@ mod tests {
         }
     }
 
-    // A numeric carries its scale: 123.45 in a numeric(9,4) is 123.4500, and scale 0 has no point.
+    // A numeric carries its scale: 123.45 in a numeric(9,4) is 123.4500, scale 0 has no point, and
+    // a value below one keeps its sign and its leading zero.
     #[test]
     fn numeric_keeps_the_stored_scale() {
         let cells = [
             (Numeric::new_with_scale(1_234_500, 4), "123.4500"),
+            (Numeric::new_with_scale(-50, 2), "-0.50"),
             (Numeric::new_with_scale(-7, 2), "-0.07"),
+            (Numeric::new_with_scale(-1_234, 2), "-12.34"),
             (Numeric::new_with_scale(123, 0), "123"),
         ];
         for (value, expected) in &cells {
@@ -355,30 +378,37 @@ mod tests {
         assert!(out.ends_with("FF…"));
     }
 
-    // `datetime` stores 1/300 seconds and is shown with exactly three fraction digits.
+    // `datetime` stores 1/300 seconds and is shown with exactly three fraction digits, rounded the
+    // way SSMS rounds them: 2 ticks are .007, not .006.
     #[test]
     fn datetime_prints_three_fraction_digits() {
-        // 46333 days after 1900-01-01, 14850037/300 s after midnight = 13:45:00.123
-        let when = DateTime::new(DAYS_FROM_1900, 14_850_037);
-        let mut out = String::new();
-        assert!(write_cell(&ColumnData::DateTime(Some(when)), &mut out));
-        assert_eq!(out, "2026-11-09 13:45:00.123");
+        // 46333 days after 1900-01-01; 14850037/300 s and 14850002/300 s after midnight
+        let cases = [
+            (DateTime::new(DAYS_FROM_1900, 14_850_037), "13:45:00.123"),
+            (DateTime::new(DAYS_FROM_1900, 14_850_002), "13:45:00.007"),
+            (DateTime::new(DAYS_FROM_1900, 14_850_000), "13:45:00.000"),
+        ];
+        for (when, expected) in &cases {
+            let mut out = String::new();
+            assert!(write_cell(&ColumnData::DateTime(Some(*when)), &mut out));
+            assert_eq!(out, format!("2026-11-09 {expected}"));
+        }
     }
 
-    // `datetime2` shows the digits it holds: seven here, trailing zeros dropped, no point at all
-    // for a whole second.
+    // `datetime2` prints exactly `scale` fraction digits, zeros and all, and no point at scale 0.
     #[test]
     fn datetime2_prints_the_stored_fraction_digits() {
         let day = Date::new(DAYS_FROM_YEAR_1);
         let cases = [
-            (seconds_at_scale_7(49_500, 1_234_567), "13:45:00.1234567"),
-            (seconds_at_scale_7(49_500, 1_234_500), "13:45:00.12345"),
-            (seconds_at_scale_7(49_500, 0), "13:45:00"),
+            (clock(49_500, 1_234_567, 7), "13:45:00.1234567"),
+            (clock(49_500, 1_234_500, 7), "13:45:00.1234500"),
+            (clock(49_500, 120, 3), "13:45:00.120"),
+            (clock(49_500, 0, 0), "13:45:00"),
         ];
-        for (clock, expected) in &cases {
+        for (when, expected) in &cases {
             let mut out = String::new();
             assert!(write_cell(
-                &ColumnData::DateTime2(Some(DateTime2::new(day, *clock))),
+                &ColumnData::DateTime2(Some(DateTime2::new(day, *when))),
                 &mut out
             ));
             assert_eq!(out, format!("2026-11-09 {expected}"));
@@ -405,19 +435,20 @@ mod tests {
         assert_eq!(out, "2026-11-09");
     }
 
-    // `time` keeps the leading zeros of its fraction (.05 is not .5, 100 ns is not .1) and pads
+    // `time` prints exactly `scale` digits (.5 is a scale of 1, .0500000 is a scale of 7) and pads
     // single-digit hours and minutes.
     #[test]
-    fn time_prints_its_fraction_without_trailing_zeros() {
+    fn time_prints_exactly_its_scale_digits() {
         let cases = [
-            (seconds_at_scale_7(49_500, 5_000_000), "13:45:00.5"),
-            (seconds_at_scale_7(49_500, 500_000), "13:45:00.05"),
-            (seconds_at_scale_7(49_500, 1), "13:45:00.0000001"),
-            (seconds_at_scale_7(32_700, 5_000_000), "09:05:00.5"),
+            (clock(49_500, 5, 1), "13:45:00.5"),
+            (clock(49_500, 500_000, 7), "13:45:00.0500000"),
+            (clock(49_500, 1, 7), "13:45:00.0000001"),
+            (clock(49_500, 0, 7), "13:45:00.0000000"),
+            (clock(32_700, 0, 0), "09:05:00"),
         ];
-        for (clock, expected) in &cases {
+        for (when, expected) in &cases {
             let mut out = String::new();
-            assert!(write_cell(&ColumnData::Time(Some(*clock)), &mut out));
+            assert!(write_cell(&ColumnData::Time(Some(*when)), &mut out));
             assert_eq!(out, *expected);
         }
     }
@@ -426,16 +457,13 @@ mod tests {
     // UTC, so the time shown is that time moved into the offset's zone.
     #[test]
     fn datetimeoffset_prints_its_offset() {
-        let when = DateTime2::new(
-            Date::new(DAYS_FROM_YEAR_1),
-            seconds_at_scale_7(49_500, 5_000_000),
-        );
+        let when = DateTime2::new(Date::new(DAYS_FROM_YEAR_1), clock(49_500, 5_000_000, 7));
         let mut out = String::new();
         assert!(write_cell(
             &ColumnData::DateTimeOffset(Some(DateTimeOffset::new(when, 60))),
             &mut out
         ));
-        assert_eq!(out, "2026-11-09 14:45:00.5 +01:00");
+        assert_eq!(out, "2026-11-09 14:45:00.5000000 +01:00");
     }
 
     // A value the driver cannot turn into a date or an offset is a `?`, not a panic and not empty.
@@ -473,18 +501,15 @@ mod tests {
                 "6F9619FF-8B86-D011-B42D-00C04FC964FF",
             ),
             (
-                ColumnData::DateTime2(Some(DateTime2::new(
-                    day,
-                    seconds_at_scale_7(49_500, 1_234_567),
-                ))),
+                ColumnData::DateTime2(Some(DateTime2::new(day, clock(49_500, 1_234_567, 7)))),
                 "2026-11-09 13:45:00.1234567",
             ),
             (
                 ColumnData::DateTimeOffset(Some(DateTimeOffset::new(
-                    DateTime2::new(day, seconds_at_scale_7(49_500, 5_000_000)),
+                    DateTime2::new(day, clock(49_500, 5_000_000, 7)),
                     -120,
                 ))),
-                "2026-11-09 11:45:00.5 -02:00",
+                "2026-11-09 11:45:00.5000000 -02:00",
             ),
         ];
         let mut out = String::from("first|");
