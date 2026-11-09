@@ -43,3 +43,4 @@ As the developer, I want a repeatable number for the ingest hot path, so that pe
 - 2026-11-09 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-09 `3-review-plan` — accept: one file, interface fixed in architecture.md, fits local context.
 - 2026-11-09 21:56 kanban-flow: implement on local
+- 2026-11-09 22:04 kanban-flow: facets accept after 2 round(s) on local; merged; functional review: overseer
