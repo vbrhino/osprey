@@ -1,18 +1,15 @@
-//! Binary entry point: opens the empty `mssql-ui` window.
+//! Binary entry point: opens the `mssql-ui` window.
+
+use mssql_ui::ui::app::App;
 
 fn main() -> eframe::Result {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_inner_size([1200.0, 800.0]),
+        ..Default::default()
+    };
     eframe::run_native(
         "mssql-ui",
-        eframe::NativeOptions::default(),
-        Box::new(|_cc| Ok(Box::new(Blank))),
+        options,
+        Box::new(|cc| Ok(Box::new(App::new(cc)))),
     )
-}
-
-/// Placeholder app, replaced by `ui::app::App` when the real UI lands.
-struct Blank;
-
-impl eframe::App for Blank {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        egui::CentralPanel::default().show(ui, |_ui| {});
-    }
 }
