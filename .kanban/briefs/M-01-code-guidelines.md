@@ -1,16 +1,8 @@
----
-id: M-01
-title: Scaffold the crate, pin dependencies, create the empty module tree
-type: build
-complexity: mechanical
-depends_on: []
-reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
----
+# Review brief M-01 — facet: code-guidelines
 
+You review ONE facet of card M-01. You do not fix anything; you do not commit.
+
+## The card
 ## Story
 
 As the developer, I want a compiling crate with every dependency pinned and the full module tree present, so that later cards only fill in one file each and never touch Cargo.toml or mod declarations.
@@ -35,15 +27,17 @@ As the developer, I want a compiling crate with every dependency pinned and the 
 - [ ] every file in the module tree of `architecture.md` (except `examples/`, `tests/`) exists and is declared
 - [ ] `cargo run` opens a window titled `mssql-ui` (checked by the overseer)
 
-## Artifacts
 
-- brief (= plan): `.kanban/briefs/M-01.md`
-- design: `.kanban/architecture.md`
-- reports: `.kanban/reports/M-01-*.md`
+## What to judge (only this facet)
 
-## Log
+Judge only this card's commits: `git diff build...HEAD`, against `## Standards` above and the brief's
+Standards section. Idiomatic Rust: borrow instead of clone, no needless `String` allocation on hot paths,
+`match` over chains of `if let`, no dead code, no `#[allow(..)]` to silence clippy.
 
-- 2026-11-09 `1-requirement` — card written.
-- 2026-11-09 `2-plan` — brief written by the overseer (plan = brief).
-- 2026-11-09 `3-review-plan` — accept: one file, interface fixed in architecture.md, fits local context.
-- 2026-11-09 21:01 kanban-flow: implement on local
+## How
+- The change is on this branch: `git log --oneline -5`, `git diff main...HEAD`.
+- You may run `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test -q`.
+
+## Report
+Findings as a short list: file:line — problem — why it matters. Only actionable findings; no praise.
+Then one line exactly: `VERDICT: accept` or `VERDICT: rework` (rework only for real defects in this facet, not taste).
