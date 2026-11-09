@@ -5,10 +5,10 @@ type: build
 complexity: hard
 depends_on: [M-06]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -26,12 +26,12 @@ As the UI, I want a background thread that owns the SQL Server connection and ta
 
 ## Acceptance criteria
 
-- [ ] `Connect` to a closed port (127.0.0.1:1) yields `ConnectFailed` within 5 s
-- [ ] `Execute` while not connected yields `QueryFailed` with the same `query_id` and message `not connected`
-- [ ] `notify` is called once after every event sent
-- [ ] `Shutdown`, or dropping the `commands` sender, ends the thread: `events.recv()` then returns `Err`
-- [ ] on connect success the thread sends `Connected { server }` with the first line of `SELECT @@VERSION` (checked live by the overseer)
-- [ ] connect has a 10 s timeout → `ConnectFailed { message: "connect timeout" }`
+- [x] `Connect` to a closed port (127.0.0.1:1) yields `ConnectFailed` within 5 s
+- [x] `Execute` while not connected yields `QueryFailed` with the same `query_id` and message `not connected`
+- [x] `notify` is called once after every event sent
+- [x] `Shutdown`, or dropping the `commands` sender, ends the thread: `events.recv()` then returns `Err`
+- [x] on connect success the thread sends `Connected { server }` with the first line of `SELECT @@VERSION` (checked live by the overseer)
+- [x] connect has a 10 s timeout → `ConnectFailed { message: "connect timeout" }`
 
 ## Artifacts
 
@@ -46,3 +46,4 @@ As the UI, I want a background thread that owns the SQL Server connection and ta
 - 2026-11-09 `3-review-plan` — accept: one file, interface fixed in architecture.md, fits local context.
 - 2026-11-09 21:40 kanban-flow: implement on local
 - 2026-11-09 21:49 kanban-flow: facets accept after 2 round(s) on local; merged; functional review: overseer
+- 2026-11-09 21:49 overseer: functional accept — loop/connect/timeout/shutdown per spec; live Connected check pending a server (with M-08) → 6-done

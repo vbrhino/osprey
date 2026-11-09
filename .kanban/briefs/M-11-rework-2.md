@@ -86,3 +86,8 @@ Checked: `git diff build...HEAD` (only `src/ui/connect.rs`). `cargo fmt --check`
 
 
 
+
+### overseer ruling (binding; the private `database` field was the overseer's own brief, now withdrawn)
+Drop the private `database: String` field. Edit `cfg.database` directly: each frame
+`let mut db = self.cfg.database.clone().unwrap_or_default();` show it in a single-line text box, and when it
+`.changed()` set `self.cfg.database = (!db.is_empty()).then_some(db)`. On submit trim it (`Some("")` after trim → `None`).
