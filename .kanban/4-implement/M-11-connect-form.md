@@ -43,3 +43,4 @@ As a user, I want a small form for host, port, database, user and password, so t
 - 2026-11-09 `1-requirement` — card written.
 - 2026-11-09 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-09 `3-review-plan` — accept: one file, interface fixed in architecture.md, fits local context.
+- 2026-11-09 21:42 kanban-flow: implement on local
