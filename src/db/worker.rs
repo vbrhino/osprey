@@ -1,6 +1,8 @@
 //! The DB thread: connecting, enforcing read-only, running batches, streaming rows, listing the
 //! catalog, reporting which database the connection is in.
 
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -36,6 +38,8 @@ pub struct WorkerHandle {
     pub commands: Sender<Command>,
     /// Read what happened on the DB thread from here.
     pub events: Receiver<Event>,
+    /// Set by the UI to ask the DB thread to cancel the query it is running.
+    pub cancel: Arc<AtomicBool>,
 }
 
 /// Starts the DB thread. `notify` is called after every event sent (UI passes ctx.request_repaint).
@@ -51,7 +55,11 @@ fn spawn_with_connect_timeout(
     let (commands, cmd_rx) = std::sync::mpsc::channel();
     let (evt_tx, events) = std::sync::mpsc::channel();
     std::thread::spawn(move || run(cmd_rx, evt_tx, notify, connect_timeout));
-    WorkerHandle { commands, events }
+    WorkerHandle {
+        commands,
+        events,
+        cancel: Arc::new(AtomicBool::new(false)),
+    }
 }
 
 /// Why a connect attempt failed; the message is what the UI shows the user.
@@ -156,7 +164,12 @@ async fn handle(
                 ),
             }
         }
-        Command::Execute { query_id, sql } => match connection.as_mut() {
+        // `allow_write` changes nothing until the override card.
+        Command::Execute {
+            query_id,
+            sql,
+            allow_write: _,
+        } => match connection.as_mut() {
             None => send(
                 events,
                 notify,
@@ -230,6 +243,26 @@ async fn handle(
                 report_context(connection, events, notify).await
             }
         },
+        // Placeholder until the plans card: the shape is fixed so the UI can send it.
+        Command::Explain { query_id, .. } => send(
+            events,
+            notify,
+            Event::QueryFailed {
+                query_id,
+                message: "not implemented".to_owned(),
+            },
+        ),
+        // Placeholder until the definitions card.
+        Command::Definition { request_id, .. } => send(
+            events,
+            notify,
+            Event::DefinitionFailed {
+                request_id,
+                message: "not implemented".to_owned(),
+            },
+        ),
+        // Placeholder until the completion catalog card: a catalog has no answer to give back yet.
+        Command::LoadCatalog { .. } => true,
         Command::Disconnect => {
             *connection = None;
             send(events, notify, Event::Disconnected)
@@ -558,6 +591,7 @@ mod tests {
             .send(Command::Execute {
                 query_id: 7,
                 sql: "SELECT 1".to_owned(),
+                allow_write: false,
             })
             .unwrap();
 
@@ -602,7 +636,50 @@ mod tests {
                 if database == "tempdb" && message == "not connected"));
     }
 
+    // A plan request waits for an answer under the query_id it sent: an answer of another kind, or
+    // under another id, leaves the plan pane empty while the query it belongs to is still running.
+    #[test]
+    fn explain_answers_its_own_query_while_plans_are_not_implemented() {
+        let worker = spawn(|| {});
+        worker
+            .commands
+            .send(Command::Explain {
+                query_id: 9,
+                sql: "SELECT 1".to_owned(),
+                actual: false,
+            })
+            .unwrap();
+
+        let event = worker.events.recv_timeout(ANSWER_WITHIN).unwrap();
+        assert!(matches!(event, Event::QueryFailed { query_id: 9, message }
+                if message == "not implemented"));
+    }
+
+    // The definition pane matches the answer to the request_id it sent: without one it waits for a
+    // request that can never be answered, and the pane stays empty without a word about why.
+    #[test]
+    fn definition_answers_its_own_request_while_definitions_are_not_implemented() {
+        let worker = spawn(|| {});
+        worker
+            .commands
+            .send(Command::Definition {
+                request_id: 5,
+                database: "tempdb".to_owned(),
+                schema: "dbo".to_owned(),
+                object: "orders".to_owned(),
+            })
+            .unwrap();
+
+        let event = worker.events.recv_timeout(ANSWER_WITHIN).unwrap();
+        assert!(
+            matches!(event, Event::DefinitionFailed { request_id: 5, message }
+                if message == "not implemented")
+        );
+    }
+
     // notify fires once per event: zero leaves the window unpainted, twice repaints it every frame.
+    // A command that answers nothing (LoadCatalog) fires no notify and must not end the thread: the
+    // Disconnect behind it would never be answered.
     #[test]
     fn notify_fires_once_per_event() {
         let notified = Arc::new(AtomicUsize::new(0));
@@ -615,6 +692,10 @@ mod tests {
             Command::Execute {
                 query_id: 1,
                 sql: String::new(),
+                allow_write: false,
+            },
+            Command::LoadCatalog {
+                database: "tempdb".to_owned(),
             },
             Command::Disconnect,
         ] {

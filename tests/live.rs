@@ -182,6 +182,7 @@ fn run_query(worker: &WorkerHandle, sql: &str) -> Vec<Event> {
         .send(Command::Execute {
             query_id: 1,
             sql: sql.to_owned(),
+            allow_write: false,
         })
         .unwrap();
 
@@ -804,6 +805,7 @@ fn a_failed_connect_clears_the_connection_it_replaces() {
         .send(Command::Execute {
             query_id: 3,
             sql: "SELECT 1".to_owned(),
+            allow_write: false,
         })
         .unwrap();
     assert!(

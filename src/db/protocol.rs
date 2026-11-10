@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use crate::conn::config::{ConnConfig, DbKey};
-use crate::db::catalog::{Item, Node};
+use crate::db::catalog::{CatalogObject, Item, Node};
 use crate::model::result::{ColumnMeta, ResultSet};
 
 /// A request for the DB thread. Not `Debug`: a derived `Debug` would print the password of `ConnConfig`.
@@ -16,6 +16,17 @@ pub enum Command {
         query_id: u64,
         /// The script to run; the DB thread splits it into batches on `GO`.
         sql: String,
+        /// Single-use read-only override: this one command skips the gate and the backstop.
+        allow_write: bool,
+    },
+    /// Ask for the execution plan of `sql`, reported under `query_id`.
+    Explain {
+        /// Identifies this query so the UI can ignore plans of older ones.
+        query_id: u64,
+        /// The script to plan; nothing runs for an estimated plan.
+        sql: String,
+        /// false: the estimated plan, true: the plan of a run that really happens.
+        actual: bool,
     },
     /// Ask for the children of one catalog node, answered under `request_id`.
     Explore {
@@ -26,6 +37,22 @@ pub enum Command {
     },
     /// Run `USE` so the connection queries another database.
     UseDatabase(String),
+    /// Ask for the source of one object, answered under `request_id`.
+    Definition {
+        /// Identifies this request so the UI can match its answer to the object it asked for.
+        request_id: u64,
+        /// The database the object lives in, named the way the server names it.
+        database: String,
+        /// The schema of the object.
+        schema: String,
+        /// The object itself.
+        object: String,
+    },
+    /// Ask for every object and column of a database, for completion and quick search.
+    LoadCatalog {
+        /// The database to read, named the way the server names it.
+        database: String,
+    },
     /// Close the current connection.
     Disconnect,
     /// End the DB thread.
@@ -107,6 +134,34 @@ pub enum Event {
         database: String,
         /// Message to show the user.
         message: String,
+    },
+    /// The execution plans of a query.
+    Plan {
+        /// Query these plans belong to.
+        query_id: u64,
+        /// One showplan XML per statement of the query.
+        xml: Vec<String>,
+    },
+    /// The source of one object.
+    Definition {
+        /// Request this answers.
+        request_id: u64,
+        /// Its source text.
+        text: String,
+    },
+    /// Asking for the source of one object failed.
+    DefinitionFailed {
+        /// Request this answers.
+        request_id: u64,
+        /// Message to show the user.
+        message: String,
+    },
+    /// Every object of a database with its columns.
+    Catalog {
+        /// The database these objects belong to.
+        database: String,
+        /// Its objects, in the order the server listed them.
+        objects: Vec<CatalogObject>,
     },
 }
 

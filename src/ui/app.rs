@@ -239,7 +239,11 @@ impl App {
         let query_id = self.session.start_query();
         self.selected_set = 0;
         self.widths.clear();
-        self.send(Command::Execute { query_id, sql });
+        self.send(Command::Execute {
+            query_id,
+            sql,
+            allow_write: false,
+        });
     }
 
     /// Files `sql` under the database it runs in and shows it in the log; a query with no database
@@ -684,6 +688,8 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::sync::{Mutex, PoisonError};
     use std::time::{Duration, Instant};
@@ -786,6 +792,7 @@ mod tests {
             WorkerHandle {
                 commands,
                 events: received,
+                cancel: Arc::new(AtomicBool::new(false)),
             },
             store,
             store_error,
@@ -1061,7 +1068,7 @@ mod tests {
         let command = sent
             .try_recv()
             .expect("connected and idle: the query goes out");
-        let Command::Execute { query_id, sql } = command else {
+        let Command::Execute { query_id, sql, .. } = command else {
             panic!("a run request sends Command::Execute");
         };
         assert_eq!(query_id, 1);
@@ -2141,7 +2148,8 @@ mod tests {
 
         app.apply_history_action(HistoryAction::Run("SELECT 2".to_owned()));
         assert_eq!(app.editor.text, "SELECT 2");
-        let Command::Execute { query_id, sql } = sent.try_recv().expect("a run goes to the worker")
+        let Command::Execute { query_id, sql, .. } =
+            sent.try_recv().expect("a run goes to the worker")
         else {
             panic!("HistoryAction::Run starts a query");
         };
