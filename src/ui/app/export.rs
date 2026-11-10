@@ -62,8 +62,8 @@ impl App {
             self.export = Some(outcome);
         }
     }
-    /// The export and copy menus of the result sets, and what a click on one of their entries
-    /// asked for: an export beats a copy, so a frame that asked for both writes the file.
+    /// The `Export ▾` and `Copy ▾` menus of the result sets, one entry per format, and what a
+    /// click on one of them asked for.
     pub(super) fn show_result_menus(&mut self, ui: &mut egui::Ui) {
         let mut asked_export = None;
         let mut asked_copy = None;

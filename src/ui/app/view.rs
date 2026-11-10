@@ -178,7 +178,8 @@ impl App {
             self.apply_history_action(action);
         }
     }
-    /// The result sets of the latest query: a tab per set, and the grid of the selected one.
+    /// The result sets of the latest query: a tab per set, the export and copy menus, and the grid
+    /// of the selected one with the cell the viewer shows.
     pub(super) fn show_results(&mut self, ui: &mut egui::Ui) {
         if self.session.sets.is_empty() {
             return;
@@ -218,7 +219,8 @@ impl App {
         self.cell[index] = show_grid(ui, set, widths, self.cell[index]);
     }
     /// The status line: why nothing is saved, what a panel could not read or write, why the last
-    /// database switch failed, and what the last query did — the failures in red.
+    /// database switch failed, what the last export and copy did, and what the last query did — the
+    /// failures in red.
     pub(super) fn show_status(&self, ui: &mut egui::Ui) {
         let color = ui.visuals().error_fg_color;
         for error in self
