@@ -1512,10 +1512,10 @@ fn an_actual_plan_streams_its_rows_and_adds_one_plan() {
 fn an_actual_plan_numbers_only_its_result_sets_and_plans_every_statement() {
     let worker = connected_worker();
 
-    // WHERE gives the statement a plan: the server plans no bare constant SELECT.
+    // Over real tables: the server plans no constant SELECT, so it reports no actual plan for one.
     let events = run_plan(
         &worker,
-        "SELECT 1 AS a WHERE 1 = 1; SELECT 2 AS b WHERE 2 = 2",
+        "SELECT TOP 1 name FROM sys.objects; SELECT TOP 1 name FROM sys.columns",
         true,
     );
     assert_eq!(
@@ -1578,10 +1578,10 @@ fn a_plan_with_a_failing_batch_still_turns_its_request_off() {
     for actual in [false, true] {
         let worker = connected_worker();
 
-        // WHERE gives the batch a plan: the server plans no bare constant SELECT.
+        // Over a real table: a constant SELECT is never planned, so it reports no actual plan.
         let events = run_plan(
             &worker,
-            "SELECT 1 AS one WHERE 1 = 1\nGO\nSELECT * FROM dbo.no_such_table",
+            "SELECT TOP 1 name FROM sys.objects\nGO\nSELECT * FROM dbo.no_such_table",
             actual,
         );
         let mut expected = if actual {
