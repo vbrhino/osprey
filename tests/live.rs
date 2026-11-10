@@ -18,11 +18,23 @@ const QUERY_WITHIN: Duration = Duration::from_secs(30);
 const SILENCE: Duration = Duration::from_millis(500);
 /// How long a cancel may take to reach a query and its connection to reopen.
 const CANCEL_WITHIN: Duration = Duration::from_secs(2);
+/// How long a test waits before it sets the cancel flag: the worker clears that flag when it starts an
+/// `Execute`, so a flag set before the DB thread got into the query is wiped by that clear.
+const STARTED: Duration = Duration::from_millis(250);
+/// The login the failed-reconnect test disconnects from the server while its query runs.
+const LIVE_LOGIN: &str = "mssql_ui_live_cancel";
 /// The chunk size the worker batches at, `CHUNK_ROWS` in `db::worker`.
 const CHUNK_ROWS: usize = 2_000;
 /// The database the explorer tests walk: created by the test that needs it, on a server that has
 /// not seen this app before.
 const LIVE_DATABASE: &str = "mssql_ui_live";
+
+/// The password these tests log in with; a scratch login is created with the same one.
+fn live_password() -> String {
+    std::env::var("MSSQL_TEST_PASSWORD").unwrap_or_else(|_| {
+        panic!("MSSQL_TEST_PASSWORD names the password these tests log in with")
+    })
+}
 
 /// The server every test here runs against, named by the environment so that a test can never hand
 /// its login to whatever happens to listen on a default port.
@@ -31,14 +43,13 @@ fn live_server() -> ConnConfig {
     let port = std::env::var("MSSQL_TEST_PORT")
         .ok()
         .and_then(|port| port.parse::<u16>().ok());
-    let password = std::env::var("MSSQL_TEST_PASSWORD").ok();
 
-    match (host, port, password) {
-        (Some(host), Some(port), Some(password)) => ConnConfig {
+    match (host, port) {
+        (Some(host), Some(port)) => ConnConfig {
             host,
             port,
             user: "sa".to_owned(),
-            password,
+            password: live_password(),
             trust_cert: true,
             ..ConnConfig::default()
         },
@@ -47,6 +58,11 @@ fn live_server() -> ConnConfig {
              these tests run against"
         ),
     }
+}
+
+/// `value` as a SQL string literal, so a password with a quote in it stays one value.
+fn sql_literal(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
 }
 
 /// A DB thread with a live connection.
@@ -224,10 +240,13 @@ fn collect(worker: &WorkerHandle, within: Duration) -> Vec<Event> {
 }
 
 /// Asks the worker to cancel the query it is running and collects what it answers with, up to and
-/// including the end of that query.
-fn cancel_and_collect(worker: &WorkerHandle) -> Vec<Event> {
+/// including the end of that query, together with how long that took. The wait before the flag goes in
+/// is what makes this a cancel of the query and not of the command that starts it.
+fn cancel_and_collect(worker: &WorkerHandle) -> (Vec<Event>, Duration) {
+    std::thread::sleep(STARTED);
+    let started = Instant::now();
     worker.cancel.store(true, Ordering::Relaxed);
-    collect(worker, CANCEL_WITHIN)
+    (collect(worker, QUERY_WITHIN), started.elapsed())
 }
 
 /// Collects events until the running query has sent a chunk of rows, so a cancel asked for afterwards
@@ -735,17 +754,22 @@ fn cancelling_a_query_that_waits_for_its_first_row_reopens_the_connection() {
     );
 
     send_query(&worker, "WAITFOR DELAY '00:00:30'; SELECT 1 AS one", false);
-    let started = Instant::now();
-    let events = cancel_and_collect(&worker);
+    let (events, took) = cancel_and_collect(&worker);
 
     assert!(
         matches!(events.last(), Some(Event::QueryFailed { message, .. }) if message == "cancelled"),
         "the cancel did not end a query that had sent nothing: {events:?}"
     );
     assert!(
-        started.elapsed() < CANCEL_WITHIN,
-        "the cancel took {:?} to reach the query",
-        started.elapsed()
+        took < CANCEL_WITHIN,
+        "the cancel took {took:?} to reach the query and reopen its connection"
+    );
+    assert!(
+        matches!(
+            worker.events.recv_timeout(SILENCE),
+            Err(RecvTimeoutError::Timeout)
+        ),
+        "the reopened connection reported a context the UI already had"
     );
     assert_eq!(
         database_of(&worker),
@@ -768,7 +792,8 @@ fn a_cancel_keeps_the_rows_the_query_already_sent() {
         false,
     );
     let mut events = collect_until_rows(&worker);
-    events.extend(cancel_and_collect(&worker));
+    let (rest, _) = cancel_and_collect(&worker);
+    events.extend(rest);
 
     assert_eq!(
         sequence(&events),
@@ -779,6 +804,120 @@ fn a_cancel_keeps_the_rows_the_query_already_sent() {
     assert!(
         matches!(events.last(), Some(Event::QueryFailed { message, .. }) if message == "cancelled"),
         "the user is told the query was cancelled, not what the server made of it: {events:?}"
+    );
+}
+
+// A cancel has to reach a query whose rows keep coming faster than the worker looks at the flag: a
+// stream that never pauses would otherwise run to its end while the user watches a query he stopped.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn cancelling_a_query_that_streams_rows_faster_than_the_poll_stops_it() {
+    let worker = connected_worker();
+
+    send_query(
+        &worker,
+        "SELECT TOP 5000000 a.object_id FROM sys.all_objects a CROSS JOIN sys.all_objects b",
+        false,
+    );
+    let mut events = collect_until_rows(&worker);
+    let (rest, took) = cancel_and_collect(&worker);
+    events.extend(rest);
+
+    assert!(
+        matches!(events.last(), Some(Event::QueryFailed { message, .. }) if message == "cancelled"),
+        "the flag was never read while the rows kept coming: {events:?}"
+    );
+    assert!(
+        took < CANCEL_WITHIN,
+        "the cancel took {took:?} to reach a query that was streaming"
+    );
+    let rows: usize = chunks(&events).iter().map(|(_, rows)| rows).sum();
+    assert!(
+        rows < 1_000_000,
+        "the query ran on past the cancel: {rows} rows came through"
+    );
+}
+
+// The flag the UI set for a query that ended without reading it, or for no query at all, may not eat
+// the next one: the worker clears it before it starts an `Execute`.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn a_stale_cancel_flag_does_not_stop_the_next_query() {
+    let worker = connected_worker();
+
+    worker.cancel.store(true, Ordering::Relaxed);
+    // Long enough that a flag left standing is seen by the worker's first look at it.
+    let events = run_query(&worker, "WAITFOR DELAY '00:00:00.300'; SELECT 1 AS one");
+
+    assert!(
+        matches!(events.last(), Some(Event::QueryDone { .. })),
+        "a query nobody asked to cancel was cancelled: {events:?}"
+    );
+    assert_eq!(chunk_of(&events, 0).cell(0, 0), Some("1"));
+}
+
+// A cancel whose connection cannot reopen still ends the query for the UI, and then tells him the
+// connection is gone: the order is the one his status bar and his Run button follow.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn a_cancel_whose_connection_cannot_reopen_reports_disconnected() {
+    let keeper = connected_worker();
+    for sql in [
+        format!(
+            "IF EXISTS (SELECT 1 FROM sys.server_principals WHERE name = '{LIVE_LOGIN}') \
+             DROP LOGIN [{LIVE_LOGIN}]"
+        ),
+        format!(
+            "CREATE LOGIN [{LIVE_LOGIN}] WITH PASSWORD = {}",
+            sql_literal(&live_password())
+        ),
+    ] {
+        assert!(
+            matches!(
+                run_query(&keeper, &sql).last(),
+                Some(Event::QueryDone { .. })
+            ),
+            "{LIVE_LOGIN} could not be prepared: {sql}"
+        );
+    }
+
+    let mut config = live_server();
+    config.user = LIVE_LOGIN.to_owned();
+    let worker = connected(config);
+
+    send_query(&worker, "WAITFOR DELAY '00:00:30'; SELECT 1 AS one", false);
+    assert!(
+        matches!(
+            run_query(&keeper, &format!("ALTER LOGIN [{LIVE_LOGIN}] DISABLE")).last(),
+            Some(Event::QueryDone { .. })
+        ),
+        "{LIVE_LOGIN} could not be disabled while its query ran"
+    );
+    let (events, _) = cancel_and_collect(&worker);
+
+    assert!(
+        matches!(events.last(), Some(Event::QueryFailed { message, .. }) if message == "cancelled"),
+        "the cancelled query is not reported just because its connection cannot reopen: {events:?}"
+    );
+    let event = worker.events.recv_timeout(QUERY_WITHIN).unwrap();
+    assert!(
+        matches!(event, Event::Disconnected),
+        "the UI is not told its connection is gone: {event:?}"
+    );
+
+    let events = run_query(&worker, "SELECT 1 AS one");
+    assert!(
+        matches!(events.last(), Some(Event::QueryFailed { message, .. }) if message == "not connected"),
+        "the worker kept a connection the UI was told had failed: {events:?}"
+    );
+
+    // Best effort: the next run of these tests makes its own login.
+    let _ = run_query(
+        &keeper,
+        &format!(
+            "IF EXISTS (SELECT 1 FROM sys.server_principals WHERE name = '{LIVE_LOGIN}') \
+             DROP LOGIN [{LIVE_LOGIN}]"
+        ),
     );
 }
 

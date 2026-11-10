@@ -1,7 +1,6 @@
-//! The DB thread: connecting, enforcing read-only, running batches, streaming rows, stopping a query
-//! the UI cancels, listing the catalog, reporting which database the connection is in.
+//! The DB thread: connecting, enforcing read-only, running batches, streaming rows, stopping a
+//! query the UI cancels, listing the catalog, reporting which database the connection is in.
 
-use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
@@ -183,7 +182,9 @@ async fn handle(
         } => {
             // A flag set for a query that already ended, or for none at all, may not eat this one.
             cancel.store(false, Ordering::Relaxed);
-            let Some(open) = connection.as_mut() else {
+            // The connection is held out of its slot for the length of its query: a cancel hands it
+            // to the reconnect, which may leave the UI without one.
+            let Some(mut open) = connection.take() else {
                 return send(
                     events,
                     notify,
@@ -199,6 +200,7 @@ async fn handle(
             // Refused before a single byte of the script goes out: a batch that ran already
             // wrote.
             if guarded && let Err(refused) = check_read_only(&sql) {
+                *connection = Some(open);
                 return send(
                     events,
                     notify,
@@ -208,14 +210,23 @@ async fn handle(
                     },
                 );
             }
-            match execute(open, query_id, sql, guarded, cancel, events, notify).await {
+            match execute(&mut open, query_id, sql, guarded, cancel, events, notify).await {
                 Ended::Gone => false,
-                Ended::Reported => report_context(open, events, notify).await,
-                // The cancelled connection is gone: what happens next is the reconnect, which may
-                // leave the UI with no connection at all.
+                Ended::Reported => {
+                    let kept = report_context(&mut open, events, notify).await;
+                    *connection = Some(open);
+                    kept
+                }
                 Ended::Cancelled => {
-                    reconnect_after_cancel(connection, query_id, connect_timeout, events, notify)
-                        .await
+                    reconnect_after_cancel(
+                        connection,
+                        open,
+                        query_id,
+                        connect_timeout,
+                        events,
+                        notify,
+                    )
+                    .await
                 }
             }
         }
@@ -301,39 +312,31 @@ async fn use_database(connection: &mut Connection, database: &str) -> Result<(),
 
 /// Reopens the connection a cancel dropped, with the settings kept on it, and `USE`s back into the
 /// database the cancelled query ran in; false means the UI dropped its receiver. The cancelled query
-/// is reported once the connection is settled: the UI keeps the rows that came before the cancel.
+/// is reported once the connection is settled — the UI keeps the rows that came before the cancel —
+/// and what the UI is left with, a reopened connection or none, goes into `connection`.
 async fn reconnect_after_cancel(
     connection: &mut Option<Connection>,
+    dropped: Connection,
     query_id: u64,
     connect_timeout: Duration,
     events: &Sender<Event>,
     notify: &dyn Fn(),
 ) -> bool {
-    // Taking the connection out drops its client, and with it the socket: that is what stops the
-    // query on the server. Its settings and its last known database are what the new one opens with.
-    let Some(Connection {
+    // Dropping the client of the cancelled connection, and with it its socket, is what stops the
+    // query on the server; its settings and last known database are what the new one opens with.
+    let Connection {
         config, context, ..
-    }) = connection.take()
-    else {
-        return send(
-            events,
-            notify,
-            Event::QueryFailed {
-                query_id,
-                message: CANCELLED.to_owned(),
-            },
-        );
-    };
+    } = dropped;
     let database = context.as_ref().map(|key| key.database.clone());
-
-    let reopened = match timeout(connect_timeout, connect(&config)).await {
-        Ok(Ok((client, _))) => Some(Connection {
+    let reopened = timeout(connect_timeout, connect(&config))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .map(|(client, _)| Connection {
             client,
             config,
             context,
-        }),
-        Ok(Err(_)) | Err(_) => None,
-    };
+        });
 
     if !send(
         events,
@@ -349,8 +352,8 @@ async fn reconnect_after_cancel(
         return send(events, notify, Event::Disconnected);
     };
     if let Some(database) = database {
-        // A database the reopened connection cannot open is no failure of its own: the context query
-        // below names the one it did land in, and the UI follows that.
+        // A database the reopened connection cannot open is no failure of its own: the context
+        // query below names the one it did land in, and the UI follows that.
         let _ = use_database(&mut reopened, &database).await;
     }
     let kept = report_context(&mut reopened, events, notify).await;
@@ -454,9 +457,11 @@ enum Ended {
     Gone,
 }
 
-/// Waits for `work`, looking at `cancel` every [`CANCEL_POLL`] that it takes; the driver errors of
-/// `work` come back as they are. The future is re-polled, never restarted, so a server that stays
-/// silent is never asked the same thing twice - only the wait around it is restarted.
+/// Waits for `work`, looking at `cancel` every [`CANCEL_POLL`] that it takes and on every answer it
+/// brings; the driver errors of `work` come back as they are. A stream of rows faster than
+/// [`CANCEL_POLL`] never lets a wait time out, so the flag is read on the answers too. The future is
+/// re-polled, never restarted, so a server that stays silent is never asked the same thing twice —
+/// only the wait around it is restarted.
 async fn wait_for<T>(
     work: impl Future<Output = Result<T, tiberius::error::Error>>,
     cancel: &AtomicBool,
@@ -464,6 +469,7 @@ async fn wait_for<T>(
     tokio::pin!(work);
     loop {
         match timeout(CANCEL_POLL, &mut work).await {
+            Ok(Ok(_)) if cancel.load(Ordering::Relaxed) => return Err(QueryError::Cancelled),
             Ok(Ok(value)) => return Ok(value),
             Ok(Err(error)) => return Err(error.into()),
             Err(_) if cancel.load(Ordering::Relaxed) => return Err(QueryError::Cancelled),
@@ -473,8 +479,8 @@ async fn wait_for<T>(
 }
 
 /// Runs every batch of one script on an open connection, streaming its result sets as they arrive.
-/// While `guarded`, the batches run inside the backstop transaction, which is closed again before the
-/// query is reported, so a write the gate missed is undone whatever the UI is told about it; the
+/// While `guarded`, the batches run inside the backstop transaction, which is closed again before
+/// the query is reported, so a write the gate missed is undone whatever the UI is told about it; the
 /// single-use override runs the same script with `guarded` off. A set cancel flag ends the query and
 /// costs the connection.
 async fn execute(
@@ -540,23 +546,18 @@ async fn execute(
     if cancelled {
         return Ended::Cancelled;
     }
-    match failed {
-        Some(message) => {
-            send(events, notify, Event::QueryFailed { query_id, message });
-            Ended::Reported
-        }
-        None => {
-            send(
-                events,
-                notify,
-                Event::QueryDone {
-                    query_id,
-                    elapsed: started.elapsed(),
-                    total_rows,
-                },
-            );
-            Ended::Reported
-        }
+    let ended = match failed {
+        Some(message) => Event::QueryFailed { query_id, message },
+        None => Event::QueryDone {
+            query_id,
+            elapsed: started.elapsed(),
+            total_rows,
+        },
+    };
+    if send(events, notify, ended) {
+        Ended::Reported
+    } else {
+        Ended::Gone
     }
 }
 
