@@ -5,10 +5,10 @@ type: build
 complexity: hard
 depends_on: [P-05]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -26,12 +26,12 @@ As a user tuning a query, I want its estimated plan without running it and its a
 
 ## Acceptance criteria
 
-- [ ] estimated (`actual: false`): `SET SHOWPLAN_XML ON` alone, then each batch, collecting the single XML cell of each result, then `SET SHOWPLAN_XML OFF` on every path (also after a failing batch); `Plan { xml }` then `QueryDone { total_rows: 0 }`
-- [ ] if `SET SHOWPLAN_XML ON` fails, nothing else is sent and the result is `QueryFailed`
-- [ ] estimated on a read-only connection: no gate (nothing executes), but inside the backstop transaction
-- [ ] actual (`actual: true`): gate and backstop as for `Execute`; `SET STATISTICS XML ON` before, `OFF` after on every path; result sets stream as usual except a set whose only column is `Microsoft SQL Server 2005 XML Showplan`, which is collected into `Plan` instead
-- [ ] the cancel flag works for `Explain` as for `Execute`
-- [ ] live: estimated plan of `SELECT * FROM sys.objects` is one XML containing `<ShowPlanXML`; actual plan of `SELECT TOP 5 name FROM sys.objects` returns 5 rows and one plan; after either, `SELECT 1` returns rows normally (showplan is off again)
+- [x] estimated (`actual: false`): `SET SHOWPLAN_XML ON` alone, then each batch, collecting the single XML cell of each result, then `SET SHOWPLAN_XML OFF` on every path (also after a failing batch); `Plan { xml }` then `QueryDone { total_rows: 0 }`
+- [x] if `SET SHOWPLAN_XML ON` fails, nothing else is sent and the result is `QueryFailed`
+- [x] estimated on a read-only connection: no gate (nothing executes), but inside the backstop transaction
+- [x] actual (`actual: true`): gate and backstop as for `Execute`; `SET STATISTICS XML ON` before, `OFF` after on every path; result sets stream as usual except a set whose only column is `Microsoft SQL Server 2005 XML Showplan`, which is collected into `Plan` instead
+- [x] the cancel flag works for `Explain` as for `Execute`
+- [x] live: estimated plan of `SELECT * FROM sys.objects` is one XML containing `<ShowPlanXML`; actual plan of `SELECT TOP 5 name FROM sys.objects` returns 5 rows and one plan; after either, `SELECT 1` returns rows normally (showplan is off again)
 
 ## Artifacts
 
@@ -47,3 +47,4 @@ As a user tuning a query, I want its estimated plan without running it and its a
 - 2026-11-10 12:10 kanban-flow: implement on local
 - 2026-11-10 12:52 kanban-flow: facets accept after 2 round(s) on local; merged; functional review: overseer
 - 2026-11-10 14:50 overseer: functional held — Actual Explain returns no plan (2 live tests); fix in P-33
+- 2026-11-10 19:29 overseer: functional accept — with P-33: Explain estimated and actual live tests pass → 6-done
