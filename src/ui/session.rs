@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use crate::conn::config::DbKey;
 use crate::db::protocol::Event;
 use crate::model::result::{CapacityError, ResultSet};
 
@@ -32,6 +33,8 @@ pub enum Status {
 pub struct Session {
     /// Server version line, while connected.
     pub server: Option<String>,
+    /// The database queries run in, while connected.
+    pub context: Option<DbKey>,
     /// Id of the latest query; events of older queries are ignored.
     pub query_id: u64,
     /// Result sets of the latest query, by set index.
@@ -65,8 +68,10 @@ impl Session {
                 self.connect_error = None;
             }
             Event::ConnectFailed { message } => self.connect_error = Some(message),
+            Event::ContextChanged(key) => self.context = Some(key),
             Event::Disconnected => {
                 self.server = None;
+                self.context = None;
                 if self.is_running() {
                     self.status = Status::Failed("disconnected".to_owned());
                 }
@@ -98,12 +103,8 @@ impl Session {
             Event::QueryFailed { query_id, message } if self.accepts(query_id) => {
                 self.status = Status::Failed(message);
             }
-            // The app routes these: the explorer, the database switch and the database a query
-            // ran in are not part of the session.
-            Event::ContextChanged(_)
-            | Event::Explored { .. }
-            | Event::ExploreFailed { .. }
-            | Event::UseFailed { .. } => {}
+            // The app routes these: the explorer and the database switch are not part of the session.
+            Event::Explored { .. } | Event::ExploreFailed { .. } | Event::UseFailed { .. } => {}
             // The worker keeps streaming to a query the UI replaced, and to one it gave up on —
             // it cannot know the UI stopped listening. Those events end here.
             Event::ResultStarted { .. }
@@ -151,6 +152,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::catalog::{Item, Node};
     use crate::model::result::ColumnMeta;
 
     fn columns(count: usize) -> Vec<ColumnMeta> {
@@ -481,6 +483,120 @@ mod tests {
                 elapsed: Duration::from_secs(1)
             }
         );
+    }
+
+    // history and favorite tables are keyed on this database: one the session never picked up, or
+    // kept after the connection that owned it closed, files them under another server.
+    #[test]
+    fn context_follows_the_worker_until_the_connection_ends() {
+        let mut session = Session::default();
+        session.apply(Event::Connected {
+            server: "Microsoft SQL Server 2022".to_owned(),
+        });
+        assert_eq!(session.context, None);
+
+        session.apply(Event::ContextChanged(DbKey {
+            server_name: "example.test".to_owned(),
+            database: "master".to_owned(),
+        }));
+        assert_eq!(
+            session.context,
+            Some(DbKey {
+                server_name: "example.test".to_owned(),
+                database: "master".to_owned(),
+            })
+        );
+
+        session.apply(Event::Connected {
+            server: "Microsoft SQL Server 2019".to_owned(),
+        });
+        assert_eq!(
+            session.context.as_ref().map(|key| key.database.as_str()),
+            Some("master")
+        );
+        session.apply(Event::ContextChanged(DbKey {
+            server_name: "example.test".to_owned(),
+            database: "tempdb".to_owned(),
+        }));
+        assert_eq!(
+            session.context.as_ref().map(|key| key.database.as_str()),
+            Some("tempdb")
+        );
+
+        session.apply(Event::Disconnected);
+        assert_eq!(session.context, None);
+    }
+
+    // the app answers the explorer and a failed `USE` itself: if the reducer touched the session
+    // as well, a tree answer would rewrite the status or the rows of the query on screen.
+    #[test]
+    fn explorer_events_leave_the_session_unchanged() {
+        let mut session = Session::default();
+        session.apply(Event::Connected {
+            server: "Microsoft SQL Server 2022".to_owned(),
+        });
+        session.apply(Event::ContextChanged(DbKey {
+            server_name: "example.test".to_owned(),
+            database: "master".to_owned(),
+        }));
+        let id = session.start_query();
+        session.apply(Event::ResultStarted {
+            query_id: id,
+            set_index: 0,
+            columns: columns(1),
+        });
+        session.apply(Event::Rows {
+            query_id: id,
+            set_index: 0,
+            rows: chunk(1, 2, "x"),
+        });
+
+        let before = snapshot(&session);
+        for event in [
+            Event::Explored {
+                request_id: 7,
+                node: Node::Databases,
+                items: vec![Item {
+                    name: "master".to_owned(),
+                    detail: "ONLINE".to_owned(),
+                }],
+            },
+            Event::ExploreFailed {
+                request_id: 7,
+                node: Node::Databases,
+                message: "catalog query failed".to_owned(),
+            },
+            Event::UseFailed {
+                database: "ontbrekend".to_owned(),
+                message: "Cannot open database".to_owned(),
+            },
+        ] {
+            session.apply(event);
+            assert_eq!(snapshot(&session), before);
+        }
+    }
+
+    /// The fields an explorer event could disturb.
+    fn snapshot(
+        session: &Session,
+    ) -> (
+        Option<String>,
+        Option<DbKey>,
+        u64,
+        usize,
+        usize,
+        Status,
+        Option<String>,
+    ) {
+        (
+            session.server.clone(),
+            session.context.clone(),
+            session.query_id,
+            session.sets.len(),
+            session.sets.first().map_or(0, |set| set.row_count()),
+            session.status.clone(),
+            session.connect_error.clone(),
+        )
     }
 
     // cell offsets are u32: a chunk that no longer fits the arena has to fail the query, not
