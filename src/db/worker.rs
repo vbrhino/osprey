@@ -1,5 +1,5 @@
-//! The DB thread: connecting, enforcing read-only, running batches, streaming rows, reporting
-//! which database the connection is in.
+//! The DB thread: connecting, enforcing read-only, running batches, streaming rows, listing the
+//! catalog, reporting which database the connection is in.
 
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -10,7 +10,7 @@ use tokio::net::TcpStream;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 
 use crate::conn::config::{ConnConfig, DbKey};
-use crate::db::catalog::quote_ident;
+use crate::db::catalog::{self, quote_ident};
 use crate::db::protocol::{Batcher, Command, Event};
 use crate::model::cell::write_cell;
 use crate::model::result::{CapacityError, ColumnMeta};
@@ -186,15 +186,34 @@ async fn handle(
                 report_context(connection, events, notify).await
             }
         },
-        Command::Explore { request_id, node } => send(
-            events,
-            notify,
-            Event::ExploreFailed {
-                request_id,
-                node,
-                message: "not implemented".to_owned(),
-            },
-        ),
+        // No context query after it: the explorer reads databases other than the current one, and
+        // the UI would reload its history and favorites over a database nothing moved to.
+        Command::Explore { request_id, node } => match connection.as_mut() {
+            None => send(
+                events,
+                notify,
+                Event::ExploreFailed {
+                    request_id,
+                    node,
+                    message: "not connected".to_owned(),
+                },
+            ),
+            Some(connection) => {
+                let answer = match catalog::children(&mut connection.client, &node).await {
+                    Ok(items) => Event::Explored {
+                        request_id,
+                        node,
+                        items,
+                    },
+                    Err(message) => Event::ExploreFailed {
+                        request_id,
+                        node,
+                        message,
+                    },
+                };
+                send(events, notify, answer)
+            }
+        },
         Command::UseDatabase(database) => match connection.as_mut() {
             None => send(
                 events,
@@ -496,6 +515,7 @@ fn send(events: &Sender<Event>, notify: &dyn Fn(), event: Event) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::catalog::Node;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::RecvTimeoutError;
@@ -544,6 +564,26 @@ mod tests {
         let event = worker.events.recv_timeout(ANSWER_WITHIN).unwrap();
         assert!(
             matches!(event, Event::QueryFailed { query_id: 7, message } if message == "not connected")
+        );
+    }
+
+    // The explorer matches the answer to the node it drew and shows its failure there; without a
+    // connection there is nothing to list, and the node still has to come back in the event.
+    #[test]
+    fn explore_without_a_connection_names_the_node_it_could_not_list() {
+        let worker = spawn(|| {});
+        worker
+            .commands
+            .send(Command::Explore {
+                request_id: 4,
+                node: Node::Databases,
+            })
+            .unwrap();
+
+        let event = worker.events.recv_timeout(ANSWER_WITHIN).unwrap();
+        assert!(
+            matches!(event, Event::ExploreFailed { request_id: 4, node: Node::Databases, message }
+                if message == "not connected")
         );
     }
 
