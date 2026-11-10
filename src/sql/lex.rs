@@ -72,47 +72,45 @@ fn scan(
     ch: char,
 ) -> Result<Option<(TokenKind, usize)>, LexError> {
     let after = start + ch.len_utf8();
-    match ch {
-        '\'' => Ok(Some((
+    if ch == '/' && eat(chars, '*') {
+        skip_block_comment(chars)?;
+        return Ok(None);
+    }
+    if ch == '-' && eat(chars, '-') {
+        skip_line_comment(chars);
+        return Ok(None);
+    }
+    let (kind, end) = match ch {
+        '\'' => (
             TokenKind::String,
             scan_quoted(chars, '\'', LexError::UnterminatedString)?,
-        ))),
-        '"' => Ok(Some((
+        ),
+        '"' => (
             TokenKind::QuotedIdent,
             scan_quoted(chars, '"', LexError::UnterminatedIdent)?,
-        ))),
-        '[' => Ok(Some((
+        ),
+        '[' => (
             TokenKind::QuotedIdent,
             scan_quoted(chars, ']', LexError::UnterminatedIdent)?,
-        ))),
-        '@' => Ok(Some((
+        ),
+        '@' => (
             TokenKind::Variable,
             eat_while(chars, is_word_continue, after),
-        ))),
-        ';' => Ok(Some((TokenKind::Semicolon, after))),
-        '/' if eat(chars, '*') => {
-            skip_block_comment(chars)?;
-            Ok(None)
-        }
-        '-' if eat(chars, '-') => {
-            skip_line_comment(chars);
-            Ok(None)
-        }
-        'N' | 'n' if eat(chars, '\'') => Ok(Some((
+        ),
+        ';' => (TokenKind::Semicolon, after),
+        'N' | 'n' if eat(chars, '\'') => (
             TokenKind::String,
             scan_quoted(chars, '\'', LexError::UnterminatedString)?,
-        ))),
+        ),
         c if c.is_ascii_digit()
             || (c == '.' && chars.peek().is_some_and(|&(_, d)| d.is_ascii_digit())) =>
         {
-            Ok(Some((TokenKind::Number, scan_number(chars, after, c))))
+            (TokenKind::Number, scan_number(chars, after, c))
         }
-        c if is_word_start(c) => Ok(Some((
-            TokenKind::Word,
-            eat_while(chars, is_word_continue, after),
-        ))),
-        _ => Ok(Some((TokenKind::Punct, after))),
-    }
+        c if is_word_start(c) => (TokenKind::Word, eat_while(chars, is_word_continue, after)),
+        _ => (TokenKind::Punct, after),
+    };
+    Ok(Some((kind, end)))
 }
 
 /// Consumes a quoted run whose opening quote is already consumed and whose closing quote is `close`,
@@ -131,32 +129,35 @@ fn scan_quoted(
 }
 
 /// The byte index just after a numeric literal that started with `first` and reaches `end` so far.
-/// A number ends at anything that is not a digit, `.`, an exponent, or the hex part of `0x…`, so it
-/// can never run into a word that follows it.
+/// A number ends at anything that is not a digit, `.`, an exponent or the hex part of `0x…`, so it
+/// never runs into an adjacent word.
 fn scan_number(chars: &mut Peekable<CharIndices<'_>>, mut end: usize, first: char) -> usize {
-    if first == '0' && chars.peek().is_some_and(|&(_, c)| c == 'x' || c == 'X') {
-        end = bump(chars, end);
-        return eat_while(chars, |c| c.is_ascii_hexdigit(), end);
+    if first == '0'
+        && let Some(hex) = eat_if(chars, |c| c == 'x' || c == 'X')
+    {
+        return eat_while(chars, |c| c.is_ascii_hexdigit(), hex);
     }
     end = eat_while(chars, |c| c.is_ascii_digit() || c == '.', end);
-    if chars.peek().is_some_and(|&(_, c)| c == 'e' || c == 'E') {
-        end = bump(chars, end);
-        if chars.peek().is_some_and(|&(_, c)| c == '+' || c == '-') {
-            end = bump(chars, end);
+    if let Some(after_e) = eat_if(chars, |c| c == 'e' || c == 'E') {
+        end = after_e;
+        if let Some(after_sign) = eat_if(chars, |c| c == '+' || c == '-') {
+            end = after_sign;
         }
         end = eat_while(chars, |c| c.is_ascii_digit() || c == '.', end);
     }
     end
 }
 
-/// Consumes the rest of a `--` comment, stopping before the newline that ends it.
+/// Consumes the rest of a `--` comment, stopping at a line break or at the end of the input. A lone
+/// `\r` ends it too: what follows a `\r` reaches the gate instead of hiding in the comment.
 fn skip_line_comment(chars: &mut Peekable<CharIndices<'_>>) {
-    while chars.peek().is_some_and(|&(_, c)| c != '\n') {
+    while chars.peek().is_some_and(|&(_, c)| c != '\n' && c != '\r') {
         chars.next();
     }
 }
 
-/// Consumes a block comment whose `/*` is already consumed, descending into nested ones.
+/// Consumes a block comment whose `/*` is already consumed, descending into nested ones. Inside it,
+/// only `/*` and `*/` mean anything.
 fn skip_block_comment(chars: &mut Peekable<CharIndices<'_>>) -> Result<(), LexError> {
     let mut open = 1;
     while let Some((_, ch)) = chars.next() {
@@ -174,20 +175,17 @@ fn skip_block_comment(chars: &mut Peekable<CharIndices<'_>>) -> Result<(), LexEr
 
 /// Consumes the next character when it is `expected`.
 fn eat(chars: &mut Peekable<CharIndices<'_>>, expected: char) -> bool {
-    if chars.peek().is_some_and(|&(_, c)| c == expected) {
-        chars.next();
-        true
-    } else {
-        false
-    }
+    eat_if(chars, |c| c == expected).is_some()
 }
 
-/// Consumes the next character, returning the byte index just after it, or `end` at the end of input.
-fn bump(chars: &mut Peekable<CharIndices<'_>>, end: usize) -> usize {
-    match chars.next() {
-        Some((index, ch)) => index + ch.len_utf8(),
-        None => end,
+/// Consumes the next character when `accept` holds, returning the byte index just after it.
+fn eat_if(chars: &mut Peekable<CharIndices<'_>>, accept: impl Fn(char) -> bool) -> Option<usize> {
+    let (index, ch) = *chars.peek()?;
+    if !accept(ch) {
+        return None;
     }
+    chars.next();
+    Some(index + ch.len_utf8())
 }
 
 /// Consumes characters while `accept` holds, returning the byte index just after the last one.
@@ -228,7 +226,7 @@ mod tests {
             .collect()
     }
 
-    // A -- comment hides the rest of its line and ends at its newline, quotes and all.
+    // A -- comment hides the rest of its line, quotes and all, to its newline or to the end of input.
     #[test]
     fn line_comment_hides_the_keyword_on_its_line() {
         assert_eq!(
@@ -240,13 +238,60 @@ mod tests {
                 (TokenKind::Word, "t"),
             ]
         );
+        assert_eq!(
+            scanned("SELECT 1 -- DELETE t"),
+            [(TokenKind::Word, "SELECT"), (TokenKind::Number, "1")]
+        );
     }
 
-    // A nested block comment closes at the outer */ only, so its inner */ ends nothing.
+    // A lone \r ends a line comment, so a keyword after it reaches the gate instead of hiding.
+    #[test]
+    fn a_line_comment_ends_at_a_lone_carriage_return() {
+        assert_eq!(
+            scanned("SELECT 1 --x\rDELETE FROM t"),
+            [
+                (TokenKind::Word, "SELECT"),
+                (TokenKind::Number, "1"),
+                (TokenKind::Word, "DELETE"),
+                (TokenKind::Word, "FROM"),
+                (TokenKind::Word, "t"),
+            ]
+        );
+    }
+
+    // A /* inside a line comment does not open a block comment that swallows the following lines.
+    #[test]
+    fn a_line_comment_hides_a_block_comment_opener() {
+        assert_eq!(
+            scanned("SELECT 1 -- /* not nested\nDELETE FROM t"),
+            [
+                (TokenKind::Word, "SELECT"),
+                (TokenKind::Number, "1"),
+                (TokenKind::Word, "DELETE"),
+                (TokenKind::Word, "FROM"),
+                (TokenKind::Word, "t"),
+            ]
+        );
+    }
+
+    // A nested block comment closes at the outer */ only, and an outer one left open is an error.
     #[test]
     fn block_comments_nest() {
         assert_eq!(
             scanned("/* a /* DELETE */ b */ SELECT 1"),
+            [(TokenKind::Word, "SELECT"), (TokenKind::Number, "1"),]
+        );
+        assert_eq!(
+            tokenize("/* a /* b */ SELECT 1"),
+            Err(LexError::UnterminatedComment)
+        );
+    }
+
+    // Inside a block comment the openers of a string and of a line comment mean nothing.
+    #[test]
+    fn a_block_comment_hides_a_string_and_a_line_comment_opener() {
+        assert_eq!(
+            scanned("SELECT /* don't -- */ 1"),
             [(TokenKind::Word, "SELECT"), (TokenKind::Number, "1"),]
         );
     }
@@ -263,16 +308,18 @@ mod tests {
         );
     }
 
-    // An N directly before a quote belongs to the string, an N anywhere else is a word.
+    // An N directly before a quote belongs to the string in either case, an N anywhere else is a word.
     #[test]
     fn n_prefix_is_part_of_the_string() {
         assert_eq!(
-            scanned("SELECT N'x' AS n"),
+            scanned("SELECT N'x' AS n, n'y'"),
             [
                 (TokenKind::Word, "SELECT"),
                 (TokenKind::String, "N'x'"),
                 (TokenKind::Word, "AS"),
                 (TokenKind::Word, "n"),
+                (TokenKind::Punct, ","),
+                (TokenKind::String, "n'y'"),
             ]
         );
     }
@@ -303,7 +350,7 @@ mod tests {
         );
     }
 
-    // # starts a word and $ continues one, so tempdb names and dotted names stay whole.
+    // # starts a word and $ continues one, so tempdb names and object names stay whole.
     #[test]
     fn hash_and_dollar_names_are_words() {
         assert_eq!(
@@ -318,17 +365,33 @@ mod tests {
         );
     }
 
-    // A number stops before the word that follows it, also after an exponent and a hex prefix.
+    // A number ends before the next word even when no space separates them.
     #[test]
     fn numbers_stop_before_the_next_word() {
         assert_eq!(
-            scanned("42 3.14 1e5 0x1F SELECT"),
+            scanned("42SELECT 3.14AS 1e5x 0x1Fg"),
             [
                 (TokenKind::Number, "42"),
-                (TokenKind::Number, "3.14"),
-                (TokenKind::Number, "1e5"),
-                (TokenKind::Number, "0x1F"),
                 (TokenKind::Word, "SELECT"),
+                (TokenKind::Number, "3.14"),
+                (TokenKind::Word, "AS"),
+                (TokenKind::Number, "1e5"),
+                (TokenKind::Word, "x"),
+                (TokenKind::Number, "0x1F"),
+                (TokenKind::Word, "g"),
+            ]
+        );
+    }
+
+    // A number may start with a dot and carry a signed exponent.
+    #[test]
+    fn numbers_take_a_leading_dot_and_a_signed_exponent() {
+        assert_eq!(
+            scanned(".5 1e-5 1.5E+3"),
+            [
+                (TokenKind::Number, ".5"),
+                (TokenKind::Number, "1e-5"),
+                (TokenKind::Number, "1.5E+3"),
             ]
         );
     }
@@ -359,11 +422,13 @@ mod tests {
         );
     }
 
-    // A construct that never ends is an error, never a token running to the end of the input.
+    // A quoted run that ends in a doubled closer never closed, and is an error, not a token.
     #[test]
     fn unterminated_constructs_are_errors() {
         assert_eq!(tokenize("SELECT 'abc"), Err(LexError::UnterminatedString));
+        assert_eq!(tokenize("SELECT 'abc''"), Err(LexError::UnterminatedString));
         assert_eq!(tokenize("SELECT [abc"), Err(LexError::UnterminatedIdent));
+        assert_eq!(tokenize("SELECT [a]]"), Err(LexError::UnterminatedIdent));
         assert_eq!(tokenize("SELECT \"abc"), Err(LexError::UnterminatedIdent));
         assert_eq!(
             tokenize("SELECT /* abc"),
@@ -371,14 +436,17 @@ mod tests {
         );
     }
 
-    // Words are scanned by char, so a non-ASCII name is one token and not one per byte.
+    // Words are scanned by char, so a name starting with a non-ASCII letter or holding a non-ASCII
+    // digit stays one token.
     #[test]
     fn words_and_variables_take_unicode_letters() {
         assert_eq!(
-            scanned("SELECT [Ünïcode] FROM cödé_1 WHERE @é = 1"),
+            scanned("SELECT été, x٣ FROM cödé_1 WHERE @é = 1"),
             [
                 (TokenKind::Word, "SELECT"),
-                (TokenKind::QuotedIdent, "[Ünïcode]"),
+                (TokenKind::Word, "été"),
+                (TokenKind::Punct, ","),
+                (TokenKind::Word, "x٣"),
                 (TokenKind::Word, "FROM"),
                 (TokenKind::Word, "cödé_1"),
                 (TokenKind::Word, "WHERE"),
@@ -399,31 +467,31 @@ mod tests {
             [
                 Token {
                     kind: TokenKind::Word,
-                    text: "SELECT"
+                    text: "SELECT",
                 },
                 Token {
                     kind: TokenKind::Word,
-                    text: "n"
+                    text: "n",
                 },
                 Token {
                     kind: TokenKind::Punct,
-                    text: "."
+                    text: ".",
                 },
                 Token {
                     kind: TokenKind::Word,
-                    text: "a"
+                    text: "a",
                 },
                 Token {
                     kind: TokenKind::Word,
-                    text: "FROM"
+                    text: "FROM",
                 },
                 Token {
                     kind: TokenKind::Word,
-                    text: "t"
+                    text: "t",
                 },
                 Token {
                     kind: TokenKind::Semicolon,
-                    text: ";"
+                    text: ";",
                 },
             ]
         );
