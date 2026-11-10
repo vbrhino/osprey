@@ -2,6 +2,7 @@
 
 use crate::model::plan::Plan;
 use crate::model::result::ResultSet;
+use crate::sql::table_query::TableQuery;
 use crate::store::tabs::SavedTab;
 use crate::ui::editor::Editor;
 use crate::ui::icons;
@@ -35,6 +36,26 @@ pub struct Tab {
     pub plans: Vec<Plan>,
     /// Copies of result sets the user pinned: title and set, kept across runs.
     pub pinned: Vec<(String, ResultSet)>,
+    /// The table this tab browses; None for a tab whose SQL is typed by hand.
+    pub table: Option<TableQuery>,
+    /// How this tab shows its rows: the column it sorts on, whether that descends, and the order
+    /// the rows of its sets are drawn and copied and exported in.
+    pub order: Option<(usize, bool, Vec<u32>)>,
+}
+
+impl Tab {
+    /// Turns the tab into a free query tab when its editor no longer holds exactly the SQL of the
+    /// table it browses.
+    pub fn sync_table(&mut self) {
+        // A query with a filter that is not finished typing has no SQL to compare against: the tab
+        // keeps its table, because the editor cannot have been edited into that SQL.
+        let Some(sql) = self.table.as_ref().and_then(|table| table.sql().ok()) else {
+            return;
+        };
+        if self.editor.text != sql {
+            self.table = None;
+        }
+    }
 }
 
 /// The editor tabs: which one is shown, and which one the running query belongs to.
@@ -142,16 +163,44 @@ impl Tabs {
             status: Status::Idle,
             plans: Vec::new(),
             pinned: Vec::new(),
+            table: None,
+            order: None,
         }
     }
 
-    /// Marks the active tab as running `query_id`: its sets and plans are cleared, its pinned sets
-    /// and its editor are left alone.
+    /// Shows the tab browsing `query`'s table, adding one titled `schema.table` with that query's
+    /// SQL in its editor when no tab browses it yet; returns the index of the tab shown. A tab
+    /// already browsing the table keeps its filters, its order and its results.
+    pub fn open_table(&mut self, query: TableQuery) -> usize {
+        if let Some(index) = self
+            .tabs
+            .iter()
+            .position(|tab| same_table(tab.table.as_ref(), &query))
+        {
+            self.select(index);
+            return index;
+        }
+        let index = self.tabs.len();
+        // The query reaching here comes from the tree, unfiltered, so its SQL builds; one with a
+        // filter that is not finished typing opens an empty editor and keeps its filters on the tab.
+        let mut tab = self.fresh_tab(
+            format!("{}.{}", query.schema, query.table),
+            query.sql().unwrap_or_default(),
+        );
+        tab.table = Some(query);
+        self.tabs.push(tab);
+        self.active = index;
+        index
+    }
+
+    /// Marks the active tab as running `query_id`: its sets, plans and local sort are cleared, its
+    /// pinned sets and its editor are left alone.
     pub fn start(&mut self, query_id: u64) {
         let index = self.active;
         let tab = &mut self.tabs[index];
         tab.sets.clear();
         tab.plans.clear();
+        tab.order = None;
         tab.status = Status::Running { rows: 0 };
         self.running = Some((index, query_id));
     }
@@ -270,6 +319,16 @@ impl Tabs {
     }
 }
 
+/// Whether the table a tab browses is `query`'s table: same database, schema and name, however
+/// different its filters are.
+fn same_table(table: Option<&TableQuery>, query: &TableQuery) -> bool {
+    table.is_some_and(|table| {
+        table.database == query.database
+            && table.schema == query.schema
+            && table.table == query.table
+    })
+}
+
 /// Draws the box a tab title is retyped in; `focus` hands it the keyboard this frame. True when
 /// the user left the box, by Enter or by clicking away.
 fn rename(ui: &mut egui::Ui, draft: &mut String, focus: bool) -> bool {
@@ -300,6 +359,7 @@ fn default_title(tabs: &[Tab]) -> String {
 mod tests {
     use super::*;
     use crate::model::result::ColumnMeta;
+    use crate::sql::table_query::Filter;
 
     /// A saved tab, as the store hands it over.
     fn saved(title: &str, sql: &str) -> SavedTab {
@@ -607,6 +667,176 @@ mod tests {
             tabs.saved(),
             [saved("Query 1", "SELECT 11"), saved("Query 2", "SELECT 2")]
         );
+    }
+
+    // A table click that opens an empty tab, or one whose editor holds no SQL, leaves the user
+    // with nothing to run and no rows to look at.
+    #[test]
+    fn open_table_adds_a_tab_titled_schema_table_holding_its_sql() {
+        let mut tabs = Tabs::new(Vec::new());
+
+        let index = tabs.open_table(table("sales", "orders"));
+
+        assert_eq!(index, 1);
+        assert_eq!(tabs.active().title, "sales.orders");
+        assert_eq!(
+            tabs.active().editor.text,
+            "SELECT TOP (1000) * FROM [shop].[sales].[orders];"
+        );
+        assert_eq!(tabs.active().table, Some(table("sales", "orders")));
+    }
+
+    // Opening a table again adding a second tab, or rebuilding its tab, throws away the filters
+    // and the order the user had set on it.
+    #[test]
+    fn opening_a_browsed_table_again_focuses_its_tab_and_keeps_its_state() {
+        let mut tabs = Tabs::new(Vec::new());
+        let index = tabs.open_table(table("sales", "orders"));
+        tabs.active().table.as_mut().expect("a table tab").filters =
+            vec![Filter::on_value("naam", "nvarchar", Some("ada"), false)];
+        tabs.active().order = Some((3, true, vec![1, 0]));
+        tabs.add();
+
+        let again = tabs.open_table(table("sales", "orders"));
+
+        assert_eq!(again, index);
+        assert_eq!(tabs.tabs.len(), 3, "no second tab for one table");
+        let tab = tabs.active();
+        assert_eq!(
+            tab.table.as_ref().expect("still a table tab").filters,
+            [Filter::on_value("naam", "nvarchar", Some("ada"), false)]
+        );
+        assert_eq!(tab.order, Some((3, true, vec![1, 0])));
+    }
+
+    // Taking the tab the user was typing a query in for a table, or one tab per click on the same
+    // table, either loses their work or fills the strip.
+    #[test]
+    fn a_table_opens_a_tab_of_its_own_and_never_takes_a_free_query_tab() {
+        let mut tabs = Tabs::new(vec![saved("notes", "SELECT 1")]);
+
+        let orders = tabs.open_table(table("sales", "orders"));
+        let customers = tabs.open_table(table("sales", "customers"));
+
+        assert_eq!((orders, customers), (1, 2));
+        assert_eq!(tabs.tabs.len(), 3);
+        assert_eq!(tabs.tabs[0].title, "notes");
+        assert_eq!(tabs.tabs[0].table, None);
+        assert_eq!(tabs.tabs[0].editor.text, "SELECT 1");
+        assert_eq!(tabs.tabs[2].title, "sales.customers");
+    }
+
+    // Reading a table by its name alone reuses the tab of another schema's or another database's
+    // table of the same name, showing the user rows they did not click on.
+    #[test]
+    fn a_table_of_another_schema_or_database_opens_its_own_tab() {
+        let mut tabs = Tabs::new(Vec::new());
+        let orders = tabs.open_table(table("sales", "orders"));
+
+        let hr = tabs.open_table(table("hr", "orders"));
+        let other = tabs.open_table(TableQuery::new("other", "sales", "orders"));
+        let again = tabs.open_table(table("sales", "orders"));
+
+        assert_eq!((hr, other, again), (orders + 1, orders + 2, orders));
+        assert_eq!(tabs.tabs.len(), 4);
+        let titles: Vec<&str> = tabs.tabs.iter().map(|tab| tab.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            ["Query 1", "sales.orders", "hr.orders", "sales.orders"]
+        );
+    }
+
+    // Reusing a free tab that happens to be titled like the table, or already holds exactly that
+    // table's SQL, hands the user's own query over to a table click.
+    #[test]
+    fn a_free_tab_titled_and_filled_like_a_table_is_not_reused_for_it() {
+        let query = table("sales", "orders");
+        let sql = query.sql().expect("an unfiltered query builds");
+        let mut tabs = Tabs::new(vec![saved("sales.orders", &sql)]);
+
+        let index = tabs.open_table(query);
+
+        assert_eq!(index, 1);
+        assert_eq!(tabs.tabs.len(), 2, "the free tab is left alone");
+        assert_eq!(tabs.tabs[0].table, None);
+        assert_eq!(tabs.tabs[1].table, Some(table("sales", "orders")));
+    }
+
+    // A table tab that survived its SQL being edited by hand re-runs the generated query over what
+    // the user typed, and its filters overwrite their edit on the next Apply.
+    #[test]
+    fn editing_the_sql_of_a_table_tab_makes_it_a_free_query_tab() {
+        let mut tabs = Tabs::new(Vec::new());
+        tabs.open_table(table("sales", "orders"));
+        let sql = tabs.active().editor.text.clone();
+
+        tabs.active().sync_table();
+        assert!(
+            tabs.active().table.is_some(),
+            "untouched SQL stays a table tab"
+        );
+
+        tabs.active().editor.set_text("SELECT 1".into());
+        tabs.active().editor.set_text(sql.clone());
+        tabs.active().sync_table();
+        assert!(
+            tabs.active().table.is_some(),
+            "SQL back as generated stays a table tab"
+        );
+
+        // one character off the generated SQL, a space at the end, is still a hand edit
+        tabs.active().editor.set_text(format!("{sql} "));
+        tabs.active().sync_table();
+        assert_eq!(tabs.active().table, None);
+    }
+
+    // A filter chip the user has not finished typing makes the query unbuildable: comparing the
+    // editor against a SQL that does not exist drops the table the tab is still about.
+    #[test]
+    fn a_table_whose_sql_cannot_be_built_keeps_its_tab() {
+        let mut tabs = Tabs::new(Vec::new());
+        tabs.open_table(table("sales", "orders"));
+        tabs.active().table.as_mut().expect("a table tab").filters =
+            vec![Filter::on_value("qty", "int", Some("veel"), false)];
+        tabs.active().editor.set_text("SELECT 1".into());
+
+        tabs.active().sync_table();
+
+        assert!(tabs.active().table.is_some());
+    }
+
+    // Rows of a new run shown in the order the user had sorted the previous run's rows by, and a
+    // run in one tab clearing the sort of the tabs it did not run in.
+    #[test]
+    fn start_clears_the_local_sort_of_the_tab_it_runs() {
+        let mut tabs = Tabs::new(vec![saved("Query 1", ""), saved("Query 2", "")]);
+        tabs.active().order = Some((0, false, vec![0, 1]));
+        tabs.select(1);
+        tabs.active().order = Some((2, true, vec![9]));
+        tabs.select(0);
+
+        tabs.start(4);
+
+        assert_eq!(tabs.active().order, None);
+        assert_eq!(tabs.tabs[1].order, Some((2, true, vec![9])));
+    }
+
+    // A sort kept for the tab on screen alone, or cleared whenever another tab is shown, loses the
+    // row order of a tab the user never touched.
+    #[test]
+    fn switching_tabs_keeps_every_tabs_local_sort() {
+        let mut tabs = Tabs::new(vec![saved("Query 1", ""), saved("Query 2", "")]);
+        tabs.active().order = Some((1, true, vec![2, 0, 1]));
+        tabs.add();
+
+        tabs.select(0);
+
+        assert_eq!(tabs.active().order, Some((1, true, vec![2, 0, 1])));
+    }
+
+    /// A query for the table `schema.name` of the database `shop`.
+    fn table(schema: &str, name: &str) -> TableQuery {
+        TableQuery::new("shop", schema, name)
     }
 
     /// One frame of the strip in `ctx` with `events` as its input: the text it drew.
