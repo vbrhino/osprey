@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [P-01]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -25,12 +25,12 @@ As a user, I want the server's showplan XML as a tree of operators with rows and
 
 ## Acceptance criteria
 
-- [ ] one `Plan` per `StmtSimple`: `statement` = `StatementText`, `total_cost` = `StatementSubTreeCost`
-- [ ] a `RelOp` becomes a node: `PhysicalOp`, `LogicalOp`, `EstimateRows`, `EstimatedTotalSubtreeCost`; `own_cost` = subtree cost minus the children's subtree costs (never below 0); children = the nearest `RelOp` descendants
-- [ ] `object` from the first `Object` child (`[Database].[Schema].[Table].[Index]`, absent parts left out)
-- [ ] actual plans: `actual_rows` = sum of `ActualRows` over `RunTimeCountersPerThread`
-- [ ] `Warnings` children become strings (element names, e.g. `NoJoinPredicate`, `PlanAffectingConvert`)
-- [ ] the namespace `http://schemas.microsoft.com/sqlserver/2004/07/showplan` is matched by local name; invalid XML → `Err`
+- [x] one `Plan` per `StmtSimple`: `statement` = `StatementText`, `total_cost` = `StatementSubTreeCost`
+- [x] a `RelOp` becomes a node: `PhysicalOp`, `LogicalOp`, `EstimateRows`, `EstimatedTotalSubtreeCost`; `own_cost` = subtree cost minus the children's subtree costs (never below 0); children = the nearest `RelOp` descendants
+- [x] `object` from the first `Object` child (`[Database].[Schema].[Table].[Index]`, absent parts left out)
+- [x] actual plans: `actual_rows` = sum of `ActualRows` over `RunTimeCountersPerThread`
+- [x] `Warnings` children become strings (element names, e.g. `NoJoinPredicate`, `PlanAffectingConvert`)
+- [x] the namespace `http://schemas.microsoft.com/sqlserver/2004/07/showplan` is matched by local name; invalid XML → `Err`
 
 ## Artifacts
 
@@ -52,3 +52,4 @@ As a user, I want the server's showplan XML as a tree of operators with rows and
 - 2026-11-10 15:59 overseer: back to 4-implement; final round with trimmed findings (rest overruled, see brief)
 - 2026-11-10 15:59 kanban-flow: implement on local
 - 2026-11-10 16:03 kanban-flow: facets accept after 1 round(s) on local; merged; functional review: overseer
+- 2026-11-10 16:42 overseer: functional accept — plan parser: nested RelOp levels and empty statements now pinned; unit tests green → 6-done

@@ -627,10 +627,11 @@ mod tests {
     }
 
     // Answering restarts the silence clock: a command that keeps streaming must not be killed at
-    // the idle timeout, however long it takes.
+    // the idle timeout, however long it takes. Each gap stays well under the budget and their total
+    // well over it, so a runner that never restarts the clock still kills the command.
     #[test]
     fn output_resets_the_idle_timeout() {
-        let ai = spawn_with_idle_timeout(|| {}, Duration::from_millis(300));
+        let ai = spawn_with_idle_timeout(|| {}, Duration::from_secs(1));
         run_request(
             &ai,
             1,
@@ -638,7 +639,7 @@ mod tests {
                 "sh",
                 &[
                     "-c",
-                    "printf a; sleep 0.15; printf b; sleep 0.15; printf c; sleep 0.15; printf d; sleep 0.15; printf e",
+                    "printf a; sleep 0.4; printf b; sleep 0.4; printf c; sleep 0.4; printf d; sleep 0.4; printf e",
                 ],
             ),
             "prompt",

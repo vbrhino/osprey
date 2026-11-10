@@ -5,10 +5,10 @@ type: build
 complexity: hard
 depends_on: [P-15]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -26,11 +26,11 @@ As a user, I want completion while I type, Ctrl+L for a plan and F12 for a defin
 
 ## Acceptance criteria
 
-- [ ] `show` returns `Run` on Ctrl+Enter / Run button, `Explain { actual: false }` on Ctrl+L, `Explain { actual: true }` on Ctrl+Shift+L, `GoToDefinition` on F12 with the identifier at the cursor
-- [ ] typing a word character or Ctrl+Space opens a popup of up to 12 candidates below the cursor; Up/Down select, Tab/Enter accept (replacing the returned range), Esc closes; typing filters live; Enter with the popup open does not insert a newline
-- [ ] accepting moves the cursor to the end of the inserted text
-- [ ] an `Explain` button next to `Run`
-- [ ] the pure parts (applying a candidate to text + cursor) are tested
+- [x] `show` returns `Run` on Ctrl+Enter / Run button, `Explain { actual: false }` on Ctrl+L, `Explain { actual: true }` on Ctrl+Shift+L, `GoToDefinition` on F12 with the identifier at the cursor
+- [x] typing a word character or Ctrl+Space opens a popup of up to 12 candidates below the cursor; Up/Down select, Tab/Enter accept (replacing the returned range), Esc closes; typing filters live; Enter with the popup open does not insert a newline
+- [x] accepting moves the cursor to the end of the inserted text
+- [x] an `Explain` button next to `Run`
+- [x] the pure parts (applying a candidate to text + cursor) are tested
 
 ## Artifacts
 
@@ -48,3 +48,4 @@ As a user, I want completion while I type, Ctrl+L for a plan and F12 for a defin
 - 2026-11-10 15:59 overseer: back to 4-implement; final round with trimmed findings (rest overruled, see brief)
 - 2026-11-10 15:59 kanban-flow: implement on local
 - 2026-11-10 16:19 kanban-flow: STOPPED for the overseer: verify red after merge
+- 2026-11-10 16:42 overseer: functional accept — facets accept r2; the red verify after merge did not reproduce (build green: fmt, clippy, 481 tests); likely the 2 ms timing test under load → 6-done

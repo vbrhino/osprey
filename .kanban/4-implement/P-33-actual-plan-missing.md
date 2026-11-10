@@ -35,3 +35,6 @@ As a user, I want Explain (actual) to show the plan of the statements that ran, 
 
 - 2026-11-10 overseer: found in the functional review of P-06 (live suite on build `ca39103`).
 - 2026-11-10 16:19 kanban-flow: implement on local
+- 2026-11-10 16:40 kanban-flow: STOPPED for the overseer: implement ended rc=4 (blocked)
+- 2026-11-10 16:42 overseer: diagnosis verified (no actual plan for a constant SELECT); option 1 approved, back to 4-implement
+- 2026-11-10 17:11 kanban-flow: implement on local
