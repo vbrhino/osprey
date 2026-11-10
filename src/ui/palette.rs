@@ -86,34 +86,12 @@ impl Palette {
         chosen
     }
 
-    /// The window's content: the keys go first, so they never reach the search box, then the box
-    /// and the rows matching the query.
+    /// The window's content: the keys of this frame, then the search box and the rows matching
+    /// the query.
     fn draw(&mut self, ui: &mut egui::Ui, catalog: &[CatalogObject]) -> Option<PaletteAction> {
         let results = rank(&self.query, catalog, LIMIT);
-        let last = results.len().saturating_sub(1);
-        self.selected = self.selected.min(last);
-
-        let mut pressed = None;
-        ui.input_mut(|input| {
-            // most specific first: `consume_key` ignores a Shift it was not told about.
-            for modifiers in [
-                egui::Modifiers::CTRL,
-                egui::Modifiers::SHIFT,
-                egui::Modifiers::NONE,
-            ] {
-                if input.consume_key(modifiers, egui::Key::Enter) {
-                    pressed = Some(modifiers);
-                    break;
-                }
-            }
-            if input.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
-                self.open = false;
-            } else if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
-                self.selected = (self.selected + 1).min(last);
-            } else if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
-                self.selected = self.selected.saturating_sub(1);
-            }
-        });
+        self.selected = self.selected.min(results.len().saturating_sub(1));
+        let pressed = self.keys(ui, results.len());
 
         ui.add(
             egui::TextEdit::singleline(&mut self.query)
@@ -139,6 +117,35 @@ impl Palette {
                 .map(|object| (modifiers, object));
         }
         chosen.map(|(modifiers, object)| action(modifiers, object))
+    }
+
+    /// The keys answered this frame: the modifiers Enter came with, when it was pressed. Up and
+    /// Down move the selection and Esc closes the palette, so they answer nothing. The keys go
+    /// before the search box is drawn, so they never reach it.
+    fn keys(&mut self, ui: &mut egui::Ui, choices: usize) -> Option<egui::Modifiers> {
+        let last = choices.saturating_sub(1);
+        let mut pressed = None;
+        ui.input_mut(|input| {
+            // most specific first: `consume_key` ignores a Shift it was not told about.
+            for modifiers in [
+                egui::Modifiers::CTRL,
+                egui::Modifiers::SHIFT,
+                egui::Modifiers::NONE,
+            ] {
+                if input.consume_key(modifiers, egui::Key::Enter) {
+                    pressed = Some(modifiers);
+                    break;
+                }
+            }
+            if input.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
+                self.open = false;
+            } else if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                self.selected = (self.selected + 1).min(last);
+            } else if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                self.selected = self.selected.saturating_sub(1);
+            }
+        });
+        pressed
     }
 }
 
