@@ -5,10 +5,10 @@ type: build
 complexity: hard
 depends_on: [N-19, N-09, N-14, N-16, N-18]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -25,13 +25,13 @@ As a user, I want the object tree on the left and my query log on the right of t
 
 ## Acceptance criteria
 
-- [ ] events go to `explorer.apply` first; only events it does not consume reach the session
-- [ ] on `Connected`: `explorer.reset()` and the `Databases` request is sent; on `Disconnected`: `reset()`
-- [ ] on `ContextChanged`: the history panel reloads for the new key with its filter (limit 500), and favorites reload with `favorite_tables(server_name)`
-- [ ] explorer actions: `Send(cmd)` → worker; `InsertSql(sql)` → `editor.set_text`; `ToggleFavorite` → `set_favorite_table` for `DbKey { server_name, database }` then favorites reload
-- [ ] history actions: `Load` → editor; `Run` → editor + run; `SetFavorite`/`Delete` → store, then reload; `FilterChanged` → reload
-- [ ] a `UseFailed` shows in the status line in red
-- [ ] left `SidePanel` (resizable, default 260 px) explorer, right `SidePanel` (resizable, default 320 px) history, both only while connected
+- [x] events go to `explorer.apply` first; only events it does not consume reach the session
+- [x] on `Connected`: `explorer.reset()` and the `Databases` request is sent; on `Disconnected`: `reset()`
+- [x] on `ContextChanged`: the history panel reloads for the new key with its filter (limit 500), and favorites reload with `favorite_tables(server_name)`
+- [x] explorer actions: `Send(cmd)` → worker; `InsertSql(sql)` → `editor.set_text`; `ToggleFavorite` → `set_favorite_table` for `DbKey { server_name, database }` then favorites reload
+- [x] history actions: `Load` → editor; `Run` → editor + run; `SetFavorite`/`Delete` → store, then reload; `FilterChanged` → reload
+- [x] a `UseFailed` shows in the status line in red
+- [x] left `SidePanel` (resizable, default 260 px) explorer, right `SidePanel` (resizable, default 320 px) history, both only while connected
 
 ## Artifacts
 
@@ -46,3 +46,4 @@ As a user, I want the object tree on the left and my query log on the right of t
 - 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-10 09:53 kanban-flow: implement on local
 - 2026-11-10 10:08 kanban-flow: facets accept after 2 round(s) on local; merged; functional review: overseer
+- 2026-11-10 10:09 overseer: functional accept — gating reviews accepted; build HEAD verify green (247 tests), live 22/22 → 6-done
