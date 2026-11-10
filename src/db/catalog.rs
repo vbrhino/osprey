@@ -191,8 +191,9 @@ pub fn children_query(node: &Node) -> (String, Vec<String>) {
     }
 }
 
-/// The source of one object: `OBJECT_DEFINITION` for a view, procedure or function, and a
-/// `CREATE TABLE` of its columns and primary key for a table; one row, no row for an unknown name.
+/// The source of one object: the text the server kept in `sys.sql_modules` of the named database for
+/// a view, procedure or function, and a `CREATE TABLE` of its columns and primary key for a table;
+/// one row, no row for an unknown name.
 pub fn definition_query(database: &str, schema: &str, object: &str) -> (String, Vec<String>) {
     let db = quote_ident(database);
     let codes = type_codes_in(&KINDS);
@@ -203,7 +204,7 @@ pub fn definition_query(database: &str, schema: &str, object: &str) -> (String, 
                 + cols.lines \
                 + CASE WHEN pk.line IS NULL THEN N'' ELSE CHAR(10) + pk.line END \
                 + CHAR(10) + N');' \
-                ELSE OBJECT_DEFINITION(OBJECT_ID(@P1)) END AS definition \
+                ELSE src.definition END AS definition \
              FROM {db}.sys.objects o \
              JOIN {db}.sys.schemas s ON s.schema_id = o.schema_id \
              CROSS APPLY (SELECT STRING_AGG(CHAR(10) + QUOTENAME(c.name) + N' ' \
@@ -222,6 +223,9 @@ pub fn definition_query(database: &str, schema: &str, object: &str) -> (String, 
                                AND c.column_id = ic.column_id \
                           WHERE i.object_id = o.object_id AND i.is_primary_key = 1 \
                           GROUP BY i.name) pk \
+             OUTER APPLY (SELECT m.definition \
+                          FROM {db}.sys.sql_modules m \
+                          WHERE m.object_id = o.object_id) src \
              WHERE o.object_id = OBJECT_ID(@P1) AND o.type IN ({codes})"
         ),
         vec![format!("{db}.{}", qualified(schema, object))],
@@ -548,14 +552,18 @@ mod tests {
     }
 
     // OBJECT_ID without the database part resolves in the session's database, and a kind decided in
-    // Rust rather than in the CASE sends OBJECT_DEFINITION for a table, which answers nothing.
+    // Rust rather than in the CASE sends the source lookup for a table, which answers nothing. The
+    // source itself has to be read from the named database: OBJECT_DEFINITION only knows the session's.
     #[test]
     fn definition_query_locates_one_object_by_a_three_part_parameter() {
         let (sql, params) = definition_query("Sales", "dbo", "v_orders");
 
         assert_eq!(params, ["[Sales].[dbo].[v_orders]"]);
         assert!(sql.contains("o.object_id = OBJECT_ID(@P1)"));
-        assert!(sql.contains("ELSE OBJECT_DEFINITION(OBJECT_ID(@P1)) END"));
+        assert!(sql.contains("ELSE src.definition END"));
+        assert!(
+            sql.contains("FROM [Sales].sys.sql_modules m WHERE m.object_id = o.object_id) src")
+        );
         assert!(sql.contains("o.type IN ('U', 'V', 'P', 'PC', 'FN', 'IF', 'TF', 'FS', 'FT')"));
     }
 
@@ -733,7 +741,7 @@ mod tests {
         assert_eq!(params, [format!("{quoted}.{quoted}.{quoted}")]);
 
         let (sql, params) = definition_query(ODD, ODD, ODD);
-        assert_eq!(sql.matches(db_qualified.as_str()).count(), 7);
+        assert_eq!(sql.matches(db_qualified.as_str()).count(), 8);
         assert!(!sql.contains(ODD));
         assert_eq!(params, [format!("{quoted}.{quoted}.{quoted}")]);
 
