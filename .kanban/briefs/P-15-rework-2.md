@@ -43,32 +43,15 @@ cargo fmt && cargo clippy --all-targets -- -D warnings && cargo test -q
 All three must be green. Commit your work on this branch (`git add -A && git commit -m "<id>: <title>"`).
 Never connect to a server on port 1433: on this machine it is a tunnel to a client's server.
 
+## Rework (overseer, 2026-11-10): your code is on branch `kanban/P-15`
 
-## Rework round 2: fix these review findings (your code is on this branch)
+Rounds 2 and 3 timed out. A partial rewrite that deleted the test module was discarded; start from the committed code.
 
-### code-guidelines
-# P-15 review — code-guidelines (r1)
+Overseer: the code-guidelines round-1 findings (allocation and style nits) are overruled; the card has its
+performance test and that is the bar. Fix only the test-coverage findings below.
 
-Scope: `git diff build...HEAD` = `src/ui/complete.rs` only.
-Checks: `cargo fmt --check` ok, `cargo clippy --all-targets -- -D warnings` ok, `cargo test -q` ok (299 passed),
-release `--include-ignored` for `complete` ok (13 passed, timing test included). No `#[allow(..)]`.
-
-## Must fix
-
-- `src/ui/complete.rs:204` + `:48` — `trigger` calls `named(..)` only to test `.is_empty()`, then `complete` calls `named(..)` again: two full catalog scans and a throwaway `Vec<&CatalogObject>` on the hot path (runs per keystroke, 1 000 objects). Return the objects in `Trigger::Columns` (e.g. `Columns(Vec<&'a CatalogObject>)`), or test with an `any` over the catalog without collecting.
-- `src/ui/complete.rs:180-188` — `statement` takes the token `Vec` by value and returns `tokens[since..].to_vec()`: a second allocation + copy of every token of the statement. Borrow instead: take `&[Token]` and return `&tokens[since..]` (or `tokens.split_off(since)` / `drain(..since)` if ownership is wanted).
-- `src/ui/complete.rs:477-483`, `:534-540`, `:557-563` — the same backward word scan (`while let Some(ch) = text[..start].chars().next_back() { if !is_word_char(ch) break; start -= len }`) is written three times. Extract one `word_start(text, index) -> usize` and use it in `word_before`, `part_before` and `word_around`; `word_after` already plays that role forward.
-
-## Should fix
-
-- `src/ui/complete.rs:212` — `Trigger::Objects(Some(object.schema.clone()))` clones a `String` the catalog already owns; make `Trigger<'a>` hold `Option<&'a str>` (it is passed on as `schema.as_deref()` at `:54` anyway).
-- `src/ui/complete.rs:496-504` — `unquote` always allocates: `text.to_string()` for a plain word, and for a quoted one `format!("{close}{close}")` + `close.to_string()` + `replace` even when nothing is doubled. Return `Cow<'_, str>`, borrowing when unquoted or when the inner text holds no doubled closer.
-- `src/ui/complete.rs:32-35` — `tokenize(&text[..word.end])` runs before the `in_line_comment` early return, which itself tokenizes `text[..open]` again (`:465`). Move the `tokenize` call below the comment check so the comment case does not lex twice.
-- `src/ui/complete.rs:197-220` and `:318-330` — `if last.kind == Punct && last.text == "."` / `"," ` chains and the `if/else if` on `(kind, text)` in `in_table_list` read better as a `match (token.kind, token.text)`, per the brief's "match over chains". Also `:199` `*tokens.get(tokens.len().checked_sub(2)?)?` → slice pattern `let [.., before, last] = tokens else { .. }`.
-- `src/ui/complete.rs:154` — `Match::candidate(&self)` is only called on values consumed by `into_iter()` (`:70`); take `self`.
-
-
-
+How to work: small targeted edits to `src/ui/complete.rs`. Never rewrite the file, never delete or rename an
+existing test. Commit after each fixed finding so a timeout keeps the progress.
 
 ### test-coverage
 # P-15 review — test-coverage, round 1
@@ -108,6 +91,36 @@ Reviewed `src/ui/complete.rs` at HEAD e944677. fmt, clippy and `cargo test --lib
    - A slow column path or substring path would not show up. Today they take about 35–80 µs in release.
    - Needed: also time an "elsewhere" case with a substring filter and several FROM tables, e.g. `… FROM table_1 a, table_2 b WHERE umn_1`, and a `c.` case.
 8. Minor, `:765` and `:827`: every test uses uppercase keywords and an alias in the same case as its use. A case-sensitive comparison in `is_table_word` or `Reference::names` would pass. One lowercase `from` case and one `O` … `o.` case would cover both.
+
+
+
+
+
+## Rework round 2: fix these review findings (your code is on this branch)
+
+### code-guidelines
+# P-15 review — code-guidelines (r2)
+
+Re-review of the r1 findings against HEAD 56212a7 (`src/ui/complete.rs`). Later commits only added behaviour/tests; none of the r1 findings was addressed.
+
+## Must fix (still open)
+
+- `src/ui/complete.rs:221` + `:54` — `trigger` still calls `named(..)` just for `.is_empty()`, then `complete` calls it again: two catalog scans + a throwaway `Vec` per keystroke. Return the objects in `Trigger::Columns` or use `any`.
+- `src/ui/complete.rs:196-204` — `statement` still takes the `Vec` by value and returns `tokens[since..].to_vec()`: a second allocation + copy. Take `&[Token]` and return the sub-slice (or `drain(..since)`).
+- `src/ui/complete.rs:497`, `:559`, `:582` — the backward `while let Some(ch) = text[..start].chars().next_back()` word scan is still written three times (`word_before`, `part_before`, `word_around`; `open_before` at `:540` is a fourth variant). Extract one `word_start(text, index)`.
+
+## Should fix (still open)
+
+- `src/ui/complete.rs:229` — `Trigger::Objects(Some(object.schema.clone()))` clones an owned `String`; hold `Option<&'a str>`.
+- `src/ui/complete.rs:515-522` — `unquote` always allocates (`to_string`, `format!`, `replace`); return `Cow<'_, str>`.
+- `src/ui/complete.rs:36` — `scanned` still tokenizes before/independent of the comment path only partly: the comment check now precedes it (`:33`), so that part is fixed; the rest of `should fix` below stands.
+- `src/ui/complete.rs:215-236` — `if last.kind == Punct && last.text == "."` chains and `*tokens.get(tokens.len().checked_sub(2)?)?` still not a `match` / slice pattern.
+- `src/ui/complete.rs:160` — `Match::candidate(&self)` still called only on consumed values (`:76`); take `self`.
+
+## Fixed
+
+- Comment early return before `tokenize` (r1 `:32-35`): now `in_line_comment` is checked at `:33` before `scanned`.
+
 
 
 
