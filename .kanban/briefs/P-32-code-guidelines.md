@@ -1,0 +1,37 @@
+# Review brief P-32 — facet: code-guidelines
+
+You review ONE facet of card P-32. You do not fix anything; you do not commit.
+
+## The card
+## Story
+
+As a user, I want Script definition / F12 on a table to return its CREATE TABLE, so that I can read its DDL.
+
+## Scope
+
+- `src/db/catalog.rs` `definition_query`: the primary-key `OUTER APPLY` selects `i.name` next to `STRING_AGG` without `GROUP BY i.name`; the server rejects every definition request with error 8120.
+
+## Out of scope
+
+- any other change to the definition or catalog queries
+
+## Acceptance criteria
+
+- [ ] live `a_table_and_a_view_answer_the_source_of_the_object_that_was_asked_for` passes
+- [ ] live `an_object_that_is_not_there_fails_the_definition_it_was_asked_for` passes
+- [ ] the full live suite on 127.0.0.1:14330 is green
+
+
+## What to judge (only this facet)
+
+Judge only this card's commits: `git diff build...HEAD`, against `## Standards` above and the brief's
+Standards section. Idiomatic Rust: borrow instead of clone, no needless `String` allocation on hot paths,
+`match` over chains of `if let`, no dead code, no `#[allow(..)]` to silence clippy.
+
+## How
+- The change is on this branch: `git log --oneline -5`, `git diff main...HEAD`.
+- You may run `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test -q`.
+
+## Report
+Findings as a short list: file:line — problem — why it matters. Only actionable findings; no praise.
+Then one line exactly: `VERDICT: accept` or `VERDICT: rework` (rework only for real defects in this facet, not taste).

@@ -37,6 +37,21 @@ abstractions, traits, generics nobody needs) is a finding as much as a gap.
 - The change is on this branch: `git log --oneline -5`, `git diff main...HEAD`.
 - You may run `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test -q`.
 
+## This is a re-review (convergence rule)
+Your previous findings are below. Judge ONLY whether they are fixed, and whether the fix introduced a new defect.
+Do not raise new findings about code that did not change since then. Unfixed or newly broken = rework; otherwise accept.
+
+# P-16 review — architecture (r1)
+
+Scope checked: `git diff build...HEAD` touches only `src/ui/editor.rs` (card's file) and `src/ui/app.rs` (compile fix for the new `show` signature). No `Cargo.toml`, `lib.rs` or `mod.rs` change. `EditorAction` and `Editor::show(&mut self, ui, catalog: &[CatalogObject]) -> Option<EditorAction>` match `architecture.md` exactly. New helpers (`Completion`, `Keys`, `request_keys`, `apply_candidate`, `popup_pos`, `show_popup`) are private, no traits or generics. Completion runs `ui::complete::complete` on the UI thread over an in-memory slice, only when triggered or open: no blocking, no channels, no shared state. `cargo fmt --check`, `clippy -D warnings`, `cargo test`: green (458 passed).
+
+Findings:
+
+- `src/ui/app.rs:894-895` — the new comment says "the plan and definition requests need the objects of the current database"; an Explain needs no catalog objects (P-21 wires it, P-18 wires the catalog and definition). Misleading for the cards that pick this up; reword to "Explain and GoToDefinition are handled by P-21/P-18" or drop it. Non-blocking.
+
+VERDICT: accept
+
+
 ## Report
 Findings as a short list: file:line — problem — why it matters. Only actionable findings; no praise.
 Then one line exactly: `VERDICT: accept` or `VERDICT: rework` (rework only for real defects in this facet, not taste).
