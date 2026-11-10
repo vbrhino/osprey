@@ -16,7 +16,7 @@ use crate::store::favorites::TableRef;
 use crate::store::history::HistoryEntry;
 use crate::store::profiles::{Environment, Profile};
 use crate::store::secrets::{self, SecretError};
-use crate::ui::editor::Editor;
+use crate::ui::editor::{Editor, EditorAction};
 use crate::ui::explorer::{Explorer, ExplorerAction};
 use crate::ui::grid::{column_widths, show_grid};
 use crate::ui::history::{HistoryAction, HistoryPanel};
@@ -885,13 +885,15 @@ impl eframe::App for App {
         egui::Panel::top("connection").show(ui, |ui| self.show_connection(ui));
         egui::Panel::bottom("status").show(ui, |ui| self.show_status(ui));
         self.show_panels(ui);
-        let run = egui::Panel::top("editor").resizable(true).show(ui, |ui| {
+        let asked = egui::Panel::top("editor").resizable(true).show(ui, |ui| {
             self.show_editor_bar(ui);
-            self.editor.show(ui)
+            self.editor.show(ui, &[])
         });
         egui::CentralPanel::default().show(ui, |ui| self.show_results(ui));
 
-        if let Some(sql) = run.inner {
+        // only the run is carried out here; the plan question and the definition are not wired up
+        // in the app yet.
+        if let Some(EditorAction::Run(sql)) = asked.inner {
             self.run(sql);
         }
         self.show_confirm(ui);
