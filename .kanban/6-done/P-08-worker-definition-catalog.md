@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [P-06, P-07]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -26,9 +26,9 @@ As the editor and explorer, I want the DB thread to answer definition and catalo
 
 ## Acceptance criteria
 
-- [ ] `Definition` → `Definition { request_id, text }` or `DefinitionFailed`; not connected → `DefinitionFailed("not connected")`
-- [ ] `LoadCatalog { database }` → `Catalog { database, objects }`; an error sends nothing but is not silent: it becomes `UseFailed { database, message }` (shown in the status line)
-- [ ] live: on `mssql_ui_live` (created as in N-09) the definition of `dbo.t` contains `CREATE TABLE [dbo].[t]` and `[id] INT NOT NULL`; a view `dbo.v` (created by the test) returns its `CREATE VIEW` text; the catalog contains `dbo.t` with columns `id`, `name` in order
+- [x] `Definition` → `Definition { request_id, text }` or `DefinitionFailed`; not connected → `DefinitionFailed("not connected")`
+- [x] `LoadCatalog { database }` → `Catalog { database, objects }`; an error sends nothing but is not silent: it becomes `UseFailed { database, message }` (shown in the status line)
+- [x] live: on `mssql_ui_live` (created as in N-09) the definition of `dbo.t` contains `CREATE TABLE [dbo].[t]` and `[id] INT NOT NULL`; a view `dbo.v` (created by the test) returns its `CREATE VIEW` text; the catalog contains `dbo.t` with columns `id`, `name` in order
 
 ## Artifacts
 
@@ -44,3 +44,4 @@ As the editor and explorer, I want the DB thread to answer definition and catalo
 - 2026-11-10 12:52 kanban-flow: implement on local
 - 2026-11-10 13:02 kanban-flow: facets accept after 2 round(s) on local; merged; functional review: overseer
 - 2026-11-10 14:50 overseer: functional held — live definition tests fail (8120 from P-07's query); fix in P-32
+- 2026-11-10 16:42 overseer: functional accept — live definition tests pass with P-32 → 6-done
