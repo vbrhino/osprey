@@ -701,7 +701,8 @@ mod tests {
     }
 
     // Every event wakes the UI: without that call the answer sits in the channel until the user
-    // happens to cause the next repaint.
+    // happens to cause the next repaint. The runner wakes after it sends, so the wake of the last
+    // event can still be on its way when that event is read here.
     #[test]
     fn every_event_wakes_the_ui() {
         let woken = Arc::new(AtomicUsize::new(0));
@@ -712,6 +713,10 @@ mod tests {
         run_request(&ai, 1, &provider("cat", &[]), "hello\n");
 
         let events = events_until_done(&ai);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while woken.load(Ordering::Relaxed) < events.len() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let wakes = woken.load(Ordering::Relaxed);
         assert!(
             wakes >= events.len(),
