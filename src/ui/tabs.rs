@@ -4,13 +4,11 @@ use crate::model::plan::Plan;
 use crate::model::result::ResultSet;
 use crate::store::tabs::SavedTab;
 use crate::ui::editor::Editor;
+use crate::ui::icons;
 use crate::ui::session::Status;
 
 /// Start of the name of a tab the user has not renamed.
 const QUERY: &str = "Query";
-
-/// Button that closes a tab.
-const CLOSE: &str = "×";
 
 /// Button that opens a tab.
 const ADD: &str = "+";
@@ -234,7 +232,7 @@ impl Tabs {
                         self.draft_focused = false;
                         self.renaming = Some(index);
                     } else if ui
-                        .add(egui::Button::new(CLOSE).small())
+                        .add(egui::Button::new(icons::X).small())
                         .on_hover_text("close this tab")
                         .clicked()
                     {
@@ -705,7 +703,11 @@ mod tests {
 
         assert!(text.iter().any(|drawn| drawn == "orders"), "{text:?}");
         assert!(text.iter().any(|drawn| drawn == "Query 2"), "{text:?}");
-        assert!(text.iter().any(|drawn| drawn == CLOSE), "{text:?}");
+        assert_eq!(
+            text.iter().filter(|drawn| *drawn == icons::X).count(),
+            2,
+            "one close mark per tab: {text:?}"
+        );
         assert!(text.iter().any(|drawn| drawn == ADD), "{text:?}");
     }
 

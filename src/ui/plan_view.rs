@@ -1,15 +1,13 @@
 //! Drawing an execution plan tree.
 
 use crate::model::plan::{Plan, PlanNode};
+use crate::ui::icons;
 
 /// An actual row count this far above or below the estimate is drawn in red.
 const ROWS_OFF_BY: f64 = 10.0;
 
 /// A node costing at least this share of its statement is drawn strong.
 const EXPENSIVE: f32 = 0.25;
-
-/// Marks a warning on an operator.
-const WARNING: &str = "⚠";
 
 /// The colour of an actual row count that is far off the estimate.
 const ROWS_OFF: egui::Color32 = egui::Color32::from_rgb(210, 0, 0);
@@ -90,7 +88,7 @@ fn operator_line(ui: &egui::Ui, node: &PlanNode, share: f32) -> egui::text::Layo
     }
     for warning in &node.warnings {
         job.append(
-            &format!("  {WARNING} {warning}"),
+            &format!("  {} {warning}", icons::WARNING),
             0.0,
             text_format(&body, normal),
         );
@@ -453,13 +451,13 @@ mod tests {
         assert!(
             drawn
                 .iter()
-                .any(|(text, _, _)| text.contains("⚠ NoJoinPredicate")),
+                .any(|(text, _, _)| text.contains(&format!("{} NoJoinPredicate", icons::WARNING))),
             "{drawn:?}"
         );
         assert!(
-            drawn
-                .iter()
-                .any(|(text, _, _)| text.contains("⚠ PlanAffectingConvert")),
+            drawn.iter().any(|(text, _, _)| {
+                text.contains(&format!("{} PlanAffectingConvert", icons::WARNING))
+            }),
             "{drawn:?}"
         );
     }

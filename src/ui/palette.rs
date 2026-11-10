@@ -1,6 +1,7 @@
 //! Quick search over the objects of the current database: a few letters, then the object.
 
 use crate::db::catalog::{CatalogObject, ObjectKind, quote_ident};
+use crate::ui::icons;
 
 /// Objects the palette lists at most.
 const LIMIT: usize = 20;
@@ -269,10 +270,10 @@ fn row_label(object: &CatalogObject) -> String {
 /// The glyph that names an object's kind in a result row.
 fn icon(kind: ObjectKind) -> &'static str {
     match kind {
-        ObjectKind::Table => "▦",
-        ObjectKind::View => "▤",
-        ObjectKind::Procedure => "▶",
-        ObjectKind::Function => "ƒ",
+        ObjectKind::Table => icons::TABLE,
+        ObjectKind::View => icons::LIST,
+        ObjectKind::Procedure => icons::PLAY,
+        ObjectKind::Function => icons::FUNCTION,
     }
 }
 
@@ -536,8 +537,16 @@ mod tests {
         let mut palette = Palette::new();
         palette.open();
         let text = drawn(&shown(&ctx, &mut palette, &catalog));
-        assert!(text.iter().any(|row| row == "▦ dbo.orders"), "{text:?}");
-        assert!(text.iter().any(|row| row == "▶ dbo.usp_orders"), "{text:?}");
+        assert!(
+            text.iter()
+                .any(|row| row == &format!("{} dbo.orders", icons::TABLE)),
+            "{text:?}"
+        );
+        assert!(
+            text.iter()
+                .any(|row| row == &format!("{} dbo.usp_orders", icons::PLAY)),
+            "{text:?}"
+        );
     }
 
     // the palette sits where the user looks: a window left where egui puts it lands in a corner of
@@ -560,7 +569,10 @@ mod tests {
         let catalog = catalog();
         let mut palette = Palette::new();
         palette.open();
-        let center = row_center(&shown(&ctx, &mut palette, &catalog), "▤ dbo.vw_orders");
+        let center = row_center(
+            &shown(&ctx, &mut palette, &catalog),
+            &format!("{} dbo.vw_orders", icons::LIST),
+        );
         let (answer, _) = frame(
             &ctx,
             &mut palette,

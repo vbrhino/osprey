@@ -1,5 +1,6 @@
 use super::*;
 use crate::db::catalog::ObjectKind;
+use crate::ui::icons;
 
 /// A stored procedure of the catalog, which has no columns.
 fn procedure(schema: &str, name: &str) -> CatalogObject {
@@ -262,7 +263,7 @@ fn a_catalog_answer_belongs_to_the_database_it_names() {
     let ctx = egui::Context::default();
     let drawn = search_shown(&mut app, &ctx, "ord");
     assert!(
-        !names(&drawn, "▦ dbo.Orders"),
+        !names(&drawn, &format!("{} dbo.Orders", icons::TABLE)),
         "the objects of another database are not searched: {drawn:?}"
     );
 
@@ -275,7 +276,10 @@ fn a_catalog_answer_belongs_to_the_database_it_names() {
         "the answer that came in is the cache of that database"
     );
     let drawn = search_shown(&mut app, &ctx, "ord");
-    assert!(names(&drawn, "▦ dbo.Orders"), "{drawn:?}");
+    assert!(
+        names(&drawn, &format!("{} dbo.Orders", icons::TABLE)),
+        "{drawn:?}"
+    );
 }
 
 // Ctrl+P is the only way to the search, and the search is only worth opening over the objects of
@@ -288,7 +292,10 @@ fn ctrl_p_opens_the_search_over_the_objects_of_the_current_database() {
 
     let ctx = egui::Context::default();
     let drawn = search_shown(&mut app, &ctx, "ord");
-    assert!(names(&drawn, "▦ dbo.Orders"), "{drawn:?}");
+    assert!(
+        names(&drawn, &format!("{} dbo.Orders", icons::TABLE)),
+        "{drawn:?}"
+    );
 }
 
 // completion works from the same cache: handing the editor an empty list leaves the popup shut

@@ -5,6 +5,7 @@ use egui::RichText;
 use crate::db::protocol::Command;
 use crate::store::profiles::Profile;
 use crate::ui::grid::{column_widths, show_grid};
+use crate::ui::icons;
 use crate::ui::plan_view::show_plan;
 use crate::ui::profiles::environment_color;
 use crate::ui::run_gate::ConfirmKind;
@@ -12,9 +13,6 @@ use crate::ui::session::Status;
 
 use super::now_ms;
 use super::{App, Asked, ResultsTab, Side, set_of, slot_count, slot_index};
-
-/// Button that forgets a pinned result set.
-pub(super) const UNPIN: &str = "×";
 
 /// Rows of a result set sampled once for its column widths.
 const SAMPLE_ROWS: usize = 200;
@@ -52,9 +50,6 @@ pub(super) const PLAN_TAB: &str = "Plan";
 /// What the status line says about a query whose cancel the DB thread has not answered yet.
 pub(super) const CANCELLING: &str = "cancelling…";
 
-/// Button that keeps the result set on screen in the tab that ran it.
-pub(super) const PIN: &str = "📌";
-
 impl App {
     /// Brings the results area to the state of the tab on screen: another tab means its own first
     /// result tab, its own sampled widths, its own open cell, and its own script. A tab that took
@@ -86,12 +81,12 @@ impl App {
                 )
             })
             .collect::<Vec<_>>();
-        slots.extend(
-            tab.pinned
-                .iter()
-                .enumerate()
-                .map(|(index, (title, _))| (ResultsTab::Pinned(index), format!("{PIN} {title}"))),
-        );
+        slots.extend(tab.pinned.iter().enumerate().map(|(index, (title, _))| {
+            (
+                ResultsTab::Pinned(index),
+                format!("{} {title}", icons::PUSH_PIN),
+            )
+        }));
         if !tab.plans.is_empty() {
             slots.push((ResultsTab::Plan, PLAN_TAB.to_owned()));
         }
@@ -297,7 +292,7 @@ impl App {
                 }
                 if let ResultsTab::Pinned(index) = *slot
                     && ui
-                        .add(egui::Button::new(UNPIN).small())
+                        .add(egui::Button::new(icons::X).small())
                         .on_hover_text("forget this pinned set")
                         .clicked()
                 {
@@ -306,7 +301,7 @@ impl App {
             }
             if let ResultsTab::Set(index) = selected
                 && ui
-                    .add(egui::Button::new(PIN).small())
+                    .add(egui::Button::new(icons::PUSH_PIN).small())
                     .on_hover_text("keep this result set across the next run")
                     .clicked()
             {

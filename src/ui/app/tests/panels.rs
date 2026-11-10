@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui::icons;
 
 // the tree's answers are not query events: an `Explored` the tree never saw leaves its branch
 // on "loading…" forever, and one it did see would otherwise be asked again every frame.
@@ -282,6 +283,50 @@ fn starring_a_table_writes_it_under_the_connected_server_and_shows_it_again() {
     );
 }
 
+// the tree is the only place a starred table shows its star: a favorite that never reaches the
+// row, or a branch drawn without it, leaves the user starring the same table a second time.
+#[test]
+fn a_starred_table_shows_its_star_in_the_tree() {
+    let (mut app, sent, events) = app_on_test_channels();
+    connect_to(&mut app, "example.test", "master");
+    let ctx = egui::Context::default();
+    frame(&mut app, &ctx, Vec::new());
+    let (request_id, node) = sent_explore(&sent);
+    events
+        .send(Event::Explored {
+            request_id,
+            node,
+            items: vec![item("Sales")],
+        })
+        .unwrap();
+    app.drain_events();
+    app.favorites.insert(
+        "Sales".to_owned(),
+        vec![TableRef {
+            schema: "dbo".to_owned(),
+            name: "Invoice".to_owned(),
+        }],
+    );
+
+    frame(&mut app, &ctx, Vec::new());
+    let database = text_center(&ctx, |ui| app.show_panels(ui), "Sales");
+    frame(&mut app, &ctx, press_and_release(database));
+    let favorites = text_center(
+        &ctx,
+        |ui| app.show_panels(ui),
+        &format!("{} Favorites", icons::STAR),
+    );
+    frame(&mut app, &ctx, press_and_release(favorites));
+
+    let drawn = frame(&mut app, &ctx, Vec::new());
+    assert!(
+        drawn
+            .iter()
+            .any(|text| text == &format!("{}Invoice", icons::STAR)),
+        "the starred row is one label of star and name: {drawn:?}"
+    );
+}
+
 // a database switch that failed leaves the queries running in the database the user was in:
 // without the reason in the status line, in red, the switch reads as if it worked.
 #[test]
@@ -386,9 +431,15 @@ fn starring_or_deleting_a_history_entry_writes_the_store_and_redraws_the_list() 
         store(&app).history(&key, "", HISTORY_LIMIT).unwrap()[0].favorite,
         "the starred entry is first, so the store shows the star"
     );
-    assert!(
-        names(&texts(|ui| app.show_panels(ui)), "★"),
-        "the row shows its star"
+    let stars: Vec<egui::Color32> = colored(|ui| app.show_panels(ui))
+        .into_iter()
+        .filter(|(text, _)| text == icons::STAR)
+        .map(|(_, color)| color)
+        .collect();
+    assert_eq!(stars.len(), 2, "one star per row of the log");
+    assert_ne!(
+        stars[0], stars[1],
+        "the starred row shows its star in another colour than the row that is not starred"
     );
 
     app.apply_history_action(HistoryAction::Delete(id));
@@ -636,7 +687,7 @@ fn the_log_lists_the_last_five_hundred_queries() {
 
     let drawn = panels_in_window(&mut app, 20_000.0);
     assert_eq!(
-        drawn.iter().filter(|text| **text == "☆").count(),
+        drawn.iter().filter(|text| **text == icons::STAR).count(),
         500,
         "one row per query the store gave back"
     );

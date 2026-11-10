@@ -1,9 +1,10 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 
-use super::super::export::{CLOSE, COPY_MAX_ROWS, Dialog, EXPORT, Export, export_name};
+use super::super::export::{CLOSE, COPY, COPY_MAX_ROWS, Dialog, EXPORT, Export, export_name};
 use super::*;
 use crate::model::export::Format;
+use crate::ui::icons;
 
 thread_local! {
     // what the fake save dialog was asked for: the format and the name suggested for it
@@ -111,6 +112,16 @@ fn the_export_dialog_is_offered_the_set_number_and_the_format_extension() {
     }
 }
 
+/// The label the export menu button is drawn with: its icon, the word, the caret of its dropdown.
+fn export_menu_label() -> String {
+    format!("{} {EXPORT} {}", icons::EXPORT, icons::CARET_DOWN)
+}
+
+/// The label the copy menu button is drawn with.
+fn copy_menu_label() -> String {
+    format!("{} {COPY} {}", icons::COPY, icons::CARET_DOWN)
+}
+
 // a menu entry that never reaches the app is decoration: the user picks Export → CSV and no file
 // is written, and a test that reached the native dialog would block on a window nobody clicks.
 #[test]
@@ -121,7 +132,7 @@ fn the_export_menu_lists_every_format_and_a_click_exports_through_the_dialog() {
     save_to(&mut app, path.clone());
 
     let ctx = egui::Context::default();
-    let menu = results_at(&mut app, &ctx, EXPORT);
+    let menu = results_at(&mut app, &ctx, &export_menu_label());
     frame_of(|ui| app.show_results(ui), &ctx, press_and_release(menu));
     let drawn = frame_of(|ui| app.show_results(ui), &ctx, Vec::new());
     for format in Format::ALL {
@@ -146,6 +157,36 @@ fn the_export_menu_lists_every_format_and_a_click_exports_through_the_dialog() {
     let written = std::fs::read_to_string(&path).unwrap_or_default();
     let _ = std::fs::remove_file(&path);
     assert_eq!(written, SAMPLE_CSV, "the clicked format wrote the set");
+}
+
+// the copy menu is how a set reaches the clipboard from the toolbar: a button drawn without its
+// icon, or a menu that opens on nothing, leaves the user with Export and nothing to paste.
+#[test]
+fn the_copy_menu_is_drawn_with_its_icon_and_a_click_copies_the_format() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    app.tabs.active().sets = vec![sample_set()];
+
+    let ctx = egui::Context::default();
+    let menu = results_at(&mut app, &ctx, &copy_menu_label());
+    frame_of(|ui| app.show_results(ui), &ctx, press_and_release(menu));
+    let drawn = frame_of(|ui| app.show_results(ui), &ctx, Vec::new());
+    for format in Format::ALL {
+        assert!(
+            names(&drawn, format.label()),
+            "{} is an entry of the copy menu: {drawn:?}",
+            format.label()
+        );
+    }
+
+    let csv = text_center(&ctx, |ui| app.show_results(ui), Format::Csv.label());
+    let output = ctx.run_ui(window_input(press_and_release(csv)), |ui| {
+        app.show_results(ui)
+    });
+    assert_eq!(
+        copied(output),
+        copy_of(&mut app, Format::Csv),
+        "the clicked entry put the set on the clipboard"
+    );
 }
 
 // a frame that answered both menus would otherwise copy the set and never write the file the user

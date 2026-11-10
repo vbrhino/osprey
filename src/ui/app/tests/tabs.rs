@@ -1,7 +1,7 @@
 use super::super::run::ANOTHER_RUNNING;
-use super::super::view::{PIN, UNPIN};
 use super::*;
 use crate::store::tabs::SavedTab;
+use crate::ui::icons;
 
 /// A tab as the store holds it.
 fn saved(title: &str, sql: &str) -> SavedTab {
@@ -528,7 +528,7 @@ fn a_pinned_set_stays_a_result_tab_of_its_tab_through_the_next_run() {
 
     let ctx = egui::Context::default();
     frame_of(|ui| app.show_results(ui), &ctx, Vec::new());
-    let pin = text_center(&ctx, |ui| app.show_results(ui), PIN);
+    let pin = text_center(&ctx, |ui| app.show_results(ui), icons::PUSH_PIN);
     frame_of(|ui| app.show_results(ui), &ctx, press_and_release(pin));
     assert_eq!(
         app.tabs.active().pinned.len(),
@@ -541,7 +541,7 @@ fn a_pinned_set_stays_a_result_tab_of_its_tab_through_the_next_run() {
     assert!(
         drawn
             .iter()
-            .any(|text| text.starts_with(&format!("{PIN} Result 0"))),
+            .any(|text| text.starts_with(&format!("{} Result 0", icons::PUSH_PIN))),
         "the pinned set is still a result tab: {drawn:?}"
     );
 }
@@ -571,7 +571,7 @@ fn closing_a_pinned_result_tab_forgets_the_pinned_set() {
     app.tabs.pin(0);
 
     let ctx = egui::Context::default();
-    let close = text_center(&ctx, |ui| app.show_results(ui), UNPIN);
+    let close = text_center(&ctx, |ui| app.show_results(ui), icons::X);
     frame_of(|ui| app.show_results(ui), &ctx, press_and_release(close));
 
     assert!(app.tabs.active().pinned.is_empty(), "the set is forgotten");
@@ -579,7 +579,7 @@ fn closing_a_pinned_result_tab_forgets_the_pinned_set() {
     assert!(
         !drawn
             .iter()
-            .any(|text| text.starts_with(&format!("{PIN} "))),
+            .any(|text| text.starts_with(&format!("{} ", icons::PUSH_PIN))),
         "and its tab is gone: {drawn:?}"
     );
 }
@@ -618,7 +618,7 @@ fn pinning_keeps_the_set_on_screen_and_not_the_first_of_the_tab() {
     frame_of(|ui| app.show_results(ui), &ctx, press_and_release(second));
     assert_eq!(app.tab, ResultsTab::Set(1), "the second set is on screen");
 
-    let pin = text_center(&ctx, |ui| app.show_results(ui), PIN);
+    let pin = text_center(&ctx, |ui| app.show_results(ui), icons::PUSH_PIN);
     frame_of(|ui| app.show_results(ui), &ctx, press_and_release(pin));
 
     let (title, set) = &app.tabs.active().pinned[0];
