@@ -1,16 +1,8 @@
----
-id: P-26
-title: AI tasks: prompts and SQL blocks
-type: build
-complexity: standard
-depends_on: [P-25]
-reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
----
+# Review brief P-26 — facet: code-guidelines
 
+You review ONE facet of card P-26. You do not fix anything; you do not commit.
+
+## The card
 ## Story
 
 As a user, I want Ask, Explain, Optimize, Format and Fix to send clear instructions and to get SQL back that the app can insert or run.
@@ -29,15 +21,17 @@ As a user, I want Ask, Explain, Optimize, Format and Fix to send clear instructi
 - [ ] task texts: Ask → the user's text; Explain → explain the SQL (or selection) step by step, no SQL block needed; Optimize → a faster equivalent with the reason, keep results identical; Format → the same SQL formatted (uppercase keywords, one clause per line), nothing else changed; FixError → fix the SQL for the last error
 - [ ] `sql_blocks` returns ```sql and untagged ``` blocks in order, trimmed, not other languages; an unclosed final block counts (streamed answers)
 
-## Artifacts
 
-- brief (= plan): `.kanban/briefs/P-26.md`
-- design: `.kanban/architecture.md`
-- reports: `.kanban/reports/P-26-*.md`
+## What to judge (only this facet)
 
-## Log
+Judge only this card's commits: `git diff build...HEAD`, against `## Standards` above and the brief's
+Standards section. Idiomatic Rust: borrow instead of clone, no needless `String` allocation on hot paths,
+`match` over chains of `if let`, no dead code, no `#[allow(..)]` to silence clippy.
 
-- 2026-11-10 `1-requirement` — card written from the user's second feedback round (single-use read-only override, confirm before write per database, cancel, completion, quick search, cell viewer, export/copy, tabs and pinned results, execution plans, definitions, AI via a configured command).
-- 2026-11-10 `2-plan` — brief written by the overseer (plan = brief).
-- 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
-- 2026-11-10 13:56 kanban-flow: implement on local
+## How
+- The change is on this branch: `git log --oneline -5`, `git diff main...HEAD`.
+- You may run `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test -q`.
+
+## Report
+Findings as a short list: file:line — problem — why it matters. Only actionable findings; no praise.
+Then one line exactly: `VERDICT: accept` or `VERDICT: rework` (rework only for real defects in this facet, not taste).
