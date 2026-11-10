@@ -703,7 +703,11 @@ mod tests {
 
         assert!(text.iter().any(|drawn| drawn == "orders"), "{text:?}");
         assert!(text.iter().any(|drawn| drawn == "Query 2"), "{text:?}");
-        assert!(text.iter().any(|drawn| drawn == icons::X), "{text:?}");
+        assert_eq!(
+            text.iter().filter(|drawn| *drawn == icons::X).count(),
+            2,
+            "one close mark per tab: {text:?}"
+        );
         assert!(text.iter().any(|drawn| drawn == ADD), "{text:?}");
     }
 

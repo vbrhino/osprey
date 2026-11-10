@@ -283,6 +283,50 @@ fn starring_a_table_writes_it_under_the_connected_server_and_shows_it_again() {
     );
 }
 
+// the tree is the only place a starred table shows its star: a favorite that never reaches the
+// row, or a branch drawn without it, leaves the user starring the same table a second time.
+#[test]
+fn a_starred_table_shows_its_star_in_the_tree() {
+    let (mut app, sent, events) = app_on_test_channels();
+    connect_to(&mut app, "example.test", "master");
+    let ctx = egui::Context::default();
+    frame(&mut app, &ctx, Vec::new());
+    let (request_id, node) = sent_explore(&sent);
+    events
+        .send(Event::Explored {
+            request_id,
+            node,
+            items: vec![item("Sales")],
+        })
+        .unwrap();
+    app.drain_events();
+    app.favorites.insert(
+        "Sales".to_owned(),
+        vec![TableRef {
+            schema: "dbo".to_owned(),
+            name: "Invoice".to_owned(),
+        }],
+    );
+
+    frame(&mut app, &ctx, Vec::new());
+    let database = text_center(&ctx, |ui| app.show_panels(ui), "Sales");
+    frame(&mut app, &ctx, press_and_release(database));
+    let favorites = text_center(
+        &ctx,
+        |ui| app.show_panels(ui),
+        &format!("{} Favorites", icons::STAR),
+    );
+    frame(&mut app, &ctx, press_and_release(favorites));
+
+    let drawn = frame(&mut app, &ctx, Vec::new());
+    assert!(
+        drawn
+            .iter()
+            .any(|text| text == &format!("{}Invoice", icons::STAR)),
+        "the starred row is one label of star and name: {drawn:?}"
+    );
+}
+
 // a database switch that failed leaves the queries running in the database the user was in:
 // without the reason in the status line, in red, the switch reads as if it worked.
 #[test]

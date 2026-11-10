@@ -1,4 +1,4 @@
-use super::super::export::{COPY, EXPORT, menu_label};
+use super::super::export::{COPY, EXPORT};
 use super::*;
 use crate::ui::icons;
 
@@ -484,11 +484,17 @@ fn the_plan_tab_offers_no_export_and_no_cell_viewer() {
 
     let drawn = texts(|ui| app.show_results(ui));
     assert!(
-        !names(&drawn, &menu_label(icons::EXPORT, EXPORT)),
+        !names(
+            &drawn,
+            &format!("{} {EXPORT} {}", icons::EXPORT, icons::CARET_DOWN)
+        ),
         "no export menu over a plan: {drawn:?}"
     );
     assert!(
-        !names(&drawn, &menu_label(icons::COPY, COPY)),
+        !names(
+            &drawn,
+            &format!("{} {COPY} {}", icons::COPY, icons::CARET_DOWN)
+        ),
         "no copy menu over a plan: {drawn:?}"
     );
     assert!(
