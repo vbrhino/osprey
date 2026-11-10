@@ -326,21 +326,33 @@ mod tests {
         assert_eq!(plans[1].total_cost, 0.25);
     }
 
-    // a statement without a QueryPlan is still a Plan, and a document without statements is empty, not an error
+    // a statement the optimiser made no plan for (SET, DECLARE) is still a statement
     #[test]
-    fn statements_without_a_plan_and_documents_without_statements() {
+    fn a_statement_without_a_query_plan_is_a_plan_without_roots() {
         let plans = parse_showplan(
             r#"<ShowPlanXML xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan">
                  <BatchSequence><Batch><Statements>
-                   <StmtSimple StatementText="SET NOCOUNT ON" StatementSubTreeCost="0" />
+                   <StmtSimple StatementText="SET NOCOUNT ON" StatementSubTreeCost="0">
+                     <StatementSetOptions QUOTED_IDENTIFIER="true" ARITHABORT="true" />
+                   </StmtSimple>
                  </Statements></Batch></BatchSequence>
                </ShowPlanXML>"#,
         )
         .unwrap();
         assert_eq!(plans.len(), 1);
         assert_eq!(plans[0].statement, "SET NOCOUNT ON");
+        assert_eq!(plans[0].total_cost, 0.0);
         assert!(plans[0].roots.is_empty());
-        let no_statements = r#"<ShowPlanXML xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><BatchSequence /></ShowPlanXML>"#;
+    }
+
+    // a well-formed document holding no statement is an empty list of plans, not an error
+    #[test]
+    fn a_document_without_statements_is_empty() {
+        let no_batches = r#"<ShowPlanXML xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><BatchSequence /></ShowPlanXML>"#;
+        assert!(parse_showplan(no_batches).unwrap().is_empty());
+        let no_statements = r#"<ShowPlanXML xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan">
+                 <BatchSequence><Batch><Statements /></Batch></BatchSequence>
+               </ShowPlanXML>"#;
         assert!(parse_showplan(no_statements).unwrap().is_empty());
     }
 
