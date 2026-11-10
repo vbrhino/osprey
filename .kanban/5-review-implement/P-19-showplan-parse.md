@@ -51,3 +51,4 @@ As a user, I want the server's showplan XML as a tree of operators with rows and
 - 2026-11-10 15:50 kanban-flow: STOPPED for the overseer: no convergence after 3 rounds (test-coverage)
 - 2026-11-10 15:59 overseer: back to 4-implement; final round with trimmed findings (rest overruled, see brief)
 - 2026-11-10 15:59 kanban-flow: implement on local
+- 2026-11-10 16:03 kanban-flow: facets accept after 1 round(s) on local; merged; functional review: overseer
