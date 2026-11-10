@@ -34,3 +34,4 @@ As an implementer of the app cards, I want `src/ui/app.rs` small enough to read 
 ## Log
 
 - 2026-11-10 overseer: P-14 timed out three times on the local model on the 3,300-line app.rs; the user chose a split first, fully local.
+- 2026-11-10 17:25 kanban-flow: implement on local
