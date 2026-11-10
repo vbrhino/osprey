@@ -153,9 +153,9 @@ pub struct App {
     /// Char index in the buffer where a name from the search or an inserted AI block goes: the
     /// editor's cursor, as egui holds it for the buffer.
     insert_at: usize,
-    /// The part of the buffer of the tab on screen its cursor selects, as egui held it for the
-    /// last frame the editor was drawn.
-    editor_selection: Option<String>,
+    /// The part of the buffer of the tab on screen its cursor selects: a range of characters, as
+    /// egui held its cursor for the last frame the editor was drawn.
+    editor_selection: Option<(usize, usize)>,
     /// Id of the definition the app last asked for; an answer under another id is stale.
     definition_id: u64,
     /// What the tab the last definition asked for is titled after.
@@ -586,11 +586,11 @@ impl App {
         self.tabs.show_bar(ui);
         self.show_editor_bar(ui);
         let objects = objects_of(&self.catalog, self.session.context.as_ref());
-        let asked = self.tabs.active().editor.show(ui, objects);
-        let text = &self.tabs.active().editor.text;
-        let (caret, selection) = editor_caret(ui, text);
+        let tab = self.tabs.active();
+        let asked = tab.editor.show(ui, objects);
+        let (caret, range) = editor_caret(ui, &tab.editor.text);
         self.insert_at = caret;
-        self.editor_selection = selection.map(|(from, to)| chars_between(text, from, to));
+        self.editor_selection = range;
         asked
     }
 
@@ -850,9 +850,10 @@ fn named(object: &CatalogObject, name: &str, schema: Option<&str>) -> bool {
 /// panel draws it, so egui's cursor for the buffer can be read back.
 const EDITOR_ID: &str = "sql-editor";
 
-/// The editor's cursor in characters: where a name goes, and the range the cursor selects. The
-/// caret is the end of `buffer` while egui holds no cursor for it, which is the case right after
-/// the buffer was replaced; no range while the cursor selects nothing.
+/// The editor's cursor in characters: where a name goes, and the range the cursor selects, low end
+/// first whichever way it was dragged. The caret is the end of `buffer` while egui holds no cursor
+/// for it, which is the case right after the buffer was replaced; no range while the cursor selects
+/// nothing.
 fn editor_caret(ui: &egui::Ui, buffer: &str) -> (usize, Option<(usize, usize)>) {
     let range = egui::text_edit::TextEditState::load(ui.ctx(), ui.make_persistent_id(EDITOR_ID))
         .and_then(|state| state.cursor.char_range());
@@ -875,8 +876,8 @@ fn byte_at(buffer: &str, char: usize) -> usize {
 }
 
 /// The text of `buffer` between the character indices `from` and `to`, which are in order.
-fn chars_between(buffer: &str, from: usize, to: usize) -> String {
-    buffer[byte_at(buffer, from)..byte_at(buffer, to)].to_owned()
+fn chars_between(buffer: &str, from: usize, to: usize) -> &str {
+    &buffer[byte_at(buffer, from)..byte_at(buffer, to)]
 }
 
 /// The store profiles and history are kept in, and why it is not the file on disk.

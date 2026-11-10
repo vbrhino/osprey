@@ -34,6 +34,15 @@ fn provider_id(app: &App, name: &str) -> i64 {
         .expect("a saved provider has an id")
 }
 
+/// Asks the provider named `name` to explain the buffer of the tab on screen.
+fn ask(app: &App, name: &str) -> AiAction {
+    AiAction::Request {
+        task: Task::Explain,
+        include_rows: false,
+        provider_id: provider_id(app, name),
+    }
+}
+
 /// The `Run` the AI thread was sent: the id it answers under and the prompt it carries.
 fn sent_request(sent: &Receiver<AiCommand>) -> (u64, String) {
     match sent.try_recv() {
@@ -45,13 +54,13 @@ fn sent_request(sent: &Receiver<AiCommand>) -> (u64, String) {
     }
 }
 
-/// Asks the app to explain the buffer of the tab on screen and hands back the prompt it sent; the
-/// store holds one provider, named `here`.
+/// Asks for the buffer to be explained and hands back the prompt that went with it.
 fn asked_prompt(app: &mut App, sent: &Receiver<AiCommand>, include_rows: bool) -> String {
+    let provider_id = provider_id(app, "here");
     app.apply_ai_action(AiAction::Request {
         task: Task::Explain,
         include_rows,
-        provider_id: provider_id(app, "here"),
+        provider_id,
     });
     sent_request(sent).1
 }
@@ -69,6 +78,53 @@ fn connect_local_only(app: &mut App) {
         .as_mut()
         .expect("the profile of the connection")
         .ai_local_only = true;
+}
+
+/// Gives the buffer of the tab on screen a selection by dragging the pointer over it: press past
+/// its last character and release where `from` starts, which is a drag the cursor comes back on —
+/// its anchor ends up behind its end. The buffer is drawn first, because the editor forgets a
+/// cursor that describes another buffer.
+fn select_in_editor(app: &mut App, ctx: &egui::Context, buffer: &str, from: usize) {
+    let output = ctx.run_ui(window_input(Vec::new()), |ui| {
+        app.show_editor(ui);
+    });
+    let drawn = output.shapes.clone();
+    output.drop_without_applying_deltas();
+    let text = drawn
+        .iter()
+        .find(|clipped| match &clipped.shape {
+            egui::Shape::Text(galley) => galley.galley.text() == buffer,
+            _ => false,
+        })
+        .expect("the buffer is drawn")
+        .shape
+        .visual_bounding_rect();
+    let char_width = text.width() / buffer.chars().count() as f32;
+    let high = text.center().y;
+    let press = egui::pos2(text.max.x + char_width, high);
+    let release = egui::pos2(text.min.x + char_width * (from as f32 + 0.5), high);
+    frame_of(
+        |ui| {
+            app.show_editor(ui);
+        },
+        ctx,
+        vec![
+            egui::Event::PointerMoved(press),
+            egui::Event::PointerButton {
+                pos: press,
+                pressed: true,
+                button: egui::PointerButton::Primary,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    frame_of(
+        |ui| {
+            app.show_editor(ui);
+        },
+        ctx,
+        vec![egui::Event::PointerMoved(release)],
+    );
 }
 
 // the side panel holds two panels: without its tabs the log can never be left for the AI panel,
@@ -121,6 +177,27 @@ fn a_local_only_profile_lists_only_the_providers_that_run_here() {
     );
 }
 
+// the filter follows the profile, not the `local` flag alone: filtering on the flag hides every
+// provider that does not run here from a profile that allows them.
+#[test]
+fn a_profile_without_the_rule_lists_the_provider_that_leaves_the_machine() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    connect_as(&mut app, Environment::Test, false, "reporting");
+    seed_providers(
+        &mut app,
+        &[
+            provider("here", "qwen", true),
+            provider("cloud", "claude", false),
+        ],
+    );
+
+    let drawn = ai_frame(&mut app, &egui::Context::default());
+    assert!(
+        names(&drawn, "cloud"),
+        "the combo holds {drawn:?} for a profile that allows both"
+    );
+}
+
 // the combo is not the only door to a request: a provider the profile may not use is refused
 // before a context is read or a command started, so nothing of this session reaches it.
 #[test]
@@ -136,11 +213,7 @@ fn a_local_only_profile_refuses_a_non_local_provider_before_anything_runs() {
         ],
     );
 
-    app.apply_ai_action(AiAction::Request {
-        task: Task::Explain,
-        include_rows: false,
-        provider_id: provider_id(&app, "cloud"),
-    });
+    app.apply_ai_action(ask(&app, "cloud"));
 
     assert!(
         ai_sent.try_recv().is_err(),
@@ -149,6 +222,86 @@ fn a_local_only_profile_refuses_a_non_local_provider_before_anything_runs() {
     assert!(
         names(&texts(|ui| app.show_status(ui)), LOCAL_ONLY),
         "the refusal is not said"
+    );
+}
+
+// the rule is the profile and the flag together: a check on the flag alone refuses a cloud
+// provider on every profile, a check on the profile alone refuses the command that runs here.
+#[test]
+fn the_local_only_rule_refuses_nothing_else() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    let (ai_sent, _ai_events) = hold_ai(&mut app);
+    seed_providers(
+        &mut app,
+        &[
+            provider("here", "qwen", true),
+            provider("cloud", "claude", false),
+        ],
+    );
+
+    connect_local_only(&mut app);
+    app.apply_ai_action(ask(&app, "here"));
+    assert!(
+        matches!(ai_sent.try_recv(), Ok(AiCommand::Run { .. })),
+        "the command that runs here is refused on a local-only profile"
+    );
+
+    connect_as(&mut app, Environment::Test, false, "reporting");
+    app.apply_ai_action(ask(&app, "cloud"));
+    assert!(
+        matches!(ai_sent.try_recv(), Ok(AiCommand::Run { .. })),
+        "a cloud provider is refused on a profile without the rule"
+    );
+}
+
+// a provider deleted in the settings window can still be the one the panel holds: a request for it
+// must not start anything, and has to say why nothing happens.
+#[test]
+fn a_request_for_a_provider_that_is_gone_is_refused() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    let (ai_sent, _ai_events) = hold_ai(&mut app);
+    connect_to(&mut app, "example.test", "reporting");
+    seed_providers(&mut app, &[provider("here", "qwen", true)]);
+
+    app.apply_ai_action(AiAction::Request {
+        task: Task::Explain,
+        include_rows: false,
+        provider_id: 999,
+    });
+
+    assert!(ai_sent.try_recv().is_err(), "a request went out anyway");
+    assert!(
+        names(&texts(|ui| app.show_status(ui)), PROVIDER_GONE),
+        "the refusal is not said"
+    );
+}
+
+// a request the AI thread cannot take is said in the status line, and the panel does not start
+// following it: a panel following a request that never answers has no way out but Cancel.
+#[test]
+fn a_request_the_ai_thread_cannot_take_is_said() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    let (ai_sent, ai_events) = hold_ai(&mut app);
+    connect_to(&mut app, "example.test", "reporting");
+    seed_providers(&mut app, &[provider("here", "qwen", true)]);
+    drop(ai_sent);
+
+    app.apply_ai_action(ask(&app, "here"));
+    ai_events
+        .send(AiEvent::Chunk {
+            request_id: 1,
+            text: "antwoord".to_owned(),
+        })
+        .unwrap();
+    app.drain_ai_events();
+
+    assert!(
+        names(&texts(|ui| app.show_status(ui)), AI_THREAD_STOPPED),
+        "the dead thread is not said"
+    );
+    assert!(
+        !names(&ai_frame(&mut app, &egui::Context::default()), "antwoord"),
+        "the panel follows a request the thread never took"
     );
 }
 
@@ -195,29 +348,67 @@ fn without_include_results_the_prompt_holds_no_rows() {
     assert!(with.contains("rowvalue"), "the prompt holds {with}");
 }
 
-// Explain and Fix error work from what the user selected and what the server said last: a prompt
-// without them answers about the whole buffer and the wrong problem.
+// the context holds the first result set of the tab, not the last: the question is about the query
+// on screen, and a second set can be anything the user ran below it.
 #[test]
-fn the_selection_and_the_last_error_travel_with_the_request() {
+fn the_prompt_holds_the_first_result_set_of_the_tab() {
     let (mut app, _sent, _events) = app_on_test_channels();
     let (ai_sent, _ai_events) = hold_ai(&mut app);
     connect_to(&mut app, "example.test", "reporting");
     seed_providers(&mut app, &[provider("here", "qwen", true)]);
-    app.tabs
-        .active()
-        .editor
-        .set_text("SELECT * FROM dbo.Orders WHERE".to_owned());
-    app.editor_selection = Some("FROM dbo.Orders WHERE".to_owned());
-    app.session.status = Status::Failed("Incorrect syntax near 'WHERE'.".to_owned());
+    app.tabs.active().sets.push(chunk(1, 1, "firstvalue"));
+    app.tabs.active().sets.push(chunk(1, 1, "secondvalue"));
+
+    let prompt = asked_prompt(&mut app, &ai_sent, true);
+    assert!(prompt.contains("firstvalue"), "the prompt holds {prompt}");
+    assert!(!prompt.contains("secondvalue"), "the prompt holds {prompt}");
+}
+
+// the selection that reaches the prompt is cut at character indices and in the order the cursor
+// came back from: byte offsets cut the wrong text after an é, an unordered range cuts nothing at
+// all or cuts the buffer in half.
+#[test]
+fn the_selection_of_the_buffer_travels_with_the_request() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    let (ai_sent, _ai_events) = hold_ai(&mut app);
+    connect_to(&mut app, "example.test", "reporting");
+    seed_providers(&mut app, &[provider("here", "qwen", true)]);
+    let buffer = "SELECT 'éé' FROM dbo.Orders";
+    app.tabs.active().editor.set_text(buffer.to_owned());
+    select_in_editor(&mut app, &egui::Context::default(), buffer, 12);
 
     let prompt = asked_prompt(&mut app, &ai_sent, false);
     assert!(
-        prompt.contains("```sql\nFROM dbo.Orders WHERE\n```"),
+        prompt.contains("```sql\nFROM dbo.Orders\n```"),
         "the prompt holds {prompt}"
     );
+}
+
+// the error a request is told about belongs to the tab on screen: the last query of the session can
+// be another tab's, and pairing this buffer with that error sends `Fix error` at the wrong script.
+#[test]
+fn the_error_of_the_prompt_is_the_error_of_the_tab_on_screen() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    let (ai_sent, _ai_events) = hold_ai(&mut app);
+    connect_to(&mut app, "example.test", "reporting");
+    seed_providers(&mut app, &[provider("here", "qwen", true)]);
+    app.tabs.active().editor.set_text("SELCT 1".to_owned());
+    app.tabs.active().status = Status::Failed("Incorrect syntax near 'SELCT'.".to_owned());
+    app.tabs.add();
+    app.tabs.active().editor.set_text("SELECT 2".to_owned());
+
+    let clean = asked_prompt(&mut app, &ai_sent, false);
     assert!(
-        prompt.contains("Incorrect syntax near 'WHERE'."),
-        "the prompt holds {prompt}"
+        !clean.contains("Incorrect syntax near 'SELCT'."),
+        "the prompt holds {clean}"
+    );
+    assert!(!clean.contains("## Last error"), "the prompt holds {clean}");
+
+    app.tabs.select(0);
+    let failed = asked_prompt(&mut app, &ai_sent, false);
+    assert!(
+        failed.contains("Incorrect syntax near 'SELCT'."),
+        "the prompt holds {failed}"
     );
 }
 
@@ -230,11 +421,7 @@ fn the_panel_follows_the_answer_of_the_request_the_app_started() {
     connect_to(&mut app, "example.test", "reporting");
     seed_providers(&mut app, &[provider("here", "qwen", true)]);
     app.tabs.active().editor.set_text("SELECT 1".to_owned());
-    app.apply_ai_action(AiAction::Request {
-        task: Task::Explain,
-        include_rows: false,
-        provider_id: provider_id(&app, "here"),
-    });
+    app.apply_ai_action(ask(&app, "here"));
     let (request_id, _) = sent_request(&ai_sent);
 
     ai_events
@@ -260,7 +447,7 @@ fn the_panel_follows_the_answer_of_the_request_the_app_started() {
 }
 
 // an inserted block goes where the cursor stood: at the end of the buffer it lands away from the
-// statement being written, over it it takes the statement away.
+// statement being written, over it it takes that statement away.
 #[test]
 fn an_inserted_block_lands_where_the_cursor_stood() {
     let (mut app, _sent, _events) = app_on_test_channels();
@@ -274,6 +461,19 @@ fn an_inserted_block_lands_where_the_cursor_stood() {
     app.apply_ai_action(AiAction::Insert("id".to_owned()));
 
     assert_eq!(app.tabs.active().editor.text, "SELECT id FROM t");
+}
+
+// Replace puts the block in the buffer in place of what is there: inserted it leaves the old
+// statement standing, dropped it leaves the question unanswered.
+#[test]
+fn a_replaced_block_takes_the_buffer() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    connect_to(&mut app, "example.test", "reporting");
+    app.tabs.active().editor.set_text("SELECT 1".to_owned());
+
+    app.apply_ai_action(AiAction::Replace("SELECT 2".to_owned()));
+
+    assert_eq!(app.tabs.active().editor.text, "SELECT 2");
 }
 
 // a block the panel offers runs like any other script: a run that went past the gate would write
@@ -300,8 +500,8 @@ fn a_block_run_replaces_the_buffer_and_goes_through_the_gate() {
 }
 
 // the settings window is reached from the connection bar and starts from what the store holds:
-// without the button no AI command can be configured, from an empty list a saved one is edited
-// as a new one.
+// without the button no AI command can be configured, and from an empty list a saved one is
+// edited as a new one.
 #[test]
 fn the_settings_button_in_the_bar_opens_the_window_with_the_stored_providers() {
     let (mut app, _sent, _events) = app_on_test_channels();
