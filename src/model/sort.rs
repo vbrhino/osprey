@@ -49,7 +49,7 @@ pub fn sort_order(rs: &ResultSet, col: usize, kind: ValueKind, descending: bool)
     let keys = keys_of(rs, col, kind);
     let mut order: Vec<u32> = (0..keys.len() as u32).collect();
     order.sort_by(|a, b| {
-        let ordering = compare(&keys[(*a) as usize], &keys[(*b) as usize], kind);
+        let ordering = compare(&keys[*a as usize], &keys[*b as usize], kind);
         if descending {
             ordering.reverse()
         } else {
@@ -65,7 +65,8 @@ enum Key<'a> {
     Null,
     /// A cell of a Number column that read as a number.
     Number(f64),
-    /// Cell text: compared ignoring case in a Text column, as it is in any other.
+    /// Cell text: ignoring case in a Text column, by its bytes in any other, including the cells of a
+    /// Number column that did not parse.
     Text(&'a str),
 }
 
@@ -82,13 +83,14 @@ fn keys_of(rs: &ResultSet, col: usize, kind: ValueKind) -> Vec<Key<'_>> {
         .collect()
 }
 
-/// Order of two keys of a `kind` column: NULL first, then numbers, then text that is not a number.
+/// Order of two keys of a `kind` column: NULL first, then numbers in total order — so `NaN` and
+/// infinity have one place in it — then text that did not read as a number.
 fn compare(a: &Key<'_>, b: &Key<'_>, kind: ValueKind) -> Ordering {
     match (a, b) {
         (Key::Null, Key::Null) => Ordering::Equal,
         (Key::Null, _) => Ordering::Less,
         (_, Key::Null) => Ordering::Greater,
-        (Key::Number(x), Key::Number(y)) => x.partial_cmp(y).unwrap_or(Ordering::Equal),
+        (Key::Number(x), Key::Number(y)) => x.total_cmp(y),
         (Key::Number(_), _) => Ordering::Less,
         (_, Key::Number(_)) => Ordering::Greater,
         (Key::Text(x), Key::Text(y)) => {
@@ -227,36 +229,100 @@ mod tests {
         );
     }
 
-    // NULL is not the empty string: it leads ascending and trails descending instead of sorting as
-    // the zero-length text it leaves in the arena.
+    // NULL is not the empty string, in any kind: it leads ascending and trails descending instead of
+    // sorting as the zero-length text it leaves in the arena.
     #[test]
     fn null_sorts_first_ascending_and_last_descending() {
-        let rs = set(&[("x", "int")], &[Some("5"), None, Some("1"), None]);
+        let rs = set(
+            &[("aantal", "int"), ("opmerking", "varchar")],
+            &[
+                Some("5"),
+                Some("b"),
+                None,
+                None,
+                Some("1"),
+                Some("a"),
+                None,
+                None,
+            ],
+        );
         let ascending = sort_order(&rs, 0, ValueKind::Number, false);
         assert_eq!(sorted(&rs, &ascending, 0), ["-", "-", "1", "5"]);
         let descending = sort_order(&rs, 0, ValueKind::Number, true);
         assert_eq!(sorted(&rs, &descending, 0), ["5", "1", "-", "-"]);
+        let ascending = sort_order(&rs, 1, ValueKind::Text, false);
+        assert_eq!(sorted(&rs, &ascending, 1), ["-", "-", "a", "b"]);
+        let descending = sort_order(&rs, 1, ValueKind::Text, true);
+        assert_eq!(sorted(&rs, &descending, 1), ["b", "a", "-", "-"]);
     }
 
-    // descending built by reversing an ascending sort flips rows that compare equal: equal keys keep
-    // the original row order, in both directions.
+    // descending built by reversing an ascending sort, or a tie broken by the value behind it, flips
+    // rows that compare equal: every kind of tie keeps the original row order, in both directions.
     #[test]
     fn equal_rows_keep_their_original_order_in_both_directions() {
         let rs = set(
-            &[("status", "varchar"), ("rij", "int")],
+            &[("status", "varchar"), ("waarde", "int"), ("rij", "int")],
             &[
                 Some("Geluk"),
+                None,
                 Some("1"),
                 Some("geluk"),
+                Some("1"),
                 Some("2"),
                 Some("GELUK"),
+                Some("1.0"),
                 Some("3"),
+                Some("geluk"),
+                None,
+                Some("4"),
+                Some("Geluk"),
+                Some("geen"),
+                Some("5"),
+                Some("geluk"),
+                Some("geen"),
+                Some("6"),
             ],
         );
-        let ascending = sort_order(&rs, 0, ValueKind::Text, false);
-        assert_eq!(sorted(&rs, &ascending, 1), ["1", "2", "3"]);
-        let descending = sort_order(&rs, 0, ValueKind::Text, true);
-        assert_eq!(sorted(&rs, &descending, 1), ["1", "2", "3"]);
+        let text_ascending = sort_order(&rs, 0, ValueKind::Text, false);
+        assert_eq!(
+            sorted(&rs, &text_ascending, 2),
+            ["1", "2", "3", "4", "5", "6"]
+        );
+        let text_descending = sort_order(&rs, 0, ValueKind::Text, true);
+        assert_eq!(
+            sorted(&rs, &text_descending, 2),
+            ["1", "2", "3", "4", "5", "6"]
+        );
+        let number_ascending = sort_order(&rs, 1, ValueKind::Number, false);
+        assert_eq!(
+            sorted(&rs, &number_ascending, 2),
+            ["1", "4", "2", "3", "5", "6"]
+        );
+        let number_descending = sort_order(&rs, 1, ValueKind::Number, true);
+        assert_eq!(
+            sorted(&rs, &number_descending, 2),
+            ["5", "6", "2", "3", "1", "4"]
+        );
+    }
+
+    // a Number cell reading NaN compared Equal to everything breaks the total order `sort_by` requires,
+    // which can panic: NaN and infinity need one place in the order, before the text that never parsed.
+    #[test]
+    fn non_finite_numbers_have_one_place_in_the_order() {
+        let rs = set(
+            &[("getal", "float")],
+            &["10", "NaN", "-inf", "9", "geen"].map(Some),
+        );
+        let ascending = sort_order(&rs, 0, ValueKind::Number, false);
+        assert_eq!(
+            sorted(&rs, &ascending, 0),
+            ["-inf", "9", "10", "NaN", "geen"]
+        );
+        let descending = sort_order(&rs, 0, ValueKind::Number, true);
+        assert_eq!(
+            sorted(&rs, &descending, 0),
+            ["geen", "NaN", "10", "9", "-inf"]
+        );
     }
 
     // cells are stored row-major: sorting the second column steps a whole row at a time, not one cell.
@@ -312,8 +378,12 @@ mod tests {
             name: "id".to_owned(),
             type_name: "int".to_owned(),
         }]);
-        for row in 0..rows {
-            let value = (rows - row).to_string();
+        let mut seed = 0x2545_F491_4F6C_DD1D_u64;
+        for _ in 0..rows {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let value = (seed % rows as u64).to_string();
             rs.push_cell(|text| {
                 text.push_str(&value);
                 true
