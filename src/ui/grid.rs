@@ -1,7 +1,10 @@
 //! The result grid: column widths, a table that draws only visible rows, and the selected cell.
 
+use egui::RichText;
+
 use crate::model::export::{Format, export};
 use crate::model::result::ResultSet;
+use crate::ui::icons;
 
 /// Text shown for a NULL cell; its length is also what a NULL contributes to a column width.
 const NULL_TEXT: &str = "NULL";
@@ -23,13 +26,49 @@ const ARROW_KEYS: [(egui::Key, isize, isize); 4] = [
     (egui::Key::ArrowRight, 0, 1),
 ];
 
+/// Menu entry of a column header that adds a filter for that column.
+const FILTER_ON_COLUMN: &str = "Filter on column";
+
+/// Menu entry of a cell that keeps the rows with the clicked value.
+const FILTER_ON_VALUE: &str = "Filter on this value";
+
+/// Menu entry of a cell that drops the rows with the clicked value.
+const EXCLUDE_VALUE: &str = "Exclude this value";
+
 /// The cell the user picked: what a copy takes and what the arrow keys move.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Selection {
-    /// Row of the cell, counted over the whole result set, not only the rows on screen.
+    /// Display row of the cell, counted over the rows on screen; under a [`GridView::order`] the
+    /// caller maps it to the row of the result set.
     pub row: usize,
     /// Column of the cell, not counting the row-number column.
     pub col: usize,
+}
+
+/// How a grid is drawn: in which row order, which column is sorted, and what its menus offer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GridView<'a> {
+    /// Display row `i` shows source row `order[i]`; `None` draws the rows of the set in their own order.
+    pub order: Option<&'a [u32]>,
+    /// The column the rows are sorted on and whether that is descending; `None` while nothing is sorted.
+    pub sorted: Option<(usize, bool)>,
+    /// Whether the header and cell menus offer filtering.
+    pub filterable: bool,
+}
+
+/// What a click in the grid asks the caller to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GridAction {
+    /// The header of this column was clicked: cycle its sort.
+    Sort(usize),
+    /// `Filter on column` in the menu of this column's header.
+    FilterColumn(usize),
+    /// `Filter on this value` or `Exclude this value` in the menu of a cell; `row` is the source row.
+    FilterValue {
+        col: usize,
+        row: usize,
+        exclude: bool,
+    },
 }
 
 /// Width per column: the widest of the header and the first `sample_rows` cells, `char_width` per character, clamped to `[min, max]`.
@@ -56,7 +95,9 @@ pub fn column_widths(
         .collect()
 }
 
-/// Draws the grid; clicking a cell selects it. Returns the selection after this frame.
+/// Draws the grid; clicking a cell selects it, clicking a header asks to sort that column, and
+/// right-clicking a header or a cell offers filtering while [`GridView::filterable`] is on. Returns
+/// the selection after this frame and what the grid asks for.
 ///
 /// A caller that passes `Some` owns the selection and nothing is kept here. A caller that passes
 /// `None` every frame keeps it in egui's state under [`SELECTION_ID`], which every grid in this
@@ -66,14 +107,18 @@ pub fn show_grid(
     rs: &ResultSet,
     widths: &[f32],
     selected: Option<Selection>,
-) -> Option<Selection> {
+    view: &GridView<'_>,
+) -> (Option<Selection>, Option<GridAction>) {
     debug_assert_eq!(
         widths.len(),
         rs.columns().len(),
         "one width per column, otherwise cells land in the wrong column"
     );
     let row_height = ui.text_style_height(&egui::TextStyle::Body);
-    let rows = rs.row_count();
+    // a grid cell is clicked to be selected and to open its menu, not to select its text: a
+    // selectable label would take that click.
+    ui.style_mut().interaction.selectable_labels = false;
+    let rows = display_rows(rs, view.order);
     let cols = rs.columns().len();
 
     let state_id = ui.make_persistent_id(SELECTION_ID);
@@ -85,13 +130,18 @@ pub fn show_grid(
         .filter(|cell| cell.row < rows && cell.col < cols);
 
     let mut moved = None;
+    let mut asked = None;
     if ui.rect_contains_pointer(ui.available_rect_before_wrap())
         && let Some(current) = selection
     {
         moved = ui.input_mut(|input| arrow_move(input, current, rows, cols));
         selection = moved.or(selection);
         if let Some(current) = selection {
-            copy_shortcut(ui, rs, current);
+            let source = Selection {
+                row: source_row(view.order, current.row),
+                col: current.col,
+            };
+            copy_shortcut(ui, rs, source);
         }
     }
 
@@ -119,25 +169,61 @@ pub fn show_grid(
                 header.col(|ui| {
                     ui.strong("#");
                 });
-                for column in rs.columns() {
+                for (col, column) in rs.columns().iter().enumerate() {
+                    let sorted = view.sorted.filter(|(sorted, _)| *sorted == col);
+                    // an unsorted header is painted from the column name itself, without a copy.
+                    let label = match sorted {
+                        Some((_, descending)) => RichText::new(format!(
+                            "{} {}",
+                            if descending {
+                                icons::SORT_DESCENDING
+                            } else {
+                                icons::SORT_ASCENDING
+                            },
+                            column.name
+                        ))
+                        .strong(),
+                        None => RichText::new(column.name.as_str()).strong(),
+                    };
+                    let mut header_cell = None;
                     header.col(|ui| {
-                        ui.strong(&column.name);
+                        header_cell = Some(
+                            ui.add(
+                                egui::Button::new(label)
+                                    .frame(false)
+                                    .truncate()
+                                    .min_size(ui.available_size()),
+                            ),
+                        );
                     });
+                    // the button fills the header cell, so its response is the cell's: a click
+                    // anywhere in the header sorts the column.
+                    if let Some(response) = header_cell {
+                        if response.clicked() {
+                            asked = Some(GridAction::Sort(col));
+                        }
+                        if view.filterable {
+                            response.context_menu(|ui| {
+                                if ui.button(FILTER_ON_COLUMN).clicked() {
+                                    asked = Some(GridAction::FilterColumn(col));
+                                    ui.close();
+                                }
+                            });
+                        }
+                    }
                 }
             })
             .body(|body| {
                 body.rows(row_height, rows, |mut row| {
-                    let row_index = row.index();
+                    let display = row.index();
+                    let source = source_row(view.order, display);
                     row.col(|ui| {
-                        ui.weak((row_index + 1).to_string());
+                        ui.weak((display + 1).to_string());
                     });
                     for col in 0..cols {
-                        let cell = Selection {
-                            row: row_index,
-                            col,
-                        };
+                        let cell = Selection { row: display, col };
                         row.set_selected(selection == Some(cell));
-                        let (_, response) = row.col(|ui| match rs.cell(row_index, col) {
+                        let (_, response) = row.col(|ui| match rs.cell(source, col) {
                             Some(text) => {
                                 ui.add(egui::Label::new(text).truncate());
                             }
@@ -147,6 +233,26 @@ pub fn show_grid(
                         });
                         if response.clicked() {
                             selection = Some(cell);
+                        }
+                        if view.filterable {
+                            response.context_menu(|ui| {
+                                if ui.button(FILTER_ON_VALUE).clicked() {
+                                    asked = Some(GridAction::FilterValue {
+                                        col,
+                                        row: source,
+                                        exclude: false,
+                                    });
+                                    ui.close();
+                                }
+                                if ui.button(EXCLUDE_VALUE).clicked() {
+                                    asked = Some(GridAction::FilterValue {
+                                        col,
+                                        row: source,
+                                        exclude: true,
+                                    });
+                                    ui.close();
+                                }
+                            });
                         }
                         if moved == Some(cell) {
                             moved_cell = Some(response.rect);
@@ -164,13 +270,23 @@ pub fn show_grid(
         ui.ctx()
             .data_mut(|data| data.insert_temp(state_id, selection));
     }
-    selection
+    (selection, asked)
+}
+
+/// The rows the grid draws: the rows of the set, or as many as `order` permutes.
+fn display_rows(rs: &ResultSet, order: Option<&[u32]>) -> usize {
+    order.map_or(rs.row_count(), |order| order.len().min(rs.row_count()))
+}
+
+/// The row of the set behind display row `row`: `order[row]`, or `row` itself without an order.
+fn source_row(order: Option<&[u32]>, row: usize) -> usize {
+    order.map_or(row, |order| order[row] as usize)
 }
 
 /// TSV of one row (no header), for Ctrl+C on a row.
 pub fn row_tsv(rs: &ResultSet, row: usize) -> String {
     let mut out = Vec::new();
-    if export(rs, Some(row..row + 1), Format::Tsv, "", &mut out).is_err() {
+    if export(rs, Some(row..row + 1), None, Format::Tsv, "", &mut out).is_err() {
         return String::new();
     }
     let text = String::from_utf8(out).unwrap_or_default();
@@ -197,8 +313,9 @@ fn arrow_move(
     None
 }
 
-/// Ctrl+C copies the text of the selected cell, Ctrl+Shift+C its whole row.
-fn copy_shortcut(ui: &mut egui::Ui, rs: &ResultSet, selected: Selection) {
+/// Ctrl+C copies the text of the selected cell, Ctrl+Shift+C its whole row; both read the row of
+/// the set under the row on screen.
+fn copy_shortcut(ui: &mut egui::Ui, rs: &ResultSet, source: Selection) {
     let row = ui.input_mut(|input| {
         input.consume_shortcut(&egui::KeyboardShortcut::new(
             egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
@@ -209,10 +326,10 @@ fn copy_shortcut(ui: &mut egui::Ui, rs: &ResultSet, selected: Selection) {
     let cell = !row && !ui.ctx().text_edit_focused() && ui.input_mut(take_copy);
 
     if row {
-        ui.ctx().copy_text(row_tsv(rs, selected.row));
+        ui.ctx().copy_text(row_tsv(rs, source.row));
     } else if cell {
         ui.ctx().copy_text(
-            rs.cell(selected.row, selected.col)
+            rs.cell(source.row, source.col)
                 .unwrap_or_default()
                 .to_owned(),
         );
@@ -321,17 +438,42 @@ mod tests {
         assert_eq!(column_widths(&rs, 10, 8.0, 40.0, 200.0), vec![40.0, 200.0]);
     }
 
-    /// One frame on a fixed screen: the grid drawn with `selected` and `events` as its only input;
-    /// the selection it returned and the text it asked the platform to copy.
-    fn frame(
+    /// What one frame of the grid did: the selection it returned, what it asked the caller for, the
+    /// text it asked the platform to copy, and what it drew and where.
+    struct Drawn {
+        selected: Option<Selection>,
+        asked: Option<GridAction>,
+        copied: String,
+        painted: Vec<(String, egui::Pos2)>,
+    }
+
+    impl Drawn {
+        /// The text the grid drew this frame, in the order it painted it.
+        fn texts(&self) -> Vec<&str> {
+            self.painted.iter().map(|(text, _)| text.as_str()).collect()
+        }
+
+        /// Where this frame drew `wanted`: the point to click to hit it.
+        fn center(&self, wanted: &str) -> egui::Pos2 {
+            self.painted
+                .iter()
+                .find_map(|(text, center)| (text == wanted).then_some(*center))
+                .unwrap_or_else(|| panic!("{wanted} is drawn"))
+        }
+    }
+
+    /// One frame on a fixed screen: the grid drawn with `selected`, `view` and `events` as its only input.
+    fn frame_of(
         ctx: &egui::Context,
         rs: &ResultSet,
         widths: &[f32],
         selected: Option<Selection>,
+        view: &GridView<'_>,
         events: &[egui::Event],
-    ) -> (Option<Selection>, String) {
+    ) -> Drawn {
         let mut shown = None;
-        let mut out = ctx.run_ui(
+        let mut asked = None;
+        let out = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_max(
                     egui::Pos2::ZERO,
@@ -340,9 +482,19 @@ mod tests {
                 events: events.to_vec(),
                 ..Default::default()
             },
-            |ui| shown = show_grid(ui, rs, widths, selected),
+            |ui| (shown, asked) = show_grid(ui, rs, widths, selected, view),
         );
-        out.textures_delta.clear();
+        let painted = out
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some((
+                    text.galley.text().to_owned(),
+                    clipped.shape.visual_bounding_rect().center(),
+                )),
+                _ => None,
+            })
+            .collect();
         let copied = out
             .platform_output
             .commands
@@ -352,12 +504,57 @@ mod tests {
                 _ => None,
             })
             .unwrap_or_default();
-        (shown, copied)
+        out.drop_without_applying_deltas();
+        Drawn {
+            selected: shown,
+            asked,
+            copied,
+            painted,
+        }
+    }
+
+    /// One frame of a grid with no order, no sorted column and no filtering.
+    fn frame(
+        ctx: &egui::Context,
+        rs: &ResultSet,
+        widths: &[f32],
+        selected: Option<Selection>,
+        events: &[egui::Event],
+    ) -> Drawn {
+        frame_of(ctx, rs, widths, selected, &GridView::default(), events)
     }
 
     /// The pointer over the grid: copy and arrow keys only reach a grid that is hovered.
     fn hover() -> egui::Event {
         egui::Event::PointerMoved(egui::pos2(20.0, 20.0))
+    }
+
+    /// A press and release of the primary button at `pos`, with the move that puts the pointer there.
+    fn click_in(pos: egui::Pos2) -> Vec<egui::Event> {
+        click_with(pos, egui::PointerButton::Primary)
+    }
+
+    /// A press and release of the secondary button at `pos`: how a context menu opens.
+    fn right_click_in(pos: egui::Pos2) -> Vec<egui::Event> {
+        click_with(pos, egui::PointerButton::Secondary)
+    }
+
+    fn click_with(pos: egui::Pos2, button: egui::PointerButton) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                pressed: true,
+                button,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos,
+                pressed: false,
+                button,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
     }
 
     fn key(arrow: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
@@ -378,22 +575,24 @@ mod tests {
         let rs = table(&["a", "b"], &[Some("one"), None]);
         let widths = vec![40.0, 40.0];
 
-        let (_, copied) = frame(
+        let copied = frame(
             &ctx,
             &rs,
             &widths,
             Some(Selection { row: 0, col: 0 }),
             &[hover(), egui::Event::Copy],
-        );
+        )
+        .copied;
         assert_eq!(copied, "one");
 
-        let (_, copied) = frame(
+        let copied = frame(
             &ctx,
             &rs,
             &widths,
             Some(Selection { row: 0, col: 1 }),
             &[hover(), egui::Event::Copy],
-        );
+        )
+        .copied;
         assert_eq!(copied, "");
     }
 
@@ -404,7 +603,7 @@ mod tests {
         let ctx = egui::Context::default();
         let rs = table(&["a", "b"], &[Some("one"), Some("t\tyo")]);
         let widths = vec![40.0, 40.0];
-        let (_, copied) = frame(
+        let copied = frame(
             &ctx,
             &rs,
             &widths,
@@ -416,7 +615,8 @@ mod tests {
                     egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
                 ),
             ],
-        );
+        )
+        .copied;
         assert_eq!(copied, "one\tt yo");
     }
 
@@ -430,35 +630,276 @@ mod tests {
         let first = Selection { row: 0, col: 0 };
         let last = Selection { row: 1, col: 1 };
 
-        let (moved, _) = frame(
+        let moved = frame(
             &ctx,
             &rs,
             &widths,
             Some(first),
             &[hover(), key(egui::Key::ArrowDown, egui::Modifiers::NONE)],
-        );
+        )
+        .selected;
         assert_eq!(moved, Some(Selection { row: 1, col: 0 }));
 
         for arrow in [egui::Key::ArrowUp, egui::Key::ArrowLeft] {
-            let (moved, _) = frame(
+            let moved = frame(
                 &ctx,
                 &rs,
                 &widths,
                 Some(first),
                 &[hover(), key(arrow, egui::Modifiers::NONE)],
-            );
+            )
+            .selected;
             assert_eq!(moved, Some(first), "{arrow:?} moves past the first cell");
         }
 
         for arrow in [egui::Key::ArrowDown, egui::Key::ArrowRight] {
-            let (moved, _) = frame(
+            let moved = frame(
                 &ctx,
                 &rs,
                 &widths,
                 Some(last),
                 &[hover(), key(arrow, egui::Modifiers::NONE)],
-            );
+            )
+            .selected;
             assert_eq!(moved, Some(last), "{arrow:?} moves past the last cell");
+        }
+    }
+
+    // the grid draws the rows in the order it is handed and numbers them by screen position: numbering
+    // the source row puts a number in the grid that no click, copy or viewer can reach.
+    #[test]
+    fn an_order_draws_the_source_rows_in_display_order() {
+        let ctx = egui::Context::default();
+        let rs = table(&["c"], &[Some("one"), Some("two"), Some("three")]);
+        let widths = vec![40.0];
+        let order = [2, 0];
+        let view = GridView {
+            order: Some(&order),
+            ..GridView::default()
+        };
+
+        let drawn = frame_of(&ctx, &rs, &widths, None, &view, &[]);
+        assert_eq!(drawn.texts(), ["#", "c", "1", "three", "2", "one"]);
+    }
+
+    // Ctrl+C and Ctrl+Shift+C take the row of the set under the display row: copying the display row
+    // hands over another row than the one the user sees and points at.
+    #[test]
+    fn copy_under_an_order_takes_the_source_row_under_the_display_row() {
+        let ctx = egui::Context::default();
+        let rs = table(
+            &["a", "b"],
+            &[Some("one"), Some("uno"), Some("two"), Some("dos")],
+        );
+        let widths = vec![40.0, 40.0];
+        let order = [1, 0];
+        let view = GridView {
+            order: Some(&order),
+            ..GridView::default()
+        };
+        // display row 1 is source row 0.
+        let selected = Some(Selection { row: 1, col: 0 });
+
+        let copied = frame_of(
+            &ctx,
+            &rs,
+            &widths,
+            selected,
+            &view,
+            &[hover(), egui::Event::Copy],
+        )
+        .copied;
+        assert_eq!(copied, "one");
+
+        let copied = frame_of(
+            &ctx,
+            &rs,
+            &widths,
+            selected,
+            &view,
+            &[
+                hover(),
+                key(
+                    egui::Key::C,
+                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                ),
+            ],
+        )
+        .copied;
+        assert_eq!(copied, "one\tuno");
+    }
+
+    // a click in a header asks to sort that column, anywhere in the cell: a header that only answers
+    // on its label leaves the wide part of the column dead, and an off-by-one sorts another column.
+    #[test]
+    fn a_header_click_asks_to_sort_that_column() {
+        let ctx = egui::Context::default();
+        let rs = table(&["left", "right"], &[Some("1"), Some("2")]);
+        let widths = vec![120.0, 120.0];
+        let header = frame_of(&ctx, &rs, &widths, None, &GridView::default(), &[]).center("right");
+
+        let asked = frame_of(
+            &ctx,
+            &rs,
+            &widths,
+            None,
+            &GridView::default(),
+            &click_in(header),
+        )
+        .asked;
+        assert_eq!(asked, Some(GridAction::Sort(1)));
+
+        let asked = frame_of(
+            &ctx,
+            &rs,
+            &widths,
+            None,
+            &GridView::default(),
+            &click_in(header + egui::vec2(60.0, 0.0)),
+        )
+        .asked;
+        assert_eq!(
+            asked,
+            Some(GridAction::Sort(1)),
+            "the whole header cell answers the click"
+        );
+    }
+
+    // the sorted column carries the arrow of its direction: without it the user cannot tell which
+    // column the rows run in, nor what the next click on that header will do.
+    #[test]
+    fn the_sorted_header_shows_which_way_it_is_sorted() {
+        let ctx = egui::Context::default();
+        let rs = table(&["left", "right"], &[Some("1"), Some("2")]);
+        let widths = vec![80.0, 80.0];
+        let ascending = format!("{} {}", icons::SORT_ASCENDING, "right");
+        let descending = format!("{} {}", icons::SORT_DESCENDING, "right");
+
+        let drawn = frame_of(
+            &ctx,
+            &rs,
+            &widths,
+            None,
+            &GridView {
+                sorted: Some((1, false)),
+                ..GridView::default()
+            },
+            &[],
+        );
+        assert!(drawn.texts().iter().any(|text| *text == ascending));
+        assert!(!drawn.texts().iter().any(|text| *text == descending));
+
+        let drawn = frame_of(
+            &ctx,
+            &rs,
+            &widths,
+            None,
+            &GridView {
+                sorted: Some((1, true)),
+                ..GridView::default()
+            },
+            &[],
+        );
+        assert!(drawn.texts().iter().any(|text| *text == descending));
+    }
+
+    // the cell menu names the row of the set, not the row on screen: a display row here filters on
+    // another value than the one the user right-clicked.
+    #[test]
+    fn a_cell_menu_filters_on_the_value_under_the_pointer() {
+        let rs = table(
+            &["left", "right"],
+            &[Some("one"), Some("uno"), Some("two"), Some("dos")],
+        );
+        let widths = vec![80.0, 80.0];
+        let order = [1, 0];
+        let view = GridView {
+            order: Some(&order),
+            filterable: true,
+            ..GridView::default()
+        };
+
+        for (entry, exclude) in [(FILTER_ON_VALUE, false), (EXCLUDE_VALUE, true)] {
+            let ctx = egui::Context::default();
+            // display row 1 shows source row 0, which holds "one".
+            let cell = frame_of(&ctx, &rs, &widths, None, &view, &[]).center("one");
+            frame_of(&ctx, &rs, &widths, None, &view, &right_click_in(cell));
+            let menu = frame_of(&ctx, &rs, &widths, None, &view, &[]);
+            assert!(
+                menu.texts().contains(&entry),
+                "the menu of a cell offers {entry}"
+            );
+            let asked = frame_of(
+                &ctx,
+                &rs,
+                &widths,
+                None,
+                &view,
+                &click_in(menu.center(entry)),
+            );
+            assert_eq!(
+                asked.asked,
+                Some(GridAction::FilterValue {
+                    col: 0,
+                    row: 0,
+                    exclude,
+                })
+            );
+        }
+    }
+
+    // the header menu names the column it was opened on: report another one and the filter chip
+    // narrows a column the user never touched.
+    #[test]
+    fn a_header_menu_offers_to_filter_that_column() {
+        let ctx = egui::Context::default();
+        let rs = table(&["left", "right"], &[Some("1"), Some("2")]);
+        let widths = vec![80.0, 80.0];
+        let view = GridView {
+            filterable: true,
+            ..GridView::default()
+        };
+        let header = frame_of(&ctx, &rs, &widths, None, &view, &[]).center("right");
+
+        frame_of(&ctx, &rs, &widths, None, &view, &right_click_in(header));
+        let menu = frame_of(&ctx, &rs, &widths, None, &view, &[]);
+        assert!(menu.texts().contains(&FILTER_ON_COLUMN));
+
+        let asked = frame_of(
+            &ctx,
+            &rs,
+            &widths,
+            None,
+            &view,
+            &click_in(menu.center(FILTER_ON_COLUMN)),
+        )
+        .asked;
+        assert_eq!(asked, Some(GridAction::FilterColumn(1)));
+    }
+
+    // a grid whose caller cannot filter must not offer it: the chip its menu adds goes nowhere, so
+    // the entry reads as broken.
+    #[test]
+    fn without_filterable_no_menu_offers_filtering() {
+        let ctx = egui::Context::default();
+        let rs = table(&["left"], &[Some("one")]);
+        let widths = vec![80.0];
+        let drawn = frame_of(&ctx, &rs, &widths, None, &GridView::default(), &[]);
+
+        for wanted in [drawn.center("one"), drawn.center("left")] {
+            frame_of(
+                &ctx,
+                &rs,
+                &widths,
+                None,
+                &GridView::default(),
+                &right_click_in(wanted),
+            );
+            let menu = frame_of(&ctx, &rs, &widths, None, &GridView::default(), &[]);
+            assert!(
+                !menu.texts().iter().any(|text| text.contains("Filter")),
+                "right-clicking {wanted:?} opens no filter menu"
+            );
         }
     }
 }
