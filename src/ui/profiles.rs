@@ -92,6 +92,8 @@ pub struct ProfileForm {
     profile: Profile,
     /// The password typed in this form; empty keeps the stored one.
     password: String,
+    /// The database field as it is typed; empty saves no database, the server's default.
+    database: String,
     /// Why the last Save was refused.
     error: Option<String>,
 }
@@ -99,9 +101,11 @@ pub struct ProfileForm {
 impl ProfileForm {
     /// A form on `profile`, without a typed password and without an error.
     pub fn new(profile: Profile) -> Self {
+        let database = profile.cfg.database.clone().unwrap_or_default();
         Self {
             profile,
             password: String::new(),
+            database,
             error: None,
         }
     }
@@ -120,7 +124,6 @@ impl ProfileForm {
     fn draw(&mut self, ui: &mut egui::Ui) -> Option<FormAction> {
         let editing = self.profile.id.is_some();
         let redis = self.profile.kind == Kind::Redis;
-        let mut database = self.profile.cfg.database.clone().unwrap_or_default();
         ui.heading(if editing {
             EDIT_CONNECTION
         } else {
@@ -191,7 +194,7 @@ impl ProfileForm {
 
                 ui.label(if redis { "Database index" } else { "Database" });
                 ui.add(
-                    egui::TextEdit::singleline(&mut database)
+                    egui::TextEdit::singleline(&mut self.database)
                         .desired_width(FIELD_WIDTH)
                         .hint_text(if redis { "0" } else { "the login's default" }),
                 );
@@ -253,8 +256,8 @@ impl ProfileForm {
         let mut answer = None;
         ui.horizontal(|ui| {
             if ui.button("Save").clicked() {
-                let database = database.trim();
-                self.profile.cfg.database = (!database.is_empty()).then(|| database.to_owned());
+                let typed = self.database.trim().to_owned();
+                self.profile.cfg.database = (!typed.is_empty()).then_some(typed);
                 self.error = validate(&self.profile).err();
                 if self.error.is_none() {
                     answer = Some(FormAction::Save {
@@ -723,15 +726,16 @@ mod tests {
         manager.form.as_ref().expect("the form is open")
     }
 
-    /// What the form has in its database field.
-    fn typed_database(manager: &mut ProfileManager, database: &str) {
-        manager
-            .form
-            .as_mut()
-            .expect("the form is open")
-            .profile
-            .cfg
-            .database = Some(database.into());
+    /// Click the empty field hinted `hint` and type `text` into it: the database field of a SQL
+    /// Server form is hinted "the login's default", of a Redis one "0".
+    fn type_in(manager: &mut ProfileManager, ctx: &egui::Context, hint: &str, text: &str) {
+        let (_, shapes) = frame(manager, ctx, []);
+        frame(manager, ctx, click(center(&shapes, hint)));
+        let typed: Vec<egui::Event> = text
+            .chars()
+            .map(|letter| egui::Event::Text(letter.to_string()))
+            .collect();
+        frame(manager, ctx, typed);
     }
 
     /// The Escape key: the way a modal is told to leave the profile alone.
@@ -1282,6 +1286,42 @@ mod tests {
         );
     }
 
+    // a field rebuilt from the profile every frame throws away what the user typed into it.
+    #[test]
+    fn what_is_typed_into_the_database_field_is_saved() {
+        let ctx = egui::Context::default();
+        let stored = saved(1, "acerta");
+        let mut manager = ProfileManager::new(vec![stored]);
+        editing(&mut manager, &ctx, "acerta");
+
+        type_in(&mut manager, &ctx, "the login's default", "sales");
+        let (_, shapes) = frame(&mut manager, &ctx, []);
+        assert!(texts(&shapes).contains(&"sales"), "the field keeps it");
+
+        let Some(ProfileAction::Save { profile, .. }) = press(&mut manager, &ctx, "Save") else {
+            panic!("the typed database saves");
+        };
+        assert_eq!(profile.cfg.database.as_deref(), Some("sales"));
+    }
+
+    // a Redis profile without an address is a connection that cannot be tried.
+    #[test]
+    fn a_redis_profile_needs_an_address() {
+        let ctx = egui::Context::default();
+        let mut cache = saved(1, "cache");
+        cache.kind = Kind::Redis;
+        cache.cfg.port = 6379;
+        cache.cfg.host = String::new();
+        let mut manager = ProfileManager::new(vec![cache]);
+        editing(&mut manager, &ctx, "cache");
+
+        assert_eq!(press(&mut manager, &ctx, "Save"), None);
+        assert_eq!(
+            form(&manager).error.as_deref(),
+            Some("Enter a host name or address.")
+        );
+    }
+
     // a Redis index the server does not have opens database 0, or fails on the first command; an
     // index saved with the spaces around it reaches the server as text nobody can parse.
     #[test]
@@ -1294,7 +1334,7 @@ mod tests {
         for database in ["16", "-1", "cache"] {
             let mut manager = ProfileManager::new(vec![cache.clone()]);
             editing(&mut manager, &ctx, "cache");
-            typed_database(&mut manager, database);
+            type_in(&mut manager, &ctx, "0", database);
             assert_eq!(press(&mut manager, &ctx, "Save"), None, "{database}");
             assert_eq!(
                 form(&manager).error.as_deref(),
@@ -1306,7 +1346,7 @@ mod tests {
         for (typed, index) in [("15", Some("15")), (" 7 ", Some("7")), ("  ", None)] {
             let mut manager = ProfileManager::new(vec![cache.clone()]);
             editing(&mut manager, &ctx, "cache");
-            typed_database(&mut manager, typed);
+            type_in(&mut manager, &ctx, "0", typed);
             let Some(ProfileAction::Save { profile, .. }) = press(&mut manager, &ctx, "Save")
             else {
                 panic!("{typed:?} saves");
