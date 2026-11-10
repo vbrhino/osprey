@@ -153,7 +153,7 @@ impl App {
         }
         let table = insert_table(self.query_sql.as_deref().unwrap_or_default());
         let mut out = Vec::new();
-        match export(set, None, format, &table, &mut out) {
+        match export(set, None, None, format, &table, &mut out) {
             Ok(()) => {
                 self.copy_error = None;
                 ctx.copy_text(text_of(out));
@@ -253,7 +253,7 @@ fn export_outcome(set: &ResultSet, format: Format, table: &str, path: &Path) -> 
     let written = std::fs::File::create(path)
         .map(std::io::BufWriter::new)
         .and_then(|mut file| {
-            export(set, None, format, table, &mut file)?;
+            export(set, None, None, format, table, &mut file)?;
             file.flush()
         });
     match written {

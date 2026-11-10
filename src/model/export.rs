@@ -58,16 +58,17 @@ impl Format {
     }
 }
 
-/// Writes `rows` (all when None) of `rs` in `format`; `table` names the target of Insert ("[dbo].[t]").
+/// Writes display rows `rows` (all when None) of `rs` in `format`, in the order `order` gives
+/// (display row `i` is source row `order[i]`); `table` names the target of Insert ("[dbo].[t]").
 pub fn export(
     rs: &ResultSet,
     rows: Option<Range<usize>>,
+    order: Option<&[u32]>,
     format: Format,
     table: &str,
     out: &mut dyn Write,
 ) -> io::Result<()> {
-    let rows = rows.unwrap_or(0..rs.row_count());
-    let rows = rows.start..rows.end.min(rs.row_count());
+    let rows = source_rows(rs, order, rows);
     match format {
         Format::Csv => write_csv(rs, rows, out),
         Format::Tsv => write_tsv(rs, rows, out),
@@ -77,8 +78,24 @@ pub fn export(
     }
 }
 
+/// The source rows behind display rows `rows`: mapped through `order`, both clamped to the rows `rs` has.
+fn source_rows<'a>(
+    rs: &'a ResultSet,
+    order: Option<&'a [u32]>,
+    rows: Option<Range<usize>>,
+) -> impl Iterator<Item = usize> + 'a {
+    let display_rows = order.map_or(rs.row_count(), |order| order.len().min(rs.row_count()));
+    let rows = rows.unwrap_or(0..display_rows);
+    (rows.start..rows.end.min(display_rows))
+        .map(move |row| order.map_or(row, |order| order[row] as usize))
+}
+
 /// CSV: header row, then one `\r\n`-terminated line per row.
-fn write_csv(rs: &ResultSet, rows: Range<usize>, out: &mut dyn Write) -> io::Result<()> {
+fn write_csv(
+    rs: &ResultSet,
+    rows: impl Iterator<Item = usize>,
+    out: &mut dyn Write,
+) -> io::Result<()> {
     for (index, column) in rs.columns().iter().enumerate() {
         if index > 0 {
             out.write_all(b",")?;
@@ -111,7 +128,11 @@ fn csv_field(value: &str, out: &mut dyn Write) -> io::Result<()> {
 }
 
 /// TSV: header row, then one `\n`-terminated line per row.
-fn write_tsv(rs: &ResultSet, rows: Range<usize>, out: &mut dyn Write) -> io::Result<()> {
+fn write_tsv(
+    rs: &ResultSet,
+    rows: impl Iterator<Item = usize>,
+    out: &mut dyn Write,
+) -> io::Result<()> {
     for (index, column) in rs.columns().iter().enumerate() {
         if index > 0 {
             out.write_all(b"\t")?;
@@ -148,12 +169,15 @@ fn tsv_field(value: &str, out: &mut dyn Write) -> io::Result<()> {
 }
 
 /// JSON: one array of objects, `[` … `]`, a `,` between the objects.
-fn write_json(rs: &ResultSet, rows: Range<usize>, out: &mut dyn Write) -> io::Result<()> {
+fn write_json(
+    rs: &ResultSet,
+    rows: impl Iterator<Item = usize>,
+    out: &mut dyn Write,
+) -> io::Result<()> {
     let keys = json_keys(rs);
     out.write_all(b"[")?;
-    let first = rows.start;
-    for row in rows {
-        if row > first {
+    for (index, row) in rows.enumerate() {
+        if index > 0 {
             out.write_all(b",")?;
         }
         out.write_all(b"{")?;
@@ -191,7 +215,11 @@ fn json_keys(rs: &ResultSet) -> Vec<String> {
 }
 
 /// Markdown: a header row, a `---` row, then one line per row.
-fn write_markdown(rs: &ResultSet, rows: Range<usize>, out: &mut dyn Write) -> io::Result<()> {
+fn write_markdown(
+    rs: &ResultSet,
+    rows: impl Iterator<Item = usize>,
+    out: &mut dyn Write,
+) -> io::Result<()> {
     out.write_all(b"|")?;
     for column in rs.columns() {
         out.write_all(b" ")?;
@@ -248,7 +276,7 @@ fn markdown_cell(value: &str, out: &mut dyn Write) -> io::Result<()> {
 /// INSERT: one statement per row, `table` as the caller names it, column names quoted.
 fn write_insert(
     rs: &ResultSet,
-    rows: Range<usize>,
+    rows: impl Iterator<Item = usize>,
     table: &str,
     out: &mut dyn Write,
 ) -> io::Result<()> {
@@ -326,9 +354,14 @@ mod tests {
         rs
     }
 
-    fn exported(rs: &ResultSet, rows: Option<Range<usize>>, format: Format) -> String {
+    fn exported(
+        rs: &ResultSet,
+        rows: Option<Range<usize>>,
+        order: Option<&[u32]>,
+        format: Format,
+    ) -> String {
         let mut out = Vec::new();
-        export(rs, rows, format, "[dbo].[persoon]", &mut out).unwrap();
+        export(rs, rows, order, format, "[dbo].[persoon]", &mut out).unwrap();
         String::from_utf8(out).unwrap()
     }
 
@@ -358,7 +391,7 @@ mod tests {
         ]
         .join("\r\n")
             + "\r\n";
-        assert_eq!(exported(&rs, None, Format::Csv), want);
+        assert_eq!(exported(&rs, None, None, Format::Csv), want);
     }
 
     // a tab, CR or LF inside a value would move a cell into the next column or split the row:
@@ -370,7 +403,7 @@ mod tests {
             &[&[Some("x\ty"), Some("p\r\nq\rr\ns")], &[Some("ok"), None]],
         );
         assert_eq!(
-            exported(&rs, None, Format::Tsv),
+            exported(&rs, None, None, Format::Tsv),
             "a\tb\nx y\tp  q r s\nok\t\n"
         );
     }
@@ -387,7 +420,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            exported(&rs, None, Format::Json),
+            exported(&rs, None, None, Format::Json),
             r#"[{"id":"42","notitie":"zei \"hallo\"\n✓ \\ pad"},{"id":null,"notitie":""}]"#
         );
     }
@@ -400,7 +433,7 @@ mod tests {
             &[&[Some("1"), Some("2"), Some("3"), Some("4")]],
         );
         assert_eq!(
-            exported(&rs, None, Format::Json),
+            exported(&rs, None, None, Format::Json),
             r#"[{"v":"1","v_2":"2","w":"3","v_3":"4"}]"#
         );
     }
@@ -411,7 +444,7 @@ mod tests {
     fn json_keys_stay_distinct_when_a_suffix_is_already_taken() {
         let rs = result_set(&["v", "v_2", "v"], &[&[Some("1"), Some("2"), Some("3")]]);
         assert_eq!(
-            exported(&rs, None, Format::Json),
+            exported(&rs, None, None, Format::Json),
             r#"[{"v":"1","v_2":"2","v_3":"3"}]"#
         );
     }
@@ -425,7 +458,7 @@ mod tests {
             &[&[Some("x|y"), Some("p\nq\r\nr\rs")], &[None, Some("z")]],
         );
         assert_eq!(
-            exported(&rs, None, Format::Markdown),
+            exported(&rs, None, None, Format::Markdown),
             "| a | b |\n| --- | --- |\n| x\\|y | p<br>q<br>r<br>s |\n| NULL | z |\n"
         );
     }
@@ -439,12 +472,15 @@ mod tests {
             &[&[Some("1"), Some("2"), Some("3")]],
         );
         assert_eq!(
-            exported(&rs, None, Format::Csv),
+            exported(&rs, None, None, Format::Csv),
             "\"a,b\",x|y,p\tq\r\n1,2,3\r\n"
         );
-        assert_eq!(exported(&rs, None, Format::Tsv), "a,b\tx|y\tp q\n1\t2\t3\n");
         assert_eq!(
-            exported(&rs, None, Format::Markdown),
+            exported(&rs, None, None, Format::Tsv),
+            "a,b\tx|y\tp q\n1\t2\t3\n"
+        );
+        assert_eq!(
+            exported(&rs, None, None, Format::Markdown),
             "| a,b | x\\|y | p\tq |\n| --- | --- | --- |\n| 1 | 2 | 3 |\n"
         );
     }
@@ -461,7 +497,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            exported(&rs, None, Format::Insert),
+            exported(&rs, None, None, Format::Insert),
             "INSERT INTO [dbo].[persoon] ([id], [it's], [a]]b]) VALUES (N'1', N'd''Artagnan', NULL);\n\
              INSERT INTO [dbo].[persoon] ([id], [it's], [a]]b]) VALUES (NULL, N'', N'x');\n"
         );
@@ -472,16 +508,45 @@ mod tests {
     #[test]
     fn rows_range_writes_a_slice_and_clamps_past_the_last_row() {
         let rs = result_set(&["n"], &[&[Some("1")], &[Some("2")], &[Some("3")]]);
-        assert_eq!(exported(&rs, Some(1..99), Format::Csv), "n\r\n2\r\n3\r\n");
         assert_eq!(
-            exported(&rs, Some(1..3), Format::Json),
+            exported(&rs, Some(1..99), None, Format::Csv),
+            "n\r\n2\r\n3\r\n"
+        );
+        assert_eq!(
+            exported(&rs, Some(1..3), None, Format::Json),
             r#"[{"n":"2"},{"n":"3"}]"#
         );
         assert_eq!(
-            exported(&rs, Some(2..3), Format::Insert),
+            exported(&rs, Some(2..3), None, Format::Insert),
             "INSERT INTO [dbo].[persoon] ([n]) VALUES (N'3');\n"
         );
-        assert_eq!(exported(&rs, Some(3..3), Format::Json), "[]");
+        assert_eq!(exported(&rs, Some(3..3), None, Format::Json), "[]");
+    }
+
+    // an order is the order the user sees: the rows leave in that order, `rows` counts display rows, and
+    // a range longer than the order stops at its end instead of writing rows the grid never showed.
+    #[test]
+    fn an_order_writes_the_rows_in_display_order() {
+        let rs = result_set(&["n"], &[&[Some("1")], &[Some("2")], &[Some("3")]]);
+        let order = [2, 0, 1];
+        assert_eq!(
+            exported(&rs, None, Some(&order), Format::Csv),
+            "n\r\n3\r\n1\r\n2\r\n"
+        );
+        assert_eq!(
+            exported(&rs, Some(0..2), Some(&order), Format::Csv),
+            "n\r\n3\r\n1\r\n"
+        );
+        assert_eq!(
+            exported(&rs, Some(1..99), Some(&order[..2]), Format::Csv),
+            "n\r\n1\r\n"
+        );
+        // the comma between objects follows the position in the output, not the row number: an order that
+        // starts above its second row would otherwise glue two objects together.
+        assert_eq!(
+            exported(&rs, None, Some(&order), Format::Json),
+            r#"[{"n":"3"},{"n":"1"},{"n":"2"}]"#
+        );
     }
 
     // no whole-output String: the largest single write stays the size of one cell, not of the result set.
@@ -516,7 +581,7 @@ mod tests {
             largest: 0,
             total: 0,
         };
-        export(&rs, None, Format::Csv, "[t]", &mut out).unwrap();
+        export(&rs, None, None, Format::Csv, "[t]", &mut out).unwrap();
         assert_eq!(
             out.total,
             "a,b,c\r\n".len() + 500 * (3 * cell.len() + 2 + 2)
@@ -546,7 +611,7 @@ mod tests {
         }
         let rs = result_set(&["a"], &[&[Some("1")], &[Some("2")]]);
         let mut out = DiskFull { room: 3 };
-        let error = export(&rs, None, Format::Csv, "[t]", &mut out).unwrap_err();
+        let error = export(&rs, None, None, Format::Csv, "[t]", &mut out).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Other);
     }
 }

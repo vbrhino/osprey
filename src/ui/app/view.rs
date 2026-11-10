@@ -4,7 +4,7 @@ use egui::RichText;
 
 use crate::db::protocol::Command;
 use crate::store::profiles::Profile;
-use crate::ui::grid::{column_widths, show_grid};
+use crate::ui::grid::{GridView, column_widths, show_grid};
 use crate::ui::icons;
 use crate::ui::plan_view::show_plan;
 use crate::ui::profiles::environment_color;
@@ -361,7 +361,18 @@ impl App {
         } else {
             &self.widths[index]
         };
-        self.cell[index] = show_grid(ui, set, widths, self.cell[index]);
+        let (cell, _asked) = show_grid(
+            ui,
+            set,
+            widths,
+            self.cell[index],
+            &GridView {
+                order: None,
+                sorted: None,
+                filterable: false,
+            },
+        );
+        self.cell[index] = cell;
     }
     /// What the query on screen is doing: the tab that runs it says, whichever tab the user is
     /// looking at; once none runs, the session says what its last query did.
