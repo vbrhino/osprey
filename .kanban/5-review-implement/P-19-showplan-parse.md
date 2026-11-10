@@ -45,3 +45,4 @@ As a user, I want the server's showplan XML as a tree of operators with rows and
 - 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-10 11:59 kanban-flow: implement on local
 - 2026-11-10 13:17 kanban-flow: implement on local
+- 2026-11-10 13:41 kanban-flow: STOPPED for the overseer: implement ended rc=1 (no report)
