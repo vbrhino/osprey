@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [P-07]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -25,9 +25,9 @@ As a user in a large database, I want to type a few letters and jump to a table,
 
 ## Acceptance criteria
 
-- [ ] `rank`: exact name (case-insensitive) first, then prefix, then word-start match (each query word matches the start of a `_`/camel-case part, in order: `ord li` → `order_lines`, `OrderLines`), then substring; ties by shorter name, then schema
-- [ ] the palette is a centered window with a search box (focused on open), up to 20 results showing kind icon, `schema.name`; Up/Down/Enter/Esc
-- [ ] Enter on a table or view → `SelectTop`; Shift+Enter → `Definition`; Ctrl+Enter → `InsertName("[s].[n]")`
+- [x] `rank`: exact name (case-insensitive) first, then prefix, then word-start match (each query word matches the start of a `_`/camel-case part, in order: `ord li` → `order_lines`, `OrderLines`), then substring; ties by shorter name, then schema
+- [x] the palette is a centered window with a search box (focused on open), up to 20 results showing kind icon, `schema.name`; Up/Down/Enter/Esc
+- [x] Enter on a table or view → `SelectTop`; Shift+Enter → `Definition`; Ctrl+Enter → `InsertName("[s].[n]")`
 
 ## Artifacts
 
@@ -43,3 +43,4 @@ As a user in a large database, I want to type a few letters and jump to a table,
 - 2026-11-10 11:34 kanban-flow: implement on local
 - 2026-11-10 13:02 kanban-flow: implement on local
 - 2026-11-10 13:17 kanban-flow: facets accept after 1 round(s) on local; merged; functional review: overseer
+- 2026-11-10 14:50 overseer: functional accept — leaf module; ACs covered by its unit tests (431 green on build); visible behaviour re-checked with the app wiring cards → 6-done
