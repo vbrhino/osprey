@@ -1,5 +1,6 @@
 //! Completion candidates from the catalog, read from the tokens before the cursor.
 
+use std::borrow::Cow;
 use std::ops::Range;
 
 use crate::db::catalog::{CatalogObject, ObjectKind, quote_ident};
@@ -102,8 +103,8 @@ pub fn identifier_at(text: &str, cursor: usize) -> Option<(Option<String>, Strin
         parts.push(unquote(&text[from..to]));
         end = to;
     }
-    let name = parts.pop()?;
-    Some((parts.pop(), name))
+    let name = parts.pop()?.into_owned();
+    Some((parts.pop().map(|schema| schema.into_owned()), name))
 }
 
 /// What the token before the cursor asks for.
@@ -115,13 +116,13 @@ enum Trigger<'a> {
 }
 
 /// A table or view a statement names, with the schema it was named under and its alias.
-struct Reference {
-    schema: Option<String>,
-    name: String,
-    alias: Option<String>,
+struct Reference<'a> {
+    schema: Option<Cow<'a, str>>,
+    name: Cow<'a, str>,
+    alias: Option<Cow<'a, str>>,
 }
 
-impl Reference {
+impl Reference<'_> {
     /// Whether `x` before a dot asks for this reference: its alias, its name or its schema.
     fn names(&self, x: &str) -> bool {
         self.alias
@@ -208,7 +209,7 @@ fn statement<'a, 't>(tokens: &'t [Token<'a>]) -> &'t [Token<'a>] {
 /// What the last token of the statement asks for, or nothing where the cursor sits in open text.
 fn trigger<'a>(
     tokens: &[Token<'_>],
-    references: &[Reference],
+    references: &[Reference<'_>],
     table_list: bool,
     catalog: &'a [CatalogObject],
 ) -> Option<Trigger<'a>> {
@@ -241,7 +242,7 @@ fn trigger<'a>(
 /// The tables and views a reference with this qualifier names.
 fn named<'a>(
     qualifier: &str,
-    references: &[Reference],
+    references: &[Reference<'_>],
     catalog: &'a [CatalogObject],
 ) -> Vec<&'a CatalogObject> {
     catalog
@@ -257,7 +258,7 @@ fn named<'a>(
 
 /// The tables and views the statement names, in catalog order.
 fn statement_objects<'a>(
-    references: &[Reference],
+    references: &[Reference<'_>],
     catalog: &'a [CatalogObject],
 ) -> Vec<&'a CatalogObject> {
     catalog
@@ -271,7 +272,7 @@ fn statement_objects<'a>(
 
 /// The table references of the statement in the order they appear, and whether it ends in an open FROM
 /// list: a table after a `,` of such a list is a reference like one after FROM or JOIN.
-fn scan_tables(tokens: &[Token<'_>]) -> (Vec<Reference>, bool) {
+fn scan_tables<'a>(tokens: &[Token<'a>]) -> (Vec<Reference<'a>>, bool) {
     let mut references = Vec::new();
     let mut list = false;
     let mut depth = 0usize;
@@ -307,8 +308,8 @@ fn scan_tables(tokens: &[Token<'_>]) -> (Vec<Reference>, bool) {
 }
 
 /// The table reference starting at `index`, and the index of the first token after it.
-fn reference_at(tokens: &[Token<'_>], index: usize) -> Option<(Reference, usize)> {
-    let mut parts: Vec<String> = Vec::new();
+fn reference_at<'a>(tokens: &[Token<'a>], index: usize) -> Option<(Reference<'a>, usize)> {
+    let mut parts: Vec<Cow<'a, str>> = Vec::new();
     let mut next = index;
     while let Some(token) = tokens.get(next) {
         if !is_name(token, parts.is_empty()) {
@@ -336,14 +337,7 @@ fn reference_at(tokens: &[Token<'_>], index: usize) -> Option<(Reference, usize)
         after += 1;
     }
     let end = if alias.is_some() { after } else { next };
-    Some((
-        Reference {
-            schema,
-            name,
-            alias,
-        },
-        end,
-    ))
+    Some((Reference { schema, name, alias }, end))
 }
 
 /// Columns of `object`, in column order.
@@ -523,15 +517,18 @@ fn word_start(text: &str, index: usize) -> usize {
     start
 }
 
-/// The name a token spells: `[x]` and `"x"` without their quotes, doubled closers folded.
-fn unquote(text: &str) -> String {
-    let close = match text.chars().next() {
-        Some('[') => ']',
-        Some('"') => '"',
-        _ => return text.to_string(),
+/// The name a token spells: `[x]` and `"x"` without their quotes, escaped closers folded.
+fn unquote(text: &str) -> Cow<'_, str> {
+    let escaped = match text.chars().next() {
+        Some('[') => "]]",
+        Some('"') => "\"\"",
+        _ => return Cow::Borrowed(text),
     };
     let inner = &text[1..text.len().saturating_sub(1)];
-    inner.replace(&format!("{close}{close}"), &close.to_string())
+    if !inner.contains(escaped) {
+        return Cow::Borrowed(inner);
+    }
+    Cow::Owned(inner.replace(escaped, &escaped[..1]))
 }
 
 /// The identifier part the cursor sits on: a quoted run, or the word at or before the cursor.
