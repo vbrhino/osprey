@@ -1,16 +1,8 @@
----
-id: N-20
-title: App: explorer and history panels
-type: build
-complexity: hard
-depends_on: [N-19, N-09, N-14, N-16, N-18]
-reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
----
+# Review brief N-20 — facet: architecture
 
+You review ONE facet of card N-20. You do not fix anything; you do not commit.
+
+## The card
 ## Story
 
 As a user, I want the object tree on the left and my query log on the right of the editor, wired to the server and the store, so that I browse, star, load and re-run without typing.
@@ -33,15 +25,19 @@ As a user, I want the object tree on the left and my query log on the right of t
 - [ ] a `UseFailed` shows in the status line in red
 - [ ] left `SidePanel` (resizable, default 260 px) explorer, right `SidePanel` (resizable, default 320 px) history, both only while connected
 
-## Artifacts
 
-- brief (= plan): `.kanban/briefs/N-20.md`
-- design: `.kanban/architecture.md`
-- reports: `.kanban/reports/N-20-*.md`
+## What to judge (only this facet)
 
-## Log
+Judge only this card's commits: `git diff build...HEAD`. The card fills the file(s) `architecture.md`
+assigns to it and implements the exact public signatures listed there; nothing else changes (no other
+module, no `Cargo.toml`, no `lib.rs`/`mod.rs` beyond what the card names). Threading rules hold: the UI
+never blocks, the DB thread owns the client, channels are `std::sync::mpsc`. Over-engineering (extra
+abstractions, traits, generics nobody needs) is a finding as much as a gap.
 
-- 2026-11-10 `1-requirement` — card written from the user's feedback on the first build (Ctrl+Enter, saved connections with keychain secrets and app-enforced read-only, object explorer with favorite tables, per-database query history with favorites).
-- 2026-11-10 `2-plan` — brief written by the overseer (plan = brief).
-- 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
-- 2026-11-10 09:53 kanban-flow: implement on local
+## How
+- The change is on this branch: `git log --oneline -5`, `git diff main...HEAD`.
+- You may run `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test -q`.
+
+## Report
+Findings as a short list: file:line — problem — why it matters. Only actionable findings; no praise.
+Then one line exactly: `VERDICT: accept` or `VERDICT: rework` (rework only for real defects in this facet, not taste).
