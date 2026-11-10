@@ -45,21 +45,16 @@ code (`show*`) is exempt; its pure helpers are not.
 Your previous findings are below. Judge ONLY whether they are fixed, and whether the fix introduced a new defect.
 Do not raise new findings about code that did not change since then. Unfixed or newly broken = rework; otherwise accept.
 
-# N-17 review — test-coverage (r1)
+# N-17 review — test-coverage (r2)
 
-Scope: `git diff build...HEAD` = `src/ui/profiles.rs` only. `cargo test -q profiles`: 11 passed (3 new in this module).
+Scope: `git diff build...HEAD` (`b5a039e`, `66df61b`), `src/ui/profiles.rs`. `cargo fmt --check` clean, clippy clean, `cargo test --lib profiles` 19 passed.
 
-Covered and sound: `grouped` folder order + `(no folder)` first (AC1), environment-then-name order (AC1), `environment_color` hues + pairwise distinct (AC7; a swapped arm fails the hue checks).
+r1 findings resolved: AC3 defaults (exact `Profile` equality), AC4 password `None`/`Some` + empty on Edit, AC5 blank name and `connect::validate` delegation, AC6 Yes/No gate, no-action-per-frame. Each new test fails on the bug its comment names; the `press` helper panics when a label is not drawn, so a disabled or missing button cannot pass silently.
 
 ## Findings
 
-- `src/ui/profiles.rs:363` (`new_profile`) — AC3 untested: no test asserts `read_only: true`, `Environment::Local`, port 1433, empty host, `trust_cert`/`encrypt` on. Matters: `read_only` defaulting to on is the safety point of the card; flipping it to `false` (or `..Default::default()` giving port 0) passes every test. Precedent: `connect.rs` `new_starts_from_the_local_defaults`.
-- `src/ui/profiles.rs:383` (`validate`) — AC5 untested: nothing checks a blank or whitespace-only name is rejected, nor that a valid name still runs `connect::validate` (blank host/user). Matters: `is_empty()` without `trim`, or a dropped `connect::validate(&profile.cfg)` call, saves unusable profiles silently.
-- `src/ui/profiles.rs:304` — AC4 untested: the password mapping (empty → `password: None`, typed → `Some(..)`) and the Edit form starting with an empty password (`Form::new`, line 43) live inline in `show_form` with no test. Matters: a regression to `Some(String::new())` overwrites the stored keychain password with an empty one on every edit. Fix: extract a pure `Form::save(&self) -> Result<ProfileAction, String>` (validate + password mapping) and test both branches, or drive the form headless as `editor.rs` tests do.
-- `src/ui/profiles.rs:287-297` — AC6 untested: no test that pressing `Delete` only opens the confirmation and yields no action until `Yes`, nor that `No` returns nothing. Matters: a one-click irreversible delete would pass. Headless click precedent: `editor.rs` `click`/`show` helpers.
-- `src/ui/profiles.rs:80` (`show`) — no "a frame without a press returns `None`" test (precedent: `connect.rs` `no_press_submits_nothing`). Matters: an action leaking every frame (e.g. `connect` set outside the click guard) would reconnect or resave continuously.
-
-AC2 (row layout) and AC8 (`set_error` display) are drawing-only; exempt.
+- `src/ui/profiles.rs:174-178` and `:132-138` — AC2's action half is untested: nothing asserts that `Connect` returns `Connect(<selected profile>)` or that a double-click on a row does. AC2 is not only drawing; it is the card's "connect with one click". Plausible bugs that pass today: `connect` taking the first profile instead of the selected one, a dropped `double_clicked()` branch, `Connect` enabled with nothing selected. One `press(.., "Connect")` test with two profiles, the second one selected, covers the button; a double-click is two clicks in one frame pair (or `PointerButton` events with `RawInput::time` set). (My r1 wrongly treated all of AC2 as drawing-only.)
+- `src/ui/profiles.rs:205-212` (`ask_delete`) and `:165-169` — the r2 fix for the architecture finding (Delete threw away an unsaved edit) has no regression test. Plausible bugs: `ask_delete` going back to `open_form(true)` (the edit is lost again), or the `form_on_selection` guard dropped (Delete on profile B while A's form is open asks `Delete A?`). Test: Edit, change the name in `form.profile`, press Delete → the form keeps the changed name and `confirm_delete` is set; and with `New` open, `Delete` is disabled (`press` → no `confirm_delete`).
 
 VERDICT: rework
 
