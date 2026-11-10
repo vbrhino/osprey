@@ -267,6 +267,40 @@ fn collect_until_rows(worker: &WorkerHandle) -> Vec<Event> {
     }
 }
 
+/// The login the cancel tests take away from the server: made fresh, with the server's own test
+/// password, so no login the server came with is touched.
+fn scratch_login(keeper: &WorkerHandle) {
+    for sql in [
+        format!(
+            "IF EXISTS (SELECT 1 FROM sys.server_principals WHERE name = '{LIVE_LOGIN}') \
+             DROP LOGIN [{LIVE_LOGIN}]"
+        ),
+        format!(
+            "CREATE LOGIN [{LIVE_LOGIN}] WITH PASSWORD = {}",
+            sql_literal(&live_password())
+        ),
+    ] {
+        assert!(
+            matches!(
+                run_query(keeper, &sql).last(),
+                Some(Event::QueryDone { .. })
+            ),
+            "{LIVE_LOGIN} could not be prepared: {sql}"
+        );
+    }
+}
+
+/// Lets that login go again; the next run of these tests makes its own.
+fn drop_scratch_login(keeper: &WorkerHandle) {
+    let _ = run_query(
+        keeper,
+        &format!(
+            "IF EXISTS (SELECT 1 FROM sys.server_principals WHERE name = '{LIVE_LOGIN}') \
+             DROP LOGIN [{LIVE_LOGIN}]"
+        ),
+    );
+}
+
 /// The `set_index` and row count of every `Rows` chunk, in order.
 fn chunks(events: &[Event]) -> Vec<(usize, usize)> {
     events
@@ -862,24 +896,7 @@ fn a_stale_cancel_flag_does_not_stop_the_next_query() {
 #[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
 fn a_cancel_whose_connection_cannot_reopen_reports_disconnected() {
     let keeper = connected_worker();
-    for sql in [
-        format!(
-            "IF EXISTS (SELECT 1 FROM sys.server_principals WHERE name = '{LIVE_LOGIN}') \
-             DROP LOGIN [{LIVE_LOGIN}]"
-        ),
-        format!(
-            "CREATE LOGIN [{LIVE_LOGIN}] WITH PASSWORD = {}",
-            sql_literal(&live_password())
-        ),
-    ] {
-        assert!(
-            matches!(
-                run_query(&keeper, &sql).last(),
-                Some(Event::QueryDone { .. })
-            ),
-            "{LIVE_LOGIN} could not be prepared: {sql}"
-        );
-    }
+    scratch_login(&keeper);
 
     let mut config = live_server();
     config.user = LIVE_LOGIN.to_owned();
@@ -911,14 +928,84 @@ fn a_cancel_whose_connection_cannot_reopen_reports_disconnected() {
         "the worker kept a connection the UI was told had failed: {events:?}"
     );
 
-    // Best effort: the next run of these tests makes its own login.
+    drop_scratch_login(&keeper);
+}
+
+// A reconnect does not always get back into the database the cancelled query ran in, and the UI has
+// to be told which one it did land in: history and favorite tables are loaded over the database the
+// connection is really in, and the next query runs there too.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn a_reconnect_that_cannot_move_back_reports_the_database_it_landed_in() {
+    let keeper = connected_worker();
+    create_live_database(&keeper);
+    scratch_login(&keeper);
+    for sql in [
+        format!(
+            "USE [{LIVE_DATABASE}]; IF DATABASE_PRINCIPAL_ID('{LIVE_LOGIN}') IS NOT NULL \
+             DROP USER [{LIVE_LOGIN}]"
+        ),
+        format!("USE [{LIVE_DATABASE}]; CREATE USER [{LIVE_LOGIN}] FOR LOGIN [{LIVE_LOGIN}]"),
+    ] {
+        assert!(
+            matches!(
+                run_query(&keeper, &sql).last(),
+                Some(Event::QueryDone { .. })
+            ),
+            "{LIVE_LOGIN} could not be made a user of {LIVE_DATABASE}: {sql}"
+        );
+    }
+
+    let mut config = live_server();
+    config.user = LIVE_LOGIN.to_owned();
+    let worker = connected(config);
+    assert!(
+        matches!(use_database(&worker, LIVE_DATABASE), Event::ContextChanged(key)
+            if key.database == LIVE_DATABASE),
+        "{LIVE_LOGIN} did not move into {LIVE_DATABASE}"
+    );
+
+    send_query(&worker, "WAITFOR DELAY '00:00:30'; SELECT 1 AS one", false);
+    // The session already inside is left alone; it is the reconnect's `USE` this shuts out.
+    assert!(
+        matches!(
+            run_query(
+                &keeper,
+                &format!("USE [{LIVE_DATABASE}]; DENY CONNECT TO [{LIVE_LOGIN}]")
+            )
+            .last(),
+            Some(Event::QueryDone { .. })
+        ),
+        "{LIVE_LOGIN} could not be shut out of {LIVE_DATABASE} while its query ran"
+    );
+    let (events, _) = cancel_and_collect(&worker);
+
+    assert!(
+        matches!(events.last(), Some(Event::QueryFailed { message, .. }) if message == "cancelled"),
+        "the query was not cancelled: {events:?}"
+    );
+    let event = worker.events.recv_timeout(QUERY_WITHIN).unwrap();
+    assert!(
+        matches!(&event, Event::ContextChanged(key) if key.database != LIVE_DATABASE),
+        "the UI keeps believing the connection is in {LIVE_DATABASE}: {event:?}"
+    );
+
+    let events = run_query(&worker, "SELECT DB_NAME() AS db");
+    assert_ne!(
+        chunk_of(&events, 0).cell(0, 0),
+        Some(LIVE_DATABASE),
+        "the reconnect did land in {LIVE_DATABASE}, so the DENY never took effect and the test \
+         proved nothing"
+    );
+
     let _ = run_query(
         &keeper,
         &format!(
-            "IF EXISTS (SELECT 1 FROM sys.server_principals WHERE name = '{LIVE_LOGIN}') \
-             DROP LOGIN [{LIVE_LOGIN}]"
+            "USE [{LIVE_DATABASE}]; IF DATABASE_PRINCIPAL_ID('{LIVE_LOGIN}') IS NOT NULL \
+             DROP USER [{LIVE_LOGIN}]"
         ),
     );
+    drop_scratch_login(&keeper);
 }
 
 // The tree starts at the root: a root listing no database, or answering under another request id,
