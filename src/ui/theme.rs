@@ -1,0 +1,357 @@
+//! The look of the app: the fonts it ships, its dark style, and the pill that colours a profile.
+
+use std::sync::Arc;
+
+use egui::text::LayoutJob;
+use egui::{
+    Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Response, Sense, Stroke,
+    StrokeKind, TextStyle, Ui, vec2,
+};
+
+/// Body text, and everything that is not code.
+const INTER: &[u8] = include_bytes!("../../assets/fonts/Inter-Regular.ttf");
+/// The editor, the grid and anything that has to line up.
+const JETBRAINS_MONO: &[u8] = include_bytes!("../../assets/fonts/JetBrainsMono-Regular.ttf");
+/// The glyphs of [`crate::ui::icons`], behind both families.
+const PHOSPHOR: &[u8] = include_bytes!("../../assets/fonts/Phosphor.ttf");
+
+/// Selection, focus and links.
+const ACCENT: Color32 = Color32::from_rgb(0x3d, 0x7e, 0xff);
+/// The panels: soft, never black.
+const PANEL: Color32 = Color32::from_rgb(0x1e, 0x20, 0x26);
+/// Windows and popups: one step above the panel.
+const WINDOW: Color32 = Color32::from_rgb(0x24, 0x27, 0x2e);
+/// The editor, the grid and text edits: one step below the panel.
+const INK: Color32 = Color32::from_rgb(0x16, 0x18, 0x1d);
+/// Striped rows: barely above the panel.
+const FAINT: Color32 = Color32::from_rgb(0x22, 0x25, 0x2c);
+/// Window edges, separators, the tree's indentation lines.
+const EDGE: Color32 = Color32::from_rgb(0x3a, 0x3f, 0x4a);
+/// Buttons and combo boxes at rest.
+const BUTTON: Color32 = Color32::from_rgb(0x2b, 0x2f, 0x38);
+/// Buttons and combo boxes under the cursor.
+const HOVER: Color32 = Color32::from_rgb(0x36, 0x3b, 0x47);
+/// Normal text on the dark surfaces.
+const TEXT: Color32 = Color32::from_rgb(0xc9, 0xce, 0xd8);
+/// Text on a light pill.
+const DARK_TEXT: Color32 = INK;
+/// Text on a dark pill.
+const LIGHT_TEXT: Color32 = Color32::from_rgb(0xf2, 0xf4, 0xf8);
+
+/// The corner radius of widgets, windows and menus.
+const RADIUS: u8 = 6;
+/// How much of the pill's colour its fill carries: about a third.
+const PILL_ALPHA: u8 = 89;
+/// The accent behind selected text, where the text has to stay readable.
+const SELECTION_ALPHA: u8 = 115;
+/// Air between a pill's text and its edge.
+const PILL_PADDING_X: f32 = 8.0;
+const PILL_PADDING_Y: f32 = 3.0;
+
+/// The fonts of the app: Inter and JetBrains Mono, each with Phosphor behind it for the icons.
+pub fn fonts() -> FontDefinitions {
+    let mut fonts = FontDefinitions::default();
+    for (name, bytes) in [
+        ("inter", INTER),
+        ("jetbrains-mono", JETBRAINS_MONO),
+        ("phosphor", PHOSPHOR),
+    ] {
+        fonts
+            .font_data
+            .insert(name.to_owned(), Arc::new(FontData::from_static(bytes)));
+    }
+    for (family, body) in [
+        (FontFamily::Proportional, "inter"),
+        (FontFamily::Monospace, "jetbrains-mono"),
+    ] {
+        let chain = fonts.families.entry(family).or_default();
+        chain.insert(0, "phosphor".to_owned());
+        chain.insert(0, body.to_owned());
+    }
+    fonts
+}
+
+/// The look of the app: dark surfaces, 6 px corners, roomier spacing, blue selection.
+pub fn apply_style(style: &mut egui::Style) {
+    style.spacing.item_spacing = vec2(8.0, 6.0);
+    style.spacing.button_padding = vec2(10.0, 4.0);
+
+    let visuals = &mut style.visuals;
+    visuals.dark_mode = true;
+    visuals.panel_fill = PANEL;
+    visuals.window_fill = WINDOW;
+    visuals.window_stroke = Stroke::new(1.0, EDGE);
+    visuals.extreme_bg_color = INK;
+    visuals.code_bg_color = INK;
+    visuals.faint_bg_color = FAINT;
+    visuals.hyperlink_color = ACCENT;
+    visuals.window_corner_radius = CornerRadius::same(RADIUS);
+    visuals.menu_corner_radius = CornerRadius::same(RADIUS);
+    visuals.selection.bg_fill =
+        Color32::from_rgba_unmultiplied(ACCENT.r(), ACCENT.g(), ACCENT.b(), SELECTION_ALPHA);
+    visuals.selection.stroke = Stroke::new(1.0, LIGHT_TEXT);
+    for widget in [
+        &mut visuals.widgets.noninteractive,
+        &mut visuals.widgets.inactive,
+        &mut visuals.widgets.hovered,
+        &mut visuals.widgets.active,
+        &mut visuals.widgets.open,
+    ] {
+        widget.corner_radius = CornerRadius::same(RADIUS);
+    }
+    visuals.widgets.noninteractive.bg_fill = PANEL;
+    visuals.widgets.noninteractive.weak_bg_fill = PANEL;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, EDGE);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
+    visuals.widgets.inactive.weak_bg_fill = BUTTON;
+    visuals.widgets.active.weak_bg_fill = BUTTON;
+    visuals.widgets.hovered.weak_bg_fill = HOVER;
+    visuals.widgets.open.weak_bg_fill = HOVER;
+}
+
+/// Fonts and style for `ctx`; calling it twice leaves one copy of each.
+pub fn install(ctx: &egui::Context) {
+    ctx.set_fonts(fonts());
+    ctx.set_theme(egui::Theme::Dark);
+    ctx.style_mut_of(egui::Theme::Dark, apply_style);
+}
+
+/// A rounded label with a fill tinted from `color` and text readable on it.
+pub fn pill(ui: &mut Ui, text: &str, color: Color32) -> Response {
+    let text_color = pill_text_color(ui, color);
+    let galley = ui.painter().layout_job(LayoutJob::simple(
+        text.to_owned(),
+        TextStyle::Small.resolve(ui.style()),
+        text_color,
+        ui.available_width(),
+    ));
+    let desired = galley.size() + vec2(2.0 * PILL_PADDING_X, 2.0 * PILL_PADDING_Y);
+    let (rect, response) = ui.allocate_at_least(desired, Sense::hover());
+    let radius = CornerRadius::same((rect.height() / 2.0).round() as u8);
+    ui.painter().rect(
+        rect,
+        radius,
+        Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), PILL_ALPHA),
+        Stroke::new(1.0, color),
+        StrokeKind::Inside,
+    );
+    ui.painter()
+        .galley(rect.center() - galley.size() / 2.0, galley, text_color);
+    response
+}
+
+/// The text colour that survives the tint: light on a dark pill, dark on a light one.
+fn pill_text_color(ui: &Ui, color: Color32) -> Color32 {
+    let tint = PILL_ALPHA as f32 / 255.0;
+    let over_panel = tint * luminance(color) + (1.0 - tint) * luminance(ui.visuals().panel_fill);
+    if over_panel < 0.5 {
+        LIGHT_TEXT
+    } else {
+        DARK_TEXT
+    }
+}
+
+/// How light a colour looks, on the scale the bytes are stored in.
+fn luminance(color: Color32) -> f32 {
+    let [r, g, b, _] = color.to_normalized_gamma_f32();
+    0.299 * r + 0.587 * g + 0.114 * b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::icons;
+    use egui::FontId;
+
+    /// A screen of a fixed size at clock `t`, from a machine that prefers a light theme: the clock
+    /// has to move or egui keeps the window it opens faded, and the light preference is what shows
+    /// whether the app pinned itself to dark.
+    fn screen(t: f64) -> egui::RawInput {
+        egui::RawInput {
+            time: Some(t),
+            system_theme: Some(egui::Theme::Light),
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(400.0, 300.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    /// A frame with nothing in it: the first one is what builds the fonts.
+    fn empty_frame(ctx: &egui::Context, t: f64) -> egui::FullOutput {
+        drop_frame(ctx.run_pass(screen(t), |_ctx| {}))
+    }
+
+    /// A frame nobody paints: its font texture would otherwise be dropped unapplied.
+    fn drop_frame(mut output: egui::FullOutput) -> egui::FullOutput {
+        output.textures_delta.clear();
+        output
+    }
+
+    /// The shapes of the frame that draws `pill(ui, text, color)` on a `panel` of this colour.
+    fn pill_frame(panel: Color32, text: &str, color: Color32) -> egui::FullOutput {
+        let ctx = egui::Context::default();
+        install(&ctx);
+        ctx.style_mut_of(egui::Theme::Dark, |style| {
+            style.visuals.panel_fill = panel;
+        });
+        let mut output = empty_frame(&ctx, 0.0);
+        for t in [1.0, 2.0] {
+            output = drop_frame(ctx.run_pass(screen(t), |ctx| {
+                egui::Window::new("under test").show(ctx, |ui| {
+                    pill(ui, text, color);
+                });
+            }));
+        }
+        output
+    }
+
+    /// The colour the pill's `label` was drawn in.
+    fn drawn_text(output: &egui::FullOutput, label: &str) -> Color32 {
+        output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(shape) if shape.galley.job.text == label => {
+                    Some(shape.galley.job.sections[0].format.color)
+                }
+                _ => None,
+            })
+            .expect("the pill's text")
+    }
+
+    // A codepoint the body fonts happen to carry, or egui's own fallbacks carry, draws a square root
+    // or an emoji where the icon belongs: every icon has to sit in Phosphor itself.
+    #[test]
+    fn every_icon_glyph_is_in_phosphor() {
+        let mut definitions = fonts();
+        for chain in definitions.families.values_mut() {
+            *chain = vec!["phosphor".to_owned()];
+        }
+        let ctx = egui::Context::default();
+        ctx.set_fonts(definitions);
+        empty_frame(&ctx, 0.0);
+        for family in [FontFamily::Proportional, FontFamily::Monospace] {
+            let font_id = FontId::new(13.0, family.clone());
+            for icon in icons::ALL {
+                let glyph = icon.chars().next().expect("an icon is one character");
+                assert!(
+                    ctx.fonts_mut(|fonts| fonts.has_glyph(&font_id, glyph)),
+                    "{icon} in {family:?}"
+                );
+            }
+        }
+    }
+
+    // A body font that is appended instead of prepended never gets the pen: egui keeps drawing in
+    // its own fonts and the icons fall behind them.
+    #[test]
+    fn each_family_leads_with_its_body_font_then_phosphor() {
+        let fonts = fonts();
+        for (family, body) in [
+            (FontFamily::Proportional, "inter"),
+            (FontFamily::Monospace, "jetbrains-mono"),
+        ] {
+            let chain = &fonts.families[&family];
+            assert_eq!(chain[0], body, "{chain:?}");
+            assert_eq!(chain[1], "phosphor", "{chain:?}");
+            assert!(chain.contains(&"Ubuntu-Light".to_owned()), "{chain:?}");
+        }
+    }
+
+    // A style pushed onto the light theme, or the theme left to egui's, leaves the old look on
+    // screen; a second install that appends would stack a second copy of every font.
+    #[test]
+    fn install_paints_the_dark_theme_and_leaves_one_copy_of_each_font() {
+        let ctx = egui::Context::default();
+        install(&ctx);
+        install(&ctx);
+        empty_frame(&ctx, 0.0);
+        assert_eq!(ctx.theme(), egui::Theme::Dark);
+        assert_eq!(
+            ctx.global_style().visuals.panel_fill,
+            Color32::from_rgb(0x1e, 0x20, 0x26)
+        );
+        let chain =
+            ctx.fonts_mut(|fonts| fonts.definitions().families[&FontFamily::Proportional].clone());
+        assert_eq!(
+            chain.iter().filter(|name| **name == "inter").count(),
+            1,
+            "{chain:?}"
+        );
+    }
+
+    // The card is about the palette: egui's neutral grays, its 3 px spacing or its 4 px corners
+    // would leave the old look on screen.
+    #[test]
+    fn apply_style_paints_the_dark_surfaces() {
+        let mut style = egui::Style::default();
+        apply_style(&mut style);
+        let visuals = &style.visuals;
+        assert!(visuals.dark_mode);
+        assert_eq!(visuals.panel_fill, Color32::from_rgb(0x1e, 0x20, 0x26));
+        assert_eq!(visuals.window_fill, Color32::from_rgb(0x24, 0x27, 0x2e));
+        assert_eq!(
+            visuals.extreme_bg_color,
+            Color32::from_rgb(0x16, 0x18, 0x1d)
+        );
+        assert_eq!(visuals.window_corner_radius, CornerRadius::same(6));
+        assert_eq!(visuals.menu_corner_radius, CornerRadius::same(6));
+        for widget in [
+            &visuals.widgets.noninteractive,
+            &visuals.widgets.inactive,
+            &visuals.widgets.hovered,
+            &visuals.widgets.active,
+            &visuals.widgets.open,
+        ] {
+            assert_eq!(widget.corner_radius, CornerRadius::same(6));
+        }
+        assert!(style.spacing.item_spacing.x >= 8.0, "{:?}", style.spacing);
+        assert!(style.spacing.item_spacing.y >= 6.0, "{:?}", style.spacing);
+        assert_eq!(
+            visuals.selection.bg_fill,
+            Color32::from_rgba_unmultiplied(0x3d, 0x7e, 0xff, 115)
+        );
+    }
+
+    // A pill that paints its colour straight, square or with dark text swallows the label it carries.
+    #[test]
+    fn pill_tints_a_full_round_frame_and_keeps_the_text_light() {
+        let red = Color32::from_rgb(210, 0, 0);
+        let output = pill_frame(Color32::from_rgb(0x1e, 0x20, 0x26), "prod", red);
+        let frame = output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) if rect.stroke.color == red => Some(rect.clone()),
+                _ => None,
+            })
+            .expect("the pill's frame");
+        assert_eq!(
+            frame.fill,
+            Color32::from_rgba_unmultiplied(red.r(), red.g(), red.b(), 89)
+        );
+        assert_eq!(frame.stroke.width, 1.0);
+        assert_eq!(
+            frame.corner_radius,
+            CornerRadius::same(frame.corner_radius.nw)
+        );
+        let half = frame.rect.height() / 2.0;
+        assert!(
+            (half - 1.0..=half + 1.0).contains(&(frame.corner_radius.nw as f32)),
+            "{frame:?}"
+        );
+        let text = drawn_text(&output, "prod");
+        assert!(luminance(text) > 0.5, "{text:?}");
+    }
+
+    // A light colour on a light panel is a light pill: text that stays light on it is invisible.
+    #[test]
+    fn pill_text_goes_dark_when_the_pill_reads_light() {
+        let yellow = Color32::from_rgb(230, 210, 0);
+        let output = pill_frame(Color32::from_rgb(0xf2, 0xf2, 0xf2), "tst", yellow);
+        let text = drawn_text(&output, "tst");
+        assert!(luminance(text) < 0.5, "{text:?}");
+    }
+}
