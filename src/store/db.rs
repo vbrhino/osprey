@@ -26,7 +26,8 @@ pub enum StoreError {
 const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The schema, one script per version; `PRAGMA user_version` counts the scripts already run.
-const MIGRATIONS: &[&str] = &[r#"
+const MIGRATIONS: &[&str] = &[
+    r#"
 CREATE TABLE profiles (
     id          INTEGER PRIMARY KEY,
     folder      TEXT    NOT NULL,
@@ -62,7 +63,33 @@ CREATE TABLE favorite_tables (
     name        TEXT    NOT NULL,
     PRIMARY KEY (server_name, "database", "schema", name)
 );
-"#];
+"#,
+    r#"
+CREATE TABLE db_settings (
+    server_name    TEXT    NOT NULL,
+    "database"     TEXT    NOT NULL,
+    confirm_writes INTEGER NOT NULL,
+    PRIMARY KEY (server_name, "database")
+);
+
+CREATE TABLE ai_providers (
+    id         INTEGER PRIMARY KEY,
+    name       TEXT    NOT NULL,
+    program    TEXT    NOT NULL,
+    args       TEXT    NOT NULL,
+    local      INTEGER NOT NULL,
+    is_default INTEGER NOT NULL
+);
+
+CREATE TABLE tabs (
+    position INTEGER PRIMARY KEY,
+    title    TEXT    NOT NULL,
+    sql      TEXT    NOT NULL
+);
+
+ALTER TABLE profiles ADD COLUMN ai_local_only INTEGER NOT NULL DEFAULT 0;
+"#,
+];
 
 /// The local SQLite file holding profiles, query history and favorite tables.
 pub struct Store {
@@ -250,7 +277,7 @@ mod tests {
 
     // Without user_version the next open runs migration 1 again and dies on CREATE TABLE.
     #[test]
-    fn migration_one_creates_the_three_tables_and_records_version_one() {
+    fn the_migrations_create_every_table_and_record_version_two() {
         let store = Store::open_in_memory().expect("in memory");
 
         assert_eq!(
@@ -259,7 +286,14 @@ mod tests {
                 "SELECT name FROM sqlite_master \
                  WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
             ),
-            ["favorite_tables", "history", "profiles"]
+            [
+                "ai_providers",
+                "db_settings",
+                "favorite_tables",
+                "history",
+                "profiles",
+                "tabs",
+            ]
         );
         assert_eq!(
             names(
@@ -273,7 +307,47 @@ mod tests {
             .conn()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("user_version");
-        assert_eq!(version, 1);
+        assert_eq!(version, 2);
+    }
+
+    // A migration that only runs on a fresh file, or a NOT NULL column without a default,
+    // leaves an existing store stuck at version 1 or its profiles unreadable.
+    #[test]
+    fn a_version_one_file_with_a_profile_migrates_to_two_and_keeps_the_profile() {
+        let file = TempPath::new("v1");
+        {
+            // A store as an older build left it: migration 1 only, version recorded as 1.
+            let other = Connection::open(file.path()).expect("older build opens");
+            other.execute_batch(MIGRATIONS[0]).expect("older migration");
+            other
+                .pragma_update(None, "user_version", 1u32)
+                .expect("older version");
+            other
+                .execute(
+                    "INSERT INTO profiles \
+                     (folder, name, environment, host, port, \"database\", \"user\", \
+                      trust_cert, encrypt, read_only) \
+                     VALUES ('', 'local', 'local', 'example.test', 1433, 'master', 'sa', 0, 1, 1)",
+                    [],
+                )
+                .expect("profile of the older build");
+        }
+
+        let store = Store::open(file.path()).expect("open a version one store");
+
+        let version: u32 = store
+            .conn()
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .expect("user_version");
+        assert_eq!(version, 2);
+        assert_eq!(
+            names(
+                store.conn(),
+                "SELECT name || '=' || ai_local_only FROM profiles"
+            ),
+            ["local=0"],
+            "the profile survives and the new flag starts at 0"
+        );
     }
 
     // Keyed on less than (server, database, sql), the same query on a second database fails to record.
@@ -378,7 +452,7 @@ mod tests {
 
         assert_eq!(
             error.to_string(),
-            "store: written by a newer mssql-ui: schema 99, this build knows 1"
+            "store: written by a newer mssql-ui: schema 99, this build knows 2"
         );
     }
 
@@ -394,7 +468,7 @@ mod tests {
             .conn()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("user_version");
-        assert_eq!(version, 1);
+        assert_eq!(version, 2);
     }
 
     // Two processes open a fresh file at once: the second must wait, not run the migration twice.
@@ -424,12 +498,17 @@ mod tests {
         };
 
         std::thread::sleep(std::time::Duration::from_millis(300));
-        other.execute_batch(MIGRATIONS[0]).expect("other migrates");
+        for script in MIGRATIONS {
+            other.execute_batch(script).expect("other migrates");
+        }
         other
-            .pragma_update(None, "user_version", 1u32)
+            .pragma_update(None, "user_version", MIGRATIONS.len() as u32)
             .expect("other records the version");
         other.execute_batch("COMMIT").expect("other commits");
 
-        assert_eq!(opener.join().expect("opener thread"), 1);
+        assert_eq!(
+            opener.join().expect("opener thread"),
+            MIGRATIONS.len() as u32
+        );
     }
 }
