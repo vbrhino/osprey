@@ -181,7 +181,10 @@ impl App {
         let (export_tx, export_rx) = std::sync::mpsc::channel();
         let (mut tabs, tabs_error) = open_tabs(store.as_ref());
         let saved_tabs = tabs.saved();
-        let results_of = shown_tab(tabs.active());
+        let results_of = ShownTab {
+            address: tab_address(tabs.active()),
+            tabs: saved_tabs.len(),
+        };
         let mut app = Self {
             worker,
             session: Session::default(),
@@ -286,12 +289,15 @@ impl App {
                     set_index,
                     rows,
                 } => {
-                    // The chunk goes to the tab that ran the query; the session only counts its
-                    // rows, so the count is taken from what the tab took instead of copying the
-                    // chunk for the session to read a number out of.
-                    let received = self.add_rows(query_id, set_index, rows);
-                    if let Status::Running { rows } = &mut self.session.status {
-                        *rows += received;
+                    // The chunk goes to the tab that ran the query; the session counts its rows by
+                    // the rule of its own reducer — the latest query, still running — taken from
+                    // the chunk before it moves, so a chunk whose tab the user closed is counted
+                    // too and one of a query the session no longer runs is counted nowhere.
+                    let counted = query_id == self.session.query_id && self.session.is_running();
+                    let received = rows.row_count() as u64;
+                    self.add_rows(query_id, set_index, rows);
+                    if counted && let Status::Running { rows: seen } = &mut self.session.status {
+                        *seen += received;
                     }
                 }
                 // The plans belong to the tab that asked for them: one of a query the user
@@ -386,14 +392,13 @@ impl App {
     }
 
     /// Appends a chunk to the set of the tab that ran its query and counts its rows in that tab's
-    /// status, returning the rows the tab took: a tab the user closed takes none, and a set whose
-    /// cell text no longer fits fails the query in that tab, where the grid would otherwise read
-    /// cells past the end of the arena.
-    fn add_rows(&mut self, query_id: u64, set_index: usize, rows: ResultSet) -> u64 {
-        let received = rows.row_count() as u64;
+    /// status: a tab the user closed takes none, and a set whose cell text no longer fits fails the
+    /// query in that tab, where the grid would otherwise read cells past the end of the arena.
+    fn add_rows(&mut self, query_id: u64, set_index: usize, rows: ResultSet) {
         let Some(tab) = self.streaming(query_id) else {
-            return 0;
+            return;
         };
+        let received = rows.row_count() as u64;
         let set = set_at(tab, set_index);
         if set.columns().is_empty() {
             // A chunk that arrived without a `ResultStarted` brings its own columns, where
@@ -404,12 +409,11 @@ impl App {
             tab.status = Status::Failed(message.clone());
             self.session.status = Status::Failed(message);
             self.tabs.finish();
-            return 0;
+            return;
         }
         if let Status::Running { rows } = &mut tab.status {
             *rows += received;
         }
-        received
     }
 
     /// Ends the query in the tab that ran it, whichever tab is on screen, and stops its events; a
@@ -433,11 +437,11 @@ impl App {
     /// through the parser, one entry per statement. The first document the parser refuses says so
     /// in the status line, and the plans that did parse stay on screen.
     fn show_plans(&mut self, query_id: u64, xml: &[String]) {
-        let active = shown_tab(self.tabs.active());
+        let active = tab_address(self.tabs.active());
         let Some(tab) = self.tabs.running(query_id) else {
             return;
         };
-        let on_screen = shown_tab(tab) == active;
+        let on_screen = tab_address(tab) == active;
         let mut parsed = Vec::new();
         let mut refused: Option<String> = None;
         for document in xml {
@@ -724,23 +728,20 @@ fn open_tabs(store: Option<&Store>) -> (Tabs, Option<String>) {
 }
 
 /// The tab the results area's state belongs to. `Tabs` names no tab, so the app recognises the tab
-/// on screen by where it sits in the list and what it is called: a tab that took another's place
-/// when one was closed is another tab, and the widths, the open cell and the script of the closed
-/// tab go with it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// on screen by where it sits in the list and by how many tabs the list holds: closing a tab moves
+/// the tab beside it into its place, at the address the closed tab had and under whatever it is
+/// called, and the number of tabs is what says a tab went away.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ShownTab {
     /// Where the tab sits in `Tabs`' list.
     address: usize,
-    /// Its title: the part of it the app can see.
-    title: String,
+    /// How many tabs the strip holds.
+    tabs: usize,
 }
 
-/// The identity `tab` has for the results area.
-fn shown_tab(tab: &Tab) -> ShownTab {
-    ShownTab {
-        address: std::ptr::from_ref(tab).addr(),
-        title: tab.title.clone(),
-    }
+/// The address of `tab` in `Tabs`' list: whether two `&Tab` are the same tab in one frame.
+fn tab_address(tab: &Tab) -> usize {
+    std::ptr::from_ref(tab).addr()
 }
 
 /// The set at `set_index` of `tab`, filling any gap before it with empty sets.

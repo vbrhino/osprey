@@ -80,7 +80,7 @@ fn rows_land_in_the_tab_that_ran_them_and_the_status_line_follows_them() {
 }
 
 // once no tab runs the query any more, the status line is the session's word about its last query:
-// a tab closed mid-query would otherwise leave the line saying nothing while the worker runs.
+// the session counts the rows of its query even when the tab that ran it was closed.
 #[test]
 fn the_status_line_falls_back_to_the_session_while_no_tab_runs_the_query() {
     let (mut app, _sent, events) = app_on_test_channels();
@@ -101,10 +101,158 @@ fn the_status_line_falls_back_to_the_session_while_no_tab_runs_the_query() {
         .unwrap();
     app.drain_events();
     app.tabs.close(0);
-    app.session.status = Status::Running { rows: 99 };
 
+    events
+        .send(Event::Rows {
+            query_id,
+            set_index: 0,
+            rows: chunk(1, 4, "x"),
+        })
+        .unwrap();
+    app.drain_events();
+
+    assert!(
+        app.tabs.running(query_id).is_none(),
+        "the tab that ran the query is gone"
+    );
+    assert!(app.tabs.active().sets.is_empty(), "it took no rows");
     let drawn = texts(|ui| app.show_status(ui));
-    assert!(names(&drawn, "99 rows…"), "the session reports: {drawn:?}");
+    assert!(
+        names(&drawn, "7 rows…"),
+        "the session counts every row of its query: {drawn:?}"
+    );
+}
+
+// renaming a tab is a label change: the results area still belongs to the same tab, and a reset
+// closes the cell the user was reading, jumps off the pinned set, and loses the script an `INSERT`
+// export names its table after.
+#[test]
+fn renaming_the_tab_on_screen_keeps_its_results_area() {
+    let (mut app, _sent, events) = app_on_test_channels();
+    let query_id = connected_query(&mut app, "SELECT id FROM dbo.orders");
+    events
+        .send(Event::ResultStarted {
+            query_id,
+            set_index: 0,
+            columns: columns(1),
+        })
+        .unwrap();
+    events
+        .send(Event::Rows {
+            query_id,
+            set_index: 0,
+            rows: chunk(1, 2, "x"),
+        })
+        .unwrap();
+    app.drain_events();
+    finish_query(&mut app, &events);
+    app.tabs.pin(0);
+
+    let ctx = egui::Context::default();
+    app.tab = ResultsTab::Pinned(0);
+    frame_of(|ui| app.show_results(ui), &ctx, Vec::new());
+    app.cell[1] = Some(Selection { row: 0, col: 0 });
+    assert_eq!(app.widths[1].len(), 1, "the pinned set is sampled");
+
+    app.tabs.active().title = "orders".to_owned();
+    frame_of(|ui| app.show_results(ui), &ctx, Vec::new());
+
+    assert_eq!(
+        app.tab,
+        ResultsTab::Pinned(0),
+        "the rename does not jump to the first result tab"
+    );
+    assert_eq!(
+        app.cell[1],
+        Some(Selection { row: 0, col: 0 }),
+        "the open cell stays"
+    );
+    assert!(!app.widths[1].is_empty(), "and the sampled widths");
+    assert_eq!(
+        app.query_sql.as_deref(),
+        Some("SELECT id FROM dbo.orders"),
+        "and the script of the sets"
+    );
+}
+
+// two tabs can carry the same title — two definitions of one object, or a rename — and closing one
+// moves the other into its place in the strip: the results area shows the survivor's own widths,
+// cell and script, not the closed tab's.
+#[test]
+fn closing_a_tab_under_another_of_the_same_title_gives_the_survivor_its_own_results() {
+    let (mut app, _sent, events) = app_on_test_channels();
+    app.tabs.active().title = "orders".to_owned();
+    app.tabs.add();
+    app.tabs.active().title = "orders".to_owned();
+
+    let second = connected_query(&mut app, "SELECT a, b FROM dbo.orders");
+    events
+        .send(Event::ResultStarted {
+            query_id: second,
+            set_index: 0,
+            columns: columns(2),
+        })
+        .unwrap();
+    events
+        .send(Event::Rows {
+            query_id: second,
+            set_index: 0,
+            rows: chunk(2, 2, "y"),
+        })
+        .unwrap();
+    app.drain_events();
+    finish_query(&mut app, &events);
+
+    let ctx = egui::Context::default();
+    app.tabs.select(0);
+    frame_of(|ui| app.show_results(ui), &ctx, Vec::new());
+
+    let first = connected_query(&mut app, "SELECT a, b, c FROM dbo.orders");
+    events
+        .send(Event::ResultStarted {
+            query_id: first,
+            set_index: 0,
+            columns: columns(3),
+        })
+        .unwrap();
+    events
+        .send(Event::Rows {
+            query_id: first,
+            set_index: 0,
+            rows: chunk(3, 2, "x"),
+        })
+        .unwrap();
+    app.drain_events();
+    finish_query(&mut app, &events);
+
+    frame_of(|ui| app.show_results(ui), &ctx, Vec::new());
+    app.cell[0] = Some(Selection { row: 0, col: 0 });
+    assert_eq!(app.widths[0].len(), 3, "the three columns on screen");
+    assert_eq!(
+        app.query_sql.as_deref(),
+        Some("SELECT a, b, c FROM dbo.orders")
+    );
+
+    app.tabs.close(0);
+    frame_of(|ui| app.show_results(ui), &ctx, Vec::new());
+
+    assert_eq!(
+        app.tabs.active().title,
+        "orders",
+        "the survivor is called the same"
+    );
+    assert_eq!(
+        app.tab,
+        ResultsTab::Set(0),
+        "and starts at its own first set"
+    );
+    assert_eq!(app.widths[0].len(), 2, "sampled for its own columns");
+    assert_eq!(app.query_sql, None, "the closed tab's script goes with it");
+    assert!(
+        app.cell.iter().all(Option::is_none),
+        "and its open cell: {:?}",
+        app.cell
+    );
 }
 
 // the query ends in the tab that ran it: writing its status to the tab on screen leaves the tab
