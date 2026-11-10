@@ -1,14 +1,16 @@
-//! The DB thread: connecting, enforcing read-only, running batches, streaming rows, listing the
-//! catalog, reporting which database the connection is in.
+//! The DB thread: connecting, enforcing read-only, running batches, streaming rows, stopping a query
+//! the UI cancels, listing the catalog, reporting which database the connection is in.
 
+use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use futures_util::TryStreamExt;
 use tiberius::{Client, Column, QueryItem, Row};
 use tokio::net::TcpStream;
+use tokio::time::timeout;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 
 use crate::conn::config::{ConnConfig, DbKey};
@@ -21,6 +23,10 @@ use crate::sql::readonly::check_read_only;
 
 /// How long one connect attempt may take before the UI is told it timed out.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a wait for the server may go by between two looks at the cancel flag.
+const CANCEL_POLL: Duration = Duration::from_millis(50);
+/// What the UI is told about a query it cancelled itself.
+const CANCELLED: &str = "cancelled";
 /// Opens the backstop transaction a read-only connection runs its batches in.
 const BEGIN_TRANSACTION: &str = "BEGIN TRANSACTION";
 /// Closes that transaction again, undoing whatever the batches did to it.
@@ -54,11 +60,13 @@ fn spawn_with_connect_timeout(
 ) -> WorkerHandle {
     let (commands, cmd_rx) = std::sync::mpsc::channel();
     let (evt_tx, events) = std::sync::mpsc::channel();
-    std::thread::spawn(move || run(cmd_rx, evt_tx, notify, connect_timeout));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let handle_cancel = Arc::clone(&cancel);
+    std::thread::spawn(move || run(cmd_rx, evt_tx, cancel, notify, connect_timeout));
     WorkerHandle {
         commands,
         events,
-        cancel: Arc::new(AtomicBool::new(false)),
+        cancel: handle_cancel,
     }
 }
 
@@ -77,6 +85,7 @@ enum ConnectError {
 fn run(
     cmd_rx: Receiver<Command>,
     evt_tx: Sender<Event>,
+    cancel: Arc<AtomicBool>,
     notify: impl Fn() + Send + 'static,
     connect_timeout: Duration,
 ) {
@@ -103,6 +112,7 @@ fn run(
         if !runtime.block_on(handle(
             cmd,
             &mut connection,
+            &cancel,
             &evt_tx,
             &notify,
             connect_timeout,
@@ -112,11 +122,12 @@ fn run(
     }
 }
 
-/// An open connection and what belongs to it: whether it may only read, and the database the server
-/// last reported for it.
+/// An open connection and what belongs to it: the settings it was opened with, kept to reopen it
+/// without the UI, and the database the server last reported for it. Its password never leaves this
+/// struct and is never formatted.
 struct Connection {
     client: Client<Compat<TcpStream>>,
-    read_only: bool,
+    config: ConnConfig,
     /// `None` until the server has answered the context query on this connection.
     context: Option<DbKey>,
 }
@@ -125,6 +136,7 @@ struct Connection {
 async fn handle(
     cmd: Command,
     connection: &mut Option<Connection>,
+    cancel: &AtomicBool,
     events: &Sender<Event>,
     notify: &dyn Fn(),
     connect_timeout: Duration,
@@ -134,14 +146,14 @@ async fn handle(
         // the UI, which was told it failed, could still run a query on.
         Command::Connect(cfg) => {
             *connection = None;
-            match tokio::time::timeout(connect_timeout, connect(&cfg)).await {
+            match timeout(connect_timeout, connect(&cfg)).await {
                 Ok(Ok((client, server))) => {
                     if !send(events, notify, Event::Connected { server }) {
                         return false;
                     }
                     let mut opened = Connection {
                         client,
-                        read_only: cfg.read_only,
+                        config: cfg,
                         context: None,
                     };
                     let kept = report_context(&mut opened, events, notify).await;
@@ -164,41 +176,49 @@ async fn handle(
                 ),
             }
         }
-        // `allow_write` changes nothing until the override card.
         Command::Execute {
             query_id,
             sql,
-            allow_write: _,
-        } => match connection.as_mut() {
-            None => send(
-                events,
-                notify,
-                Event::QueryFailed {
-                    query_id,
-                    message: "not connected".to_owned(),
-                },
-            ),
-            Some(connection) => {
-                // Refused before a single byte of the script goes out: a batch that ran already
-                // wrote.
-                if connection.read_only
-                    && let Err(refused) = check_read_only(&sql)
-                {
-                    return send(
-                        events,
-                        notify,
-                        Event::QueryFailed {
-                            query_id,
-                            message: refused.to_string(),
-                        },
-                    );
-                }
-                if !execute(connection, query_id, sql, events, notify).await {
-                    return false;
-                }
-                report_context(connection, events, notify).await
+            allow_write,
+        } => {
+            // A flag set for a query that already ended, or for none at all, may not eat this one.
+            cancel.store(false, Ordering::Relaxed);
+            let Some(open) = connection.as_mut() else {
+                return send(
+                    events,
+                    notify,
+                    Event::QueryFailed {
+                        query_id,
+                        message: "not connected".to_owned(),
+                    },
+                );
+            };
+            // The single-use override: for this command alone the gate and the backstop transaction
+            // stay closed, whatever the connection itself allows.
+            let guarded = open.config.read_only && !allow_write;
+            // Refused before a single byte of the script goes out: a batch that ran already
+            // wrote.
+            if guarded && let Err(refused) = check_read_only(&sql) {
+                return send(
+                    events,
+                    notify,
+                    Event::QueryFailed {
+                        query_id,
+                        message: refused.to_string(),
+                    },
+                );
             }
-        },
+            match execute(open, query_id, sql, guarded, cancel, events, notify).await {
+                Ended::Gone => false,
+                Ended::Reported => report_context(open, events, notify).await,
+                // The cancelled connection is gone: what happens next is the reconnect, which may
+                // leave the UI with no connection at all.
+                Ended::Cancelled => {
+                    reconnect_after_cancel(connection, query_id, connect_timeout, events, notify)
+                        .await
+                }
+            }
+        }
         // No context query after it: the explorer reads databases other than the current one, and
         // the UI would reload its history and favorites over a database nothing moved to.
         Command::Explore { request_id, node } => match connection.as_mut() {
@@ -277,6 +297,65 @@ async fn use_database(connection: &mut Connection, database: &str) -> Result<(),
     drain(&mut connection.client, &batch)
         .await
         .map_err(|error| error.to_string())
+}
+
+/// Reopens the connection a cancel dropped, with the settings kept on it, and `USE`s back into the
+/// database the cancelled query ran in; false means the UI dropped its receiver. The cancelled query
+/// is reported once the connection is settled: the UI keeps the rows that came before the cancel.
+async fn reconnect_after_cancel(
+    connection: &mut Option<Connection>,
+    query_id: u64,
+    connect_timeout: Duration,
+    events: &Sender<Event>,
+    notify: &dyn Fn(),
+) -> bool {
+    // Taking the connection out drops its client, and with it the socket: that is what stops the
+    // query on the server. Its settings and its last known database are what the new one opens with.
+    let Some(Connection {
+        config, context, ..
+    }) = connection.take()
+    else {
+        return send(
+            events,
+            notify,
+            Event::QueryFailed {
+                query_id,
+                message: CANCELLED.to_owned(),
+            },
+        );
+    };
+    let database = context.as_ref().map(|key| key.database.clone());
+
+    let reopened = match timeout(connect_timeout, connect(&config)).await {
+        Ok(Ok((client, _))) => Some(Connection {
+            client,
+            config,
+            context,
+        }),
+        Ok(Err(_)) | Err(_) => None,
+    };
+
+    if !send(
+        events,
+        notify,
+        Event::QueryFailed {
+            query_id,
+            message: CANCELLED.to_owned(),
+        },
+    ) {
+        return false;
+    }
+    let Some(mut reopened) = reopened else {
+        return send(events, notify, Event::Disconnected);
+    };
+    if let Some(database) = database {
+        // A database the reopened connection cannot open is no failure of its own: the context query
+        // below names the one it did land in, and the UI follows that.
+        let _ = use_database(&mut reopened, &database).await;
+    }
+    let kept = report_context(&mut reopened, events, notify).await;
+    *connection = Some(reopened);
+    kept
 }
 
 /// Re-reads the database of the connection and tells the UI when it moved; false means the UI
@@ -360,27 +439,60 @@ enum QueryError {
     /// Nothing is left to report to; the UI went away mid-query.
     #[error("the UI stopped listening")]
     Abandoned,
+    /// The UI asked for this query to stop; its connection does not survive that.
+    #[error("cancelled")]
+    Cancelled,
 }
 
-/// Runs every batch of one script on an open connection, streaming its result sets as they arrive;
-/// false means the UI dropped its receiver. On a read-only connection the batches run inside the
-/// backstop transaction, which is closed again before the query is reported, so a write the gate
-/// missed is undone whatever the UI is told about it.
+/// How an `Execute` ended, and what that means for the connection it ran on.
+enum Ended {
+    /// Its result is reported and the connection is still there.
+    Reported,
+    /// The UI cancelled it: the stream and the client are gone, so the connection has to reopen.
+    Cancelled,
+    /// The UI went away; the DB thread ends.
+    Gone,
+}
+
+/// Waits for `work`, looking at `cancel` every [`CANCEL_POLL`] that it takes; the driver errors of
+/// `work` come back as they are. The future is re-polled, never restarted, so a server that stays
+/// silent is never asked the same thing twice - only the wait around it is restarted.
+async fn wait_for<T>(
+    work: impl Future<Output = Result<T, tiberius::error::Error>>,
+    cancel: &AtomicBool,
+) -> Result<T, QueryError> {
+    tokio::pin!(work);
+    loop {
+        match timeout(CANCEL_POLL, &mut work).await {
+            Ok(Ok(value)) => return Ok(value),
+            Ok(Err(error)) => return Err(error.into()),
+            Err(_) if cancel.load(Ordering::Relaxed) => return Err(QueryError::Cancelled),
+            Err(_) => {}
+        }
+    }
+}
+
+/// Runs every batch of one script on an open connection, streaming its result sets as they arrive.
+/// While `guarded`, the batches run inside the backstop transaction, which is closed again before the
+/// query is reported, so a write the gate missed is undone whatever the UI is told about it; the
+/// single-use override runs the same script with `guarded` off. A set cancel flag ends the query and
+/// costs the connection.
 async fn execute(
     connection: &mut Connection,
     query_id: u64,
     sql: String,
+    guarded: bool,
+    cancel: &AtomicBool,
     events: &Sender<Event>,
     notify: &dyn Fn(),
-) -> bool {
+) -> Ended {
     let started = Instant::now();
     let mut set_index = 0;
     let mut total_rows = 0;
     let mut failed: Option<String> = None;
+    let mut cancelled = false;
 
-    if connection.read_only
-        && let Err(error) = drain(&mut connection.client, BEGIN_TRANSACTION).await
-    {
+    if guarded && let Err(error) = drain(&mut connection.client, BEGIN_TRANSACTION).await {
         failed = Some(error.to_string());
     }
 
@@ -391,13 +503,18 @@ async fn execute(
                 &batch,
                 query_id,
                 &mut set_index,
+                cancel,
                 events,
                 notify,
             )
             .await
             {
                 Ok(rows) => total_rows += rows,
-                Err(QueryError::Abandoned) => return false,
+                Err(QueryError::Abandoned) => return Ended::Gone,
+                Err(QueryError::Cancelled) => {
+                    cancelled = true;
+                    break;
+                }
                 Err(e) => {
                     failed = Some(e.to_string());
                     break;
@@ -408,8 +525,10 @@ async fn execute(
 
     // Also after a batch that failed with the transaction still open, and after a batch that never
     // ran because opening it failed. A rollback that itself failed says the session may still hold
-    // an open transaction, so it is told whatever else already went wrong.
-    if connection.read_only
+    // an open transaction, so it is told whatever else already went wrong. A cancelled query is not
+    // asked to roll back: its connection is already on its way out.
+    if !cancelled
+        && guarded
         && let Err(error) = drain(&mut connection.client, ROLLBACK_TRANSACTION).await
     {
         failed = Some(match failed {
@@ -418,17 +537,26 @@ async fn execute(
         });
     }
 
+    if cancelled {
+        return Ended::Cancelled;
+    }
     match failed {
-        Some(message) => send(events, notify, Event::QueryFailed { query_id, message }),
-        None => send(
-            events,
-            notify,
-            Event::QueryDone {
-                query_id,
-                elapsed: started.elapsed(),
-                total_rows,
-            },
-        ),
+        Some(message) => {
+            send(events, notify, Event::QueryFailed { query_id, message });
+            Ended::Reported
+        }
+        None => {
+            send(
+                events,
+                notify,
+                Event::QueryDone {
+                    query_id,
+                    elapsed: started.elapsed(),
+                    total_rows,
+                },
+            );
+            Ended::Reported
+        }
     }
 }
 
@@ -444,17 +572,19 @@ async fn drain(
 }
 
 /// Streams one batch to the UI: what the server announces opens a set, its rows go out in chunks,
-/// and a set ends with its batch — the last chunk goes out even when the batch fails. `set_index`
-/// numbers the sets across all batches; the result is the number of rows the batch read.
+/// and a set ends with its batch — the last chunk goes out even when the batch fails, and even when
+/// a cancel interrupts it. `set_index` numbers the sets across all batches; the result is the number
+/// of rows the batch read.
 async fn run_batch(
     client: &mut Client<Compat<TcpStream>>,
     batch: &str,
     query_id: u64,
     set_index: &mut usize,
+    cancel: &AtomicBool,
     events: &Sender<Event>,
     notify: &dyn Fn(),
 ) -> Result<u64, QueryError> {
-    let mut stream = client.simple_query(batch).await?;
+    let mut stream = wait_for(client.simple_query(batch), cancel).await?;
     let mut open: Option<(usize, Batcher)> = None;
     let mut rows = 0;
 
@@ -481,9 +611,9 @@ async fn run_batch(
     };
 
     // Streaming in a block of its own: however it ends — stream end, server error, an oversized
-    // result — the flush below still ships what the open set holds.
+    // result, a cancel — the flush below still ships what the open set holds.
     let streamed: Result<u64, QueryError> = async {
-        while let Some(item) = stream.try_next().await? {
+        while let Some(item) = wait_for(stream.try_next(), cancel).await? {
             match item {
                 QueryItem::Metadata(meta) => {
                     flush(&mut open)?;
@@ -599,6 +729,28 @@ mod tests {
         assert!(
             matches!(event, Event::QueryFailed { query_id: 7, message } if message == "not connected")
         );
+    }
+
+    // A cancel flag the UI set too early, or for a query that ended without looking at it, would
+    // otherwise cancel the next query before its first row is asked for.
+    #[test]
+    fn execute_clears_the_cancel_flag_before_it_starts() {
+        let worker = spawn(|| {});
+        worker.cancel.store(true, Ordering::Relaxed);
+        worker
+            .commands
+            .send(Command::Execute {
+                query_id: 1,
+                sql: "SELECT 1".to_owned(),
+                allow_write: false,
+            })
+            .unwrap();
+
+        assert!(matches!(
+            worker.events.recv_timeout(ANSWER_WITHIN).unwrap(),
+            Event::QueryFailed { query_id: 1, .. }
+        ));
+        assert!(!worker.cancel.load(Ordering::Relaxed));
     }
 
     // The explorer matches the answer to the node it drew and shows its failure there; without a

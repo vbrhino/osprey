@@ -2,6 +2,7 @@
 //! with `MSSQL_TEST_HOST=<host> MSSQL_TEST_PORT=<port> MSSQL_TEST_PASSWORD=<pw>` in front of
 //! `cargo test --test live -- --ignored`.
 
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
@@ -15,6 +16,8 @@ use tiberius::ColumnType;
 /// How long the server may take for one query, and how long it is given to stay silent.
 const QUERY_WITHIN: Duration = Duration::from_secs(30);
 const SILENCE: Duration = Duration::from_millis(500);
+/// How long a cancel may take to reach a query and its connection to reopen.
+const CANCEL_WITHIN: Duration = Duration::from_secs(2);
 /// The chunk size the worker batches at, `CHUNK_ROWS` in `db::worker`.
 const CHUNK_ROWS: usize = 2_000;
 /// The database the explorer tests walk: created by the test that needs it, on a server that has
@@ -177,16 +180,32 @@ fn database_of(worker: &WorkerHandle) -> String {
 
 /// Runs `sql` as one query and collects its events, up to and including its end.
 fn run_query(worker: &WorkerHandle, sql: &str) -> Vec<Event> {
+    send_query(worker, sql, false);
+    collect(worker, QUERY_WITHIN)
+}
+
+/// Runs `sql` as one query under the single-use write override, collecting its events like
+/// [`run_query`].
+fn run_overridden(worker: &WorkerHandle, sql: &str) -> Vec<Event> {
+    send_query(worker, sql, true);
+    collect(worker, QUERY_WITHIN)
+}
+
+/// Sends one `Execute` with `allow_write`; its answer is read by [`collect`].
+fn send_query(worker: &WorkerHandle, sql: &str, allow_write: bool) {
     worker
         .commands
         .send(Command::Execute {
             query_id: 1,
             sql: sql.to_owned(),
-            allow_write: false,
+            allow_write,
         })
         .unwrap();
+}
 
-    let deadline = Instant::now() + QUERY_WITHIN;
+/// Collects events until a query ends, or until `within` has gone by without one.
+fn collect(worker: &WorkerHandle, within: Duration) -> Vec<Event> {
+    let deadline = Instant::now() + within;
     let mut events = Vec::new();
     while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
         match worker.events.recv_timeout(remaining) {
@@ -202,6 +221,31 @@ fn run_query(worker: &WorkerHandle, sql: &str) -> Vec<Event> {
         }
     }
     events
+}
+
+/// Asks the worker to cancel the query it is running and collects what it answers with, up to and
+/// including the end of that query.
+fn cancel_and_collect(worker: &WorkerHandle) -> Vec<Event> {
+    worker.cancel.store(true, Ordering::Relaxed);
+    collect(worker, CANCEL_WITHIN)
+}
+
+/// Collects events until the running query has sent a chunk of rows, so a cancel asked for afterwards
+/// finds a query that has already delivered something, not one that has not started yet.
+fn collect_until_rows(worker: &WorkerHandle) -> Vec<Event> {
+    let mut events = Vec::new();
+    loop {
+        let event = worker.events.recv_timeout(QUERY_WITHIN).unwrap();
+        assert!(
+            !matches!(event, Event::QueryFailed { .. }),
+            "the query failed before it sent a row: {event:?}"
+        );
+        let streamed = matches!(event, Event::Rows { .. });
+        events.push(event);
+        if streamed {
+            return events;
+        }
+    }
 }
 
 /// The `set_index` and row count of every `Rows` chunk, in order.
@@ -624,6 +668,117 @@ fn a_normal_connection_runs_its_writes_and_keeps_them() {
         chunk_of(&events, 0).cell(0, 0),
         Some("1"),
         "#kept is gone: a transaction was wrapped around a connection that asked for none"
+    );
+}
+
+// The single-use override skips the gate and the backstop transaction for one command: a write that
+// survives it is the witness that no transaction was opened, and the query behind it has to be gated
+// again.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn the_write_override_runs_one_script_on_a_read_only_connection_and_gates_the_next() {
+    let worker = read_only_worker();
+
+    let events = run_overridden(&worker, "SELECT 1 AS x INTO #overridden");
+    assert!(
+        matches!(events.last(), Some(Event::QueryDone { .. })),
+        "the gate still refused a script the UI allowed once: {events:?}"
+    );
+
+    let events = run_query(&worker, "SELECT COUNT(*) AS n FROM #overridden");
+    assert_eq!(
+        chunk_of(&events, 0).cell(0, 0),
+        Some("1"),
+        "#overridden is gone: the override ran its script inside the backstop transaction"
+    );
+
+    let events = run_query(&worker, "SELECT 1 AS x INTO #again");
+    assert!(
+        matches!(events.last(), Some(Event::QueryFailed { message, .. })
+            if message.starts_with("read-only connection:")),
+        "the override carried over to the next query: {events:?}"
+    );
+}
+
+// `allow_write` is the override of a read-only gate: on a connection with no gate it may not change
+// anything, not even open a transaction of its own.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn the_write_override_changes_nothing_on_a_normal_connection() {
+    let worker = connected_worker();
+
+    let events = run_overridden(&worker, "SELECT 1 AS x INTO #unchanged");
+    assert!(
+        matches!(events.last(), Some(Event::QueryDone { .. })),
+        "a write was refused on a connection that is not read-only: {events:?}"
+    );
+
+    let events = run_query(&worker, "SELECT COUNT(*) AS n FROM #unchanged");
+    assert_eq!(
+        chunk_of(&events, 0).cell(0, 0),
+        Some("1"),
+        "#unchanged is gone: the override wrapped a transaction around a connection that asked for none"
+    );
+}
+
+// A cancel has to reach a query that is still waiting for its first row, and the connection it drops
+// has to come back in the database that query ran in: without the reconnect every later query answers
+// "not connected", and without the USE it runs in the login's default database.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn cancelling_a_query_that_waits_for_its_first_row_reopens_the_connection() {
+    let worker = connected_worker();
+    assert!(
+        matches!(use_database(&worker, "tempdb"), Event::ContextChanged(key)
+            if key.database == "tempdb"),
+        "the connection did not move to tempdb before the query was cancelled"
+    );
+
+    send_query(&worker, "WAITFOR DELAY '00:00:30'; SELECT 1 AS one", false);
+    let started = Instant::now();
+    let events = cancel_and_collect(&worker);
+
+    assert!(
+        matches!(events.last(), Some(Event::QueryFailed { message, .. }) if message == "cancelled"),
+        "the cancel did not end a query that had sent nothing: {events:?}"
+    );
+    assert!(
+        started.elapsed() < CANCEL_WITHIN,
+        "the cancel took {:?} to reach the query",
+        started.elapsed()
+    );
+    assert_eq!(
+        database_of(&worker),
+        "tempdb",
+        "the reopened connection does not run in the database the cancelled query ran in"
+    );
+}
+
+// The rows a cancelled query already sent stay sent: they are off the server, and the UI keeps showing
+// them under the failure that follows.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn a_cancel_keeps_the_rows_the_query_already_sent() {
+    let worker = connected_worker();
+
+    // The row is a batch of its own, so it is on its way to the UI before the batch that never ends.
+    send_query(
+        &worker,
+        "SELECT 1 AS one\nGO\nWAITFOR DELAY '00:00:30'",
+        false,
+    );
+    let mut events = collect_until_rows(&worker);
+    events.extend(cancel_and_collect(&worker));
+
+    assert_eq!(
+        sequence(&events),
+        ["started(0)", "rows(0)", "failed"],
+        "the row the query sent before it stopped is gone from the grid"
+    );
+    assert_eq!(chunks(&events), [(0, 1)]);
+    assert!(
+        matches!(events.last(), Some(Event::QueryFailed { message, .. }) if message == "cancelled"),
+        "the user is told the query was cancelled, not what the server made of it: {events:?}"
     );
 }
 
