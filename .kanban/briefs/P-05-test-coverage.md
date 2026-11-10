@@ -42,26 +42,35 @@ code (`show*`) is exempt; its pure helpers are not.
 Your previous findings are below. Judge ONLY whether they are fixed, and whether the fix introduced a new defect.
 Do not raise new findings about code that did not change since then. Unfixed or newly broken = rework; otherwise accept.
 
-# P-05 review — test-coverage, round 1
+# P-05 review — test-coverage, round 2
 
-Scope: `git diff build...HEAD` (`src/db/worker.rs`, `tests/live.rs`). Live tests were not run by the implementer (implement-r1 l.55–56); unit suite green per verify log.
+Scope: r1 findings against `aea47fa..2a6cea7`. `cargo fmt --check`, clippy, `cargo test -q` green (276 unit; 29 live compile, not run).
+
+## r1 findings
+
+| r1 finding | Status |
+|---|---|
+| Racy first-row cancel test | **Fixed.** `cancel_and_collect` waits `STARTED` (250 ms) before setting the flag; a late worker fails loudly (no `QueryFailed`), never passes wrongly. |
+| No cancel-while-streaming test; `wait_for` ignores flag on fast streams | **Fixed.** `wait_for` checks the flag on `Ok(Ok(_))`; `cancelling_a_query_that_streams_rows_faster_than_the_poll_stops_it` fails on r1 code (runs to `QueryDone`). |
+| AC 5 failed reconnect untested | **Fixed.** `a_cancel_whose_connection_cannot_reopen_reports_disconnected`: login disabled mid-query → `QueryFailed("cancelled")`, `Disconnected`, then `not connected`. Pins order and that no connection is kept (matches the new `connection.take()` flow). |
+| Stale flag vs a real query | **Fixed.** `a_stale_cancel_flag_does_not_stop_the_next_query` (300 ms `WAITFOR` > 50 ms poll) fails without the clear. |
+| `ContextChanged` when key differs after reconnect | **Not fixed.** Only the negative half is pinned (silence after same-DB reconnect). Implementer left it open (implement-r2 "Left open"). |
 
 ## Findings
 
-- `tests/live.rs:737` (+ `cancel_and_collect` l.228) — **racy cancel test, will usually fail or pass for the wrong reason.** `send_query` is followed at once by `cancel.store(true)`; the worker wakes from `recv`, and its first act in `Execute` is `cancel.store(false)` (worker.rs, Execute arm). The test thread almost always stores `true` before the worker clears it, so the cancel is wiped and the 30 s `WAITFOR` runs past `CANCEL_WITHIN` → `collect` returns no `QueryFailed`. Fix: wait until the query is provably running (e.g. a short sleep / a `PRINT`-free probe, or cancel from a second thread after ~200 ms) before setting the flag. Until fixed, AC 4 (first-row wait, < 2 s, same DB after) has no reliable witness.
+- `src/db/worker.rs:352–359` / `tests/live.rs` (missing) — the positive half of AC 4's "then `ContextChanged` if the key differs from before" is still untested. Today, a reconnect whose `USE` fails and that then sends nothing (or sends `ContextChanged` before `QueryFailed`) would pass every test. The UI would keep loading history and favorites for a database the connection is no longer in. The implementer's reason, that it can't be verified without a server, applies equally to the three live tests added this round. The setup they already built fits it:
+  - Scratch login `LIVE_LOGIN` plus a user in a scratch DB (`LIVE_DATABASE`).
+  - `UseDatabase` into that DB, then start `WAITFOR DELAY '00:00:30'`.
+  - From `keeper`, `DENY CONNECT TO <user>` in that DB. The open session survives; the reconnect's `USE` fails.
+  - Cancel, then assert `QueryFailed("cancelled")` followed by `ContextChanged(key)` with `key.database != LIVE_DATABASE`.
 
-- `tests/live.rs` (missing) — **no test cancels a query while rows are actively streaming, and the code would fail it.** `wait_for` (worker.rs:460–469) only looks at the flag when one poll times out after 50 ms; `Ok(Ok(value))` returns without checking. A result set whose rows arrive faster than 50 ms apart (any large `SELECT`, e.g. `SELECT TOP 5000000 … FROM sys.all_objects a CROSS JOIN sys.all_objects b`) never times out, so the cancel is never seen until the query ends. AC 4 says "while a query streams **or** waits for its first row"; both live cancel tests only cover the waiting half (`a_cancel_keeps_the_rows_the_query_already_sent` cancels during the second batch's `WAITFOR`, not during streaming). Needed: a live test cancelling a long fast stream, asserting `QueryFailed("cancelled")` within `CANCEL_WITHIN`; it will expose the `wait_for` defect (check the flag on every `Ok` too).
+## New defects from the fix
 
-- `src/db/worker.rs:349` — **AC 5 (failed reconnect → `QueryFailed("cancelled")` then `Disconnected`) has no test.** Implementer flags it as untestable live. It is testable without a server if the reconnect is reachable through a seam (e.g. `connect` behind the existing `spawn_with_connect_timeout`-style injection, or a live test whose kept config points at a login/DB that is dropped/disabled between connect and cancel). A swapped order or a missing `Disconnected` (UI keeps a dead connection, every query answers "not connected") ships unseen.
-
-- `src/db/worker.rs:356` — **"`ContextChanged` if the key differs from before" after reconnect has no test, and its order relative to `QueryFailed` is not pinned.** The cancel test only checks the next `SELECT DB_NAME()`; a reconnect that lands elsewhere (USE fails because the DB went away) and silently skips `ContextChanged`, or sends it before `QueryFailed`, passes. Cheap live case: cancel while in a scratch DB that is set `OFFLINE`/dropped from a second connection before the cancel, assert `[failed, ContextChanged(<default>)]`.
-
-- `src/db/worker.rs:737` `execute_clears_the_cancel_flag_before_it_starts` — catches only "no clear at all / clear only on the connected path". It does not show the behaviour the AC exists for: a stale flag does not cancel the next **real** query. Combined with the 50 ms poll, a live follow-up query (e.g. `database_of` after a cancel, where the flag is still `true`) passes even without the clear because it ends inside one poll. Add a live case: set flag, run `WAITFOR DELAY '00:00:00.3'; SELECT 1`, assert `QueryDone`.
-
-## Covered adequately
-- AC 1: `the_write_override_runs_one_script_on_a_read_only_connection_and_gates_the_next` (temp table survives → no backstop; next write refused).
-- AC 2: `the_write_override_changes_nothing_on_a_normal_connection`.
-- AC 6: `a_cancel_keeps_the_rows_the_query_already_sent` (sequence + chunk count), subject to the race fix above.
+None found. The `Execute` arm now holds the connection outside its slot (`connection.take()`). Every path puts it back or replaces it:
+- gate refusal: puts it back
+- `Reported`: puts it back
+- `Cancelled`: the reconnect sets the new connection or `None`
+- `Gone`: the thread ends
 
 VERDICT: rework
 

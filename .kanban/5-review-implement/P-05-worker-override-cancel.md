@@ -45,3 +45,4 @@ As a user, I want to run one script past the read-only gate when I explicitly al
 - 2026-11-10 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-10 10:39 kanban-flow: implement on local
+- 2026-11-10 11:11 kanban-flow: STOPPED for the overseer: no convergence after 3 rounds (test-coverage)
