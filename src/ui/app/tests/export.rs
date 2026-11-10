@@ -183,6 +183,10 @@ fn an_insert_names_the_table_the_query_reads() {
             "SELECT * FROM orders JOIN lines ON lines.id = orders.id",
             "orders",
         ),
+        ("SELECT * FROM #tmp", "#tmp"),
+        ("SELECT * FROM orders AS a", "orders"),
+        ("SELECT * FROM orders -- from lines\nWHERE a = 1", "orders"),
+        ("SELECT * FROM orders WHERE c = 'from y'", "orders"),
     ] {
         app.query_sql = Some(sql.to_owned());
         let copied = copy_of(&mut app, Format::Insert);
@@ -206,12 +210,43 @@ fn an_insert_names_the_fallback_for_any_other_query() {
         Some("SELECT a FROM x WHERE b IN (SELECT c FROM y)"),
         Some("INSERT INTO t SELECT * FROM x"),
         Some("SELECT * FROM x\nGO\nSELECT * FROM y"),
+        Some("SELECT * FROM [s]."),
+        Some("SELECT * FROM"),
+        Some("WITH x AS (SELECT 1) SELECT * FROM orders"),
     ] {
         app.query_sql = sql.map(str::to_owned);
         let copied = copy_of(&mut app, Format::Insert);
         assert!(
             copied.contains("INSERT INTO [dbo].[export] ("),
             "{sql:?} names no table: {copied}"
+        );
+    }
+}
+
+// an export thread handed the wrong table, or no table at all, writes INSERTs into a table the
+// rows never came from; the copy path naming it correctly says nothing about the file.
+#[test]
+fn an_insert_export_names_the_table_in_the_file_it_writes() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    app.session.sets = vec![sample_set()];
+
+    for (sql, table) in [
+        (Some("SELECT * FROM orders"), "orders"),
+        (None, "[dbo].[export]"),
+    ] {
+        app.query_sql = sql.map(str::to_owned);
+        let name = format!(
+            "P-14-insert-{}.sql",
+            table.replace("[", "").replace("]", "")
+        );
+        let path = temp_file(&name);
+        app.write_export(&egui::Context::default(), 0, Format::Insert, path.clone());
+        await_export(&mut app, |export| matches!(export, Export::Done { .. }));
+        let written = std::fs::read_to_string(&path).unwrap_or_default();
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            written.contains(&format!("INSERT INTO {table} (")),
+            "{sql:?} inserts into {table} in the file: {written}"
         );
     }
 }
