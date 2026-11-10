@@ -461,4 +461,5 @@ fn shows(app: &mut App, text: &str) -> bool {
 }
 
 mod connection;
+mod panels;
 mod run;
