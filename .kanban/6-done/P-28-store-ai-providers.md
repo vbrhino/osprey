@@ -5,10 +5,10 @@ type: build
 complexity: mechanical
 depends_on: [P-02]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -25,9 +25,9 @@ As a user, I want my AI provider commands saved, one of them the default, so tha
 
 ## Acceptance criteria
 
-- [ ] `args` round-trip as a JSON array (spaces, quotes, unicode kept)
-- [ ] saving one with `is_default: true` clears `is_default` on all others in the same transaction
-- [ ] `ai_providers()` by name; delete removes one; a malformed `args` value loads as an error, not a panic
+- [x] `args` round-trip as a JSON array (spaces, quotes, unicode kept)
+- [x] saving one with `is_default: true` clears `is_default` on all others in the same transaction
+- [x] `ai_providers()` by name; delete removes one; a malformed `args` value loads as an error, not a panic
 
 ## Artifacts
 
@@ -42,3 +42,4 @@ As a user, I want my AI provider commands saved, one of them the default, so tha
 - 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-10 13:54 kanban-flow: implement on local
 - 2026-11-10 13:59 kanban-flow: facets accept after 1 round(s) on local; merged; functional review: overseer
+- 2026-11-10 14:50 overseer: functional accept — leaf module; ACs covered by its unit tests (431 green on build); visible behaviour re-checked with the app wiring cards → 6-done
