@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [N-01]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -27,13 +27,13 @@ As the read-only gate, I want a T-SQL token stream without comments, where strin
 
 ## Acceptance criteria
 
-- [ ] `--` comments run to the end of the line; `/* */` comments nest (`/* a /* b */ c */` is one comment); neither yields a token
-- [ ] `'it''s'` and `N'x'` are one `String` token each (text includes the quotes and the `N`)
-- [ ] `[a]]b]` and `"a""b"` are one `QuotedIdent` token each
-- [ ] `@x` and `@@ROWCOUNT` are `Variable`; `#tmp`, `##g`, `dbo`, `sp_help`, `SELECT` are `Word`
-- [ ] `42`, `3.14`, `1e5`, `0x1F` are `Number`; `;` is `Semicolon`; every other non-space char is a one-char `Punct`
-- [ ] an unterminated string, quoted identifier or block comment is an error, not a token
-- [ ] word characters are Unicode alphanumerics plus `_ # $ @` (after the first char)
+- [x] `--` comments run to the end of the line; `/* */` comments nest (`/* a /* b */ c */` is one comment); neither yields a token
+- [x] `'it''s'` and `N'x'` are one `String` token each (text includes the quotes and the `N`)
+- [x] `[a]]b]` and `"a""b"` are one `QuotedIdent` token each
+- [x] `@x` and `@@ROWCOUNT` are `Variable`; `#tmp`, `##g`, `dbo`, `sp_help`, `SELECT` are `Word`
+- [x] `42`, `3.14`, `1e5`, `0x1F` are `Number`; `;` is `Semicolon`; every other non-space char is a one-char `Punct`
+- [x] an unterminated string, quoted identifier or block comment is an error, not a token
+- [x] word characters are Unicode alphanumerics plus `_ # $ @` (after the first char)
 
 ## Artifacts
 
@@ -48,3 +48,4 @@ As the read-only gate, I want a T-SQL token stream without comments, where strin
 - 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-10 08:08 kanban-flow: implement on local
 - 2026-11-10 08:19 kanban-flow: facets accept after 2 round(s) on local; merged; functional review: overseer
+- 2026-11-10 09:18 overseer: functional accept — gating reviews accepted; verify green; live suite 22/22 on 127.0.0.1:14330 → 6-done
