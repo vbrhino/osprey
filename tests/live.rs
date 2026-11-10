@@ -111,7 +111,7 @@ fn explore(worker: &WorkerHandle, request_id: u64, node: &Node) -> Event {
 
 /// The children an `Explored` carries, checked to answer the request and the node it was asked for:
 /// the UI drops an answer of another request and files the rest under the node it carries.
-fn children_of(event: &Event, request_id: u64, node: &Node) -> Vec<Item> {
+fn children_of<'a>(event: &'a Event, request_id: u64, node: &Node) -> &'a [Item] {
     match event {
         Event::Explored {
             request_id: id,
@@ -120,17 +120,17 @@ fn children_of(event: &Event, request_id: u64, node: &Node) -> Vec<Item> {
         } => {
             assert_eq!(*id, request_id, "answered under another request id");
             assert_eq!(answered, node, "answered under another node");
-            items.clone()
+            items
         }
         other => panic!("expected Explored, got {other:?}"),
     }
 }
 
 /// The names of those children, in the order the server listed them.
-fn names_of(event: &Event, request_id: u64, node: &Node) -> Vec<String> {
+fn names_of<'a>(event: &'a Event, request_id: u64, node: &Node) -> Vec<&'a str> {
     children_of(event, request_id, node)
-        .into_iter()
-        .map(|item| item.name)
+        .iter()
+        .map(|item| item.name.as_str())
         .collect()
 }
 
@@ -634,10 +634,33 @@ fn the_databases_node_lists_master() {
     let worker = connected_worker();
 
     let node = Node::Databases;
-    let names = names_of(&explore(&worker, 1, &node), 1, &node);
+    let event = explore(&worker, 1, &node);
+    let names = names_of(&event, 1, &node);
+    assert!(names.contains(&"master"), "master missing from {names:?}");
+}
+
+// A node the server cannot read has to come back as ExploreFailed with the server's own words: an
+// empty Explored tells the user the branch holds nothing, and a fixed message tells him nothing.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn exploring_a_database_that_is_not_there_fails_with_the_server_words() {
+    let worker = connected_worker();
+    let before = database_of(&worker);
+
+    let node = Node::Schemas {
+        database: "mssql_ui_no_such_db".to_owned(),
+    };
+    let event = explore(&worker, 9, &node);
     assert!(
-        names.iter().any(|name| name == "master"),
-        "master missing from {names:?}"
+        matches!(&event, Event::ExploreFailed { request_id: 9, node: failed, message }
+            if *failed == node && message.contains("mssql_ui_no_such_db")),
+        "the user sees which node failed, in the server's words: {event:?}"
+    );
+
+    assert_eq!(
+        database_of(&worker),
+        before,
+        "the connection was unusable after the catalog query failed"
     );
 }
 
@@ -645,17 +668,20 @@ fn the_databases_node_lists_master() {
 // the UI reloads its history and favorite tables over every ContextChanged it sees.
 #[test]
 #[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
-fn exploring_leaves_the_connection_in_the_database_it_was_in() {
+fn exploring_another_database_leaves_the_connection_where_it_was() {
     let worker = connected_worker();
     assert!(
         matches!(use_database(&worker, "tempdb"), Event::ContextChanged(key)
             if key.database == "tempdb")
     );
 
-    assert!(matches!(
-        explore(&worker, 1, &Node::Databases),
-        Event::Explored { .. }
-    ));
+    let node = Node::Schemas {
+        database: "master".to_owned(),
+    };
+    assert!(
+        matches!(explore(&worker, 1, &node), Event::Explored { .. }),
+        "the schemas of master, read from tempdb"
+    );
     assert!(
         matches!(
             worker.events.recv_timeout(SILENCE),
@@ -671,20 +697,27 @@ fn exploring_leaves_the_connection_in_the_database_it_was_in() {
 }
 
 // Every node below the root names its database: one reading the session's database instead shows
-// the schemas of master, and columns in anything but column_id order generate a column list that
-// does not match the table.
+// the schemas of wherever the connection happens to be, and columns in anything but column_id order
+// generate a column list that does not match the table.
 #[test]
 #[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
 fn a_database_shows_its_schemas_its_tables_and_their_columns_in_order() {
     let worker = connected_worker();
     create_live_database(&worker);
+    // The tree is read from a session in an empty database: from inside the database it lists, an
+    // unqualified query would answer the same names for the wrong reason.
+    assert!(
+        matches!(use_database(&worker, "tempdb"), Event::ContextChanged(key)
+            if key.database == "tempdb")
+    );
 
     let node = Node::Schemas {
         database: LIVE_DATABASE.to_owned(),
     };
-    let schemas = names_of(&explore(&worker, 1, &node), 1, &node);
+    let event = explore(&worker, 1, &node);
+    let schemas = names_of(&event, 1, &node);
     assert!(
-        schemas.iter().any(|name| name == "dbo"),
+        schemas.contains(&"dbo"),
         "dbo missing from the schemas of {LIVE_DATABASE}: {schemas:?}"
     );
 
@@ -693,9 +726,10 @@ fn a_database_shows_its_schemas_its_tables_and_their_columns_in_order() {
         schema: "dbo".to_owned(),
         kind: ObjectKind::Table,
     };
-    let tables = names_of(&explore(&worker, 2, &node), 2, &node);
+    let event = explore(&worker, 2, &node);
+    let tables = names_of(&event, 2, &node);
     assert!(
-        tables.iter().any(|name| name == "t"),
+        tables.contains(&"t"),
         "t missing from the tables of {LIVE_DATABASE}.dbo: {tables:?}"
     );
 
@@ -704,8 +738,9 @@ fn a_database_shows_its_schemas_its_tables_and_their_columns_in_order() {
         schema: "dbo".to_owned(),
         object: "t".to_owned(),
     };
+    let event = explore(&worker, 3, &node);
     assert_eq!(
-        children_of(&explore(&worker, 3, &node), 3, &node),
+        children_of(&event, 3, &node),
         [
             Item {
                 name: "id".to_owned(),
