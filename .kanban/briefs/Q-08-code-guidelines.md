@@ -1,16 +1,8 @@
----
-id: Q-08
-title: Table query: filters and order into a SELECT
-type: build
-complexity: standard
-depends_on: [Q-07]
-reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
----
+# Review brief Q-08 — facet: code-guidelines
 
+You review ONE facet of card Q-08. You do not fix anything; you do not commit.
+
+## The card
 ## Story
 
 As a user, I want filters and a sort on a table turned into safe SQL, so that I can browse a table without typing WHERE clauses.
@@ -34,15 +26,17 @@ As a user, I want filters and a sort on a table turned into safe SQL, so that I 
 - [ ] identifiers with `]` are escaped through `catalog::quote_ident`
 - [ ] `cycle_order`: same column asc → desc → None; another column → asc
 
-## Artifacts
 
-- brief (= plan): `.kanban/briefs/Q-08.md`
-- design: `.kanban/architecture.md`
-- reports: `.kanban/reports/Q-08-*.md`
+## What to judge (only this facet)
 
-## Log
+Judge only this card's commits: `git diff build...HEAD`, against `## Standards` above and the brief's
+Standards section. Idiomatic Rust: borrow instead of clone, no needless `String` allocation on hot paths,
+`match` over chains of `if let`, no dead code, no `#[allow(..)]` to silence clippy.
 
-- 2026-11-10 `1-requirement` — card written from the user's third feedback round (table click opens rows, sort, filter, nicer UI with pills, IntelliJ-style connections tree, Redis as a datasource).
-- 2026-11-10 `2-plan` — brief written by the overseer (plan = brief).
-- 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
-- 2026-11-10 23:18 kanban-flow: implement on local
+## How
+- The change is on this branch: `git log --oneline -5`, `git diff main...HEAD`.
+- You may run `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test -q`.
+
+## Report
+Findings as a short list: file:line — problem — why it matters. Only actionable findings; no praise.
+Then one line exactly: `VERDICT: accept` or `VERDICT: rework` (rework only for real defects in this facet, not taste).
