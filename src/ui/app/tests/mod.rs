@@ -24,7 +24,7 @@ use crate::ui::ai_panel::AiAction;
 use crate::ui::explorer::ExplorerAction;
 use crate::ui::history::HistoryAction;
 use crate::ui::icons;
-use crate::ui::profiles::{ProfileAction, profile_color};
+use crate::ui::profiles::{ProfileAction, environment_color, profile_color};
 use crate::ui::run_gate::ConfirmKind;
 use crate::ui::session::Status;
 use crate::ui::settings::SettingsAction;
@@ -530,12 +530,12 @@ fn names(drawn: &[String], text: &str) -> bool {
     drawn.iter().any(|shown| shown == text)
 }
 
-/// The rectangles `pane` paints: what fills them and where they are.
-fn rects(pane: impl FnMut(&mut egui::Ui)) -> Vec<(egui::Color32, egui::Rect)> {
+/// The rectangles `pane` paints: their fill, their stroke and where they are.
+fn rects(pane: impl FnMut(&mut egui::Ui)) -> Vec<egui::epaint::RectShape> {
     shapes(pane)
         .iter()
         .filter_map(|clipped| match &clipped.shape {
-            egui::Shape::Rect(rect) => Some((rect.fill, rect.rect)),
+            egui::Shape::Rect(rect) => Some(rect.clone()),
             _ => None,
         })
         .collect()

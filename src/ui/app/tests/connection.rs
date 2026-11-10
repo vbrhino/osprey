@@ -373,37 +373,58 @@ fn the_bar_shows_the_server_line_in_weak_text() {
     app.session.server = Some("Microsoft SQL Server 2022".to_owned());
     app.connected = Some(profile(None, "", "acerta", Environment::Test, false));
 
-    let style = egui::Style::default();
     let drawn = colored(|ui| app.show_connection(ui));
     let server = drawn
         .iter()
         .find(|(shown, _)| shown == "Microsoft SQL Server 2022")
         .expect("the server line");
-    assert_eq!(server.1, style.visuals.weak_text_color(), "{drawn:?}");
-    let name = drawn
-        .iter()
-        .find(|(shown, _)| shown == "acerta")
-        .expect("the profile name");
     assert_eq!(
-        name.1,
-        style.visuals.strong_text_color(),
-        "the profile is what the bar shouts: {drawn:?}"
+        server.1,
+        egui::Style::default().visuals.weak_text_color(),
+        "{drawn:?}"
     );
 }
 
-// the line is the only colour a calm bar carries: without it a production connection looks like
-// any other, and a bar that lines every environment warns about nothing.
+// the pill is where the profile's colour shows: one in the panel colour, or in the environment's
+// while the profile carries its own, says the wrong thing about the connection.
+#[test]
+fn the_bar_pills_the_environment_in_the_profile_colour() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    app.session.server = Some("Microsoft SQL Server 2022".to_owned());
+    let mut acc = profile(None, "", "acerta", Environment::Acceptance, false);
+    acc.color = Some([0x12, 0x34, 0x56]);
+    app.connected = Some(acc.clone());
+    let color = profile_color(&acc);
+
+    assert_ne!(
+        color,
+        environment_color(Environment::Acceptance),
+        "the profile's own colour is not the environment's"
+    );
+    let pill = rects(|ui| app.show_connection(ui))
+        .into_iter()
+        .find(|rect| rect.stroke.color == color)
+        .expect("the pill outlined in the profile colour");
+    assert!(
+        pill.rect.width() > 0.0 && pill.rect.height() > 0.0,
+        "{pill:?}"
+    );
+}
+
+// the bar itself carries no colour and only production adds one: without the line a live prod
+// connection looks like a tst one, and a line for every environment warns about nothing.
 #[test]
 fn only_a_production_profile_lines_the_bar_in_its_colour() {
     let (mut app, _sent, _events) = app_on_test_channels();
     app.session.server = Some("Microsoft SQL Server 2022".to_owned());
 
-    let prod = profile(None, "", "acerta", Environment::Production, true);
+    let mut prod = profile(None, "", "acerta", Environment::Production, true);
+    prod.color = Some([0x12, 0x34, 0x56]);
     app.connected = Some(prod.clone());
     let drawn = rects(|ui| app.show_connection(ui));
     let bar = drawn
         .iter()
-        .map(|(_, rect)| *rect)
+        .map(|rect| rect.rect)
         .reduce(|widest, rect| {
             if rect.width() > widest.width() {
                 rect
@@ -412,13 +433,19 @@ fn only_a_production_profile_lines_the_bar_in_its_colour() {
             }
         })
         .expect("the bar");
+    assert!(
+        drawn
+            .iter()
+            .any(|rect| rect.rect == bar && rect.fill == egui::Style::default().visuals.panel_fill),
+        "the bar wears the panel colour: {drawn:?}"
+    );
     let lines: Vec<egui::Rect> = drawn
         .iter()
-        .filter(|(fill, _)| *fill == profile_color(&prod))
-        .map(|(_, rect)| *rect)
+        .filter(|rect| rect.fill == profile_color(&prod))
+        .map(|rect| rect.rect)
         .collect();
     let [line] = lines.as_slice() else {
-        panic!("a production bar carries one line in its colour: {lines:?}");
+        panic!("a production bar carries one line in the profile's colour: {lines:?}");
     };
     assert_eq!(line.height(), 2.0, "2 px thick");
     assert!(
@@ -428,14 +455,20 @@ fn only_a_production_profile_lines_the_bar_in_its_colour() {
         "along the bottom of the whole bar: {line:?} in {bar:?}"
     );
 
-    let tst = profile(None, "", "acerta", Environment::Test, true);
-    app.connected = Some(tst.clone());
-    assert!(
-        !rects(|ui| app.show_connection(ui))
-            .iter()
-            .any(|(fill, _)| *fill == profile_color(&tst)),
-        "only production is lined"
-    );
+    for environment in Environment::ALL {
+        if environment == Environment::Production {
+            continue;
+        }
+        let mut other = profile(None, "", "acerta", environment, true);
+        other.color = prod.color;
+        app.connected = Some(other.clone());
+        assert!(
+            !rects(|ui| app.show_connection(ui))
+                .iter()
+                .any(|rect| rect.fill == profile_color(&other)),
+            "{environment:?} is not lined"
+        );
+    }
 }
 
 // a Save that writes no row, or writes it without telling the list, loses the connection the

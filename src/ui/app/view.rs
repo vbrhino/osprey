@@ -42,9 +42,10 @@ const PRODUCTION_LINE: f32 = 2.0;
 /// Air between the edge of the connection bar and what it holds.
 const BAR_MARGIN: f32 = 8.0;
 
-/// Air between the edge of the read-only chip and what it holds.
+/// Air between the edge of the read-only chip and what it holds, and how round that edge is.
 const CHIP_MARGIN_X: i8 = 6;
 const CHIP_MARGIN_Y: i8 = 2;
+const CHIP_RADIUS: u8 = 6;
 
 /// Tab of the side panel that shows the query log of the database queries run in.
 pub(super) const HISTORY_TAB: &str = "History";
@@ -144,19 +145,16 @@ impl App {
             return;
         };
 
-        let connected = self.connected.clone();
-        let color = connected
-            .as_ref()
-            .map_or_else(|| ui.visuals().panel_fill, profile_color);
+        let connected = self.connected.as_ref();
+        let color = connected.map_or_else(|| ui.visuals().panel_fill, profile_color);
         let database = self
             .session
             .context
             .as_ref()
-            .map(|context| context.database.clone());
+            .map(|context| context.database.as_str());
         let writes_confirmed = self.confirm_writes_on();
-        let production = connected
-            .as_ref()
-            .is_some_and(|profile| profile.environment == Environment::Production);
+        let production =
+            connected.is_some_and(|profile| profile.environment == Environment::Production);
 
         let mut disconnect = false;
         let mut toggle_writes = false;
@@ -167,15 +165,15 @@ impl App {
             .inner_margin(BAR_MARGIN)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    if let Some(profile) = &connected {
+                    if let Some(profile) = connected {
                         theme::pill(ui, profile.environment.label(), color);
                         ui.label(RichText::new(profile_label(profile)).strong());
                         if profile.cfg.read_only {
                             read_only_chip(ui, color);
                         }
                     }
-                    if let Some(database) = &database {
-                        ui.label(database.as_str());
+                    if let Some(database) = database {
+                        ui.label(database);
                         if ui
                             .selectable_label(
                                 writes_confirmed,
@@ -467,11 +465,11 @@ fn read_only_chip(ui: &mut egui::Ui, color: egui::Color32) {
     egui::Frame::new()
         .fill(ui.visuals().faint_bg_color)
         .stroke(egui::Stroke::new(1.0, color))
-        .corner_radius(6_u8)
+        .corner_radius(CHIP_RADIUS)
         .inner_margin(egui::Margin::symmetric(CHIP_MARGIN_X, CHIP_MARGIN_Y))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(icons::LOCK));
+                ui.label(icons::LOCK);
                 ui.label(RichText::new(READ_ONLY).strong());
             });
         });
