@@ -1,0 +1,328 @@
+//! Getting a result set out of the app: the export and copy menus, and the viewer of one cell.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use crate::model::export::{Format, export};
+use crate::model::result::ResultSet;
+use crate::sql::batch::split_batches;
+use crate::sql::lex::{Token, TokenKind, tokenize};
+use crate::ui::cell_view::show_cell;
+
+use super::App;
+
+/// Menu above the result sets that writes one out to a file.
+pub(super) const EXPORT: &str = "Export ▾";
+
+/// Menu above the result sets that puts one on the clipboard.
+pub(super) const COPY: &str = "Copy ▾";
+
+/// Button that closes the cell viewer.
+pub(super) const CLOSE: &str = "Close";
+
+/// Rows a copy still puts on the clipboard; above it the set is exported instead.
+pub(super) const COPY_MAX_ROWS: usize = 100_000;
+
+/// Table an `INSERT` export names when the query is not a single `SELECT … FROM x`.
+pub(super) const EXPORT_TABLE: &str = "[dbo].[export]";
+
+/// Height of the cell viewer before the user drags it.
+const CELL_VIEWER_HEIGHT: f32 = 180.0;
+
+/// What the last export did: still writing, the file it wrote, or why it did not.
+pub(super) enum Export {
+    /// A thread is writing the file; it reports back on the app's export channel.
+    Running,
+    /// The file the thread wrote, and how many rows it holds.
+    Done { rows: usize, path: PathBuf },
+    /// Why no file was written.
+    Failed(String),
+}
+
+/// Where the app asks for the file an export writes to.
+pub(super) struct Dialog {
+    /// The save dialog for a set in `format` named `name`: None when the user closes it.
+    pub(super) save_file: fn(Format, &str) -> Option<PathBuf>,
+}
+
+impl Default for Dialog {
+    /// The native save dialog, which is what every app started by `App::new` shows.
+    fn default() -> Self {
+        Self {
+            save_file: save_dialog,
+        }
+    }
+}
+
+impl App {
+    /// Takes what the export threads reported since the last frame; the last answer is the one the
+    /// status line shows.
+    pub(super) fn drain_exports(&mut self) {
+        for outcome in self.export_rx.try_iter() {
+            self.export = Some(outcome);
+        }
+    }
+    /// The `Export ▾` and `Copy ▾` menus of the result sets, one entry per format, and what a
+    /// click on one of them asked for.
+    pub(super) fn show_result_menus(&mut self, ui: &mut egui::Ui) {
+        let mut asked_export = None;
+        let mut asked_copy = None;
+        ui.menu_button(EXPORT, |ui| {
+            for format in Format::ALL {
+                if ui.button(format.label()).clicked() {
+                    ui.close();
+                    asked_export = Some(format);
+                }
+            }
+        });
+        ui.menu_button(COPY, |ui| {
+            for format in Format::ALL {
+                if ui.button(format.label()).clicked() {
+                    ui.close();
+                    asked_copy = Some(format);
+                }
+            }
+        });
+
+        let index = self.selected_set;
+        self.apply_asks(ui.ctx(), index, asked_export, asked_copy);
+    }
+    /// What this frame's menus asked for, carried out once the toolbar is done: an export beats a
+    /// copy, so a frame that asked for both writes the file.
+    pub(super) fn apply_asks(
+        &mut self,
+        ctx: &egui::Context,
+        index: usize,
+        asked_export: Option<Format>,
+        asked_copy: Option<Format>,
+    ) {
+        match (asked_export, asked_copy) {
+            (Some(format), _) => self.start_export(ctx, index, format),
+            (_, Some(format)) => self.copy_set(ctx, index, format),
+            (None, None) => {}
+        }
+    }
+    /// Asks for a file to write set `index` to in `format`, then writes it; a dialog the user
+    /// closes asks for nothing.
+    fn start_export(&mut self, ctx: &egui::Context, index: usize, format: Format) {
+        if let Some(path) = (self.dialog.save_file)(format, &export_name(index, format)) {
+            self.write_export(ctx, index, format, path);
+        }
+    }
+    /// Writes set `index` to `path` on a thread of its own, with a clone of the set: the status
+    /// line stays on `exporting…` until that thread reports back on the channel.
+    pub(super) fn write_export(
+        &mut self,
+        ctx: &egui::Context,
+        index: usize,
+        format: Format,
+        path: PathBuf,
+    ) {
+        // One export at a time: two threads answering on one channel would let the one that
+        // started first overwrite the status of the one that is still running.
+        if matches!(self.export, Some(Export::Running)) {
+            return;
+        }
+        let Some(set) = self.session.sets.get(index).cloned() else {
+            return;
+        };
+        let table = insert_table(self.query_sql.as_deref().unwrap_or_default());
+        let sender = self.export_tx.clone();
+        let ctx = ctx.clone();
+        self.export = Some(Export::Running);
+        std::thread::spawn(move || {
+            let _ = sender.send(export_outcome(&set, format, &table, &path));
+            ctx.request_repaint();
+        });
+    }
+    /// Puts the whole set on the clipboard in `format`; a set too big for a clipboard is sent to
+    /// Export instead of being attempted.
+    pub(super) fn copy_set(&mut self, ctx: &egui::Context, index: usize, format: Format) {
+        let Some(set) = self.session.sets.get(index) else {
+            return;
+        };
+        let rows = set.row_count();
+        if rows > COPY_MAX_ROWS {
+            self.copy_error = Some(format!(
+                "{rows} rows is more than the clipboard takes: export the set instead"
+            ));
+            return;
+        }
+        let table = insert_table(self.query_sql.as_deref().unwrap_or_default());
+        let mut out = Vec::new();
+        match export(set, None, format, &table, &mut out) {
+            Ok(()) => {
+                self.copy_error = None;
+                ctx.copy_text(text_of(out));
+            }
+            Err(error) => {
+                self.copy_error = Some(format!("the set is not on the clipboard: {error}"));
+            }
+        }
+    }
+    /// The viewer of the selected cell: a bottom panel the user resizes and closes, showing the
+    /// cell of the result set on screen.
+    pub(super) fn show_cell_viewer(&mut self, ui: &mut egui::Ui) {
+        let index = self.selected_set;
+        let Some(cell) = self.cell.get(index).copied().flatten() else {
+            return;
+        };
+        let Some(set) = self.session.sets.get(index) else {
+            return;
+        };
+        if cell.row >= set.row_count() || cell.col >= set.columns().len() {
+            self.cell[index] = None;
+            return;
+        }
+        let column = &set.columns()[cell.col].name;
+        let value = set.cell(cell.row, cell.col);
+        let mut close = false;
+
+        egui::Panel::bottom("cell viewer")
+            .resizable(true)
+            .default_size(CELL_VIEWER_HEIGHT)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.weak(format!("row {}", cell.row + 1));
+                    if ui.button(CLOSE).clicked() {
+                        close = true;
+                    }
+                });
+                show_cell(ui, column, value);
+            });
+
+        if close {
+            self.cell[index] = None;
+        }
+    }
+    /// What the last export and the last copy did, the failures in red.
+    pub(super) fn show_export_status(&self, ui: &mut egui::Ui) {
+        let color = ui.visuals().error_fg_color;
+        if let Some(error) = &self.copy_error {
+            ui.colored_label(color, error);
+        }
+        if let Some(export) = &self.export {
+            let text = export_text(export);
+            if matches!(export, Export::Failed(_)) {
+                ui.colored_label(color, text);
+            } else {
+                ui.label(text);
+            }
+        }
+    }
+}
+
+/// The name the export dialog suggests for set `index` in `format`.
+pub(super) fn export_name(index: usize, format: Format) -> String {
+    format!("result-{}.{}", index + 1, format.extension())
+}
+
+/// What the status line says about the last export: nothing while none was asked for.
+fn export_text(export: &Export) -> String {
+    match export {
+        Export::Running => "exporting…".to_owned(),
+        Export::Done { rows, path } => format!("exported {rows} rows to {}", path.display()),
+        Export::Failed(message) => format!("export failed: {message}"),
+    }
+}
+
+/// The save dialog for a set in `format`: its extension as the filter, `name` as the suggestion.
+fn save_dialog(format: Format, name: &str) -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_file_name(name)
+        .add_filter(format.label(), &[format.extension()])
+        .save_file()
+}
+
+/// The text a writer produced; every writer writes UTF-8, so a lossy read is only a fallback.
+fn text_of(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes)
+        .unwrap_or_else(|not_utf8| String::from_utf8_lossy(not_utf8.as_bytes()).into_owned())
+}
+
+/// Writes `set` to `path` in `format`, naming `table` in an `INSERT`: what the export thread
+/// reports back.
+fn export_outcome(set: &ResultSet, format: Format, table: &str, path: &Path) -> Export {
+    let rows = set.row_count();
+    let written = std::fs::File::create(path)
+        .map(std::io::BufWriter::new)
+        .and_then(|mut file| {
+            export(set, None, format, table, &mut file)?;
+            file.flush()
+        });
+    match written {
+        Ok(()) => Export::Done {
+            rows,
+            path: path.to_path_buf(),
+        },
+        Err(error) => Export::Failed(format!("{}: {error}", path.display())),
+    }
+}
+
+/// The table an `INSERT` export names: the source of a lone `SELECT … FROM x`, else
+/// [`EXPORT_TABLE`].
+fn insert_table(sql: &str) -> String {
+    let batches = split_batches(sql);
+    let [batch] = batches.as_slice() else {
+        return EXPORT_TABLE.to_owned();
+    };
+    let Ok(tokens) = tokenize(batch) else {
+        return EXPORT_TABLE.to_owned();
+    };
+    if !is_word(tokens.first(), "select") {
+        return EXPORT_TABLE.to_owned();
+    }
+
+    let mut name: Option<String> = None;
+    let mut at = 1;
+    while at < tokens.len() {
+        if !is_word(tokens.get(at), "from") {
+            at += 1;
+            continue;
+        }
+        // A second FROM: the rows do not come from one table, so none of them is named.
+        if name.is_some() {
+            return EXPORT_TABLE.to_owned();
+        }
+        at += 1;
+        match table_name(&tokens, at) {
+            Some((found, next)) => {
+                name = Some(found);
+                at = next;
+            }
+            None => return EXPORT_TABLE.to_owned(),
+        }
+    }
+    name.unwrap_or_else(|| EXPORT_TABLE.to_owned())
+}
+
+/// Whether `token` is `word`, whatever its case.
+fn is_word(token: Option<&Token<'_>>, word: &str) -> bool {
+    token
+        .is_some_and(|token| token.kind == TokenKind::Word && token.text.eq_ignore_ascii_case(word))
+}
+
+/// The qualified name the tokens from `at` spell — `x`, `s.t`, `[s].[t]` — and the index of the
+/// first token after it; None when they do not spell one, which is a subquery or a script that
+/// stopped mid-name.
+fn table_name(tokens: &[Token<'_>], at: usize) -> Option<(String, usize)> {
+    let mut parts: Vec<&str> = Vec::new();
+    let mut at = at;
+    let mut wants_name = true;
+    while let Some(token) = tokens.get(at) {
+        let takes = if wants_name {
+            matches!(token.kind, TokenKind::Word | TokenKind::QuotedIdent)
+        } else {
+            token.kind == TokenKind::Punct && token.text == "."
+        };
+        if !takes {
+            break;
+        }
+        parts.push(token.text);
+        wants_name = !wants_name;
+        at += 1;
+    }
+    // The scan stopped where a dot was expected, so the last token was a name; wanting a name
+    // again means it stopped on a dot with no name after it.
+    (!parts.is_empty() && !wants_name).then(|| (parts.concat(), at))
+}

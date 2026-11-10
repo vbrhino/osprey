@@ -121,6 +121,9 @@ impl App {
         let query_id = self.session.start_query();
         self.selected_set = 0;
         self.widths.clear();
+        self.cell.clear();
+        self.copy_error = None;
+        self.query_sql = Some(sql.clone());
         self.send(Command::Execute {
             query_id,
             sql,
