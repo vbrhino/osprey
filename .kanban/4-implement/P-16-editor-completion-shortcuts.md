@@ -45,3 +45,4 @@ As a user, I want completion while I type, Ctrl+L for a plan and F12 for a defin
 - 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-10 15:24 kanban-flow: implement on local
 - 2026-11-10 15:58 kanban-flow: STOPPED for the overseer: no convergence after 3 rounds (code-guidelines)
+- 2026-11-10 15:59 overseer: back to 4-implement; final round with trimmed findings (rest overruled, see brief)
