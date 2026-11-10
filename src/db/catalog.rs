@@ -234,7 +234,7 @@ pub fn catalog_query(database: &str) -> String {
     let db = quote_ident(database);
     let codes = type_codes_in(&KINDS);
     format!(
-        "SELECT s.name, o.name, RTRIM(o.type), c.name, \
+        "SELECT s.name, o.name, o.type, c.name, \
          CASE WHEN c.column_id IS NULL THEN CAST(NULL AS nvarchar(max)) ELSE {COLUMN_DETAIL} END \
          FROM {db}.sys.objects o \
          JOIN {db}.sys.schemas s ON s.schema_id = o.schema_id \
@@ -264,8 +264,8 @@ pub async fn children(
     Ok(items)
 }
 
-/// The source of one object on `client`; an object the server does not have fails with `not found`,
-/// one whose source it withholds with `no definition`.
+/// The source of one object on `client`; `not found` when the server has no such object, `no
+/// definition` when it withholds the source.
 pub async fn definition(
     client: &mut Client<Compat<TcpStream>>,
     database: &str,
@@ -274,14 +274,30 @@ pub async fn definition(
 ) -> Result<String, String> {
     let (sql, names) = definition_query(database, schema, object);
     let rows = first_result(client, &sql, &names).await?;
-    let name = qualified(schema, object);
+    let answer = rows.first().map(|row| text_at(row, 0)).transpose()?;
 
-    let row = rows.first().ok_or_else(|| format!("not found: {name}"))?;
-    text_opt(row, 0)?.ok_or_else(|| format!("no definition: {name}"))
+    definition_text(answer, schema, object)
 }
 
-/// One row of the catalog query as the fold reads it: schema, object, `sys.objects` type code and,
-/// where the object has one, a column with its detail.
+/// What the definition query answered for `[schema].[object]`: the source, no source because the
+/// server withholds it (`Some(None)`), or no row at all because there is no such object (`None`).
+fn definition_text(
+    answer: Option<Option<&str>>,
+    schema: &str,
+    object: &str,
+) -> Result<String, String> {
+    let name = qualified(schema, object);
+
+    match answer {
+        Some(Some(source)) => Ok(source.to_owned()),
+        Some(None) => Err(format!("no definition: {name}")),
+        None => Err(format!("not found: {name}")),
+    }
+}
+
+/// One row of the catalog query as the fold reads it: schema, object, `sys.objects` type code (fixed
+/// width, so a one-letter code comes space-padded) and, where the object has one, a column with its
+/// detail.
 struct CatalogRow<'a> {
     schema: &'a str,
     name: &'a str,
@@ -540,13 +556,13 @@ mod tests {
     }
 
     // An inner join on columns drops every procedure from the completion catalog, an ORDER BY without
-    // column_id interleaves the columns of the objects that share a name prefix, `o.type` reaches the
-    // driver space-padded, and `catalog` reads the select list by index.
+    // column_id interleaves the columns of the objects that share a name prefix, and `catalog` reads
+    // the select list by index.
     #[test]
     fn catalog_query_keeps_objects_without_columns_and_orders_by_object_then_column() {
         let sql = catalog_query("Sales");
 
-        assert!(sql.starts_with("SELECT s.name, o.name, RTRIM(o.type), c.name,"));
+        assert!(sql.starts_with("SELECT s.name, o.name, o.type, c.name,"));
         assert_eq!(sql.matches("[Sales].sys").count(), 4);
         assert!(sql.contains("LEFT JOIN [Sales].sys.columns c ON c.object_id = o.object_id"));
         assert!(sql.contains("LEFT JOIN [Sales].sys.types t ON t.user_type_id = c.user_type_id"));
@@ -557,7 +573,7 @@ mod tests {
     }
 
     /// One catalog row as the fold reads it, `code` as the server sends it: `sys.objects.type` is
-    /// nchar(2), so a one-letter code arrives with a trailing space.
+    /// fixed width, so a one-letter code arrives with a trailing space.
     fn row<'a>(
         schema: &'a str,
         name: &'a str,
@@ -660,13 +676,23 @@ mod tests {
         );
     }
 
-    // The AC: an object the server does not have fails with `not found: [s].[o]`, its name quoted so a
-    // `]` in it is not read as the end of the name.
+    // The three answers of the definition query: the source; no source, which an encrypted or CLR
+    // object is and which is not an empty definition; and no row, the AC's `not found: [s].[o]` with
+    // the name quoted so a `]` in it is not read as the end of the name.
     #[test]
-    fn a_missing_object_is_reported_by_its_quoted_name() {
+    fn definition_answers_a_source_no_source_or_no_such_object() {
         assert_eq!(
-            format!("not found: {}", qualified("dbo", "a]b'c")),
-            "not found: [dbo].[a]]b'c]"
+            definition_text(Some(Some("CREATE VIEW [dbo].[v] AS SELECT 1;")), "dbo", "v")
+                .as_deref(),
+            Ok("CREATE VIEW [dbo].[v] AS SELECT 1;")
+        );
+        assert_eq!(
+            definition_text(Some(None), "dbo", "v_secret").err(),
+            Some("no definition: [dbo].[v_secret]".to_owned())
+        );
+        assert_eq!(
+            definition_text(None, "dbo", "a]b'c").err(),
+            Some("not found: [dbo].[a]]b'c]".to_owned())
         );
     }
 
