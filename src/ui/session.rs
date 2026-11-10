@@ -98,6 +98,12 @@ impl Session {
             Event::QueryFailed { query_id, message } if self.accepts(query_id) => {
                 self.status = Status::Failed(message);
             }
+            // The app routes these: the explorer, the database switch and the database a query
+            // ran in are not part of the session.
+            Event::ContextChanged(_)
+            | Event::Explored { .. }
+            | Event::ExploreFailed { .. }
+            | Event::UseFailed { .. } => {}
             // The worker keeps streaming to a query the UI replaced, and to one it gave up on —
             // it cannot know the UI stopped listening. Those events end here.
             Event::ResultStarted { .. }

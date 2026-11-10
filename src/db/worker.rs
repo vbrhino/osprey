@@ -129,6 +129,23 @@ async fn handle(
                 },
             ),
         },
+        Command::Explore { request_id, node } => send(
+            events,
+            notify,
+            Event::ExploreFailed {
+                request_id,
+                node,
+                message: "not implemented".to_owned(),
+            },
+        ),
+        Command::UseDatabase(database) => send(
+            events,
+            notify,
+            Event::UseFailed {
+                database,
+                message: "not implemented".to_owned(),
+            },
+        ),
         Command::Disconnect => {
             *client = None;
             send(events, notify, Event::Disconnected)
