@@ -1,0 +1,36 @@
+---
+id: P-33
+title: Fix: Actual Explain returns no plan
+type: build
+complexity: standard
+depends_on: [P-06]
+reviews:
+  architecture: pending
+  code-guidelines: pending
+  functional: pending
+  test-coverage: pending
+---
+
+## Story
+
+As a user, I want Explain (actual) to show the plan of the statements that ran, so that I can see where the time went.
+
+## Scope
+
+- `src/db/worker.rs`: the `Plans::Actual` path (`SET STATISTICS XML ON` … `OFF`). The run streams its result sets and ends `done`, but no `Plan` event arrives; the estimated path works.
+
+## Out of scope
+
+- the estimated path, the plan parser, the UI
+
+## Acceptance criteria
+
+- [ ] live `an_actual_plan_numbers_only_its_result_sets_and_plans_every_statement` passes
+- [ ] live `a_plan_with_a_failing_batch_still_turns_its_request_off` passes for `actual = true` and `false`
+- [ ] the full live suite on 127.0.0.1:14330 is green
+
+## Artifacts
+
+## Log
+
+- 2026-11-10 overseer: found in the functional review of P-06 (live suite on build `ca39103`).

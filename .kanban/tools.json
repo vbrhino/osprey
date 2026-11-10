@@ -1,4 +1,14 @@
 {
-  "commands": ["cargo build", "cargo check", "cargo test", "cargo clippy", "cargo fmt", "cargo run --example", "cargo run --release --example", "cargo tree"],
+  "commands": [
+    "cargo build",
+    "cargo check",
+    "cargo test",
+    "cargo clippy",
+    "cargo fmt",
+    "cargo run --example",
+    "cargo run --release --example",
+    "cargo tree",
+    "MSSQL_TEST_HOST=127.0.0.1 MSSQL_TEST_PORT=14330 MSSQL_TEST_PASSWORD='Local_Test_9!' cargo test"
+  ],
   "verify": "cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test -q"
 }
