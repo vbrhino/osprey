@@ -1,16 +1,8 @@
----
-id: P-02
-title: Store schema v2 and confirm-before-write settings
-type: build
-complexity: standard
-depends_on: [P-01]
-reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
----
+# Review brief P-02 — facet: code-guidelines
 
+You review ONE facet of card P-02. You do not fix anything; you do not commit.
+
+## The card
 ## Story
 
 As a user, I want a confirm-before-write setting per database, and the store ready for tabs, AI providers and the AI-local-only flag, so that the following cards only add queries.
@@ -32,15 +24,17 @@ As a user, I want a confirm-before-write setting per database, and the store rea
 - [ ] `confirm_writes` of a key never set is `None`; after `set_confirm_writes(key, true)` it is `Some(true)`, after `false` `Some(false)`
 - [ ] settings of two databases on one server, and of one database name on two servers, are independent
 
-## Artifacts
 
-- brief (= plan): `.kanban/briefs/P-02.md`
-- design: `.kanban/architecture.md`
-- reports: `.kanban/reports/P-02-*.md`
+## What to judge (only this facet)
 
-## Log
+Judge only this card's commits: `git diff build...HEAD`, against `## Standards` above and the brief's
+Standards section. Idiomatic Rust: borrow instead of clone, no needless `String` allocation on hot paths,
+`match` over chains of `if let`, no dead code, no `#[allow(..)]` to silence clippy.
 
-- 2026-11-10 `1-requirement` — card written from the user's second feedback round (single-use read-only override, confirm before write per database, cancel, completion, quick search, cell viewer, export/copy, tabs and pinned results, execution plans, definitions, AI via a configured command).
-- 2026-11-10 `2-plan` — brief written by the overseer (plan = brief).
-- 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
-- 2026-11-10 10:11 kanban-flow: implement on local
+## How
+- The change is on this branch: `git log --oneline -5`, `git diff main...HEAD`.
+- You may run `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test -q`.
+
+## Report
+Findings as a short list: file:line — problem — why it matters. Only actionable findings; no praise.
+Then one line exactly: `VERDICT: accept` or `VERDICT: rework` (rework only for real defects in this facet, not taste).
