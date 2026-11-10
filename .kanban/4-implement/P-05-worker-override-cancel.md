@@ -47,3 +47,4 @@ As a user, I want to run one script past the read-only gate when I explicitly al
 - 2026-11-10 10:39 kanban-flow: implement on local
 - 2026-11-10 11:11 kanban-flow: STOPPED for the overseer: no convergence after 3 rounds (test-coverage)
 - 2026-11-10 12:00 overseer: back to 4-implement; open findings appended to the brief (flow restarted on the new review matrix)
+- 2026-11-10 12:07 kanban-flow: implement on local
