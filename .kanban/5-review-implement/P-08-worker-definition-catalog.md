@@ -42,3 +42,4 @@ As the editor and explorer, I want the DB thread to answer definition and catalo
 - 2026-11-10 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-10 12:52 kanban-flow: implement on local
+- 2026-11-10 13:02 kanban-flow: facets accept after 2 round(s) on local; merged; functional review: overseer
