@@ -1,11 +1,12 @@
 //! Opening the store file and keeping its schema up to date.
 
+use std::cmp::Ordering;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use directories::ProjectDirs;
-use rusqlite::Connection;
+use rusqlite::{Connection, TransactionBehavior};
 
 /// What can go wrong opening or keeping the local store.
 #[derive(Debug, thiserror::Error)]
@@ -13,7 +14,7 @@ pub enum StoreError {
     /// SQLite refused a statement or a pragma.
     #[error("store: {0}")]
     Sql(#[from] rusqlite::Error),
-    /// The file or its directory could not be reached, or the store is newer than this build.
+    /// The file, its directory or its schema version could not be dealt with.
     #[error("store: {0}")]
     Io(#[from] io::Error),
     /// This system gave us no data directory to keep the store in.
@@ -71,8 +72,7 @@ pub struct Store {
 impl Store {
     /// Opens the store at `<data dir>/mssql-ui/store.sqlite3`, creating the directory.
     pub fn open_default() -> Result<Self, StoreError> {
-        let dirs = ProjectDirs::from("", "", "mssql-ui").ok_or(StoreError::NoDataDir)?;
-        Self::open(&dirs.data_dir().join("store.sqlite3"))
+        Self::open(&default_path(project_dirs())?)
     }
 
     /// Opens the store file at `path`, creating it and any missing parent directory.
@@ -80,21 +80,21 @@ impl Store {
         if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir)?;
         }
-        let store = Self {
+        let mut store = Self {
             conn: Connection::open(path)?,
         };
         // WAL belongs to the file, so it is set only where there is a file.
         store.conn().pragma_update(None, "journal_mode", "WAL")?;
-        configure(store.conn())?;
+        configure(&mut store.conn)?;
         Ok(store)
     }
 
     /// Opens a store that lives only in memory, for tests and throwaway runs.
     pub fn open_in_memory() -> Result<Self, StoreError> {
-        let store = Self {
+        let mut store = Self {
             conn: Connection::open_in_memory()?,
         };
-        configure(store.conn())?;
+        configure(&mut store.conn)?;
         Ok(store)
     }
 
@@ -104,42 +104,61 @@ impl Store {
     }
 }
 
+/// Where this build keeps its store, or None when the system has no data directory for it.
+fn project_dirs() -> Option<ProjectDirs> {
+    ProjectDirs::from("", "", "mssql-ui")
+}
+
+/// The file the store lives in, or why this system has nowhere to keep one.
+fn default_path(dirs: Option<ProjectDirs>) -> Result<PathBuf, StoreError> {
+    let dirs = dirs.ok_or(StoreError::NoDataDir)?;
+    Ok(dirs.data_dir().join("store.sqlite3"))
+}
+
 /// The settings every connection needs however it was opened, then the migrations it is behind on.
-fn configure(conn: &Connection) -> Result<(), StoreError> {
+fn configure(conn: &mut Connection) -> Result<(), StoreError> {
     conn.busy_timeout(BUSY_TIMEOUT)?;
     conn.pragma_update(None, "foreign_keys", true)?;
     migrate(conn)
 }
 
 /// Runs every migration the store has not seen yet in one transaction, then records the version.
-fn migrate(conn: &Connection) -> Result<(), StoreError> {
-    let version =
-        conn.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))? as usize;
-    if version > MIGRATIONS.len() {
-        return Err(StoreError::Io(io::Error::other(
-            "store was written by a newer mssql-ui",
-        )));
-    }
-    if version == MIGRATIONS.len() {
+fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
+    if stopped_at(conn)?.is_none() {
         return Ok(());
     }
-
-    // One transaction for all pending scripts: a migration cut short must leave the store at the
-    // version it was, so the next open runs it again instead of trusting a half-built schema.
-    let tx = conn.unchecked_transaction()?;
-    for script in &MIGRATIONS[version..] {
-        tx.execute_batch(script)?;
+    // IMMEDIATE takes the write lock before migrating: a second process opening the same new file
+    // waits for the first, then reads the version it wrote instead of running migration 1 again.
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if let Some(done) = stopped_at(&tx)? {
+        for script in &MIGRATIONS[done..] {
+            tx.execute_batch(script)?;
+        }
+        tx.pragma_update(None, "user_version", MIGRATIONS.len() as u32)?;
     }
-    tx.pragma_update(None, "user_version", MIGRATIONS.len() as u32)?;
     tx.commit()?;
     Ok(())
+}
+
+/// The index of the first script still to run, None when the store is already current.
+fn stopped_at(conn: &Connection) -> Result<Option<usize>, StoreError> {
+    let done = conn.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))? as usize;
+    match done.cmp(&MIGRATIONS.len()) {
+        Ordering::Greater => Err(StoreError::Io(io::Error::other(format!(
+            "written by a newer mssql-ui: schema {done}, this build knows {}",
+            MIGRATIONS.len()
+        )))),
+        Ordering::Equal => Ok(None),
+        Ordering::Less => Ok(Some(done)),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsStr;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::AtomicU32;
 
     /// A path in the temp dir, unique per test, with everything under it removed on drop.
     struct TempPath(PathBuf);
@@ -150,7 +169,7 @@ mod tests {
             let path = std::env::temp_dir().join(format!(
                 "mssql-ui-store-{}-{tag}-{}",
                 std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             ));
             let this = Self(path);
             this.clean();
@@ -163,7 +182,9 @@ mod tests {
 
         fn clean(&self) {
             for suffix in ["", "-wal", "-shm"] {
-                let _ = std::fs::remove_file(format!("{}{suffix}", self.0.display()));
+                let mut path = self.0.clone().into_os_string();
+                path.push(suffix);
+                let _ = std::fs::remove_file(Path::new(&path));
             }
             let _ = std::fs::remove_dir_all(&self.0);
         }
@@ -183,8 +204,27 @@ mod tests {
             .expect("names")
     }
 
-    // WAL, foreign keys and the busy timeout are per connection: an open that forgets them leaves
-    // the file in the crash-unsafe rollback journal and a second writer failing on SQLITE_BUSY.
+    // A wrong app or file name opens an empty store elsewhere: every saved profile seems lost.
+    #[test]
+    fn the_default_store_path_is_the_app_data_dir_and_no_data_dir_is_no_data_dir() {
+        let path = default_path(project_dirs()).expect("default store path");
+
+        assert_eq!(
+            path.parent()
+                .and_then(Path::file_name)
+                .and_then(OsStr::to_str),
+            Some("mssql-ui")
+        );
+        assert_eq!(
+            path.file_name().and_then(OsStr::to_str),
+            Some("store.sqlite3")
+        );
+
+        let error = default_path(None).expect_err("nowhere to keep a store");
+        assert!(matches!(error, StoreError::NoDataDir), "{error}");
+    }
+
+    // Pragmas are per connection: without them a second writer hits SQLITE_BUSY and a crash loses rows.
     #[test]
     fn opening_a_file_store_sets_wal_foreign_keys_and_the_busy_timeout() {
         let file = TempPath::new("pragmas");
@@ -208,8 +248,7 @@ mod tests {
         assert_eq!(busy_timeout, 2_000);
     }
 
-    // user_version is the only mark that a migration ran: without it the next open runs the script
-    // again and dies on CREATE TABLE, and a script that lost a table leaves later cards without one.
+    // Without user_version the next open runs migration 1 again and dies on CREATE TABLE.
     #[test]
     fn migration_one_creates_the_three_tables_and_records_version_one() {
         let store = Store::open_in_memory().expect("in memory");
@@ -237,23 +276,28 @@ mod tests {
         assert_eq!(version, 1);
     }
 
-    // The unique key is what makes a re-run bump an entry instead of listing the query twice, and the
-    // index is what keeps one database's history from scanning every entry of every server.
+    // Keyed on less than (server, database, sql), the same query on a second database fails to record.
     #[test]
-    fn history_holds_one_entry_per_database_and_sql_and_indexes_by_last_run() {
+    fn history_holds_one_entry_per_server_database_and_sql() {
         let store = Store::open_in_memory().expect("in memory");
-        let run = |sql: &str| {
+        let run = |server: &str, database: &str, sql: &str| {
             store.conn().execute(
                 "INSERT INTO history \
                  (server_name, \"database\", sql, first_run, last_run, run_count, favorite) \
-                 VALUES ('example.test', 'master', ?, 1, 1, 1, 0)",
-                [sql],
+                 VALUES (?, ?, ?, 1, 1, 1, 0)",
+                [server, database, sql],
             )
         };
 
-        assert!(run("SELECT 1").is_ok());
-        assert!(run("SELECT 1").is_err());
-        assert!(run("SELECT 2").is_ok());
+        assert!(run("example.test", "master", "SELECT 1").is_ok());
+        assert!(run("example.test", "model", "SELECT 1").is_ok());
+        assert!(run("other.example.test", "master", "SELECT 1").is_ok());
+        let duplicate = run("example.test", "master", "SELECT 1")
+            .expect_err("the same sql in one database is one entry");
+        assert!(
+            duplicate.to_string().contains("UNIQUE constraint failed"),
+            "{duplicate}"
+        );
 
         assert_eq!(
             names(
@@ -264,35 +308,59 @@ mod tests {
         );
     }
 
-    // A reopen that re-ran migration 1 fails on CREATE TABLE; one that opened a different file than
-    // it wrote loses every profile the user saved.
+    // Keyed on less than all four columns, the same table name in another schema cannot be starred.
+    #[test]
+    fn favorite_tables_keys_a_table_by_server_database_schema_and_name() {
+        let store = Store::open_in_memory().expect("in memory");
+        let star = |database: &str, schema: &str, name: &str| {
+            store.conn().execute(
+                "INSERT INTO favorite_tables (server_name, \"database\", \"schema\", name) \
+                 VALUES ('example.test', ?, ?, ?)",
+                [database, schema, name],
+            )
+        };
+
+        assert!(star("master", "dbo", "Orders").is_ok());
+        assert!(star("master", "sales", "Orders").is_ok());
+        assert!(star("model", "dbo", "Orders").is_ok());
+        let duplicate = star("master", "dbo", "Orders").expect_err("one row per table");
+        assert!(
+            duplicate.to_string().contains("UNIQUE constraint failed"),
+            "{duplicate}"
+        );
+    }
+
+    // A reopen that re-ran migration 1 dies on CREATE TABLE; one on another file loses the rows.
     #[test]
     fn reopening_the_same_file_keeps_its_rows_and_skips_finished_migrations() {
         let file = TempPath::new("reopen");
         {
             let store = Store::open(file.path()).expect("open");
-            store
-                .conn()
-                .execute(
+            let insert = |database: Option<&str>| {
+                store.conn().execute(
                     "INSERT INTO profiles \
-                     (folder, name, environment, host, port, \"user\", trust_cert, encrypt, read_only) \
-                     VALUES ('', 'local', 'local', 'example.test', 1433, 'sa', 0, 1, 1)",
-                    [],
+                     (folder, name, environment, host, port, \"database\", \"user\", \
+                      trust_cert, encrypt, read_only) \
+                     VALUES ('', 'local', 'local', 'example.test', 1433, ?, 'sa', 0, 1, 1)",
+                    [database],
                 )
-                .expect("insert");
+            };
+            insert(Some("master")).expect("profile with a database");
+            insert(None).expect("profile without a database");
         }
 
         let store = Store::open(file.path()).expect("reopen");
 
-        let rows: i64 = store
-            .conn()
-            .query_row("SELECT count(*) FROM profiles", [], |row| row.get(0))
-            .expect("count");
-        assert_eq!(rows, 1);
+        assert_eq!(
+            names(
+                store.conn(),
+                "SELECT coalesce(\"database\", '-') FROM profiles ORDER BY rowid"
+            ),
+            ["master", "-"]
+        );
     }
 
-    // A store from a newer build holds tables and columns this build does not know; opening it
-    // quietly would rewrite the file in the old shape and drop what it cannot express.
+    // A newer store holds tables this build does not know; opening it rewrites the file in the old shape.
     #[test]
     fn a_store_written_by_a_newer_build_is_refused() {
         let file = TempPath::new("newer");
@@ -308,15 +376,13 @@ mod tests {
             panic!("a store from a newer build was opened");
         };
 
-        assert!(
-            matches!(&error, StoreError::Io(io)
-                if io.to_string() == "store was written by a newer mssql-ui"),
-            "{error}"
+        assert_eq!(
+            error.to_string(),
+            "store: written by a newer mssql-ui: schema 99, this build knows 1"
         );
     }
 
-    // On a first run the data directory does not exist and SQLite only creates the file: without the
-    // directory open fails with SQLITE_CANTOPEN and the app starts without a store.
+    // SQLite creates the file but not the directory: a first run would start without a store.
     #[test]
     fn open_creates_a_missing_parent_directory() {
         let base = TempPath::new("nested");
@@ -329,5 +395,41 @@ mod tests {
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("user_version");
         assert_eq!(version, 1);
+    }
+
+    // Two processes open a fresh file at once: the second must wait, not run the migration twice.
+    #[test]
+    fn a_second_opener_waits_for_a_migration_another_process_is_running() {
+        let file = TempPath::new("race");
+        let path = file.path().to_path_buf();
+
+        // Another process: WAL is already on the file and it holds the write lock while migrating.
+        let other = Connection::open(&path).expect("other opens first");
+        other
+            .pragma_update(None, "journal_mode", "WAL")
+            .expect("other sets wal");
+        other
+            .execute_batch("BEGIN IMMEDIATE")
+            .expect("other takes the write lock");
+
+        let opener = {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                let store = Store::open(&path).expect("second opener");
+                store
+                    .conn()
+                    .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+                    .expect("version")
+            })
+        };
+
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        other.execute_batch(MIGRATIONS[0]).expect("other migrates");
+        other
+            .pragma_update(None, "user_version", 1u32)
+            .expect("other records the version");
+        other.execute_batch("COMMIT").expect("other commits");
+
+        assert_eq!(opener.join().expect("opener thread"), 1);
     }
 }
