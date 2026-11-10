@@ -46,3 +46,4 @@ As a user tuning a query, I want its estimated plan without running it and its a
 - 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-10 12:10 kanban-flow: implement on local
 - 2026-11-10 12:52 kanban-flow: facets accept after 2 round(s) on local; merged; functional review: overseer
+- 2026-11-10 14:50 overseer: functional held — Actual Explain returns no plan (2 live tests); fix in P-33

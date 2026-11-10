@@ -46,3 +46,4 @@ As the editor and the explorer, I want the source of an object and one list of e
 - 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-10 10:11 kanban-flow: implement on local
 - 2026-11-10 10:31 kanban-flow: facets accept after 3 round(s) on local; merged; functional review: overseer
+- 2026-11-10 14:50 overseer: functional held — live definition tests fail (8120); fix in P-32

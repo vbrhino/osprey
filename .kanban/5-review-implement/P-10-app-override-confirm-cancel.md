@@ -45,3 +45,4 @@ As a user, I want an `Allow writes for next run` toggle on read-only connections
 - 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-10 12:34 kanban-flow: implement on local
 - 2026-11-10 13:00 kanban-flow: facets accept after 3 round(s) on local; merged; functional review: overseer
+- 2026-11-10 14:50 overseer: functional held for a GUI check of override/confirm/cancel
