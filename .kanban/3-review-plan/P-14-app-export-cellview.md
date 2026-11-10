@@ -3,7 +3,7 @@ id: P-14
 title: App: export menu, cell viewer, copy
 type: build
 complexity: standard
-depends_on: [P-10, P-12, P-13]
+depends_on: [P-10, P-12, P-13, P-35]
 reviews:
   architecture: pending
   code-guidelines: pending
@@ -47,3 +47,4 @@ As a user, I want to export a result set to a file, copy it, and see a selected 
 - 2026-11-10 14:48 overseer: back to 4-implement; partial work kept; findings trimmed (5, 8, 9 overruled: outside the ACs)
 - 2026-11-10 14:48 kanban-flow: implement on local
 - 2026-11-10 15:20 kanban-flow: STOPPED for the overseer: implement ended rc=3 (no report)
+- 2026-11-10 16:01 overseer: back to 3-review-plan; restarts fresh on the split app (depends on P-35); earlier attempt saved outside the repo

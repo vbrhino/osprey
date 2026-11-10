@@ -1,0 +1,36 @@
+---
+id: P-35
+title: Split app.rs: App methods into child modules
+type: build
+complexity: mechanical
+depends_on: [P-34]
+reviews:
+  architecture: pending
+  code-guidelines: pending
+  functional: pending
+  test-coverage: pending
+---
+
+## Story
+
+As an implementer of the app cards, I want the App's methods grouped by concern in small files, so that a card reads and edits only the part it wires.
+
+## Scope
+
+- move `impl App` methods and free helper fns out of `src/ui/app.rs` into `src/ui/app/{connection,panels,run,view}.rs`
+
+## Out of scope
+
+- tests (moved in P-34); any behaviour change
+
+## Acceptance criteria
+
+- [ ] `src/ui/app.rs` keeps only `Keychain`, `App` (struct), `new`, `with_worker`, `drain_events`, `open_store`, `now_ms` and the `eframe::App` impl, under ~400 lines
+- [ ] the four child files hold the other methods, grouped as the brief lists
+- [ ] the same tests pass, by name and count, as before the move; the diff is moves plus `mod`/`use`/visibility lines
+
+## Artifacts
+
+## Log
+
+- 2026-11-10 overseer: second half of the split the user chose for app.rs.
