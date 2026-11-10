@@ -44,3 +44,4 @@ As a user with client credentials, I want passwords kept in the macOS Keychain (
 - 2026-11-10 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-10 08:51 kanban-flow: implement on local
+- 2026-11-10 08:58 kanban-flow: facets accept after 2 round(s) on local; merged; functional review: overseer
