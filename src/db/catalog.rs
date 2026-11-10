@@ -1,6 +1,6 @@
 //! The explorer's catalog queries: the children of a node in the object tree.
 
-use tiberius::{Client, ToSql};
+use tiberius::{Client, Row, ToSql};
 use tokio::net::TcpStream;
 use tokio_util::compat::Compat;
 
@@ -56,7 +56,8 @@ pub struct Item {
     pub detail: String,
 }
 
-/// Every kind: a schema is worth showing once it holds an object of any of them.
+/// Every kind: a schema is worth showing once it holds an object of any of them. A new `ObjectKind`
+/// variant belongs here too, or the schema filter hides schemas holding only that kind.
 const KINDS: [ObjectKind; 4] = [
     ObjectKind::Table,
     ObjectKind::View,
@@ -92,9 +93,11 @@ impl ObjectKind {
     }
 }
 
-/// `codes` as a SQL `IN (…)` list; the codes come from this file, never from a user.
-fn type_codes_in(codes: impl Iterator<Item = &'static str>) -> String {
-    codes
+/// The type codes of `kinds` as a SQL `IN (…)` list; the codes come from this file, never from a user.
+fn type_codes_in(kinds: &[ObjectKind]) -> String {
+    kinds
+        .iter()
+        .flat_map(|kind| kind.type_codes())
         .map(|code| format!("'{code}'"))
         .collect::<Vec<String>>()
         .join(", ")
@@ -118,11 +121,7 @@ pub fn children_query(node: &Node) -> (String, Vec<String>) {
         ),
         Node::Schemas { database } => {
             let db = quote_ident(database);
-            let codes = type_codes_in(
-                KINDS
-                    .iter()
-                    .flat_map(|kind| kind.type_codes().iter().copied()),
-            );
+            let codes = type_codes_in(&KINDS);
             (
                 format!(
                     "SELECT s.name, CAST(N'' AS nvarchar(max)) AS detail \
@@ -141,7 +140,7 @@ pub fn children_query(node: &Node) -> (String, Vec<String>) {
             kind,
         } => {
             let db = quote_ident(database);
-            let codes = type_codes_in(kind.type_codes().iter().copied());
+            let codes = type_codes_in(&[*kind]);
             (
                 format!(
                     "SELECT o.name, CAST(N'' AS nvarchar(max)) AS detail \
@@ -168,8 +167,7 @@ pub fn children_query(node: &Node) -> (String, Vec<String>) {
                      ORDER BY c.column_id"
                 ),
                 vec![format!(
-                    "{}.{}.{}",
-                    quote_ident(database),
+                    "{db}.{}.{}",
                     quote_ident(schema),
                     quote_ident(object)
                 )],
@@ -195,13 +193,22 @@ pub async fn children(
         .await
         .map_err(|error| error.to_string())?;
 
-    Ok(rows
-        .iter()
-        .map(|row| Item {
-            name: row.get::<&str, _>(0).unwrap_or_default().to_owned(),
-            detail: row.get::<&str, _>(1).unwrap_or_default().to_owned(),
-        })
-        .collect())
+    let mut items = Vec::with_capacity(rows.len());
+    for row in &rows {
+        items.push(Item {
+            name: text(row, 0)?,
+            detail: text(row, 1)?,
+        });
+    }
+    Ok(items)
+}
+
+/// Column `column` of `row` as text, SQL NULL as the empty string; a column that is not text is a
+/// broken catalog query, told as a message instead of a panic on the DB thread.
+fn text(row: &Row, column: usize) -> Result<String, String> {
+    row.try_get::<&str, _>(column)
+        .map(|value| value.unwrap_or_default().to_owned())
+        .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -211,10 +218,12 @@ mod tests {
     /// A name that breaks the query, or injects into it, the moment it reaches the SQL text raw.
     const ODD: &str = "odd]'b;c";
 
-    // A `]` in a name closes the bracket quote early; doubling is what keeps the name one identifier.
+    // A `]` in a name closes the bracket quote early; every `]` has to be doubled, not just the first.
     #[test]
     fn quote_ident_doubles_every_closing_bracket() {
         assert_eq!(quote_ident("a]b"), "[a]]b]");
+        assert_eq!(quote_ident("a]]b"), "[a]]]]b]");
+        assert_eq!(quote_ident("]x]"), "[]]x]]]");
         assert_eq!(quote_ident("plain"), "[plain]");
         assert_eq!(quote_ident(""), "[]");
     }
@@ -230,7 +239,8 @@ mod tests {
         assert!(sql.contains("ORDER BY name"));
     }
 
-    // An unqualified sys.schemas reads the database the session is connected to, not the one asked for.
+    // An unqualified sys.schemas reads the session's database, and a schema filter that misses a kind
+    // hides a schema holding only procedures or functions.
     #[test]
     fn schemas_query_reads_the_named_database_and_only_schemas_holding_objects() {
         let (sql, params) = children_query(&Node::Schemas {
@@ -239,7 +249,8 @@ mod tests {
 
         assert!(params.is_empty());
         assert_eq!(sql.matches("[Sales].sys").count(), 2);
-        assert!(sql.contains("sys.objects o"));
+        assert!(sql.contains("o.schema_id = s.schema_id"));
+        assert!(sql.contains("IN ('U', 'V', 'P', 'PC', 'FN', 'IF', 'TF', 'FS', 'FT')"));
         assert!(sql.contains("ORDER BY s.name"));
     }
 
@@ -271,8 +282,8 @@ mod tests {
         });
 
         assert_eq!(params, ["sales"]);
+        assert_eq!(sql.matches("[Sales].sys").count(), 2);
         assert!(sql.contains("s.name = @P1"));
-        assert!(sql.contains(&quote_ident("Sales")));
         assert!(sql.contains("ORDER BY o.name"));
     }
 
@@ -287,6 +298,7 @@ mod tests {
         });
 
         assert_eq!(params, ["[Sales].[dbo].[Orders]"]);
+        assert_eq!(sql.matches("[Sales].sys").count(), 2);
         assert!(sql.contains("OBJECT_ID(@P1)"));
         assert!(sql.contains("ORDER BY c.column_id"));
     }
@@ -311,13 +323,16 @@ mod tests {
     }
 
     // A name reaching the SQL text instead of a parameter or doubled brackets ends a literal and runs
-    // whatever follows it.
+    // whatever follows it; the bracketed name appears exactly where a view is qualified.
     #[test]
     fn odd_names_reach_the_server_bracketed_or_as_parameters_only() {
+        let quoted = quote_ident(ODD);
+        let qualified = format!("{quoted}.sys");
+
         let (sql, params) = children_query(&Node::Schemas {
             database: ODD.to_owned(),
         });
-        assert!(sql.contains(&quote_ident(ODD)));
+        assert_eq!(sql.matches(qualified.as_str()).count(), 2);
         assert!(!sql.contains(ODD));
         assert!(params.is_empty());
 
@@ -326,7 +341,7 @@ mod tests {
             schema: ODD.to_owned(),
             kind: ObjectKind::Table,
         });
-        assert!(sql.contains(&quote_ident(ODD)));
+        assert_eq!(sql.matches(qualified.as_str()).count(), 2);
         assert!(!sql.contains(ODD));
         assert_eq!(params, [ODD]);
 
@@ -335,16 +350,8 @@ mod tests {
             schema: ODD.to_owned(),
             object: ODD.to_owned(),
         });
-        assert!(sql.contains(&quote_ident(ODD)));
+        assert_eq!(sql.matches(qualified.as_str()).count(), 2);
         assert!(!sql.contains(ODD));
-        assert_eq!(
-            params,
-            [format!(
-                "{}.{}.{}",
-                quote_ident(ODD),
-                quote_ident(ODD),
-                quote_ident(ODD)
-            )]
-        );
+        assert_eq!(params, [format!("{quoted}.{quoted}.{quoted}")]);
     }
 }
