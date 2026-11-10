@@ -70,8 +70,9 @@ fn operator_line(ui: &egui::Ui, node: &PlanNode, share: f32) -> egui::text::Layo
     if let Some(object) = &node.object {
         job.append(&format!("  {object}"), 0.0, text_format(&monospace, normal));
     }
+    let est_rows = rows(node.estimated_rows);
     job.append(
-        &format!("  est {} rows", rows(node.estimated_rows)),
+        &format!("  est {est_rows} rows"),
         0.0,
         text_format(&body, normal),
     );
@@ -82,7 +83,7 @@ fn operator_line(ui: &egui::Ui, node: &PlanNode, share: f32) -> egui::text::Layo
             normal
         };
         job.append(
-            &format!("  actual {} rows", actual),
+            &format!("  actual {actual} rows"),
             0.0,
             text_format(&body, color),
         );
@@ -106,7 +107,7 @@ fn text_format(font_id: &egui::FontId, color: egui::Color32) -> egui::TextFormat
     }
 }
 
-/// Whether the operator produced more than ten times, or a tenth or less, of what was estimated.
+/// Whether the operator produced more than ten times the estimate, or fewer than a tenth of it.
 fn rows_are_off(estimated: f64, actual: u64) -> bool {
     let actual = actual as f64;
     actual > estimated * ROWS_OFF_BY || actual < estimated / ROWS_OFF_BY
@@ -324,11 +325,93 @@ mod tests {
         assert_ne!(format_of(&drawn, "actual 500 rows").color, ROWS_OFF);
     }
 
+    // the bar for red is strict: exactly ten times, or exactly a tenth, is still an estimate worth
+    // accepting, and only the step past it is worth shouting about
+    #[test]
+    fn rows_are_red_only_past_ten_times_the_estimate() {
+        let mut ten_times = operator("Table Scan");
+        ten_times.estimated_rows = 10.0;
+        ten_times.actual_rows = Some(100);
+        let mut past_ten_times = operator("Index Seek");
+        past_ten_times.estimated_rows = 20.0;
+        past_ten_times.actual_rows = Some(201);
+        let mut a_tenth = operator("Clustered Index Scan");
+        a_tenth.estimated_rows = 900.0;
+        a_tenth.actual_rows = Some(90);
+        let mut below_a_tenth = operator("Key Lookup");
+        below_a_tenth.estimated_rows = 700.0;
+        below_a_tenth.actual_rows = Some(69);
+        let ctx = context();
+        let drawn = frame(
+            &ctx,
+            &plan(vec![ten_times, past_ten_times, a_tenth, below_a_tenth]),
+            &[],
+        );
+        for text in ["actual 100 rows", "actual 90 rows"] {
+            assert_ne!(format_of(&drawn, text).color, ROWS_OFF, "{text}");
+        }
+        for text in ["actual 201 rows", "actual 69 rows"] {
+            assert_eq!(format_of(&drawn, text).color, ROWS_OFF, "{text}");
+        }
+    }
+
+    // the optimiser can expect no rows at all: rows that came out of nothing are the worst estimate
+    // there is, and no rows out of nothing is right
+    #[test]
+    fn rows_out_of_an_estimate_of_none_are_red() {
+        let mut some = operator("Table Scan");
+        some.estimated_rows = 0.0;
+        some.actual_rows = Some(5);
+        let mut none = operator("Index Seek");
+        none.estimated_rows = 0.0;
+        none.actual_rows = Some(0);
+        let ctx = context();
+        let drawn = frame(&ctx, &plan(vec![some, none]), &[]);
+        assert_eq!(format_of(&drawn, "actual 5 rows").color, ROWS_OFF);
+        assert_ne!(format_of(&drawn, "actual 0 rows").color, ROWS_OFF);
+    }
+
+    // the estimate is a count the user compares against the object: a fraction of a row stays a
+    // fraction, and a large one is not drawn with a pointless .0
+    #[test]
+    fn the_estimate_keeps_its_fraction_only_when_it_is_small() {
+        let mut small = operator("Table Scan");
+        small.estimated_rows = 5.0;
+        let mut large = operator("Index Seek");
+        large.estimated_rows = 100.0;
+        let ctx = context();
+        let drawn = frame(&ctx, &plan(vec![small, large]), &[]);
+        assert!(
+            drawn
+                .iter()
+                .any(|(text, _, _)| text.contains("est 5.0 rows")),
+            "{drawn:?}"
+        );
+        assert!(
+            drawn
+                .iter()
+                .any(|(text, _, _)| text.contains("est 100 rows")),
+            "{drawn:?}"
+        );
+    }
+
+    // an estimated plan measured nothing: an "actual" line would read as a measured zero
+    #[test]
+    fn an_estimated_plan_shows_no_actual_rows() {
+        let ctx = context();
+        let drawn = frame(&ctx, &plan(vec![operator("Table Scan")]), &[]);
+        assert!(
+            !drawn.iter().any(|(text, _, _)| text.contains("actual")),
+            "{drawn:?}"
+        );
+    }
+
     // the bar is the node's own share of the statement, so it has to say that share in percent
     #[test]
     fn the_bar_shows_the_cost_share_in_percent() {
         let mut node = operator("Table Scan");
         node.own_cost = 2.5;
+        assert_eq!(cost_share(&node, 10.0), 0.25);
         let ctx = context();
         let drawn = frame(&ctx, &plan(vec![node]), &[]);
         assert!(drawn.iter().any(|(text, _, _)| text == "25%"), "{drawn:?}");
