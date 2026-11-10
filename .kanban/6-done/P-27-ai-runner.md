@@ -5,10 +5,10 @@ type: build
 complexity: hard
 depends_on: [P-28]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -25,12 +25,12 @@ As a user, I want the app to run my AI command (e.g. `claude -p` or `qwen`) with
 
 ## Acceptance criteria
 
-- [ ] the program is spawned directly with its args (`std::process::Command`, never through a shell); stdin gets the prompt then closes; stdout is read in chunks and sent as `Chunk` (UTF-8, split chunks re-joined at char boundaries)
-- [ ] exit 0 → `Done`; non-zero → `Failed` with the last 20 stderr lines; spawn error (e.g. not found) → `Failed("cannot start <program>: <error>")`
-- [ ] no output for 300 s → the process is killed and `Failed("timeout")`
-- [ ] `Cancel` kills the running process; its later output is not sent; `Failed("cancelled")`
-- [ ] a new `Run` while one runs cancels the old one first
-- [ ] tests use `sh -c` / `printf` / `cat` programs from the test (Unix only, `#[cfg(unix)]`): echo of stdin, non-zero exit with stderr, cancel of `sleep 30` within 1 s, chunk order
+- [x] the program is spawned directly with its args (`std::process::Command`, never through a shell); stdin gets the prompt then closes; stdout is read in chunks and sent as `Chunk` (UTF-8, split chunks re-joined at char boundaries)
+- [x] exit 0 → `Done`; non-zero → `Failed` with the last 20 stderr lines; spawn error (e.g. not found) → `Failed("cannot start <program>: <error>")`
+- [x] no output for 300 s → the process is killed and `Failed("timeout")`
+- [x] `Cancel` kills the running process; its later output is not sent; `Failed("cancelled")`
+- [x] a new `Run` while one runs cancels the old one first
+- [x] tests use `sh -c` / `printf` / `cat` programs from the test (Unix only, `#[cfg(unix)]`): echo of stdin, non-zero exit with stderr, cancel of `sleep 30` within 1 s, chunk order
 
 ## Artifacts
 
@@ -45,3 +45,4 @@ As a user, I want the app to run my AI command (e.g. `claude -p` or `qwen`) with
 - 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-10 13:59 kanban-flow: implement on local
 - 2026-11-10 14:24 kanban-flow: facets accept after 3 round(s) on local; merged; functional review: overseer
+- 2026-11-10 14:50 overseer: functional accept — program spawned directly (Command::new + args, no shell), prompt on stdin; unit tests green → 6-done
