@@ -13,6 +13,9 @@ thiserror = "2"
 eframe = { version = "=0.37.0", default-features = false, features = ["glow", "default_fonts", "wayland", "x11"] }
 egui = "=0.37.0"
 egui_extras = "=0.37.0"
+keyring = "=4.2.0"
+rusqlite = { version = "=0.41.1", features = ["bundled"] }
+directories = "=6.0.0"
 
 # Examples default to `test = false`: without this their `#[test]`s never reach `cargo test`.
 [[example]]

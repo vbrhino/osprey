@@ -4,4 +4,5 @@ pub mod conn;
 pub mod db;
 pub mod model;
 pub mod sql;
+pub mod store;
 pub mod ui;
