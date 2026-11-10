@@ -18,8 +18,9 @@ pub struct Candidate {
 
 /// Candidates at `cursor` (char index) of `text`: after FROM/JOIN/UPDATE/INTO tables and views; after `x.`
 /// the columns of the table aliased or named `x`; else keywords, tables, and columns of the tables in FROM.
-/// The word before the cursor filters (case-insensitive prefix, then substring). At most `limit`.
-/// The returned range is that word, also in char indices, so accepting replaces it.
+/// The word before the cursor filters (case-insensitive prefix, then substring), an object also on the
+/// `schema.name` the popup shows. At most `limit`. The returned range is that word, also in char indices,
+/// so accepting replaces it, including a `[` or `"` that opens it.
 pub fn complete(
     text: &str,
     cursor: usize,
@@ -29,18 +30,23 @@ pub fn complete(
     let dot = byte_of(text, cursor);
     let word = word_before(text, dot);
     let start = text[..word.start].chars().count();
-    let scanned = tokenize(&text[..word.end]);
     if in_line_comment(text, word.start) {
         return (start..cursor, Vec::new());
     }
-    let tokens = match scanned {
+    let tokens = match scanned(text, &word) {
         Ok(tokens) => statement(tokens),
         Err(LexError::UnterminatedString | LexError::UnterminatedComment) => {
             return (start..cursor, Vec::new());
         }
         Err(LexError::UnterminatedIdent) => Vec::new(),
     };
-    let needle: Vec<char> = text[word].chars().map(fold).collect();
+    let typed = &text[word.start..word.end];
+    let needle: Vec<char> = typed
+        .strip_prefix(['[', '"'])
+        .unwrap_or(typed)
+        .chars()
+        .map(fold)
+        .collect();
     let (references, table_list) = scan_tables(&tokens);
     let mut matches: Vec<(u8, Match<'_>)> = Vec::new();
     match trigger(&tokens, &references, table_list, catalog) {
@@ -173,6 +179,16 @@ impl Match<'_> {
                 detail: String::new(),
             },
         }
+    }
+}
+
+/// The tokens before the word being completed: an unterminated `[x` at the cursor is that word, not part
+/// of the statement, so what comes before it still says what is being completed.
+fn scanned<'a>(text: &'a str, word: &Range<usize>) -> Result<Vec<Token<'a>>, LexError> {
+    match tokenize(&text[..word.end]) {
+        Ok(tokens) => Ok(tokens),
+        Err(LexError::UnterminatedIdent) => tokenize(&text[..word.start]),
+        Err(error) => Err(error),
     }
 }
 
@@ -358,13 +374,20 @@ fn objects_in<'a>(
         if schema.is_some_and(|schema| !object.schema.eq_ignore_ascii_case(schema)) {
             continue;
         }
-        push(
-            Match::Object { object, qualified },
-            &object.name,
-            needle,
-            matches,
-        );
+        if let Some(class) = object_class(object, needle) {
+            matches.push((class, Match::Object { object, qualified }));
+        }
     }
+}
+
+/// The best filter class for an object: its name, or the `schema.name` the popup shows for it.
+fn object_class(object: &CatalogObject, needle: &[char]) -> Option<u8> {
+    let name = match_class(&object.name, needle);
+    if name == Some(0) {
+        return Some(0);
+    }
+    let label = format!("{}.{}", object.schema, object.name);
+    match_class(&label, needle).or(name)
 }
 
 /// Keep `matched` when its `name` passes the filter, tagged prefix (0) or substring (1).
@@ -817,6 +840,27 @@ mod tests {
             got.iter().map(|c| c.insert.as_str()).collect::<Vec<_>>(),
             ["order_id", "[orders]", "ORDER", "recorded"]
         );
+    }
+
+    // A word that opens with `[` or `"` still filters and is replaced whole: the quote is not part of the
+    // name being matched, and the unfinished identifier does not hide the FROM in front of it.
+    #[test]
+    fn a_word_opening_with_a_bracket_still_filters() {
+        let catalog = catalog();
+        for (sql, expected) in [
+            ("SELECT * FROM [sal", &["[sales].[lines]", "[sales].[recent]"][..]),
+            ("SELECT * FROM [", &["[orders]", "[sales].[lines]", "[sales].[recent]"]),
+            ("SELECT * FROM \"sal", &["[sales].[lines]", "[sales].[recent]"]),
+            ("SELECT * FROM [ord", &["[orders]"]),
+        ] {
+            let (range, got) = complete(sql, sql.chars().count(), &catalog, 50);
+            assert_eq!(&sql[range], &sql[14..], "{sql}");
+            assert_eq!(
+                got.iter().map(|c| c.insert.as_str()).collect::<Vec<_>>(),
+                expected,
+                "{sql}"
+            );
+        }
     }
 
     // After `x.` the columns of the table aliased with or without AS, named itself or named under its
