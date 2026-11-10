@@ -218,8 +218,8 @@ fn trigger<'a>(
         [] => return None,
     };
     if is_dot(last) {
-        let name =
-            before.filter(|token| matches!(token.kind, TokenKind::Word | TokenKind::QuotedIdent))?;
+        let name = before
+            .filter(|token| matches!(token.kind, TokenKind::Word | TokenKind::QuotedIdent))?;
         let qualifier = unquote(name.text);
         let objects = named(&qualifier, references, catalog);
         if !objects.is_empty() {
@@ -499,14 +499,8 @@ fn byte_of(text: &str, cursor: usize) -> usize {
 
 /// The word the cursor completes: the word run ending at `dot`, with the `[` or `"` that opens it.
 fn word_before(text: &str, dot: usize) -> Range<usize> {
-    let mut start = dot;
-    while let Some(ch) = text[..start].chars().next_back() {
-        if !is_word_char(ch) {
-            break;
-        }
-        start -= ch.len_utf8();
-    }
-    if text[..start].ends_with('[') || text[..start].ends_with('"') {
+    let mut start = word_start(text, dot);
+    if text[..start].ends_with(['[', '"']) {
         start -= 1;
     }
     start..dot
@@ -515,6 +509,18 @@ fn word_before(text: &str, dot: usize) -> Range<usize> {
 /// First character of a name: a letter, `_` or `#`.
 fn is_word_char(ch: char) -> bool {
     ch.is_alphabetic() || ch == '_' || ch == '#'
+}
+
+/// The byte index where the word run ending at `index` starts.
+fn word_start(text: &str, index: usize) -> usize {
+    let mut start = index;
+    while let Some(ch) = text[..start].chars().next_back() {
+        if !is_word_char(ch) {
+            break;
+        }
+        start -= ch.len_utf8();
+    }
+    start
 }
 
 /// The name a token spells: `[x]` and `"x"` without their quotes, doubled closers folded.
@@ -561,14 +567,7 @@ fn open_before(text: &str, index: usize) -> Option<usize> {
 fn part_before(text: &str, index: usize) -> Option<(usize, usize)> {
     let last = text[..index].chars().next_back()?;
     if is_word_char(last) {
-        let mut start = index;
-        while let Some(ch) = text[..start].chars().next_back() {
-            if !is_word_char(ch) {
-                break;
-            }
-            start -= ch.len_utf8();
-        }
-        return Some((start, index));
+        return Some((word_start(text, index), index));
     }
     quoted_before(text, index)
 }
@@ -584,14 +583,7 @@ fn part_after(text: &str, index: usize) -> Option<(usize, usize)> {
 
 /// The word run containing `index`.
 fn word_around(text: &str, index: usize) -> (usize, usize) {
-    let mut start = index;
-    while let Some(ch) = text[..start].chars().next_back() {
-        if !is_word_char(ch) {
-            break;
-        }
-        start -= ch.len_utf8();
-    }
-    (start, word_after(text, index).1)
+    (word_start(text, index), word_after(text, index).1)
 }
 
 /// The word starting at `index`.
