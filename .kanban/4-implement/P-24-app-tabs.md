@@ -46,3 +46,4 @@ As a user, I want tabs in the editor area, results that stay with their tab, pin
 - 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-10 18:37 kanban-flow: implement on local
 - 2026-11-10 19:28 kanban-flow: STOPPED for the overseer: no convergence after 3 rounds (code-guidelines test-coverage)
+- 2026-11-10 19:29 overseer: back to 4-implement; final round: tab id in ui/tabs.rs allowed, CapacityError seam; rest overruled
