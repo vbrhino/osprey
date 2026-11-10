@@ -42,35 +42,25 @@ code (`show*`) is exempt; its pure helpers are not.
 Your previous findings are below. Judge ONLY whether they are fixed, and whether the fix introduced a new defect.
 Do not raise new findings about code that did not change since then. Unfixed or newly broken = rework; otherwise accept.
 
-# P-05 review — test-coverage, round 2
+# P-05 review — test-coverage, round 3
 
-Scope: r1 findings against `aea47fa..2a6cea7`. `cargo fmt --check`, clippy, `cargo test -q` green (276 unit; 29 live compile, not run).
+Scope: the r2 finding against `2a6cea7..c20ad92` (`tests/live.rs` only). `cargo fmt --check`, clippy and `cargo test -q` are green: 276 unit tests pass and 30 live tests compile but have not been run. `--list` shows 30 live tests, so this is the worktree's own binary and not a stale one from the shared target dir.
 
-## r1 findings
+## r2 finding
 
-| r1 finding | Status |
+| r2 finding | Status |
 |---|---|
-| Racy first-row cancel test | **Fixed.** `cancel_and_collect` waits `STARTED` (250 ms) before setting the flag; a late worker fails loudly (no `QueryFailed`), never passes wrongly. |
-| No cancel-while-streaming test; `wait_for` ignores flag on fast streams | **Fixed.** `wait_for` checks the flag on `Ok(Ok(_))`; `cancelling_a_query_that_streams_rows_faster_than_the_poll_stops_it` fails on r1 code (runs to `QueryDone`). |
-| AC 5 failed reconnect untested | **Fixed.** `a_cancel_whose_connection_cannot_reopen_reports_disconnected`: login disabled mid-query → `QueryFailed("cancelled")`, `Disconnected`, then `not connected`. Pins order and that no connection is kept (matches the new `connection.take()` flow). |
-| Stale flag vs a real query | **Fixed.** `a_stale_cancel_flag_does_not_stop_the_next_query` (300 ms `WAITFOR` > 50 ms poll) fails without the clear. |
-| `ContextChanged` when key differs after reconnect | **Not fixed.** Only the negative half is pinned (silence after same-DB reconnect). Implementer left it open (implement-r2 "Left open"). |
+| `ContextChanged` when the key differs after a reconnect is untested | **Fixed.** `a_reconnect_that_cannot_move_back_reports_the_database_it_landed_in` uses `DENY CONNECT` on `LIVE_DATABASE` while the query runs, so the reconnect's `USE` fails. It asserts `QueryFailed("cancelled")`, then `ContextChanged(key)` with `key.database != LIVE_DATABASE`, then checks `DB_NAME()`. It fails if `ContextChanged` is skipped (the `recv_timeout` unwrap panics) or if it comes before `QueryFailed` (the next event is missing). The `DB_NAME()` check stops it from passing when the `DENY` did not take effect. |
 
-## Findings
+## New defect from the fix
 
-- `src/db/worker.rs:352–359` / `tests/live.rs` (missing) — the positive half of AC 4's "then `ContextChanged` if the key differs from before" is still untested. Today, a reconnect whose `USE` fails and that then sends nothing (or sends `ContextChanged` before `QueryFailed`) would pass every test. The UI would keep loading history and favorites for a database the connection is no longer in. The implementer's reason, that it can't be verified without a server, applies equally to the three live tests added this round. The setup they already built fits it:
-  - Scratch login `LIVE_LOGIN` plus a user in a scratch DB (`LIVE_DATABASE`).
-  - `UseDatabase` into that DB, then start `WAITFOR DELAY '00:00:30'`.
-  - From `keeper`, `DENY CONNECT TO <user>` in that DB. The open session survives; the reconnect's `USE` fails.
-  - Cancel, then assert `QueryFailed("cancelled")` followed by `ContextChanged(key)` with `key.database != LIVE_DATABASE`.
-
-## New defects from the fix
-
-None found. The `Execute` arm now holds the connection outside its slot (`connection.take()`). Every path puts it back or replaces it:
-- gate refusal: puts it back
-- `Reported`: puts it back
-- `Cancelled`: the reconnect sets the new connection or `None`
-- `Gone`: the thread ends
+- `tests/live.rs:25`, `:270–302`, `:896–931`, `:937–1009`: **two live tests now share the scratch login `LIVE_LOGIN` and run in parallel.**
+  - The documented command is `cargo test --test live -- --ignored`, and libtest runs tests on several threads by default. Neither the module doc nor `.cargo/config.toml` sets `--test-threads=1` or serializes these tests.
+  - `a_cancel_whose_connection_cannot_reopen_reports_disconnected` and the new `a_reconnect_that_cannot_move_back_…` both start by dropping and re-creating `mssql_ui_live_cancel`, and both connect as it.
+  - The first test also runs `ALTER LOGIN … DISABLE`. Whichever test sets up second drops the other's login, or fails on `DROP LOGIN` because that login is still logged in. A `DISABLE` that lands before the other test connects makes that connect fail.
+  - Result: the cancel tests fail intermittently on a full live run. A test flagged as flaky stops being trusted, and both this test and the AC 5 test stop guarding anything.
+  - Before this round, only one test used the login. The fix is what made the collision possible.
+  - Fix: give each test its own login (pass the name to `scratch_login` / `drop_scratch_login`, e.g. `…_cancel_disconnect` and `…_cancel_context`). Alternatively, serialize the two tests with a shared `static Mutex<()>` lock.
 
 VERDICT: rework
 

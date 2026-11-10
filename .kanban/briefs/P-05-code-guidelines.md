@@ -40,18 +40,22 @@ Standards section. Idiomatic Rust: borrow instead of clone, no needless `String`
 Your previous findings are below. Judge ONLY whether they are fixed, and whether the fix introduced a new defect.
 Do not raise new findings about code that did not change since then. Unfixed or newly broken = rework; otherwise accept.
 
-# P-05 review — code-guidelines (r1)
+# P-05 review — code-guidelines (r2)
 
-Scope: `git diff build...HEAD` (`src/db/worker.rs`, `tests/live.rs`). `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test -q` green (276 unit passed, live ignored).
+Scope: r1 findings against `git diff aea47fa..HEAD` (commit 2a6cea7). `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test -q` green (276 unit passed, 29 live ignored).
 
-## Findings
+## r1 findings
 
-- `src/db/worker.rs:543-559` — `execute` drops the `bool` of both final `send(..)` calls and returns `Ended::Reported` regardless; before this card that `false` ended the DB thread. Now a UI that dropped its receiver still gets a context query run against the server (`report_context`, line 213), and the "false means the UI dropped its receiver" contract every other path keeps is silently broken (the one other discarded `send`, line 99, is marked `// Deliberate:`). The two arms are also near-duplicates. Fix: build the event in the `match`, then `if send(events, notify, event) { Ended::Reported } else { Ended::Gone }`.
-- `src/db/worker.rs:4` — `use std::future::Future;` is redundant: `Future` is in the Rust 2024 prelude (`edition = "2024"`). Dead import.
-- `src/db/worker.rs:316-326` — the `else` branch of `connection.take()` is unreachable: the only caller reaches it right after `connection.as_mut()` returned `Some` (line 192). It duplicates the `QueryFailed("cancelled")` send below. Take the `Connection` by value in the caller (`connection.take()` at line 215, pass the owned struct) and the branch, the duplicated `CANCELLED.to_owned()` (lines 323, 343) and the dead path go away.
-- `src/db/worker.rs:335` — `Ok(Err(_)) | Err(_) => None` spells out the catch-all; `timeout(..).await.ok().and_then(Result::ok).map(|(client, _)| Connection { .. })` or `_ => None` says the same. Taste; no rework on its own.
+- `worker.rs` end of `execute` (now 549-561) — fixed: the event is built in one `match`, `send`'s result maps to `Ended::Reported` / `Ended::Gone`.
+- `worker.rs:4` redundant `use std::future::Future` — fixed: removed.
+- `reconnect_after_cancel` unreachable `else` — fixed: the caller now `take()`s the connection and passes it by value (`dropped: Connection`); the dead branch and the second `CANCELLED.to_owned()` are gone (one use left, line 346).
+- `Ok(Err(_)) | Err(_)` — fixed: `.ok().and_then(Result::ok).map(..)`.
 
-VERDICT: rework
+## New defects from the fix
+
+None. Every `Execute` path that keeps the taken connection puts it back (refused by the gate, `Ended::Reported`); `Ended::Cancelled` hands it to the reconnect; `Ended::Gone` ends the thread, so leaving the slot empty is harmless.
+
+VERDICT: accept
 
 ## Report
 Findings as a short list: file:line — problem — why it matters. Only actionable findings; no praise.
