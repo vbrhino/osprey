@@ -163,11 +163,13 @@ mod tests {
     use crate::ui::icons;
     use egui::FontId;
 
-    /// A screen of a fixed size at clock `t`: the clock has to move, or egui keeps the window it
-    /// opens faded and every colour in it comes out too dark to read.
+    /// A screen of a fixed size at clock `t`, from a machine that prefers a light theme: the clock
+    /// has to move or egui keeps the window it opens faded, and the light preference is what shows
+    /// whether the app pinned itself to dark.
     fn screen(t: f64) -> egui::RawInput {
         egui::RawInput {
             time: Some(t),
+            system_theme: Some(egui::Theme::Light),
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
                 egui::vec2(400.0, 300.0),
@@ -187,10 +189,13 @@ mod tests {
         output
     }
 
-    /// The shapes of the frame that draws `pill(ui, text, color)` in a window, once it is on screen.
-    fn pill_frame(text: &str, color: Color32) -> egui::FullOutput {
+    /// The shapes of the frame that draws `pill(ui, text, color)` on a `panel` of this colour.
+    fn pill_frame(panel: Color32, text: &str, color: Color32) -> egui::FullOutput {
         let ctx = egui::Context::default();
         install(&ctx);
+        ctx.style_mut_of(egui::Theme::Dark, |style| {
+            style.visuals.panel_fill = panel;
+        });
         let mut output = empty_frame(&ctx, 0.0);
         for t in [1.0, 2.0] {
             output = drop_frame(ctx.run_pass(screen(t), |ctx| {
@@ -202,11 +207,30 @@ mod tests {
         output
     }
 
-    // An icon whose codepoint no shipped font carries is a tofu box in the UI.
+    /// The colour the pill's `label` was drawn in.
+    fn drawn_text(output: &egui::FullOutput, label: &str) -> Color32 {
+        output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(shape) if shape.galley.job.text == label => {
+                    Some(shape.galley.job.sections[0].format.color)
+                }
+                _ => None,
+            })
+            .expect("the pill's text")
+    }
+
+    // A codepoint the body fonts happen to carry, or egui's own fallbacks carry, draws a square root
+    // or an emoji where the icon belongs: every icon has to sit in Phosphor itself.
     #[test]
-    fn every_icon_glyph_survives_both_families() {
+    fn every_icon_glyph_is_in_phosphor() {
+        let mut definitions = fonts();
+        for chain in definitions.families.values_mut() {
+            *chain = vec!["phosphor".to_owned()];
+        }
         let ctx = egui::Context::default();
-        ctx.set_fonts(fonts());
+        ctx.set_fonts(definitions);
         empty_frame(&ctx, 0.0);
         for family in [FontFamily::Proportional, FontFamily::Monospace] {
             let font_id = FontId::new(13.0, family.clone());
@@ -234,6 +258,28 @@ mod tests {
             assert_eq!(chain[1], "phosphor", "{chain:?}");
             assert!(chain.contains(&"Ubuntu-Light".to_owned()), "{chain:?}");
         }
+    }
+
+    // A style pushed onto the light theme, or the theme left to egui's, leaves the old look on
+    // screen; a second install that appends would stack a second copy of every font.
+    #[test]
+    fn install_paints_the_dark_theme_and_leaves_one_copy_of_each_font() {
+        let ctx = egui::Context::default();
+        install(&ctx);
+        install(&ctx);
+        empty_frame(&ctx, 0.0);
+        assert_eq!(ctx.theme(), egui::Theme::Dark);
+        assert_eq!(
+            ctx.global_style().visuals.panel_fill,
+            Color32::from_rgb(0x1e, 0x20, 0x26)
+        );
+        let chain =
+            ctx.fonts_mut(|fonts| fonts.definitions().families[&FontFamily::Proportional].clone());
+        assert_eq!(
+            chain.iter().filter(|name| **name == "inter").count(),
+            1,
+            "{chain:?}"
+        );
     }
 
     // The card is about the palette: egui's neutral grays, its 3 px spacing or its 4 px corners
@@ -273,7 +319,7 @@ mod tests {
     #[test]
     fn pill_tints_a_full_round_frame_and_keeps_the_text_light() {
         let red = Color32::from_rgb(210, 0, 0);
-        let output = pill_frame("prod", red);
+        let output = pill_frame(Color32::from_rgb(0x1e, 0x20, 0x26), "prod", red);
         let frame = output
             .shapes
             .iter()
@@ -296,16 +342,16 @@ mod tests {
             (half - 1.0..=half + 1.0).contains(&(frame.corner_radius.nw as f32)),
             "{frame:?}"
         );
-        let text = output
-            .shapes
-            .iter()
-            .find_map(|clipped| match &clipped.shape {
-                egui::Shape::Text(shape) if shape.galley.job.text == "prod" => {
-                    Some(shape.galley.job.sections[0].format.color)
-                }
-                _ => None,
-            })
-            .expect("the pill's text");
+        let text = drawn_text(&output, "prod");
         assert!(luminance(text) > 0.5, "{text:?}");
+    }
+
+    // A light colour on a light panel is a light pill: text that stays light on it is invisible.
+    #[test]
+    fn pill_text_goes_dark_when_the_pill_reads_light() {
+        let yellow = Color32::from_rgb(230, 210, 0);
+        let output = pill_frame(Color32::from_rgb(0xf2, 0xf2, 0xf2), "tst", yellow);
+        let text = drawn_text(&output, "tst");
+        assert!(luminance(text) < 0.5, "{text:?}");
     }
 }

@@ -123,6 +123,13 @@ pub const ALL: &[&str] = &[
 mod tests {
     use super::*;
 
+    // An icon const left out of `ALL` never has its codepoint checked against the fonts, so a wrong
+    // one ships as a box in the UI: `ALL` has to hold all 37 the card asks for.
+    #[test]
+    fn all_holds_every_icon_const() {
+        assert_eq!(ALL.len(), 37, "{ALL:?}");
+    }
+
     // A codepoint outside the Phosphor range draws a letter or a box where the icon belongs, and a
     // const copied into `ALL` twice hides that one icon is missing.
     #[test]
