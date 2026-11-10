@@ -182,15 +182,14 @@ fn definition(
 
 /// The source a `Definition` carries, checked to answer the request it was asked under: the pane
 /// shows the text of the object it asked for and drops an answer of another request.
-fn definition_text(event: &Event, request_id: u64) -> String {
+fn definition_text(event: &Event, request_id: u64) -> &str {
     match event {
         Event::Definition {
             request_id: id,
             text,
-            ..
         } => {
             assert_eq!(*id, request_id, "answered under another request id");
-            text.clone()
+            text
         }
         other => panic!("expected Definition, got {other:?}"),
     }
@@ -214,13 +213,34 @@ fn objects_of<'a>(event: &'a Event, database: &str) -> &'a [CatalogObject] {
         Event::Catalog {
             database: loaded,
             objects,
-            ..
         } => {
             assert_eq!(loaded, database, "answered for another database");
             objects
         }
         other => panic!("expected Catalog, got {other:?}"),
     }
+}
+
+/// The kind and the column names of `[schema].[name]` in a catalog, `None` when the catalog does not
+/// hold that object.
+fn object_of<'a>(
+    objects: &'a [CatalogObject],
+    schema: &str,
+    name: &str,
+) -> Option<(ObjectKind, Vec<&'a str>)> {
+    objects
+        .iter()
+        .find(|object| object.schema == schema && object.name == name)
+        .map(|object| {
+            (
+                object.kind,
+                object
+                    .columns
+                    .iter()
+                    .map(|column| column.name.as_str())
+                    .collect(),
+            )
+        })
 }
 
 /// Creates [`LIVE_DATABASE`] and its table `dbo.t` where they are missing, on a connection that may
@@ -271,6 +291,23 @@ fn create_live_view(worker: &WorkerHandle) {
         assert!(
             matches!(events.last(), Some(Event::QueryDone { .. })),
             "{LIVE_DATABASE}.dbo.v could not be prepared: {sql}: {events:?}"
+        );
+    }
+}
+
+/// Creates `dbo.o` of [`LIVE_DATABASE`] with its columns in an order that is not the alphabetical one,
+/// and the view `dbo.v_o` over them, so a catalog that sorts names or guesses kinds is told apart
+/// from one that keeps what the server declares.
+fn create_live_reordered_objects(worker: &WorkerHandle) {
+    for sql in [
+        "IF OBJECT_ID('dbo.o') IS NULL BEGIN CREATE TABLE dbo.o (b int not null, a int not null) END",
+        "IF OBJECT_ID('dbo.v_o') IS NOT NULL BEGIN DROP VIEW dbo.v_o END",
+        "EXEC('CREATE VIEW dbo.v_o AS SELECT o.b, o.a FROM dbo.o')",
+    ] {
+        let events = run_query(worker, sql);
+        assert!(
+            matches!(events.last(), Some(Event::QueryDone { .. })),
+            "{LIVE_DATABASE}.dbo.o and its view could not be prepared: {sql}: {events:?}"
         );
     }
 }
@@ -1609,26 +1646,29 @@ fn a_table_and_a_view_answer_the_source_of_the_object_that_was_asked_for() {
             if key.database == "tempdb")
     );
 
-    let table = definition_text(&definition(&worker, 1, LIVE_DATABASE, "dbo", "t"), 1);
+    let event = definition(&worker, 1, LIVE_DATABASE, "dbo", "t");
+    let table = definition_text(&event, 1);
     assert!(
         table.contains("CREATE TABLE [dbo].[t]") && table.contains("[id] INT NOT NULL"),
         "{LIVE_DATABASE}.dbo.t as a script: {table}"
     );
 
-    let view = definition_text(&definition(&worker, 2, LIVE_DATABASE, "dbo", "v"), 2);
+    let event = definition(&worker, 2, LIVE_DATABASE, "dbo", "v");
+    let view = definition_text(&event, 2);
     assert!(
         view.contains("CREATE VIEW") && view.contains("FROM dbo.t"),
         "{LIVE_DATABASE}.dbo.v as the source it was created from: {view}"
     );
 }
 
-// Completion and quick search read a whole database in one go: an object has to carry its columns in
-// declared order, and the answer has to be the catalog of the database that was asked for.
+// Completion and quick search read a whole database in one go: every object carries its kind as the
+// server types it and its columns in declared order, which for `dbo.o` is not the alphabetical one.
 #[test]
 #[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
 fn a_database_answers_its_objects_with_their_columns_in_declared_order() {
     let worker = connected_worker();
     create_live_database(&worker);
+    create_live_reordered_objects(&worker);
     // From a session in another database: an unqualified catalog query answers tempdb instead.
     assert!(
         matches!(use_database(&worker, "tempdb"), Event::ContextChanged(key)
@@ -1637,21 +1677,37 @@ fn a_database_answers_its_objects_with_their_columns_in_declared_order() {
 
     let event = load_catalog(&worker, LIVE_DATABASE);
     let objects = objects_of(&event, LIVE_DATABASE);
-    let table = objects
-        .iter()
-        .find(|object| object.schema == "dbo" && object.name == "t");
 
     assert_eq!(
-        table.map(|object| (
-            object.kind,
-            object
-                .columns
-                .iter()
-                .map(|column| column.name.as_str())
-                .collect::<Vec<&str>>(),
-        )),
+        object_of(objects, "dbo", "t"),
         Some((ObjectKind::Table, vec!["id", "name"])),
         "{LIVE_DATABASE}.dbo.t in its own catalog: {objects:?}"
+    );
+    assert_eq!(
+        object_of(objects, "dbo", "o"),
+        Some((ObjectKind::Table, vec!["b", "a"])),
+        "{LIVE_DATABASE}.dbo.o as declared, not sorted by name: {objects:?}"
+    );
+    assert_eq!(
+        object_of(objects, "dbo", "v_o"),
+        Some((ObjectKind::View, vec!["b", "a"])),
+        "{LIVE_DATABASE}.dbo.v_o typed by the server, not guessed: {objects:?}"
+    );
+}
+
+// An object the server does not have fails the request it was asked under: an error answered under
+// another id, or as a Definition with empty text, leaves the pane blank without a word why.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn an_object_that_is_not_there_fails_the_definition_it_was_asked_for() {
+    let worker = connected_worker();
+    create_live_database(&worker);
+
+    let event = definition(&worker, 3, LIVE_DATABASE, "dbo", "no_such_object");
+    assert!(
+        matches!(&event, Event::DefinitionFailed { request_id, message }
+            if *request_id == 3 && message.contains("no_such_object")),
+        "a missing object in a database that is there: {event:?}"
     );
 }
 
