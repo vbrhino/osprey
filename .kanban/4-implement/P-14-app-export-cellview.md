@@ -44,3 +44,4 @@ As a user, I want to export a result set to a file, copy it, and see a selected 
 - 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-10 13:00 kanban-flow: implement on local
 - 2026-11-10 13:41 kanban-flow: STOPPED for the overseer: rework round 2 ended without a report
+- 2026-11-10 14:48 overseer: back to 4-implement; partial work kept; findings trimmed (5, 8, 9 overruled: outside the ACs)
