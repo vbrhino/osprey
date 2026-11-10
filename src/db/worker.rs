@@ -126,7 +126,6 @@ async fn handle(
         // the UI, which was told it failed, could still run a query on.
         Command::Connect(cfg) => {
             *connection = None;
-            let read_only = cfg.read_only;
             match tokio::time::timeout(connect_timeout, connect(&cfg)).await {
                 Ok(Ok((client, server))) => {
                     if !send(events, notify, Event::Connected { server }) {
@@ -134,7 +133,7 @@ async fn handle(
                     }
                     let mut opened = Connection {
                         client,
-                        read_only,
+                        read_only: cfg.read_only,
                         context: None,
                     };
                     let kept = report_context(&mut opened, events, notify).await;
@@ -356,11 +355,15 @@ async fn execute(
     }
 
     // Also after a batch that failed with the transaction still open, and after a batch that never
-    // ran because opening it failed.
+    // ran because opening it failed. A rollback that itself failed says the session may still hold
+    // an open transaction, so it is told whatever else already went wrong.
     if connection.read_only
         && let Err(error) = drain(&mut connection.client, ROLLBACK_TRANSACTION).await
     {
-        failed.get_or_insert(error.to_string());
+        failed = Some(match failed {
+            Some(message) => format!("{message}; the rollback failed too: {error}"),
+            None => error.to_string(),
+        });
     }
 
     match failed {

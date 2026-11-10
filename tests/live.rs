@@ -93,6 +93,15 @@ fn use_database(worker: &WorkerHandle, database: &str) -> Event {
     worker.events.recv_timeout(QUERY_WITHIN).unwrap()
 }
 
+/// The database the connection is in, as the server itself answers it.
+fn database_of(worker: &WorkerHandle) -> String {
+    let events = run_query(worker, "SELECT DB_NAME() AS db");
+    chunk_of(&events, 0)
+        .cell(0, 0)
+        .unwrap_or_default()
+        .to_owned()
+}
+
 /// Runs `sql` as one query and collects its events, up to and including its end.
 fn run_query(worker: &WorkerHandle, sql: &str) -> Vec<Event> {
     worker
@@ -334,41 +343,61 @@ fn a_batch_that_fails_after_its_rows_still_delivers_them() {
     );
 }
 
-// The backstop of a read-only connection has to be open while its batches run and closed once they
-// end, without costing it anything it is allowed to read: @@TRANCOUNT is the server's own witness of
-// both halves.
+// The backstop of a read-only connection has to be open while its batches run, without costing it
+// anything it is allowed to read. @@TRANCOUNT is the server's own witness: a query that reads 1 while
+// the query before it left its transaction open would read 2, nested one level deeper.
 #[test]
 #[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
-fn a_read_only_connection_reads_its_rows_inside_a_transaction_it_undoes() {
+fn a_read_only_connection_reads_its_rows_inside_a_transaction_it_closes() {
     let worker = read_only_worker();
 
     let events = run_query(&worker, "SELECT 1 AS one");
     assert_eq!(sequence(&events), ["started(0)", "rows(0)", "done"]);
     assert_eq!(chunk_of(&events, 0).cell(0, 0), Some("1"));
 
+    for _ in 0..2 {
+        let events = run_query(&worker, "SELECT @@TRANCOUNT AS trancount");
+        assert_eq!(
+            chunk_of(&events, 0).cell(0, 0),
+            Some("1"),
+            "one transaction for this query, not one nested in the transaction before it"
+        );
+    }
+}
+
+// The rollback also has to run after a batch that failed with the transaction still open: an open
+// transaction holds its locks for every later query on the connection.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn the_rollback_runs_after_a_batch_that_failed() {
+    let worker = read_only_worker();
+
+    let events = run_query(&worker, "SELECT CAST('x' AS int)");
+    assert!(
+        matches!(events.last(), Some(Event::QueryFailed { message, .. })
+            if message.contains("Conversion failed")),
+        "the server's own conversion error: {events:?}"
+    );
+
     let events = run_query(&worker, "SELECT @@TRANCOUNT AS trancount");
     assert_eq!(
         chunk_of(&events, 0).cell(0, 0),
         Some("1"),
-        "BEGIN TRANSACTION ran before the batches"
-    );
-
-    let events = run_query(&worker, "SELECT @@TRANCOUNT AS trancount");
-    assert_eq!(
-        chunk_of(&events, 0).cell(0, 0),
-        Some("0"),
-        "the rollback ran after the batches before it"
+        "the failed query left its transaction open, so this one nests in it"
     );
 }
 
-// A refused script must never reach the server: the gate is the only thing between a read-only
-// profile and a write, and the backstop can only undo what the server already did.
+// A refused script must never reach the server: the backstop can only undo what the server already
+// did, so the witness is an allowed batch of the same script whose effect no rollback undoes.
 #[test]
 #[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
 fn a_read_only_connection_refuses_a_write_before_sending_it() {
     let worker = read_only_worker();
 
-    let events = run_query(&worker, "SELECT 1 AS x INTO #written");
+    let events = run_query(
+        &worker,
+        "SELECT 1 AS x INTO #written\nGO\nSET LOCK_TIMEOUT 5000",
+    );
     assert_eq!(
         sequence(&events),
         ["failed"],
@@ -380,11 +409,11 @@ fn a_read_only_connection_refuses_a_write_before_sending_it() {
         "the user sees the gate's own words: {events:?}"
     );
 
-    let events = run_query(&worker, "SELECT COUNT(*) AS n FROM #written");
-    assert!(
-        matches!(events.last(), Some(Event::QueryFailed { message, .. })
-            if message.contains("Invalid object name")),
-        "#written exists, so the refused batch ran after all"
+    let events = run_query(&worker, "SELECT @@LOCK_TIMEOUT AS lock_timeout");
+    assert_ne!(
+        chunk_of(&events, 0).cell(0, 0),
+        Some("5000"),
+        "the refused script reached the server: its SET took effect"
     );
 }
 
@@ -467,6 +496,7 @@ fn use_database_moves_the_connection_to_another_database() {
 #[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
 fn use_database_reports_a_database_it_cannot_open() {
     let worker = connected_worker();
+    let before = database_of(&worker);
 
     let event = use_database(&worker, "NoSuchDatabaseHere");
     assert!(
@@ -475,8 +505,31 @@ fn use_database_reports_a_database_it_cannot_open() {
         "the user is told which database failed, in the server's words"
     );
 
-    let events = run_query(&worker, "SELECT DB_NAME() AS db");
-    assert_eq!(chunk_of(&events, 0).cell(0, 0), Some("master"));
+    assert_eq!(
+        database_of(&worker),
+        before,
+        "the connection moved even though the USE failed"
+    );
+}
+
+// UseDatabase puts a name the user typed straight into SQL: it has to reach the server as one quoted
+// identifier, or the rest of it runs as a statement of its own and switches the connection.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn use_database_quotes_a_name_that_would_end_the_use_statement() {
+    let worker = connected_worker();
+    let before = database_of(&worker);
+
+    let event = use_database(&worker, "tempdb; SELECT 1 --");
+    assert!(
+        matches!(event, Event::UseFailed { database: ref name, .. } if name == "tempdb; SELECT 1 --"),
+        "the server was not told to open one database called that: {event:?}"
+    );
+    assert_eq!(
+        database_of(&worker),
+        before,
+        "the injected statement ran: the name went into the batch unquoted"
+    );
 }
 
 // The gate and the backstop belong to a read-only connection: on any other one a write runs, and
