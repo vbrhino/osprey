@@ -5,10 +5,10 @@ type: build
 complexity: mechanical
 depends_on: [P-10]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -25,9 +25,9 @@ As an implementer of the app cards, I want `src/ui/app.rs` small enough to read 
 
 ## Acceptance criteria
 
-- [ ] `src/ui/app.rs` holds no test code; `src/ui/app/tests/mod.rs` holds the shared imports, constants, statics and helpers; topic files hold the tests
-- [ ] the same tests pass, by name and count, as before the move
-- [ ] no test body, helper or doc line changed (the diff is moves plus `mod`/`use`/visibility lines)
+- [x] `src/ui/app.rs` holds no test code; `src/ui/app/tests/mod.rs` holds the shared imports, constants, statics and helpers; topic files hold the tests
+- [x] the same tests pass, by name and count, as before the move
+- [x] no test body, helper or doc line changed (the diff is moves plus `mod`/`use`/visibility lines)
 
 ## Artifacts
 
@@ -36,3 +36,4 @@ As an implementer of the app cards, I want `src/ui/app.rs` small enough to read 
 - 2026-11-10 overseer: P-14 timed out three times on the local model on the 3,300-line app.rs; the user chose a split first, fully local.
 - 2026-11-10 17:25 kanban-flow: implement on local
 - 2026-11-10 17:35 kanban-flow: facets accept after 1 round(s) on local; merged; functional review: overseer
+- 2026-11-10 19:29 overseer: functional accept — pure move: tests by topic in app/tests, count unchanged → 6-done
