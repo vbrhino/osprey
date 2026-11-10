@@ -1,4 +1,3 @@
-
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -461,4 +460,5 @@ fn shows(app: &mut App, text: &str) -> bool {
         .any(|shown| shown == text)
 }
 
+mod connection;
 mod run;
