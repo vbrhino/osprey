@@ -677,8 +677,8 @@ mod tests {
         );
     }
 
-    // T-SQL is written in any case: a case-sensitive name, schema, `dbo` or dedup comparison drops
-    // or duplicates objects from `## Schema`.
+    // T-SQL is written in any case: a case-sensitive name, `dbo` or dedup comparison drops or
+    // duplicates objects from `## Schema`.
     #[test]
     fn names_match_whatever_case_they_are_written_in() {
         let catalog = [
@@ -687,7 +687,7 @@ mod tests {
             object("sales", "CUSTOMERS"),
         ];
         let context = build(&input(
-            "SELECT * FROM Orders JOIN Sales.Orders ON 1 = 1 JOIN CUSTOMERS ON 1 = 1 JOIN ORDERS ON 1 = 1",
+            "SELECT * FROM Orders JOIN CUSTOMERS ON 1 = 1 JOIN ORDERS ON 1 = 1",
             &catalog,
         ));
         assert_eq!(
@@ -698,6 +698,15 @@ mod tests {
                 object("sales", "CUSTOMERS"),
             ]
         );
+    }
+
+    // A qualified name is typed in whatever case the user likes: comparing the schema case-sensitively
+    // finds no object at all and drops the table from `## Schema`.
+    #[test]
+    fn a_qualified_name_matches_a_schema_written_in_another_case() {
+        let catalog = [object("SALES", "Orders"), object("dbo", "Orders")];
+        let context = build(&input("SELECT * FROM Sales.Orders", &catalog));
+        assert_eq!(context.tables, vec![object("SALES", "Orders")]);
     }
 
     // `[a]]b]` and `"dbo"` are one name each: a matcher that split on `.` without unquoting, or that
