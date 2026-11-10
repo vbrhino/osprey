@@ -35,3 +35,4 @@ As a user, I want Script definition / F12 on a table to return its CREATE TABLE,
 
 - 2026-11-10 overseer: found in the functional review of P-07/P-08 (live suite on build `ca39103`).
 - 2026-11-10 16:03 kanban-flow: implement on local
+- 2026-11-10 16:25 kanban-flow: facets accept after 2 round(s) on local; merged; functional review: overseer
