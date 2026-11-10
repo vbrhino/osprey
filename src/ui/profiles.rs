@@ -194,7 +194,7 @@ impl ProfileManager {
             .find(|profile| profile.id == Some(selected))
     }
 
-    /// Open the form on the selected profile, without a delete confirmation.
+    /// Open the form on the selected profile, asking that name be confirmed when told to.
     fn open_form(&mut self, confirm_delete: bool) {
         let Some(profile) = self.selected_profile().cloned() else {
             return;
@@ -487,14 +487,9 @@ mod tests {
         ]
     }
 
-    /// Press the button, or select the row, whose text is `label`.
-    fn press(
-        manager: &mut ProfileManager,
-        ctx: &egui::Context,
-        label: &str,
-    ) -> Option<ProfileAction> {
-        let (_, shapes) = frame(manager, ctx, []);
-        let center = shapes
+    /// The middle of the button, or row, whose text is `label`.
+    fn center(shapes: &[egui::epaint::ClippedShape], label: &str) -> egui::Pos2 {
+        shapes
             .iter()
             .find_map(|clipped| match &clipped.shape {
                 egui::Shape::Text(text) if text.galley.text() == label => {
@@ -502,8 +497,25 @@ mod tests {
                 }
                 _ => None,
             })
-            .expect("label is drawn");
-        frame(manager, ctx, click(center)).0
+            .expect("label is drawn")
+    }
+
+    /// Press the button, or select the row, whose text is `label`.
+    fn press(
+        manager: &mut ProfileManager,
+        ctx: &egui::Context,
+        label: &str,
+    ) -> Option<ProfileAction> {
+        let (_, shapes) = frame(manager, ctx, []);
+        frame(manager, ctx, click(center(&shapes, label))).0
+    }
+
+    /// A profile as it comes back from the store, with its id.
+    fn saved(id: i64, name: &str) -> Profile {
+        Profile {
+            id: Some(id),
+            ..profile("", name, Environment::Acceptance)
+        }
     }
 
     // Grouping the unsorted list, or putting the folderless profiles last, splits a folder in two pieces.
@@ -710,6 +722,85 @@ mod tests {
                 .error
                 .as_deref(),
             Some("Enter a host name or address.")
+        );
+    }
+
+    // Connect must take the selected profile: the first in the list opens another server.
+    #[test]
+    fn connect_asks_for_the_selected_profile() {
+        let ctx = egui::Context::default();
+        let first = saved(1, "alpha");
+        let second = saved(2, "beta");
+        let mut manager = ProfileManager::new(vec![first, second.clone()]);
+
+        assert_eq!(
+            press(&mut manager, &ctx, "Connect"),
+            None,
+            "nothing selected"
+        );
+        press(&mut manager, &ctx, "beta");
+        assert_eq!(
+            press(&mut manager, &ctx, "Connect"),
+            Some(ProfileAction::Connect(second))
+        );
+    }
+
+    // the row is the one-click way in: a dropped double_clicked branch leaves it dead.
+    #[test]
+    fn a_double_click_on_a_row_connects_it() {
+        let ctx = egui::Context::default();
+        let stored = saved(1, "acerta");
+        let mut manager = ProfileManager::new(vec![stored.clone()]);
+
+        let (_, shapes) = frame(&mut manager, &ctx, []);
+        let row = center(&shapes, "acerta");
+        assert_eq!(
+            frame(&mut manager, &ctx, click(row)).0,
+            None,
+            "the first click only selects"
+        );
+        assert_eq!(
+            frame(&mut manager, &ctx, click(row)).0,
+            Some(ProfileAction::Connect(stored))
+        );
+    }
+
+    // ask_delete confirms on the open form: rebuilding it throws away what was typed there.
+    #[test]
+    fn delete_confirms_on_the_open_form_and_keeps_its_fields() {
+        let ctx = egui::Context::default();
+        let mut manager = ProfileManager::new(vec![saved(1, "acerta")]);
+
+        press(&mut manager, &ctx, "acerta");
+        press(&mut manager, &ctx, "Edit");
+        manager
+            .form
+            .as_mut()
+            .expect("Edit opens the form")
+            .profile
+            .name = "renamed".into();
+
+        assert_eq!(press(&mut manager, &ctx, "Delete"), None);
+        let form = manager.form.as_ref().expect("the form stays open");
+        assert_eq!(form.profile.name, "renamed");
+        assert!(form.confirm_delete);
+    }
+
+    // Delete stays off while a form shows another profile: it would ask to delete the selected one.
+    #[test]
+    fn delete_stays_off_while_another_profiles_form_is_open() {
+        let ctx = egui::Context::default();
+        let mut manager = ProfileManager::new(vec![saved(1, "acerta")]);
+
+        press(&mut manager, &ctx, "acerta");
+        press(&mut manager, &ctx, "New");
+        assert_eq!(press(&mut manager, &ctx, "Delete"), None);
+        assert!(
+            !manager
+                .form
+                .as_ref()
+                .expect("the New form stays open")
+                .confirm_delete
         );
     }
 
