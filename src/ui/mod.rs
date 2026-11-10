@@ -1,10 +1,18 @@
 //! The egui interface.
 
+pub mod ai_panel;
 pub mod app;
+pub mod cell_view;
+pub mod complete;
 pub mod connect;
 pub mod editor;
 pub mod explorer;
 pub mod grid;
 pub mod history;
+pub mod palette;
+pub mod plan_view;
 pub mod profiles;
+pub mod run_gate;
 pub mod session;
+pub mod settings;
+pub mod tabs;

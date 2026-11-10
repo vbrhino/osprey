@@ -16,6 +16,9 @@ egui_extras = "=0.37.0"
 keyring = "=4.2.0"
 rusqlite = { version = "=0.41.1", features = ["bundled"] }
 directories = "=6.0.0"
+serde_json = "=1.0.154"
+rfd = "=0.18.0"
+roxmltree = "=0.21.2"
 
 # Examples default to `test = false`: without this their `#[test]`s never reach `cargo test`.
 [[example]]
