@@ -33,13 +33,14 @@ pub fn complete(
     if in_line_comment(text, word.start) {
         return (start..cursor, Vec::new());
     }
-    let tokens = match scanned(text, &word) {
-        Ok(tokens) => statement(tokens),
+    let scanned = match tokens_before(text, &word) {
+        Ok(tokens) => tokens,
         Err(LexError::UnterminatedString | LexError::UnterminatedComment) => {
             return (start..cursor, Vec::new());
         }
         Err(LexError::UnterminatedIdent) => Vec::new(),
     };
+    let tokens = statement(&scanned);
     let typed = &text[word.start..word.end];
     let needle: Vec<char> = typed
         .strip_prefix(['[', '"'])
@@ -47,9 +48,9 @@ pub fn complete(
         .chars()
         .map(fold)
         .collect();
-    let (references, table_list) = scan_tables(&tokens);
+    let (references, table_list) = scan_tables(tokens);
     let mut matches: Vec<(u8, Match<'_>)> = Vec::new();
-    match trigger(&tokens, &references, table_list, catalog) {
+    match trigger(tokens, &references, table_list, catalog) {
         Some(Trigger::Columns(qualifier)) => {
             for object in named(&qualifier, &references, catalog) {
                 columns_of(object, &needle, &mut matches);
@@ -184,7 +185,7 @@ impl Match<'_> {
 
 /// The tokens before the word being completed: an unterminated `[x` at the cursor is that word, not part
 /// of the statement, so what comes before it still says what is being completed.
-fn scanned<'a>(text: &'a str, word: &Range<usize>) -> Result<Vec<Token<'a>>, LexError> {
+fn tokens_before<'a>(text: &'a str, word: &Range<usize>) -> Result<Vec<Token<'a>>, LexError> {
     match tokenize(&text[..word.end]) {
         Ok(tokens) => Ok(tokens),
         Err(LexError::UnterminatedIdent) => tokenize(&text[..word.start]),
@@ -193,7 +194,7 @@ fn scanned<'a>(text: &'a str, word: &Range<usize>) -> Result<Vec<Token<'a>>, Lex
 }
 
 /// The tokens of the statement the cursor sits in: since the last `;` or batch separator.
-fn statement(tokens: Vec<Token<'_>>) -> Vec<Token<'_>> {
+fn statement<'a, 't>(tokens: &'t [Token<'a>]) -> &'t [Token<'a>] {
     let since = tokens
         .iter()
         .rposition(|token| {
@@ -201,7 +202,7 @@ fn statement(tokens: Vec<Token<'_>>) -> Vec<Token<'_>> {
                 || (token.kind == TokenKind::Word && token.text.eq_ignore_ascii_case("GO"))
         })
         .map_or(0, |index| index + 1);
-    tokens[since..].to_vec()
+    &tokens[since..]
 }
 
 /// What the last token of the statement asks for, or nothing where the cursor sits in open text.
