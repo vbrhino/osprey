@@ -1,0 +1,514 @@
+use super::*;
+
+// a store file that cannot be opened must not stop the app: it works on an in-memory store and
+// says in red that nothing is saved; a store that opened has nothing to warn about.
+#[test]
+fn a_store_that_cannot_be_opened_falls_back_to_memory_and_says_so() {
+    let (fallback, error) = open_store(|| Err(StoreError::NoDataDir));
+    assert!(fallback.is_some(), "the app still has a store to work in");
+    assert_eq!(error.as_deref(), Some(NOT_SAVED));
+
+    let (opened, error) = open_store(Store::open_in_memory);
+    assert!(opened.is_some());
+    assert_eq!(error, None, "no warning when the store opened as asked");
+}
+
+// profiles already in the store have to meet the user at startup: without that read the list
+// stays empty until something is saved.
+#[test]
+fn a_saved_profile_is_listed_when_the_app_starts() {
+    let store = Store::open_in_memory().expect("in memory store");
+    store
+        .save_profile(&profile(
+            None,
+            "clients",
+            "acerta",
+            Environment::Acceptance,
+            true,
+        ))
+        .expect("saved before the app");
+
+    let (mut app, _sent, _events) = app_on_channels(Some(store), None);
+
+    assert!(shows(&mut app, "acerta"));
+}
+
+// a query the history never saw is gone from the panel the moment its grid is replaced: the
+// run that streams the rows has to file the sql under the database the server named.
+#[test]
+fn a_run_records_the_query_for_its_database() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    app.session.server = Some("Microsoft SQL Server 2022".to_owned());
+    app.session.context = Some(DbKey {
+        server_name: "example.test".to_owned(),
+        database: "master".to_owned(),
+    });
+
+    app.run("SELECT 1".to_owned());
+
+    let key = app
+        .session
+        .context
+        .as_ref()
+        .expect("the context of the run");
+    let entries = store(&app).history(key, "", 10).expect("history");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].sql, "SELECT 1");
+}
+
+// a query run before the worker reported which database it is in has no database to belong
+// to: recording it anyway files it under a name no other query of that server shares.
+#[test]
+fn a_run_without_a_context_records_nothing() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    app.session.server = Some("Microsoft SQL Server 2022".to_owned());
+
+    app.run("SELECT 1".to_owned());
+
+    let rows: i64 = store(&app)
+        .conn()
+        .query_row("SELECT count(*) FROM history", [], |row| row.get(0))
+        .expect("history count");
+    assert_eq!(rows, 0);
+}
+
+// a query whose history could not be written has to say so: silently losing entries is how the
+// panel starts missing queries the user ran.
+#[test]
+fn a_query_that_cannot_be_recorded_says_so_and_still_runs() {
+    let (mut app, sent, _events) = app_on_test_channels();
+    store(&app)
+        .conn()
+        .execute("DROP TABLE history", [])
+        .expect("history gone");
+    app.session.server = Some("Microsoft SQL Server 2022".to_owned());
+    app.session.context = Some(DbKey {
+        server_name: "example.test".to_owned(),
+        database: "master".to_owned(),
+    });
+
+    app.run("SELECT 1".to_owned());
+
+    assert!(
+        app.history_error
+            .as_deref()
+            .is_some_and(|error| error.starts_with("history is not saved: ")),
+        "{:?}",
+        app.history_error
+    );
+    assert!(
+        texts(|ui| app.show_status(ui))
+            .iter()
+            .any(|text| text.starts_with("history is not saved: "))
+    );
+    assert!(sent.try_recv().is_ok(), "the query still runs");
+}
+
+// the profile's read_only is what gates every query, and the app must not hold the password
+// of a connection it did not make: the worker gets the configuration, the bar gets the profile.
+#[test]
+fn connecting_a_profile_sends_its_configuration_and_keeps_no_password() {
+    let (mut app, sent, _events) = app_on_test_channels();
+    // id None: the profile was never saved, so there is no keychain entry to read and the
+    // connection opens with an empty password.
+    let typed = profile(None, "clients", "acerta", Environment::Acceptance, true);
+    let typed = Profile {
+        cfg: ConnConfig {
+            password: "secret".to_owned(),
+            ..typed.cfg
+        },
+        ..typed
+    };
+
+    app.apply_action(ProfileAction::Connect(typed.clone()));
+
+    let Command::Connect(cfg) = sent.try_recv().expect("Connect sends Command::Connect") else {
+        panic!("the manager's Connect asks the worker to connect");
+    };
+    assert_eq!(
+        cfg,
+        ConnConfig {
+            password: String::new(),
+            ..typed.cfg.clone()
+        },
+        "host, port, database, user and read_only go to the worker as the profile has them"
+    );
+
+    let mut kept = typed.clone();
+    kept.cfg.password.clear();
+    assert_eq!(
+        app.connected,
+        Some(kept),
+        "the connected profile keeps no password"
+    );
+}
+
+// a saved profile's password lives in the keychain: connecting with an empty one cannot open
+// the connection the user saved; a profile whose entry is gone connects with nothing.
+#[test]
+fn connecting_a_saved_profile_takes_its_password_from_the_keychain() {
+    let (mut app, sent, _events) = app_on_test_channels();
+    seed_password(701, "secret");
+
+    app.apply_action(ProfileAction::Connect(profile(
+        Some(701),
+        "clients",
+        "acerta",
+        Environment::Production,
+        true,
+    )));
+    let Command::Connect(cfg) = sent.try_recv().expect("Connect sends Command::Connect") else {
+        panic!("the manager's Connect asks the worker to connect");
+    };
+    assert_eq!(
+        cfg.password, "secret",
+        "the keychain entry opens the connection"
+    );
+    assert_eq!(
+        app.connected
+            .as_ref()
+            .expect("the bar names the profile")
+            .cfg
+            .password,
+        "",
+        "the app itself keeps no password"
+    );
+
+    app.apply_action(ProfileAction::Connect(profile(
+        Some(702),
+        "clients",
+        "spare",
+        Environment::Production,
+        true,
+    )));
+    let Command::Connect(cfg) = sent.try_recv().expect("the second attempt goes out") else {
+        panic!("the manager's Connect asks the worker to connect");
+    };
+    assert_eq!(
+        cfg.password, "",
+        "a profile without a keychain entry has no password"
+    );
+}
+
+// a keychain that cannot be read must not open a connection without a password: the worker
+// would fail on the server and the user would not know the password was the reason.
+#[test]
+fn a_keychain_that_fails_shows_the_reason_and_connects_nothing() {
+    let (mut app, sent, _events) = app_on_test_channels();
+    BROKEN
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(703);
+
+    app.apply_action(ProfileAction::Connect(profile(
+        Some(703),
+        "clients",
+        "acerta",
+        Environment::Production,
+        true,
+    )));
+
+    assert!(
+        sent.try_recv().is_err(),
+        "nothing goes out when the password could not be read"
+    );
+    assert_eq!(
+        app.connected, None,
+        "a failed attempt leaves no open profile"
+    );
+    assert!(shows(&mut app, "keychain: cannot unlock the keychain"));
+}
+
+// the manager is the only place a connect failure is shown while no connection is open, and
+// the profile of the attempt that failed must not stay behind for a later bar.
+#[test]
+fn a_connect_failure_shows_in_the_manager_and_a_connect_clears_it() {
+    let (mut app, _sent, events) = app_on_test_channels();
+    app.apply_action(ProfileAction::Connect(profile(
+        None,
+        "clients",
+        "acerta",
+        Environment::Acceptance,
+        true,
+    )));
+
+    events
+        .send(Event::ConnectFailed {
+            message: "tcp connect failed".to_owned(),
+        })
+        .unwrap();
+    app.drain_events();
+    assert_eq!(
+        app.connected, None,
+        "a failed attempt leaves no open profile"
+    );
+    assert!(
+        shows(&mut app, "tcp connect failed"),
+        "the failure is shown where the connection was asked for"
+    );
+
+    events
+        .send(Event::Connected {
+            server: "Microsoft SQL Server 2022".to_owned(),
+        })
+        .unwrap();
+    app.drain_events();
+    assert!(
+        !shows(&mut app, "tcp connect failed"),
+        "an open connection retires the failure of the attempt before it"
+    );
+}
+
+// the bar belongs to the open connection: after a Disconnect it names no profile any more,
+// and the list the user reopens starts without the failure of a connection that has closed.
+#[test]
+fn disconnecting_retires_the_connected_profile_and_the_failure_before_it() {
+    let (mut app, _sent, events) = app_on_test_channels();
+    app.apply_action(ProfileAction::Connect(profile(
+        None,
+        "clients",
+        "acerta",
+        Environment::Acceptance,
+        true,
+    )));
+    events
+        .send(Event::Connected {
+            server: "Microsoft SQL Server 2022".to_owned(),
+        })
+        .unwrap();
+    app.drain_events();
+    assert!(app.connected.is_some(), "an open connection has a profile");
+
+    app.profiles
+        .set_error(Some("tcp connect failed".to_owned()));
+    events.send(Event::Disconnected).unwrap();
+    app.drain_events();
+
+    assert_eq!(
+        app.connected, None,
+        "the bar has no profile once the connection closed"
+    );
+    assert!(
+        !shows(&mut app, "tcp connect failed"),
+        "the reopened list starts clean"
+    );
+}
+
+// the bar is the warning a live server carries: without the profile line the user cannot see
+// which environment they are on, nor that the connection cannot write.
+#[test]
+fn the_bar_names_the_connected_profile_and_its_read_only_state() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    app.session.server = Some("Microsoft SQL Server 2022".to_owned());
+    app.connected = Some(profile(
+        Some(1),
+        "clients",
+        "acerta",
+        Environment::Acceptance,
+        true,
+    ));
+
+    let drawn = texts(|ui| app.show_connection(ui));
+    assert!(
+        drawn.iter().any(|text| text == "clients / acerta · acc"),
+        "{drawn:?}"
+    );
+    assert!(drawn.iter().any(|text| text == "READ ONLY"), "{drawn:?}");
+}
+
+// the badge's point is to be absent on a writable connection, and a profile without a folder
+// must not be drawn as " / name".
+#[test]
+fn a_writable_profile_without_a_folder_is_named_without_the_badge() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    app.session.server = Some("Microsoft SQL Server 2022".to_owned());
+    app.connected = Some(profile(None, "", "acerta", Environment::Acceptance, false));
+
+    let drawn = texts(|ui| app.show_connection(ui));
+    assert!(drawn.iter().any(|text| text == "acerta · acc"), "{drawn:?}");
+    assert!(
+        !drawn.iter().any(|text| text == "READ ONLY"),
+        "a writable connection carries no badge"
+    );
+    assert!(
+        drawn.iter().any(|text| text == "Microsoft SQL Server 2022"),
+        "{drawn:?}"
+    );
+    assert!(drawn.iter().any(|text| text == "Disconnect"), "{drawn:?}");
+}
+
+// the colour is the warning before a live server: a bar filled with the panel colour instead
+// of the environment's hides which connection is open.
+#[test]
+fn the_bar_is_filled_with_the_environment_colour_of_the_connected_profile() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    app.session.server = Some("Microsoft SQL Server 2022".to_owned());
+    app.connected = Some(profile(None, "", "acerta", Environment::Production, true));
+
+    assert!(
+        fills(|ui| app.show_connection(ui)).contains(&environment_color(Environment::Production)),
+        "the bar wears the colour of the connected profile's environment"
+    );
+}
+
+// black on the light test yellow, white on the prod red: an inverted choice makes the bar
+// unreadable exactly where it matters.
+#[test]
+fn the_bar_text_is_dark_on_the_light_environments_and_light_on_the_dark_ones() {
+    for environment in [
+        Environment::Local,
+        Environment::Test,
+        Environment::Acceptance,
+    ] {
+        assert_eq!(
+            bar_text(environment_color(environment)),
+            egui::Color32::BLACK,
+            "{environment:?}"
+        );
+    }
+    for environment in [Environment::Dev, Environment::Production] {
+        assert_eq!(
+            bar_text(environment_color(environment)),
+            egui::Color32::WHITE,
+            "{environment:?}"
+        );
+    }
+}
+
+// a Save that writes no row, or writes it without telling the list, loses the connection the
+// user just filled in.
+#[test]
+fn saving_a_profile_writes_its_row_and_lists_it_again() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+
+    app.apply_action(ProfileAction::Save {
+        profile: profile(Some(711), "clients", "acerta", Environment::Test, true),
+        password: None,
+    });
+
+    let names: Vec<String> = store(&app)
+        .profiles()
+        .expect("profiles")
+        .iter()
+        .map(|saved| saved.name.clone())
+        .collect();
+    assert!(names.iter().any(|name| name == "acerta"), "{names:?}");
+    assert!(
+        shows(&mut app, "acerta"),
+        "the list shows it without a restart"
+    );
+}
+
+// a Save that typed a password has to put it where the next Connect reads it, and a Save that
+// typed none must not write an empty one over the stored password.
+#[test]
+fn saving_a_profile_with_a_password_writes_it_and_a_blank_field_leaves_it_alone() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+
+    app.apply_action(ProfileAction::Save {
+        profile: profile(Some(721), "clients", "typed", Environment::Test, true),
+        password: Some("secret".to_owned()),
+    });
+    assert_eq!(stored_password(721).as_deref(), Some("secret"));
+
+    app.apply_action(ProfileAction::Save {
+        profile: profile(Some(722), "clients", "kept", Environment::Test, true),
+        password: None,
+    });
+    assert_eq!(
+        stored_password(722),
+        None,
+        "an untouched password field writes nothing"
+    );
+}
+
+// a profile row that was written but whose password was refused has to say so: the user else
+// thinks the connection is saved and the next Connect opens it with no password.
+#[test]
+fn a_keychain_that_refuses_a_password_says_so_and_keeps_the_profile() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    BROKEN
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(731);
+
+    app.apply_action(ProfileAction::Save {
+        profile: profile(Some(731), "clients", "acerta", Environment::Test, true),
+        password: Some("secret".to_owned()),
+    });
+
+    assert_eq!(
+        stored_password(731),
+        None,
+        "the refused password is not stored"
+    );
+    assert!(
+        shows(&mut app, "acerta"),
+        "the profile itself is saved and listed"
+    );
+    assert!(shows(&mut app, "keychain: cannot unlock the keychain"));
+}
+
+// an app with no store can save nothing: the manager has to say why the profile the user
+// filled in did not appear, for a save and for a delete alike.
+#[test]
+fn saving_without_a_store_says_why_nothing_is_saved() {
+    let (mut app, _sent, _events) = app_on_channels(None, Some(NOT_SAVED.to_owned()));
+
+    app.apply_action(ProfileAction::Save {
+        profile: profile(None, "", "acerta", Environment::Test, true),
+        password: None,
+    });
+    assert!(shows(&mut app, NOT_SAVED));
+
+    app.apply_action(ProfileAction::Delete(1));
+    assert!(shows(&mut app, NOT_SAVED));
+}
+
+// an in-memory store numbers its profiles from 1 again: writing a password there would land on
+// the keychain account of the profile with that id in the store on disk.
+#[test]
+fn a_fallback_store_leaves_the_keychain_of_the_real_store_alone() {
+    let (mut app, _sent, _events) = app_on_channels(
+        Some(Store::open_in_memory().expect("in memory store")),
+        Some(NOT_SAVED.to_owned()),
+    );
+    seed_password(1, "the real password");
+
+    app.apply_action(ProfileAction::Save {
+        profile: profile(None, "", "acerta", Environment::Test, true),
+        password: Some("typed".to_owned()),
+    });
+
+    assert_eq!(
+        stored_password(1).as_deref(),
+        Some("the real password"),
+        "the entry of the store on disk is untouched"
+    );
+    assert!(shows(&mut app, PASSWORD_NOT_TOUCHED));
+}
+
+// a Delete that leaves the row behind keeps offering a connection the user removed, and a
+// Delete that leaves the password behind keeps a secret nothing will read again.
+#[test]
+fn deleting_a_profile_removes_its_row_and_its_password() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    seed_password(741, "secret");
+    app.apply_action(ProfileAction::Save {
+        profile: profile(Some(741), "", "acerta", Environment::Test, true),
+        password: None,
+    });
+    assert!(shows(&mut app, "acerta"));
+
+    app.apply_action(ProfileAction::Delete(741));
+
+    let names: Vec<String> = store(&app)
+        .profiles()
+        .expect("profiles")
+        .iter()
+        .map(|saved| saved.name.clone())
+        .collect();
+    assert!(!names.iter().any(|name| name == "acerta"), "{names:?}");
+    assert_eq!(stored_password(741), None, "the entry goes with the row");
+    assert!(!shows(&mut app, "acerta"), "the list shows the row is gone");
+}
