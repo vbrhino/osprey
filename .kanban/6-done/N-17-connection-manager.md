@@ -5,10 +5,10 @@ type: build
 complexity: hard
 depends_on: [N-11, N-03]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -27,14 +27,14 @@ As a user with credentials for several clients and environments, I want a connec
 
 ## Acceptance criteria
 
-- [ ] `grouped` returns folders sorted, each with its profiles by environment then name; an empty folder name sorts first as `(no folder)`
-- [ ] list: per folder a collapsing header; per profile a row `name · env label` with a coloured env chip and a `RO` mark when read-only; double-click or `Connect` → `Connect(profile)`
-- [ ] `New` opens an empty form with `read_only` **on**, environment `Local`, port 1433, host empty, `trust_cert` and `encrypt` on
-- [ ] `Edit` opens the selected profile; the password field is empty and means `keep the stored password`; typing one → `Save { password: Some(..) }`, else `password: None`
-- [ ] `Save` validates with `crate::ui::connect::validate` plus a non-empty name; a failure shows in red and returns nothing
-- [ ] `Delete` asks a confirmation in the form (`Delete <name>?` Yes/No) before returning `Delete(id)`
-- [ ] `environment_color`: Production red, Acceptance orange, Test yellow, Dev green, Local grey; distinct from each other
-- [ ] `set_error` shows a message (e.g. a keychain or connect failure) under the list
+- [x] `grouped` returns folders sorted, each with its profiles by environment then name; an empty folder name sorts first as `(no folder)`
+- [x] list: per folder a collapsing header; per profile a row `name · env label` with a coloured env chip and a `RO` mark when read-only; double-click or `Connect` → `Connect(profile)`
+- [x] `New` opens an empty form with `read_only` **on**, environment `Local`, port 1433, host empty, `trust_cert` and `encrypt` on
+- [x] `Edit` opens the selected profile; the password field is empty and means `keep the stored password`; typing one → `Save { password: Some(..) }`, else `password: None`
+- [x] `Save` validates with `crate::ui::connect::validate` plus a non-empty name; a failure shows in red and returns nothing
+- [x] `Delete` asks a confirmation in the form (`Delete <name>?` Yes/No) before returning `Delete(id)`
+- [x] `environment_color`: Production red, Acceptance orange, Test yellow, Dev green, Local grey; distinct from each other
+- [x] `set_error` shows a message (e.g. a keychain or connect failure) under the list
 
 ## Artifacts
 
@@ -49,3 +49,4 @@ As a user with credentials for several clients and environments, I want a connec
 - 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-10 09:04 kanban-flow: implement on local
 - 2026-11-10 09:30 kanban-flow: facets accept after 3 round(s) on local; merged; functional review: overseer
+- 2026-11-10 10:09 overseer: functional accept — gating reviews accepted; build HEAD verify green (247 tests), live 22/22 → 6-done
