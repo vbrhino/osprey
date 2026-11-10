@@ -194,6 +194,7 @@ impl App {
                     self.selected_set = index;
                 }
             }
+            self.show_result_menus(ui);
         });
         ui.separator();
 
@@ -201,14 +202,20 @@ impl App {
         let font_id = egui::TextStyle::Body.resolve(ui.style());
         let char_width = ui.fonts_mut(|fonts| fonts.glyph_width(&font_id, '0'));
         self.ensure_widths(index, char_width);
+        self.cell.resize(self.session.sets.len(), None);
 
         let set = &self.session.sets[index];
-        if self.widths[index].is_empty() {
-            let flat = vec![MIN_SAMPLED_WIDTH; set.columns().len()];
-            show_grid(ui, set, &flat, None);
+        // a grid cell is clicked to be looked at, not selected as text: a selectable label would
+        // take the click the grid reads, and copy has its own menu and its own Ctrl+C.
+        ui.style_mut().interaction.selectable_labels = false;
+        let flat;
+        let widths = if self.widths[index].is_empty() {
+            flat = vec![MIN_SAMPLED_WIDTH; set.columns().len()];
+            &flat
         } else {
-            show_grid(ui, set, &self.widths[index], None);
-        }
+            &self.widths[index]
+        };
+        self.cell[index] = show_grid(ui, set, widths, self.cell[index]);
     }
     /// The status line: why nothing is saved, what a panel could not read or write, why the last
     /// database switch failed, and what the last query did — the failures in red.
@@ -224,6 +231,7 @@ impl App {
         {
             ui.colored_label(color, error);
         }
+        self.show_export_status(ui);
 
         let failed = matches!(self.session.status, Status::Failed(_));
         let text = if self.cancelling && self.session.is_running() {

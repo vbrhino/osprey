@@ -1,6 +1,7 @@
 //! The application window: the panes, the session state, and the DB thread behind them.
 
 use std::collections::BTreeMap;
+use std::sync::mpsc::{Receiver, Sender};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use eframe::CreationContext;
@@ -13,6 +14,7 @@ use crate::store::profiles::Profile;
 use crate::store::secrets::{self, SecretError};
 use crate::ui::editor::{Editor, EditorAction};
 use crate::ui::explorer::Explorer;
+use crate::ui::grid::Selection;
 use crate::ui::history::HistoryPanel;
 use crate::ui::profiles::ProfileManager;
 use crate::ui::run_gate::ConfirmDialog;
@@ -74,6 +76,18 @@ pub struct App {
     cancelling: bool,
     selected_set: usize,
     widths: Vec<Vec<f32>>,
+    /// The script the result sets on screen came from; an `INSERT` export names its table after it.
+    query_sql: Option<String>,
+    /// The cell the viewer shows, per result set of the query on screen.
+    cell: Vec<Option<Selection>>,
+    /// The export the app last asked for, and the channel its thread reports back on.
+    export: Option<export::Export>,
+    export_tx: Sender<export::Export>,
+    export_rx: Receiver<export::Export>,
+    /// Where the app asks for the file an export writes to.
+    dialog: export::Dialog,
+    /// Why a copy did not put the set on the clipboard.
+    copy_error: Option<String>,
 }
 
 impl App {
@@ -95,6 +109,7 @@ impl App {
         store: Option<Store>,
         store_error: Option<String>,
     ) -> Self {
+        let (export_tx, export_rx) = std::sync::mpsc::channel();
         let mut app = Self {
             worker,
             session: Session::default(),
@@ -117,6 +132,13 @@ impl App {
             cancelling: false,
             selected_set: 0,
             widths: Vec::new(),
+            query_sql: None,
+            cell: Vec::new(),
+            export: None,
+            export_tx,
+            export_rx,
+            dialog: export::Dialog::default(),
+            copy_error: None,
         };
         app.reload_profiles();
         app
@@ -196,9 +218,11 @@ fn now_ms() -> i64 {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain_events();
+        self.drain_exports();
 
         egui::Panel::top("connection").show(ui, |ui| self.show_connection(ui));
         egui::Panel::bottom("status").show(ui, |ui| self.show_status(ui));
+        self.show_cell_viewer(ui);
         self.show_panels(ui);
         let asked = egui::Panel::top("editor").resizable(true).show(ui, |ui| {
             self.show_editor_bar(ui);
@@ -223,6 +247,7 @@ impl eframe::App for App {
 }
 
 mod connection;
+mod export;
 mod panels;
 mod run;
 mod view;
