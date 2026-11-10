@@ -1,0 +1,45 @@
+---
+id: N-03
+title: ConnConfig: read_only, redacted Debug, DbKey
+type: build
+complexity: standard
+depends_on: []
+reviews:
+  architecture: pending
+  code-guidelines: pending
+  functional: pending
+  test-coverage: pending
+---
+
+## Story
+
+As a user with client credentials, I want a connection to carry its read-only flag and never print its password, so that the gate knows what to enforce and no panic or log leaks a secret.
+
+## Scope
+
+- `src/conn/config.rs`: `read_only` field, hand-written `Debug`, `DbKey`, tests
+- every struct literal of `ConnConfig` elsewhere gains `read_only: false` (compile fix only)
+
+## Out of scope
+
+- using `read_only` anywhere (N-08 does)
+- `to_tiberius` and `display_name` behaviour
+
+## Acceptance criteria
+
+- [ ] `format!("{:?}", cfg)` never contains the password; a non-empty password prints as `"***"`, an empty one as `""`
+- [ ] `Debug` still shows every other field, including `read_only`
+- [ ] `DbKey` exists exactly as in `architecture.md`
+- [ ] `to_tiberius` and `display_name` are unchanged (existing tests stay green)
+
+## Artifacts
+
+- brief (= plan): `.kanban/briefs/N-03.md`
+- design: `.kanban/architecture.md`
+- reports: `.kanban/reports/N-03-*.md`
+
+## Log
+
+- 2026-11-10 `1-requirement` — card written from the user's feedback on the first build (Ctrl+Enter, saved connections with keychain secrets and app-enforced read-only, object explorer with favorite tables, per-database query history with favorites).
+- 2026-11-10 `2-plan` — brief written by the overseer (plan = brief).
+- 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.

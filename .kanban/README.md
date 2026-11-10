@@ -39,7 +39,7 @@ All cards are `build` (1 → 2 → 3 → 4 → 5 → 6). No evidence/decision ca
 
 - Rust 2024, stable. `cargo fmt`, `cargo clippy --all-targets -- -D warnings` clean.
 - No `unwrap()`/`expect()` outside tests and `main.rs`; errors as `thiserror` types or `String` messages in events.
-- No new dependency, no `Cargo.toml` edit (M-01 owns it).
+- No new dependency, no `Cargo.toml` edit (only the dependency cards M-01 and N-01 edit it).
 - Public items get a one-line `///` doc. No comments that restate the code.
 - Tests live in a `#[cfg(test)] mod tests` at the bottom of the file they test (live-server tests: `tests/live.rs`).
 - Every test catches a plausible bug, named in a one-line comment above it. No test for coverage only,
