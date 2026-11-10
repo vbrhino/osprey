@@ -75,14 +75,13 @@ const DENIED_WORDS: &[&str] = &[
     "XLOCK",
 ];
 
-/// The session options a `SET` may change; `TRANSACTION` only sets an isolation level.
+/// The session options a `SET` may change; `SET TRANSACTION` is judged by `check_isolation`.
 const SET_OPTIONS: &[&str] = &[
     "NOCOUNT",
     "STATISTICS",
     "SHOWPLAN_XML",
     "SHOWPLAN_TEXT",
     "SHOWPLAN_ALL",
-    "TRANSACTION",
     "ROWCOUNT",
     "LANGUAGE",
     "DATEFORMAT",
@@ -115,9 +114,37 @@ pub fn check_read_only(script: &str) -> Result<(), Refused> {
     }
     for batch in &batches {
         let tokens = tokenize(batch).map_err(|error| Refused(error.to_string()))?;
+        if tokens
+            .iter()
+            .all(|token| token.kind == TokenKind::Semicolon)
+        {
+            return Err(Refused("empty script".to_owned()));
+        }
         check_batch(&tokens)?;
     }
     Ok(())
+}
+
+/// The keywords whose own token is not enough to judge them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Keyword {
+    Next,
+    Exec,
+    Set,
+}
+
+/// The keyword at `text` when the gate has to look at what follows it.
+fn keyword(text: &str) -> Option<Keyword> {
+    if text.eq_ignore_ascii_case("NEXT") {
+        return Some(Keyword::Next);
+    }
+    if text.eq_ignore_ascii_case("EXEC") || text.eq_ignore_ascii_case("EXECUTE") {
+        return Some(Keyword::Exec);
+    }
+    if text.eq_ignore_ascii_case("SET") {
+        return Some(Keyword::Set);
+    }
+    None
 }
 
 /// Walks one batch: every token is judged on its own, and `;` only says where a statement may start.
@@ -128,11 +155,8 @@ fn check_batch(tokens: &[Token<'_>]) -> Result<(), Refused> {
             at_start = true;
             continue;
         }
-        let word = (token.kind == TokenKind::Word).then_some(token.text);
-        if let Some(text) = word
-            && is_denied(text)
-        {
-            return Err(not_allowed(text));
+        if token.kind == TokenKind::Word && is_denied(token.text) {
+            return Err(not_allowed(token.text));
         }
         if at_start {
             at_start = false;
@@ -140,16 +164,16 @@ fn check_batch(tokens: &[Token<'_>]) -> Result<(), Refused> {
                 return Err(Refused(NOT_A_STATEMENT_START.to_owned()));
             }
         }
-        if let Some(text) = word {
-            if text.eq_ignore_ascii_case("NEXT") && is_word(tokens, index + 1, "VALUE") {
-                return Err(not_allowed(text));
+        if token.kind != TokenKind::Word {
+            continue;
+        }
+        match keyword(token.text) {
+            Some(Keyword::Next) if is_word(tokens, index + 1, "VALUE") => {
+                return Err(not_allowed(token.text));
             }
-            if text.eq_ignore_ascii_case("EXEC") || text.eq_ignore_ascii_case("EXECUTE") {
-                check_proc(tokens, text, index + 1)?;
-            }
-            if text.eq_ignore_ascii_case("SET") {
-                check_set(tokens, text, index + 1)?;
-            }
+            Some(Keyword::Exec) => check_proc(tokens, token.text, index + 1)?,
+            Some(Keyword::Set) => check_set(tokens, token.text, index + 1)?,
+            _ => {}
         }
     }
     Ok(())
@@ -209,7 +233,7 @@ fn check_set(tokens: &[Token<'_>], set: &str, operand: usize) -> Result<(), Refu
         return Err(not_allowed(token.text));
     }
     if token.text.eq_ignore_ascii_case("TRANSACTION") {
-        return check_isolation(tokens, operand + 1);
+        return check_isolation(tokens, operand + 1, token.text);
     }
     if SET_OPTIONS
         .iter()
@@ -222,24 +246,29 @@ fn check_set(tokens: &[Token<'_>], set: &str, operand: usize) -> Result<(), Refu
 
 /// `SET TRANSACTION` only sets an isolation level, and only one that does not hold locks: the
 /// backstop transaction of a read-only connection would otherwise block writers.
-fn check_isolation(tokens: &[Token<'_>], at: usize) -> Result<(), Refused> {
-    let mut at = at;
+fn check_isolation<'a>(
+    tokens: &[Token<'a>],
+    mut at: usize,
+    mut previous: &'a str,
+) -> Result<(), Refused> {
     for expected in ["ISOLATION", "LEVEL"] {
         if !is_word(tokens, at, expected) {
-            return Err(refuse_at(tokens, at, "TRANSACTION"));
+            return Err(refuse_at(tokens, at, previous));
         }
+        previous = tokens[at].text;
         at += 1;
     }
     if is_word(tokens, at, "SNAPSHOT") {
         return Ok(());
     }
     if is_word(tokens, at, "READ") {
+        previous = tokens[at].text;
         at += 1;
         if is_word(tokens, at, "UNCOMMITTED") || is_word(tokens, at, "COMMITTED") {
             return Ok(());
         }
     }
-    Err(refuse_at(tokens, at, "READ"))
+    Err(refuse_at(tokens, at, previous))
 }
 
 fn is_word(tokens: &[Token<'_>], at: usize, text: &str) -> bool {
@@ -254,9 +283,9 @@ fn is_punct(tokens: &[Token<'_>], at: usize, text: &str) -> bool {
         .is_some_and(|token| token.kind == TokenKind::Punct && token.text == text)
 }
 
-/// Names the token at `at`, or `fallback` when the script ends there.
-fn refuse_at(tokens: &[Token<'_>], at: usize, fallback: &str) -> Refused {
-    not_allowed(tokens.get(at).map_or(fallback, |token| token.text))
+/// Names the token at `at`, or `previous` when the script ends there.
+fn refuse_at(tokens: &[Token<'_>], at: usize, previous: &str) -> Refused {
+    not_allowed(tokens.get(at).map_or(previous, |token| token.text))
 }
 
 fn not_allowed(text: &str) -> Refused {
@@ -286,6 +315,9 @@ mod tests {
             "USE x",
             "EXEC sp_help 'dbo.t'",
             "EXECUTE sys.sp_helptext 'v'",
+            "exec sp_who2",
+            "execute sys.sp_helpdb",
+            "set nocount on",
             "SELECT n FROM t ORDER BY n OFFSET 0 ROWS FETCH NEXT 5 ROWS ONLY",
             "SELECT 1; SELECT 2;",
             "SELECT 1\nSELECT 2",
@@ -306,7 +338,8 @@ mod tests {
         }
     }
 
-    // The deny list is the only thing guarding a batch without `;`.
+    // A DML word missing from the deny list: mid-batch nothing refuses it, at batch start the
+    // statement-start reason would name no word at all.
     #[test]
     fn write_statements_are_refused() {
         for (script, word) in [
@@ -326,13 +359,13 @@ mod tests {
         }
     }
 
-    // Schema changes are refused, also as a second statement.
+    // A DDL word missing from the deny list would let the statement through unrefused.
     #[test]
     fn ddl_is_refused() {
         for (script, word) in [
             ("CREATE TABLE t (n int)", "CREATE"),
             ("ALTER TABLE t ADD c int", "ALTER"),
-            ("SELECT 1; DROP TABLE t", "DROP"),
+            ("DROP TABLE t", "DROP"),
         ] {
             assert_eq!(
                 refusal(script),
@@ -380,13 +413,13 @@ mod tests {
         );
     }
 
-    // T-SQL needs no `;` between statements, so the second line must not slip through.
+    // T-SQL needs no `;` between statements, so a second statement on the next line or the same one
+    // must not slip through.
     #[test]
     fn write_without_semicolon_is_refused() {
-        assert_eq!(
-            refusal("SELECT 1\nDROP TABLE t"),
-            "read-only connection: DROP is not allowed"
-        );
+        for script in ["SELECT 1\nDROP TABLE t", "SELECT 1 DROP TABLE t"] {
+            assert_eq!(refusal(script), "read-only connection: DROP is not allowed");
+        }
     }
 
     // Every GO batch is gated, not only the first.
@@ -398,7 +431,22 @@ mod tests {
         );
     }
 
-    // `EXEC` only runs a named info proc: no string, no variable, no alias, no proc of the list.
+    // A case-sensitive deny list lets `SELECT 1` newline `delete from t` through.
+    #[test]
+    fn denied_words_are_refused_whatever_their_case() {
+        for (script, word) in [
+            ("SELECT 1\ndelete from t", "delete"),
+            ("SELECT * FROM t WITH (updlock)", "updlock"),
+        ] {
+            assert_eq!(
+                refusal(script),
+                format!("read-only connection: {word} is not allowed")
+            );
+        }
+    }
+
+    // `EXEC` only runs a named info proc: no string, no variable, no alias, no other name, and no
+    // three-part name that hides behind `sys.`.
     #[test]
     fn exec_must_name_an_allowed_info_proc() {
         for (script, token) in [
@@ -406,6 +454,9 @@ mod tests {
             ("EXEC('DELETE FROM t')", "("),
             ("EXEC @p", "@p"),
             ("EXECUTE AS LOGIN = 'x'", "AS"),
+            ("EXEC sp_executesql N'SELECT 1'", "sp_executesql"),
+            ("EXEC xp_cmdshell 'dir'", "xp_cmdshell"),
+            ("EXEC master..xp_cmdshell 'dir'", "master"),
         ] {
             assert_eq!(
                 refusal(script),
@@ -414,12 +465,12 @@ mod tests {
         }
     }
 
-    // Dynamic SQL and extended procs are the two EXEC names that must never pass.
+    // The deny list also catches those two names where the EXEC operand check does not look.
     #[test]
-    fn dynamic_sql_and_extended_procs_are_refused() {
+    fn dynamic_sql_and_extended_procs_are_denied_words() {
         for (script, word) in [
-            ("EXEC sp_executesql N'SELECT 1'", "sp_executesql"),
-            ("EXEC xp_cmdshell 'dir'", "xp_cmdshell"),
+            ("EXEC sp_help xp_cmdshell", "xp_cmdshell"),
+            ("EXEC sp_help sp_executesql", "sp_executesql"),
         ] {
             assert_eq!(
                 refusal(script),
@@ -570,6 +621,21 @@ mod tests {
         }
     }
 
+    // An isolation clause that stops halfway or says something else sets nothing: refused.
+    #[test]
+    fn isolation_clause_must_be_complete() {
+        for (script, word) in [
+            ("SET TRANSACTION ISOLATION LEVEL READ", "READ"),
+            ("SET TRANSACTION ISOLATION LEVEL", "LEVEL"),
+            ("SET TRANSACTION foo", "foo"),
+        ] {
+            assert_eq!(
+                refusal(script),
+                format!("read-only connection: {word} is not allowed")
+            );
+        }
+    }
+
     // `SET` of anything outside the session options — IDENTITY_INSERT above all — is refused.
     #[test]
     fn set_options_outside_the_list_are_refused() {
@@ -584,10 +650,14 @@ mod tests {
         }
     }
 
-    // A start the gate does not know is refused where it starts, even mid-batch.
+    // A start the gate does not know is refused at a batch start, after `;` and in a later GO batch.
     #[test]
     fn unknown_statement_starts_are_refused() {
-        for script in ["WAITFOR DELAY '00:00:01'", "SELECT 1; OPEN c"] {
+        for script in [
+            "WAITFOR DELAY '00:00:01'",
+            "SELECT 1; OPEN c",
+            "SELECT 1\nGO\nWAITFOR DELAY '00:00:01'",
+        ] {
             assert_eq!(
                 refusal(script),
                 "read-only connection: only SELECT, WITH, DECLARE, SET, PRINT, USE and info procs \
@@ -596,10 +666,20 @@ mod tests {
         }
     }
 
-    // Nothing to judge means nothing to allow: a script without a batch is refused.
+    // A script, or a batch of one, with nothing in it but comments, whitespace or `;` is a script the
+    // gate judged nothing in: refused.
     #[test]
     fn empty_script_is_refused() {
-        for script in ["", "   \n  \n", "\nGO\n"] {
+        for script in [
+            "",
+            "   \n  \n",
+            "\nGO\n",
+            "-- only a comment",
+            "/* x */",
+            ";",
+            ";;",
+            "SELECT 1\nGO\n-- done",
+        ] {
             assert_eq!(refusal(script), "read-only connection: empty script");
         }
     }
