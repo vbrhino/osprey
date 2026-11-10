@@ -76,8 +76,8 @@ impl Store {
         let mut profiles = statement
             .query_map([], row_to_profile)?
             .collect::<Result<Vec<Profile>, rusqlite::Error>>()?;
-        // Labels sort differently from environments ("acc" < "dev" < "local" < "prod" < "tst"),
-        // so the environment order cannot come from SQL.
+        // Sorted on the loaded profile, so an environment this build does not know sorts with the
+        // Production it loads as; ordering the labels in SQL would put it by its spelling.
         profiles.sort_by(|a, b| {
             (&a.folder, a.environment, &a.name).cmp(&(&b.folder, b.environment, &b.name))
         });
@@ -127,13 +127,13 @@ impl Store {
 
 /// One profile row; an environment this build does not know loads as Production, the safe guess.
 fn row_to_profile(row: &Row<'_>) -> rusqlite::Result<Profile> {
-    let environment = row.get::<_, String>(3)?;
+    let environment = row.get_ref(3)?.as_str()?;
     let port = row.get::<_, i64>(5)?;
     Ok(Profile {
         id: Some(row.get(0)?),
         folder: row.get(1)?,
         name: row.get(2)?,
-        environment: Environment::parse(&environment).unwrap_or(Environment::Production),
+        environment: Environment::parse(environment).unwrap_or(Environment::Production),
         cfg: ConnConfig {
             host: row.get(4)?,
             port: u16::try_from(port).unwrap_or(0),
@@ -206,34 +206,44 @@ mod tests {
             .expect("row")
     }
 
-    // An update that inserted a second row, or returned a fresh id, leaves the profile twice in the manager.
+    // An update that inserted a second row, or left a column out of its SET list, keeps an old setting:
+    // a profile edited from prod to dev still opens as prod, or stays read-only.
     #[test]
-    fn save_profile_inserts_a_new_row_and_updates_the_row_of_its_id() {
+    fn save_profile_inserts_a_new_row_and_updates_every_field_of_its_id() {
         let store = Store::open_in_memory().expect("in memory");
 
         let first = store
-            .save_profile(&profile(None, "", "first", Environment::Dev))
+            .save_profile(&profile(None, "", "first", Environment::Production))
             .expect("insert");
         let second = store
             .save_profile(&profile(None, "", "second", Environment::Dev))
             .expect("insert");
         assert_ne!(first, second);
 
-        let mut edited = profile(Some(first), "", "renamed", Environment::Dev);
-        edited.cfg.host = "other.example.test".into();
+        let edited = Profile {
+            id: Some(first),
+            folder: "clients/acme".into(),
+            name: "renamed".into(),
+            environment: Environment::Dev,
+            cfg: ConnConfig {
+                host: "dev.example.test".into(),
+                port: 14_330,
+                database: None,
+                user: "app".into(),
+                password: "secret".into(),
+                trust_cert: true,
+                encrypt: false,
+                read_only: false,
+            },
+        };
         assert_eq!(store.save_profile(&edited).expect("update"), first);
 
-        let saved = store.profiles().expect("profiles");
-        assert_eq!(
-            saved
-                .iter()
-                .map(|p| (p.id, p.name.as_str(), p.cfg.host.as_str()))
-                .collect::<Vec<_>>(),
-            [
-                (Some(first), "renamed", "other.example.test"),
-                (Some(second), "second", "example.test"),
-            ]
-        );
+        let mut expected = vec![
+            profile(Some(second), "", "second", Environment::Dev),
+            edited,
+        ];
+        expected[1].cfg.password.clear();
+        assert_eq!(store.profiles().expect("profiles"), expected);
     }
 
     // A password column in the INSERT, or one read back into the profile, puts credentials in a plain file.
@@ -310,6 +320,7 @@ mod tests {
             ("a", "2 prod", Environment::Production),
             ("a", "0 tst", Environment::Test),
             ("a", "3 acc", Environment::Acceptance),
+            ("a", "5 dev", Environment::Dev),
             ("a", "4 dev", Environment::Dev),
         ] {
             store
@@ -327,6 +338,7 @@ mod tests {
             [
                 ("a", Environment::Local, "1 local"),
                 ("a", Environment::Dev, "4 dev"),
+                ("a", Environment::Dev, "5 dev"),
                 ("a", Environment::Test, "0 tst"),
                 ("a", Environment::Acceptance, "3 acc"),
                 ("a", Environment::Production, "2 prod"),
@@ -359,7 +371,8 @@ mod tests {
         assert_eq!(profiles[0].environment, Environment::Production);
     }
 
-    // A port outside u16: `as u16` wraps 70000 into a port nobody listens on and panics on -1.
+    // A port the form cannot produce: `as u16` wraps 70000 and -1 into a port nobody listens on, and
+    // reading the column as u16 fails the whole list on one bad row.
     #[test]
     fn a_port_outside_the_u16_range_loads_as_zero() {
         let store = Store::open_in_memory().expect("in memory");
@@ -375,16 +388,26 @@ mod tests {
         assert_eq!(ports, [0, 0]);
     }
 
-    // The manager deletes what the user removed; a row already gone elsewhere must not fail the action.
+    // A DELETE without its WHERE clears the file when the user removes one profile; a row already gone
+    // elsewhere must not fail the action.
     #[test]
     fn delete_profile_removes_its_row_and_a_missing_id_is_ok() {
         let store = Store::open_in_memory().expect("in memory");
-        let id = store
-            .save_profile(&profile(None, "", "one", Environment::Dev))
+        let first = store
+            .save_profile(&profile(None, "", "first", Environment::Dev))
+            .expect("save");
+        let second = store
+            .save_profile(&profile(None, "", "second", Environment::Dev))
             .expect("save");
 
-        store.delete_profile(id).expect("delete");
-        assert!(store.profiles().expect("profiles").is_empty());
-        store.delete_profile(id).expect("missing id");
+        store.delete_profile(first).expect("delete");
+        let profiles = store.profiles().expect("profiles");
+        let kept = profiles
+            .iter()
+            .map(|p| (p.id, p.name.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(kept, [(Some(second), "second")]);
+
+        store.delete_profile(first).expect("missing id");
     }
 }
