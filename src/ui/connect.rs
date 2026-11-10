@@ -46,6 +46,7 @@ impl ConnectForm {
                 password: String::new(),
                 trust_cert: true,
                 encrypt: true,
+                read_only: false,
             },
             error: None,
         }
@@ -216,6 +217,7 @@ mod tests {
                 password: String::new(),
                 trust_cert: true,
                 encrypt: true,
+                read_only: false,
             }
         );
         assert_eq!(form.error, None);
