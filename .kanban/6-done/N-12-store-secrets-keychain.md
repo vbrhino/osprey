@@ -5,10 +5,10 @@ type: build
 complexity: mechanical
 depends_on: [N-01]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -26,11 +26,11 @@ As a user with client credentials, I want passwords kept in the macOS Keychain (
 
 ## Acceptance criteria
 
-- [ ] service `mssql-ui`, account `profile-<id>`
-- [ ] `password` of a missing entry is `Ok(None)` (keyring `NoEntry`), not an error
-- [ ] `delete_password` of a missing entry is `Ok(())`
-- [ ] every other keyring error becomes `SecretError` with its text
-- [ ] an `#[ignore]` test round-trips set → get → delete → get `None` on a throwaway id (the overseer runs it; it may prompt for Keychain access)
+- [x] service `mssql-ui`, account `profile-<id>`
+- [x] `password` of a missing entry is `Ok(None)` (keyring `NoEntry`), not an error
+- [x] `delete_password` of a missing entry is `Ok(())`
+- [x] every other keyring error becomes `SecretError` with its text
+- [x] an `#[ignore]` test round-trips set → get → delete → get `None` on a throwaway id (the overseer runs it; it may prompt for Keychain access)
 
 ## Artifacts
 
@@ -45,3 +45,4 @@ As a user with client credentials, I want passwords kept in the macOS Keychain (
 - 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-10 08:51 kanban-flow: implement on local
 - 2026-11-10 08:58 kanban-flow: facets accept after 2 round(s) on local; merged; functional review: overseer
+- 2026-11-10 09:18 overseer: functional accept — ignored Keychain round-trip passes on macOS → 6-done
