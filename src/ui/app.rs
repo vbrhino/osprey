@@ -30,6 +30,7 @@ use crate::ui::run_gate::ConfirmDialog;
 use crate::ui::session::{Session, Status};
 use crate::ui::settings::Settings;
 use crate::ui::tabs::{Tab, Tabs};
+use crate::ui::theme;
 
 /// How long the app waits between two looks at the open tabs.
 const TABS_SAVED_AFTER: Duration = Duration::from_secs(30);
@@ -198,6 +199,7 @@ impl App {
     /// Starts the DB thread, which asks the window for a repaint whenever it sends an event, and
     /// opens the store the profiles and history live in.
     pub fn new(cc: &CreationContext<'_>) -> Self {
+        theme::install(&cc.egui_ctx);
         let ctx = cc.egui_ctx.clone();
         let ai_ctx = cc.egui_ctx.clone();
         let (store, store_error) = open_store(Store::open_default);
