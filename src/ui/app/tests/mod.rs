@@ -1,15 +1,25 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use super::connection::PASSWORD_NOT_TOUCHED;
+use super::panels::HISTORY_LIMIT;
+use super::view::{
+    CANCEL, CANCELLING, EXPLORER_WIDTH, HISTORY_WIDTH, OVERRIDE, bar_text, status_text,
+};
 use super::*;
 use crate::conn::config::{ConnConfig, DbKey};
-use crate::db::catalog::Item;
+use crate::db::catalog::{Item, Node};
 use crate::model::result::{ColumnMeta, ResultSet};
 use crate::store::profiles::Environment;
+use crate::ui::explorer::ExplorerAction;
+use crate::ui::history::HistoryAction;
+use crate::ui::profiles::{ProfileAction, environment_color};
+use crate::ui::run_gate::ConfirmKind;
+use crate::ui::session::Status;
 
 /// How wide a character is taken to be while sampling; the grid only has to agree with itself.
 const CHAR_WIDTH: f32 = 8.0;
