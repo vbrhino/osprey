@@ -1,16 +1,8 @@
----
-id: N-01
-title: Pin keyring, rusqlite, directories; create the new module files
-type: build
-complexity: mechanical
-depends_on: []
-reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
----
+# Review brief N-01 — facet: code-guidelines
 
+You review ONE facet of card N-01. You do not fix anything; you do not commit.
+
+## The card
 ## Story
 
 As the developer, I want the new dependencies pinned and every new module file present, so that later cards only fill in one file each and never touch Cargo.toml or mod declarations.
@@ -33,15 +25,17 @@ As the developer, I want the new dependencies pinned and every new module file p
 - [ ] `Cargo.toml` `[dependencies]` gains exactly the three lines of the brief, nothing else changes
 - [ ] every file in the module tree of `architecture.md` exists and is declared
 
-## Artifacts
 
-- brief (= plan): `.kanban/briefs/N-01.md`
-- design: `.kanban/architecture.md`
-- reports: `.kanban/reports/N-01-*.md`
+## What to judge (only this facet)
 
-## Log
+Judge only this card's commits: `git diff build...HEAD`, against `## Standards` above and the brief's
+Standards section. Idiomatic Rust: borrow instead of clone, no needless `String` allocation on hot paths,
+`match` over chains of `if let`, no dead code, no `#[allow(..)]` to silence clippy.
 
-- 2026-11-10 `1-requirement` — card written from the user's feedback on the first build (Ctrl+Enter, saved connections with keychain secrets and app-enforced read-only, object explorer with favorite tables, per-database query history with favorites).
-- 2026-11-10 `2-plan` — brief written by the overseer (plan = brief).
-- 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
-- 2026-11-10 07:56 kanban-flow: implement on local
+## How
+- The change is on this branch: `git log --oneline -5`, `git diff main...HEAD`.
+- You may run `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test -q`.
+
+## Report
+Findings as a short list: file:line — problem — why it matters. Only actionable findings; no praise.
+Then one line exactly: `VERDICT: accept` or `VERDICT: rework` (rework only for real defects in this facet, not taste).
