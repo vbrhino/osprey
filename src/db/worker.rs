@@ -36,7 +36,8 @@ const ROLLBACK_TRANSACTION: &str = "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION";
 const SHOWPLAN_XML_ON: &str = "SET SHOWPLAN_XML ON";
 /// Takes the server back to running the batches it is sent.
 const SHOWPLAN_XML_OFF: &str = "SET SHOWPLAN_XML OFF";
-/// Asks the server for the plan of every batch it runs, next to the rows of that run.
+/// Asks the server for the plan of every batch it runs, next to the rows of that run; a statement the
+/// server does not plan at all (a bare constant SELECT) reports no plan for it.
 const STATISTICS_XML_ON: &str = "SET STATISTICS XML ON";
 /// Takes the server back to running batches without reporting their plans.
 const STATISTICS_XML_OFF: &str = "SET STATISTICS XML OFF";

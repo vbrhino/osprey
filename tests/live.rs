@@ -1512,38 +1512,7 @@ fn an_actual_plan_streams_its_rows_and_adds_one_plan() {
 fn an_actual_plan_numbers_only_its_result_sets_and_plans_every_statement() {
     let worker = connected_worker();
 
-    let events = run_plan(&worker, "SELECT 1 AS a; SELECT 2 AS b", true);
-    assert_eq!(
-        sequence(&events),
-        [
-            "started(0)",
-            "rows(0)",
-            "started(1)",
-            "rows(1)",
-            "plan",
-            "done"
-        ],
-        "a plan set numbered as a result set would push the second set to started(2)"
-    );
-    assert_eq!(chunks(&events), [(0, 1), (1, 1)]);
-    assert!(
-        matches!(events.last(), Some(Event::QueryDone { total_rows: 2, .. })),
-        "both statements ran, and neither plan's XML counts as a row"
-    );
-    assert_eq!(
-        plan_xml(&events).len(),
-        2,
-        "one plan for each of the two statements"
-    );
-}
-
-// The same numbering as above, on statements the server really plans: a plan set that took a
-// set_index would push the second set to started(2), and one plan per batch would leave one document.
-#[test]
-#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
-fn an_actual_plan_numbers_only_its_result_sets_and_plans_every_planned_statement() {
-    let worker = connected_worker();
-
+    // WHERE gives the statement a plan: the server plans no bare constant SELECT.
     let events = run_plan(
         &worker,
         "SELECT 1 AS a WHERE 1 = 1; SELECT 2 AS b WHERE 2 = 2",
@@ -1569,34 +1538,7 @@ fn an_actual_plan_numbers_only_its_result_sets_and_plans_every_planned_statement
     assert_eq!(
         plan_xml(&events).len(),
         2,
-        "one plan for each of the two statements the server planned"
-    );
-}
-
-// The plan of the batch that came back goes out even when a later batch fails an actual plan: an OFF
-// that never ran, or a plan held back by the failure, would leave the session planning every run.
-#[test]
-#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
-fn an_actual_plan_with_a_failing_batch_sends_the_plan_it_already_has() {
-    let worker = connected_worker();
-
-    let events = run_plan(
-        &worker,
-        "SELECT 1 AS one WHERE 1 = 1\nGO\nSELECT * FROM dbo.no_such_table",
-        true,
-    );
-    assert_eq!(
-        sequence(&events),
-        ["started(0)", "rows(0)", "plan", "failed"],
-        "the plan of the batch that came back is held back by the one that failed"
-    );
-    assert_eq!(plan_xml(&events).len(), 1, "the failed batch has no plan");
-
-    let events = run_query(&worker, "SELECT 1 AS one");
-    assert_eq!(
-        sequence(&events),
-        ["started(0)", "rows(0)", "done"],
-        "the failed plan left the session reporting statistics, so this run came with a plan"
+        "one plan for each of the two statements"
     );
 }
 
@@ -1636,9 +1578,10 @@ fn a_plan_with_a_failing_batch_still_turns_its_request_off() {
     for actual in [false, true] {
         let worker = connected_worker();
 
+        // WHERE gives the batch a plan: the server plans no bare constant SELECT.
         let events = run_plan(
             &worker,
-            "SELECT 1 AS one\nGO\nSELECT * FROM dbo.no_such_table",
+            "SELECT 1 AS one WHERE 1 = 1\nGO\nSELECT * FROM dbo.no_such_table",
             actual,
         );
         let mut expected = if actual {
