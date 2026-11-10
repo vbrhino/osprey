@@ -1,0 +1,12 @@
+# P-12 review — architecture (r1)
+
+Scope check: diff `build...HEAD` touches only `src/ui/grid.rs` and the forced compile fix in `src/ui/app.rs` (two `None` args). `Selection`, `show_grid`, `row_tsv` match `architecture.md` exactly. No new module, no `Cargo.toml`/`mod.rs` change, no threading impact (pure UI, no blocking, no channels). `row_tsv` reuses `export(…, Format::Tsv, …)`, so the TSV rules have one source. `cargo fmt --check`, `clippy -D warnings`, `cargo test` all pass.
+
+## Findings
+
+- `src/ui/grid.rs:203-212` — plain Ctrl+C / Cmd+C never fires. egui-winit 0.37 has `clipboard_shortcuts` on by default (the app does not turn it off; `grep clipboard_shortcuts src` finds nothing). It turns `command_only()+C` into `egui::Event::Copy` and returns early, so no `Event::Key { C }` is pushed (`egui-winit-0.37.0/src/lib.rs:1130-1135`, `is_copy_command` at :1544). `consume_shortcut(COMMAND, C)` therefore never matches in the real app. Ctrl+Shift+C does work, because it is not `command_only`. This fails the acceptance criterion "Ctrl+C copies the cell text", and the tests cannot catch it because they never go through the input pipeline. Fix: in `copy_shortcut`, detect and remove `egui::Event::Copy` from `input.events` while the grid is hovered with a selection (keep the Key check for Ctrl+Shift+C). Don't disable `clipboard_shortcuts` app-wide: the editor's TextEdit needs it.
+- `src/ui/grid.rs:78-85` — the fallback selection lives in egui temp memory under one id derived from the parent `Ui`. Every result set drawn in `show_results` shares that id, and so do the next query's results. A selection made in "Result 1" therefore carries over as the same (row, col) to "Result 2" or to a new query, whenever it still fits within bounds. Also, when a caller passes `Some`, that value is stored too and comes back on a later `None`, so ownership is split between caller and egui memory. Not blocking, because `app.rs` passes only `None` within this card's scope. Still, salt the id with something per result set (the caller's `ui.push_id(index)`, or key on the `rs` pointer/row count), or document that the caller owns the selection once it passes `Some`. P-13 (cell viewer) will lean on this.
+- `src/ui/grid.rs:99-105` — "scrolling it into view" covers rows only (`scroll_to_row`). Left/Right onto a column outside the `ScrollArea::horizontal` viewport does not scroll it into view. This is a minor gap against the arrow-key criterion on wide result sets.
+
+VERDICT: rework
+KANBAN-DONE P-12
