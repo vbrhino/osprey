@@ -5,10 +5,10 @@ type: build
 complexity: mechanical
 depends_on: [P-07]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -28,8 +28,8 @@ As the UI, I want the commands and events for the override, plans, definitions, 
 
 ## Acceptance criteria
 
-- [ ] `Command`, `Event`, `WorkerHandle` match `architecture.md`
-- [ ] `cargo test -q` and the live suite compile and stay green
+- [x] `Command`, `Event`, `WorkerHandle` match `architecture.md`
+- [x] `cargo test -q` and the live suite compile and stay green
 
 ## Artifacts
 
@@ -44,3 +44,4 @@ As the UI, I want the commands and events for the override, plans, definitions, 
 - 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-10 10:31 kanban-flow: implement on local
 - 2026-11-10 10:39 kanban-flow: facets accept after 2 round(s) on local; merged; functional review: overseer
+- 2026-11-10 14:50 overseer: functional accept — protocol compiles into P-05..P-08; live suite exercises the new commands → 6-done
