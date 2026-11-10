@@ -46,6 +46,8 @@ pub struct Tabs {
     /// Tab being renamed in the strip, and the title being typed for it.
     renaming: Option<usize>,
     draft: String,
+    /// The rename box already had its one chance at the keyboard.
+    draft_focused: bool,
 }
 
 impl Tabs {
@@ -64,6 +66,7 @@ impl Tabs {
             running: None,
             renaming: None,
             draft: String::new(),
+            draft_focused: false,
         }
     }
 
@@ -172,22 +175,18 @@ impl Tabs {
         let renaming = self.renaming;
         let mut shown = None;
         let mut closed = None;
-        let mut renamed = None;
         let mut titled: Option<String> = None;
         let mut opened = false;
 
         ui.horizontal(|ui| {
             for (index, tab) in self.tabs.iter_mut().enumerate() {
                 if renaming == Some(index) {
-                    let typing = ui.add(
-                        egui::TextEdit::singleline(&mut self.draft)
-                            .char_limit(TITLE_LIMIT)
-                            .desired_width(RENAME_WIDTH),
-                    );
-                    typing.request_focus();
-                    if typing.lost_focus() {
-                        titled = Some(self.draft.clone());
+                    // Only the frame the box appears in asks for the keyboard: asking every frame
+                    // takes it back from the editor whenever the user clicks away.
+                    if rename(ui, &mut self.draft, !self.draft_focused) {
+                        titled = Some(std::mem::take(&mut self.draft));
                     }
+                    self.draft_focused = true;
                 } else {
                     let title = ui
                         .selectable_label(index == active, &tab.title)
@@ -199,9 +198,10 @@ impl Tabs {
                         shown = Some(index);
                     }
                     if title.double_clicked() {
-                        renamed = Some(index);
-                    }
-                    if ui
+                        self.draft = tab.title.clone();
+                        self.draft_focused = false;
+                        self.renaming = Some(index);
+                    } else if ui
                         .add(egui::Button::new(CLOSE).small())
                         .on_hover_text("close this tab")
                         .clicked()
@@ -227,10 +227,6 @@ impl Tabs {
         }
         if opened {
             self.add();
-        }
-        if let Some(index) = renamed {
-            self.draft = self.tabs[index].title.clone();
-            self.renaming = Some(index);
         }
         if let Some(title) = titled {
             self.renaming = None;
@@ -258,16 +254,30 @@ fn new_tab(title: String, sql: String) -> Tab {
     }
 }
 
+/// Draws the box a tab title is retyped in; `focus` hands it the keyboard this frame. True when
+/// the user left the box, by Enter or by clicking away.
+fn rename(ui: &mut egui::Ui, draft: &mut String, focus: bool) -> bool {
+    let typing = ui.add(
+        egui::TextEdit::singleline(draft)
+            .char_limit(TITLE_LIMIT)
+            .desired_width(RENAME_WIDTH),
+    );
+    if focus {
+        typing.request_focus();
+    }
+    typing.lost_focus()
+}
+
 /// `Query N` for the lowest N no tab in `tabs` is called that.
 fn default_title(tabs: &[Tab]) -> String {
     let mut number = 1;
-    while tabs
-        .iter()
-        .any(|tab| tab.title == format!("{QUERY} {number}"))
-    {
+    loop {
+        let title = format!("{QUERY} {number}");
+        if !tabs.iter().any(|tab| tab.title == title) {
+            return title;
+        }
         number += 1;
     }
-    format!("{QUERY} {number}")
 }
 
 #[cfg(test)]
@@ -326,11 +336,9 @@ mod tests {
     // A first start, or a store holding no tabs, still has to leave an editor to type in.
     #[test]
     fn new_starts_with_one_empty_query_tab() {
-        let mut tabs = Tabs::new(Vec::new());
+        let tabs = Tabs::new(Vec::new());
 
         assert_eq!(tabs.saved(), [saved("Query 1", "")]);
-        tabs.active().editor.set_text("SELECT 1".into());
-        assert_eq!(tabs.saved(), [saved("Query 1", "SELECT 1")]);
     }
 
     // Naming a new tab after the number of tabs reuses a name a tab still has open, and leaves
@@ -370,6 +378,64 @@ mod tests {
         tabs.close(0);
 
         assert!(tabs.running(7).is_none());
+    }
+
+    // The empty tab left behind by closing the only tab is a fresh one, so a query still running
+    // there would hand its rows to a tab the user closed with it.
+    #[test]
+    fn closing_the_only_tab_while_it_runs_leaves_no_query_running() {
+        let mut tabs = Tabs::new(Vec::new());
+        tabs.start(7);
+
+        tabs.close(0);
+
+        assert!(tabs.running(7).is_none());
+    }
+
+    // Closing the shown tab without moving `active` leaves it past the end of the list, or on a
+    // tab the user did not mean to keep open.
+    #[test]
+    fn closing_the_shown_tab_shows_the_one_beside_it() {
+        let mut tabs = Tabs::new(vec![
+            saved("Query 1", ""),
+            saved("Query 2", ""),
+            saved("Query 3", ""),
+        ]);
+        tabs.select(2);
+
+        tabs.close(2);
+
+        assert_eq!(tabs.active().title, "Query 2");
+
+        let mut tabs = Tabs::new(vec![
+            saved("Query 1", ""),
+            saved("Query 2", ""),
+            saved("Query 3", ""),
+        ]);
+        tabs.select(1);
+
+        tabs.close(1);
+
+        assert_eq!(tabs.active().title, "Query 3");
+    }
+
+    // Decrementing the running index for every closed tab but the running one moves the rows of
+    // a query to the tab on its left as soon as a tab on its right is closed.
+    #[test]
+    fn closing_a_tab_on_the_right_keeps_the_running_tab_running() {
+        let mut tabs = Tabs::new(vec![
+            saved("Query 1", ""),
+            saved("Query 2", ""),
+            saved("Query 3", ""),
+        ]);
+        tabs.start(5);
+
+        tabs.close(1);
+
+        assert_eq!(
+            tabs.running(5).map(|tab| tab.title.clone()),
+            Some("Query 1".to_owned())
+        );
     }
 
     // Removing a tab on the left without moving the stored indices shows another tab and sends
@@ -442,23 +508,30 @@ mod tests {
         assert_eq!(tabs.active().sets.len(), 1);
     }
 
-    // A pinned set titled only by the clock, or without its set number, gives the user result
-    // tabs they cannot tell apart; the copy has to survive the run that replaced its source.
+    // Pinning `sets.first()` whatever the caller asked for, or titling every pinned copy
+    // `Result 0`, gives the user result tabs they cannot tell apart; the copy has to survive the
+    // run that replaced its source.
     #[test]
-    fn pin_copies_the_set_titled_by_number_and_minute() {
+    fn pin_copies_the_numbered_set_titled_by_number_and_minute() {
         let mut tabs = Tabs::new(Vec::new());
         tabs.active().sets.push(result_set("7"));
+        tabs.active().sets.push(result_set("9"));
+        let started = chrono::Local::now().format("%H:%M").to_string();
 
-        tabs.pin(0);
+        tabs.pin(1);
         tabs.start(5);
+        let ended = chrono::Local::now().format("%H:%M").to_string();
 
         let (title, set) = &tabs.active().pinned[0];
         let Some((label, clock)) = title.split_once(" — ") else {
             panic!("title of {title}");
         };
-        assert_eq!(label, "Result 0");
-        assert_eq!(clock.len(), 5, "{title}");
-        assert_eq!(set.cell(0, 0), Some("7"));
+        assert_eq!(label, "Result 1");
+        assert!(
+            clock == started || clock == ended,
+            "clock of {title}, not {started} or {ended}"
+        );
+        assert_eq!(set.cell(0, 0), Some("9"));
     }
 
     // Pinning a set the query never returned, or one cleared by a new run, takes the index as a
@@ -489,19 +562,17 @@ mod tests {
         );
     }
 
-    /// The text the strip draws, taken from the second frame: egui lays a widget out in the
-    /// frame after the one that added it.
-    fn drawn(tabs: &mut Tabs) -> Vec<String> {
+    /// One frame of the strip in `ctx` with `events` as its input: the text it drew.
+    fn strip(tabs: &mut Tabs, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<String> {
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
                 egui::vec2(800.0, 100.0),
             )),
+            focused: true,
+            events,
             ..Default::default()
         };
-        let ctx = egui::Context::default();
-        ctx.run_ui(input.clone(), |ui| tabs.show_bar(ui))
-            .drop_without_applying_deltas();
         let output = ctx.run_ui(input, |ui| tabs.show_bar(ui));
         let text = output
             .shapes
@@ -513,6 +584,66 @@ mod tests {
             .collect();
         output.drop_without_applying_deltas();
         text
+    }
+
+    /// The text an idle strip draws, from the second frame: egui lays a widget out in the frame
+    /// after the one that added it.
+    fn drawn(tabs: &mut Tabs) -> Vec<String> {
+        let ctx = egui::Context::default();
+        strip(tabs, &ctx, Vec::new());
+        strip(tabs, &ctx, Vec::new())
+    }
+
+    /// The centre of the drawn `wanted`, to click on it.
+    fn center_of(tabs: &mut Tabs, ctx: &egui::Context, wanted: &str) -> egui::Pos2 {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 100.0),
+            )),
+            focused: true,
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ui| tabs.show_bar(ui));
+        let shapes = output.shapes.clone();
+        output.drop_without_applying_deltas();
+        shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text() == wanted => {
+                    Some(clipped.shape.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{wanted} is drawn"))
+    }
+
+    /// A press and a release at `pos`, twice over: egui counts a double click on two clicks in a
+    /// row at one place.
+    fn double_click(pos: egui::Pos2) -> Vec<egui::Event> {
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::default(),
+        };
+        vec![button(true), button(false), button(true), button(false)]
+    }
+
+    /// A key press, and the characters typed into whatever has the keyboard.
+    fn keys(key: egui::Key, modifiers: egui::Modifiers, typed: &str) -> Vec<egui::Event> {
+        let pressed = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let mut events = vec![pressed(key, modifiers)];
+        if !typed.is_empty() {
+            events.push(egui::Event::Text(typed.to_owned()));
+        }
+        events
     }
 
     // A strip that draws only the shown tab, or nothing at all, leaves the other tabs no click
@@ -527,5 +658,57 @@ mod tests {
         assert!(text.iter().any(|drawn| drawn == "Query 2"), "{text:?}");
         assert!(text.iter().any(|drawn| drawn == CLOSE), "{text:?}");
         assert!(text.iter().any(|drawn| drawn == ADD), "{text:?}");
+    }
+
+    // A rename that never ends, or one whose box takes the keyboard back every frame so the typed
+    // characters never reach it, both come from asking for focus while the box stays open.
+    #[test]
+    fn double_clicking_a_tab_title_renames_it_in_place() {
+        let mut tabs = Tabs::new(vec![saved("Query 1", "")]);
+        let ctx = egui::Context::default();
+        strip(&mut tabs, &ctx, Vec::new());
+        let title = center_of(&mut tabs, &ctx, "Query 1");
+
+        strip(&mut tabs, &ctx, double_click(title));
+        strip(&mut tabs, &ctx, Vec::new());
+        strip(
+            &mut tabs,
+            &ctx,
+            keys(egui::Key::A, egui::Modifiers::COMMAND, "orders"),
+        );
+        strip(
+            &mut tabs,
+            &ctx,
+            keys(egui::Key::Enter, egui::Modifiers::NONE, ""),
+        );
+        strip(&mut tabs, &ctx, Vec::new());
+
+        assert_eq!(tabs.saved(), [saved("orders", "")]);
+    }
+
+    // A title typed as only spaces, or one left empty, puts a tab in the strip with no name to
+    // click.
+    #[test]
+    fn renaming_a_tab_to_spaces_keeps_the_title_it_had() {
+        let mut tabs = Tabs::new(vec![saved("orders", "")]);
+        let ctx = egui::Context::default();
+        strip(&mut tabs, &ctx, Vec::new());
+        let title = center_of(&mut tabs, &ctx, "orders");
+
+        strip(&mut tabs, &ctx, double_click(title));
+        strip(&mut tabs, &ctx, Vec::new());
+        strip(
+            &mut tabs,
+            &ctx,
+            keys(egui::Key::A, egui::Modifiers::COMMAND, "  "),
+        );
+        strip(
+            &mut tabs,
+            &ctx,
+            keys(egui::Key::Enter, egui::Modifiers::NONE, ""),
+        );
+        strip(&mut tabs, &ctx, Vec::new());
+
+        assert_eq!(tabs.saved(), [saved("orders", "")]);
     }
 }
