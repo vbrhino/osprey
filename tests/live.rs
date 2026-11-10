@@ -6,6 +6,7 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
 use mssql_ui::conn::config::ConnConfig;
+use mssql_ui::db::catalog::{Item, Node, ObjectKind};
 use mssql_ui::db::protocol::{Command, Event};
 use mssql_ui::db::worker::{WorkerHandle, spawn};
 use mssql_ui::model::result::{ColumnMeta, ResultSet};
@@ -16,6 +17,9 @@ const QUERY_WITHIN: Duration = Duration::from_secs(30);
 const SILENCE: Duration = Duration::from_millis(500);
 /// The chunk size the worker batches at, `CHUNK_ROWS` in `db::worker`.
 const CHUNK_ROWS: usize = 2_000;
+/// The database the explorer tests walk: created by the test that needs it, on a server that has
+/// not seen this app before.
+const LIVE_DATABASE: &str = "mssql_ui_live";
 
 /// The server every test here runs against, named by the environment so that a test can never hand
 /// its login to whatever happens to listen on a default port.
@@ -91,6 +95,75 @@ fn use_database(worker: &WorkerHandle, database: &str) -> Event {
         .send(Command::UseDatabase(database.to_owned()))
         .unwrap();
     worker.events.recv_timeout(QUERY_WITHIN).unwrap()
+}
+
+/// Sends one `Explore` and returns the event that answers it.
+fn explore(worker: &WorkerHandle, request_id: u64, node: &Node) -> Event {
+    worker
+        .commands
+        .send(Command::Explore {
+            request_id,
+            node: node.clone(),
+        })
+        .unwrap();
+    worker.events.recv_timeout(QUERY_WITHIN).unwrap()
+}
+
+/// The children an `Explored` carries, checked to answer the request and the node it was asked for:
+/// the UI drops an answer of another request and files the rest under the node it carries.
+fn children_of(event: &Event, request_id: u64, node: &Node) -> Vec<Item> {
+    match event {
+        Event::Explored {
+            request_id: id,
+            node: answered,
+            items,
+        } => {
+            assert_eq!(*id, request_id, "answered under another request id");
+            assert_eq!(answered, node, "answered under another node");
+            items.clone()
+        }
+        other => panic!("expected Explored, got {other:?}"),
+    }
+}
+
+/// The names of those children, in the order the server listed them.
+fn names_of(event: &Event, request_id: u64, node: &Node) -> Vec<String> {
+    children_of(event, request_id, node)
+        .into_iter()
+        .map(|item| item.name)
+        .collect()
+}
+
+/// Creates [`LIVE_DATABASE`] and its table `dbo.t` where they are missing, on a connection that may
+/// write, and moves that connection into it.
+fn create_live_database(worker: &WorkerHandle) {
+    let events = run_query(
+        worker,
+        &format!(
+            "IF DB_ID('{LIVE_DATABASE}') IS NULL \
+             BEGIN EXEC('CREATE DATABASE {LIVE_DATABASE}') END"
+        ),
+    );
+    assert!(
+        matches!(events.last(), Some(Event::QueryDone { .. })),
+        "{LIVE_DATABASE} could not be created: {events:?}"
+    );
+
+    assert!(
+        matches!(use_database(worker, LIVE_DATABASE), Event::ContextChanged(key)
+            if key.database == LIVE_DATABASE),
+        "the connection did not move into {LIVE_DATABASE}"
+    );
+
+    let events = run_query(
+        worker,
+        "IF OBJECT_ID('dbo.t') IS NULL \
+         BEGIN CREATE TABLE dbo.t (id int not null, name nvarchar(50) null) END",
+    );
+    assert!(
+        matches!(events.last(), Some(Event::QueryDone { .. })),
+        "{LIVE_DATABASE}.dbo.t could not be created: {events:?}"
+    );
 }
 
 /// The database the connection is in, as the server itself answers it.
@@ -550,6 +623,100 @@ fn a_normal_connection_runs_its_writes_and_keeps_them() {
         chunk_of(&events, 0).cell(0, 0),
         Some("1"),
         "#kept is gone: a transaction was wrapped around a connection that asked for none"
+    );
+}
+
+// The tree starts at the root: a root listing no database, or answering under another request id,
+// leaves the user an explorer that never opens.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn the_databases_node_lists_master() {
+    let worker = connected_worker();
+
+    let node = Node::Databases;
+    let names = names_of(&explore(&worker, 1, &node), 1, &node);
+    assert!(
+        names.iter().any(|name| name == "master"),
+        "master missing from {names:?}"
+    );
+}
+
+// The explorer reads databases other than the current one, so an Explore may not report a context:
+// the UI reloads its history and favorite tables over every ContextChanged it sees.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn exploring_leaves_the_connection_in_the_database_it_was_in() {
+    let worker = connected_worker();
+    assert!(
+        matches!(use_database(&worker, "tempdb"), Event::ContextChanged(key)
+            if key.database == "tempdb")
+    );
+
+    assert!(matches!(
+        explore(&worker, 1, &Node::Databases),
+        Event::Explored { .. }
+    ));
+    assert!(
+        matches!(
+            worker.events.recv_timeout(SILENCE),
+            Err(RecvTimeoutError::Timeout)
+        ),
+        "an Explore reported a context the connection never moved to"
+    );
+    assert_eq!(
+        database_of(&worker),
+        "tempdb",
+        "the catalog query itself moved the connection"
+    );
+}
+
+// Every node below the root names its database: one reading the session's database instead shows
+// the schemas of master, and columns in anything but column_id order generate a column list that
+// does not match the table.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn a_database_shows_its_schemas_its_tables_and_their_columns_in_order() {
+    let worker = connected_worker();
+    create_live_database(&worker);
+
+    let node = Node::Schemas {
+        database: LIVE_DATABASE.to_owned(),
+    };
+    let schemas = names_of(&explore(&worker, 1, &node), 1, &node);
+    assert!(
+        schemas.iter().any(|name| name == "dbo"),
+        "dbo missing from the schemas of {LIVE_DATABASE}: {schemas:?}"
+    );
+
+    let node = Node::Objects {
+        database: LIVE_DATABASE.to_owned(),
+        schema: "dbo".to_owned(),
+        kind: ObjectKind::Table,
+    };
+    let tables = names_of(&explore(&worker, 2, &node), 2, &node);
+    assert!(
+        tables.iter().any(|name| name == "t"),
+        "t missing from the tables of {LIVE_DATABASE}.dbo: {tables:?}"
+    );
+
+    let node = Node::Columns {
+        database: LIVE_DATABASE.to_owned(),
+        schema: "dbo".to_owned(),
+        object: "t".to_owned(),
+    };
+    assert_eq!(
+        children_of(&explore(&worker, 3, &node), 3, &node),
+        [
+            Item {
+                name: "id".to_owned(),
+                detail: "int not null".to_owned(),
+            },
+            Item {
+                name: "name".to_owned(),
+                detail: "nvarchar(50) null".to_owned(),
+            },
+        ],
+        "the columns of {LIVE_DATABASE}.dbo.t, as declared"
     );
 }
 
