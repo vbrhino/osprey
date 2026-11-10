@@ -50,3 +50,4 @@ As a user typing SQL, I want table, column and keyword suggestions from the real
 - 2026-11-10 12:07 kanban-flow: implement on local
 - 2026-11-10 12:34 kanban-flow: STOPPED for the overseer: implement ended rc=3 (no report)
 - 2026-11-10 14:48 overseer: back to 4-implement; timed-out partial rewrite (deleted the tests) discarded, saved outside the repo; code-guidelines r1 nits overruled (style/alloc, perf test is the bar)
+- 2026-11-10 14:48 kanban-flow: implement on local
