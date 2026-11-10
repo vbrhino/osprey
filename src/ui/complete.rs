@@ -294,9 +294,7 @@ fn scan_tables(tokens: &[Token<'_>]) -> (Vec<Reference>, bool) {
             list = false;
         } else if token.kind == TokenKind::Punct && token.text == "," {
             open = list && depth == 0;
-            if open
-                && let Some((reference, next)) = reference_at(tokens, index + 1)
-            {
+            if open && let Some((reference, next)) = reference_at(tokens, index + 1) {
                 references.push(reference);
                 index = next;
                 continue;
@@ -536,14 +534,19 @@ fn part_at(text: &str, dot: usize) -> Option<(usize, usize)> {
     }
 }
 
-/// The `[` or `"` whose quoted run reaches `index` without closing before it.
+/// The `[` or `"` whose quoted run reaches `index` without closing before it, escaped closers stepped over.
 fn open_before(text: &str, index: usize) -> Option<usize> {
     let mut at = index;
     while let Some(ch) = text[..at].chars().next_back() {
-        at -= ch.len_utf8();
-        if matches!(ch, '[' | '"' | ']' | '\'') && !text[..at].ends_with(ch) {
-            return (ch == '[' || ch == '"').then_some(at);
+        let from = at - ch.len_utf8();
+        if !matches!(ch, '[' | '"' | ']' | '\'') {
+            at = from;
+            continue;
         }
+        if !text[..from].ends_with(ch) {
+            return (ch == '[' || ch == '"').then_some(from);
+        }
+        at = from - ch.len_utf8();
     }
     None
 }
@@ -597,7 +600,7 @@ fn word_after(text: &str, index: usize) -> (usize, usize) {
     (index, end)
 }
 
-/// The quoted identifier ending exactly at `index`, doubled closers folded.
+/// The quoted identifier whose closing quote sits at or before `index`, escaped closers folded.
 fn quoted_before(text: &str, index: usize) -> Option<(usize, usize)> {
     let close = text[..index].chars().next_back()?;
     let open = match close {
@@ -610,12 +613,12 @@ fn quoted_before(text: &str, index: usize) -> Option<(usize, usize)> {
         let ch = text[..at].chars().next_back()?;
         at -= ch.len_utf8();
         if ch == open && !text[..at].ends_with(open) {
-            return Some((at, index));
+            return quoted_after(text, at);
         }
     }
 }
 
-/// The quoted identifier starting exactly at `index`, doubled closers folded.
+/// The quoted identifier starting exactly at `index`, escaped closers folded.
 fn quoted_after(text: &str, index: usize) -> Option<(usize, usize)> {
     let open = text[index..].chars().next()?;
     let close = match open {
@@ -625,10 +628,15 @@ fn quoted_after(text: &str, index: usize) -> Option<(usize, usize)> {
     };
     let mut at = index + open.len_utf8();
     while let Some(ch) = text[at..].chars().next() {
-        at += ch.len_utf8();
-        if ch == close && !text[at..].starts_with(close) {
-            return Some((index, at));
+        let next = at + ch.len_utf8();
+        if ch != close {
+            at = next;
+            continue;
         }
+        if !text[next..].starts_with(close) {
+            return Some((index, next));
+        }
+        at = next + close.len_utf8();
     }
     None
 }
@@ -806,6 +814,25 @@ mod tests {
         );
     }
 
+    // A `,` only continues a FROM list at the depth of that FROM: a column list, a value list and a select
+    // list keep the plain list of columns, tables and keywords.
+    #[test]
+    fn a_comma_outside_a_from_list_does_not_switch_to_tables() {
+        let catalog = catalog();
+        for sql in [
+            "INSERT INTO orders (recorded, ",
+            "SELECT * FROM orders WHERE x IN (1, ",
+            "SELECT a, ",
+        ] {
+            let got = inserts(sql, &catalog);
+            assert!(got.contains(&"NOT".to_string()), "{sql} -> {got:?}");
+        }
+        assert_eq!(
+            inserts("INSERT INTO orders (recorded, ", &catalog)[0],
+            "recorded"
+        );
+    }
+
     // A non-dbo schema belongs in the inserted text; dbo is implied and never repeated.
     #[test]
     fn a_non_dbo_schema_is_inserted_qualified_and_dbo_bare() {
@@ -842,15 +869,46 @@ mod tests {
         );
     }
 
+    // The range is in char indices and ends at the cursor, whatever sits in front of it and behind it.
+    #[test]
+    fn the_range_counts_chars_and_ends_at_the_cursor() {
+        let catalog = catalog();
+        let head = "SELECT N'café' FROM orders WHERE ord";
+        let sql = format!("{head} AND note = 1");
+        let cursor = head.chars().count();
+        let (range, got) = complete(&sql, cursor, &catalog, 50);
+        assert_eq!(range, cursor - 3..cursor);
+        assert_eq!(
+            sql.chars()
+                .skip(range.start)
+                .take(range.len())
+                .collect::<String>(),
+            "ord"
+        );
+        assert_eq!(
+            got.iter().map(|c| c.insert.as_str()).collect::<Vec<_>>(),
+            ["order_id", "[orders]", "ORDER", "recorded"]
+        );
+    }
+
     // A word that opens with `[` or `"` still filters and is replaced whole: the quote is not part of the
     // name being matched, and the unfinished identifier does not hide the FROM in front of it.
     #[test]
     fn a_word_opening_with_a_bracket_still_filters() {
         let catalog = catalog();
         for (sql, expected) in [
-            ("SELECT * FROM [sal", &["[sales].[lines]", "[sales].[recent]"][..]),
-            ("SELECT * FROM [", &["[orders]", "[sales].[lines]", "[sales].[recent]"]),
-            ("SELECT * FROM \"sal", &["[sales].[lines]", "[sales].[recent]"]),
+            (
+                "SELECT * FROM [sal",
+                &["[sales].[lines]", "[sales].[recent]"][..],
+            ),
+            (
+                "SELECT * FROM [",
+                &["[orders]", "[sales].[lines]", "[sales].[recent]"],
+            ),
+            (
+                "SELECT * FROM \"sal",
+                &["[sales].[lines]", "[sales].[recent]"],
+            ),
             ("SELECT * FROM [ord", &["[orders]"]),
         ] {
             let (range, got) = complete(sql, sql.chars().count(), &catalog, 50);
@@ -927,6 +985,21 @@ mod tests {
         );
     }
 
+    // Keywords and the names they introduce are compared without case: a lowercase `from` opens a table
+    // list, an alias written in another case than its use still resolves.
+    #[test]
+    fn keywords_and_aliases_are_matched_without_case() {
+        let catalog = catalog();
+        assert_eq!(
+            inserts("select * from orders o, sales.lines L WHERE l.", &catalog),
+            ["line_id"]
+        );
+        assert_eq!(
+            inserts("select * from ", &catalog),
+            ["[orders]", "[sales].[lines]", "[sales].[recent]"]
+        );
+    }
+
     // A string or a comment swallows the cursor: nothing is completed inside it.
     #[test]
     fn inside_a_string_or_comment_there_is_nothing_to_complete() {
@@ -941,6 +1014,16 @@ mod tests {
         }
     }
 
+    // A line comment ends where its line does: the statement on the next line is completed again.
+    #[test]
+    fn completion_resumes_after_a_line_comment() {
+        let catalog = catalog();
+        assert_eq!(
+            inserts("-- ord\nSELECT * FROM ", &catalog),
+            ["[orders]", "[sales].[lines]", "[sales].[recent]"]
+        );
+    }
+
     // Only the current statement counts: an alias of an earlier one qualifies nothing here.
     #[test]
     fn a_semicolon_starts_a_new_statement() {
@@ -951,7 +1034,7 @@ mod tests {
     }
 
     // Go-to-definition splits schema and name, quoted or not, wherever the cursor sits in the name, and
-    // stops where a string starts.
+    // stops where a string or a comment starts.
     #[test]
     fn identifier_at_splits_schema_and_name() {
         for sql in ["[s].[t]", "s.t"] {
@@ -980,9 +1063,24 @@ mod tests {
         );
         assert_eq!(identifier_at("SELECT ", 7), None);
         assert_eq!(identifier_at("SELECT 's.t'", 9), None);
+        assert_eq!(identifier_at("SELECT * FROM orders -- s.t", 25), None);
+        assert_eq!(identifier_at("SELECT /* s.t */ x", 10), None);
     }
 
-    // 1 000 objects of 20 columns each stay under 2 ms (cargo test --release -- --ignored).
+    // A `]` escaped as `]]` is part of the name, not the end of the quoted run, wherever the cursor sits.
+    #[test]
+    fn identifier_at_folds_an_escaped_closer() {
+        for cursor in 0..="[a]]b].[c]".chars().count() {
+            assert_eq!(
+                identifier_at("[a]]b].[c]", cursor),
+                Some((Some("a]b".into()), "c".into())),
+                "[a]]b].[c] @{cursor}"
+            );
+        }
+    }
+
+    // 1 000 objects of 20 columns each stay under 2 ms, also where the columns of the statement and the
+    // substring scan are the work (cargo test --release -- --ignored).
     #[test]
     #[ignore]
     fn a_thousand_objects_complete_in_under_two_milliseconds() {
@@ -1000,14 +1098,19 @@ mod tests {
                 columns: columns.clone(),
             })
             .collect();
-        let sql = "SELECT * FROM ";
-        let started = Instant::now();
-        let (_, got) = complete(sql, sql.chars().count(), &big, 20);
-        let elapsed = started.elapsed();
-        assert_eq!(got.len(), 20);
-        assert!(
-            elapsed < Duration::from_millis(2),
-            "completion took {elapsed:?}"
-        );
+        for sql in [
+            "SELECT * FROM ",
+            "SELECT * FROM table_1 a, table_2 b WHERE umn_1",
+            "SELECT * FROM table_1 c WHERE c.",
+        ] {
+            let started = Instant::now();
+            let (_, got) = complete(sql, sql.chars().count(), &big, 20);
+            let elapsed = started.elapsed();
+            assert_eq!(got.len(), 20, "{sql}");
+            assert!(
+                elapsed < Duration::from_millis(2),
+                "completion of {sql} took {elapsed:?}"
+            );
+        }
     }
 }
