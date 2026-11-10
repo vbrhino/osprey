@@ -5,10 +5,10 @@ type: build
 complexity: mechanical
 depends_on: [N-06, N-03]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -27,8 +27,8 @@ As the UI, I want commands to explore the catalog and switch database, and event
 
 ## Acceptance criteria
 
-- [ ] `Command` and `Event` match `architecture.md` exactly
-- [ ] `cargo test -q` stays green with the placeholder arms
+- [x] `Command` and `Event` match `architecture.md` exactly
+- [x] `cargo test -q` stays green with the placeholder arms
 
 ## Artifacts
 
@@ -43,3 +43,4 @@ As the UI, I want commands to explore the catalog and switch database, and event
 - 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-10 08:22 kanban-flow: implement on local
 - 2026-11-10 08:27 kanban-flow: facets accept after 1 round(s) on local; merged; functional review: overseer
+- 2026-11-10 09:18 overseer: functional accept — gating reviews accepted; verify green; live suite 22/22 on 127.0.0.1:14330 → 6-done
