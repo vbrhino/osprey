@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [P-10, P-12, P-13, P-35]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -25,11 +25,11 @@ As a user, I want to export a result set to a file, copy it, and see a selected 
 
 ## Acceptance criteria
 
-- [ ] the results toolbar has `Export ▾` (one entry per `Format`) and `Copy ▾` (one per format, whole set)
-- [ ] export: `rfd::FileDialog` save dialog with the format's extension and a name `result-<n>.<ext>`; the write runs on a thread with a clone of the set; the status shows `exporting…` then `exported N rows to <file>` or the error
-- [ ] copy: writes the whole set in the chosen format to the clipboard; above 100 000 rows it asks to export instead
-- [ ] a selected cell shows in a bottom panel via `show_cell` (resizable, closable)
-- [ ] INSERT exports name the table `[dbo].[export]` unless the SQL is a single `SELECT … FROM x`, then `x` (best effort, tested)
+- [x] the results toolbar has `Export ▾` (one entry per `Format`) and `Copy ▾` (one per format, whole set)
+- [x] export: `rfd::FileDialog` save dialog with the format's extension and a name `result-<n>.<ext>`; the write runs on a thread with a clone of the set; the status shows `exporting…` then `exported N rows to <file>` or the error
+- [x] copy: writes the whole set in the chosen format to the clipboard; above 100 000 rows it asks to export instead
+- [x] a selected cell shows in a bottom panel via `show_cell` (resizable, closable)
+- [x] INSERT exports name the table `[dbo].[export]` unless the SQL is a single `SELECT … FROM x`, then `x` (best effort, tested)
 
 ## Artifacts
 
@@ -50,3 +50,4 @@ As a user, I want to export a result set to a file, copy it, and see a selected 
 - 2026-11-10 16:01 overseer: back to 3-review-plan; restarts fresh on the split app (depends on P-35); earlier attempt saved outside the repo
 - 2026-11-10 17:53 kanban-flow: implement on local
 - 2026-11-10 18:02 kanban-flow: facets accept after 2 round(s) on local; merged; functional review: overseer
+- 2026-11-10 19:29 overseer: functional accept — export menu + cell viewer in app/export.rs; 559 unit tests green → 6-done
