@@ -48,3 +48,4 @@ As a user, I want the server's showplan XML as a tree of operators with rows and
 - 2026-11-10 13:41 kanban-flow: STOPPED for the overseer: implement ended rc=1 (no report)
 - 2026-11-10 14:48 overseer: back to 4-implement; implement ended rc=1 at worker start (no session, no ledger row): infra, retry
 - 2026-11-10 15:20 kanban-flow: implement on local
+- 2026-11-10 15:50 kanban-flow: STOPPED for the overseer: no convergence after 3 rounds (test-coverage)
