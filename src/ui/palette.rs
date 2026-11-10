@@ -1,1 +1,722 @@
-//! Quick search over the objects of the catalog.
+//! Quick search over the objects of the current database: a few letters, then the object.
+
+use crate::db::catalog::{CatalogObject, ObjectKind, quote_ident};
+
+/// Objects the palette lists at most.
+const LIMIT: usize = 20;
+
+/// Names the palette window, so its state survives across frames.
+const WINDOW: &str = "quick-object-search";
+
+/// Width of the palette window.
+const WIDTH: f32 = 420.0;
+
+/// What the empty search box says.
+const HINT: &str = "table, view, procedure…";
+
+/// The Ctrl+P palette: a search box and the objects of the catalog matching it.
+pub struct Palette {
+    open: bool,
+    query: String,
+    selected: usize,
+}
+
+/// What choosing an object in the palette asks the app to do.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PaletteAction {
+    /// Read the first rows of this table or view.
+    SelectTop {
+        /// Schema the object lives in.
+        schema: String,
+        /// Object to read from.
+        name: String,
+    },
+    /// Show the source of this object.
+    Definition {
+        /// Schema the object lives in.
+        schema: String,
+        /// Object to show the source of.
+        name: String,
+    },
+    /// `[schema].[object]`, for the editor at the cursor.
+    InsertName(String),
+}
+
+impl Palette {
+    /// A closed palette with an empty query.
+    pub fn new() -> Self {
+        Self {
+            open: false,
+            query: String::new(),
+            selected: 0,
+        }
+    }
+
+    /// Shows the palette on the next frame, as a fresh search.
+    pub fn open(&mut self) {
+        self.query.clear();
+        self.selected = 0;
+        self.open = true;
+    }
+
+    /// Draws the centered palette while it is open: the search box, focused, and up to [`LIMIT`]
+    /// matching objects with their kind and schema. Up and Down move the selection, Enter chooses
+    /// it (a table or view is read, a procedure or function shows its source), Shift+Enter asks for
+    /// the source of any object, Ctrl+Enter hands over `[schema].[name]`, Esc closes the palette.
+    pub fn show(
+        &mut self,
+        ctx: &egui::Context,
+        catalog: &[CatalogObject],
+    ) -> Option<PaletteAction> {
+        if !self.open {
+            return None;
+        }
+        let chosen = egui::Window::new(WINDOW)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .title_bar(false)
+            .movable(false)
+            .resizable(false)
+            .default_width(WIDTH)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| self.draw(ui, catalog))
+            .and_then(|response| response.inner.flatten());
+        if chosen.is_some() {
+            self.open = false;
+        }
+        chosen
+    }
+
+    /// The window's content: the keys go first, so they never reach the search box, then the box
+    /// and the rows matching the query.
+    fn draw(&mut self, ui: &mut egui::Ui, catalog: &[CatalogObject]) -> Option<PaletteAction> {
+        let results = rank(&self.query, catalog, LIMIT);
+        let last = results.len().saturating_sub(1);
+        self.selected = self.selected.min(last);
+
+        let mut pressed = None;
+        ui.input_mut(|input| {
+            // most specific first: `consume_key` ignores a Shift it was not told about.
+            for modifiers in [
+                egui::Modifiers::CTRL,
+                egui::Modifiers::SHIFT,
+                egui::Modifiers::NONE,
+            ] {
+                if input.consume_key(modifiers, egui::Key::Enter) {
+                    pressed = Some(modifiers);
+                    break;
+                }
+            }
+            if input.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
+                self.open = false;
+            } else if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                self.selected = (self.selected + 1).min(last);
+            } else if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                self.selected = self.selected.saturating_sub(1);
+            }
+        });
+
+        ui.add(
+            egui::TextEdit::singleline(&mut self.query)
+                .hint_text(HINT)
+                .desired_width(f32::INFINITY),
+        )
+        .request_focus();
+        ui.separator();
+
+        let mut chosen: Option<(egui::Modifiers, &CatalogObject)> = None;
+        for (index, object) in results.iter().copied().enumerate() {
+            if ui
+                .selectable_label(index == self.selected, row_label(object))
+                .clicked()
+            {
+                chosen = Some((egui::Modifiers::NONE, object));
+            }
+        }
+        if let Some(modifiers) = pressed {
+            chosen = results
+                .get(self.selected)
+                .copied()
+                .map(|object| (modifiers, object));
+        }
+        chosen.map(|(modifiers, object)| action(modifiers, object))
+    }
+}
+
+impl Default for Palette {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Objects matching `query` best first: exact name, prefix, word-start ("ord li" → order_lines),
+/// substring; ties by shorter name, then schema. At most `limit`.
+pub fn rank<'a>(query: &str, catalog: &'a [CatalogObject], limit: usize) -> Vec<&'a CatalogObject> {
+    let query = query.trim();
+    let words: Vec<&str> = query.split_whitespace().collect();
+    let mut found: Vec<(Match, &CatalogObject)> = catalog
+        .iter()
+        .filter_map(|object| classify(&object.name, query, &words).map(|m| (m, object)))
+        .collect();
+    found.sort_by(|(left, object), (right, other)| {
+        left.cmp(right)
+            .then(object.name.len().cmp(&other.name.len()))
+            .then(object.schema.cmp(&other.schema))
+    });
+    found.truncate(limit);
+    found.into_iter().map(|(_, object)| object).collect()
+}
+
+/// How well a name matches, worst last: the order of the variants is the order of the tiers.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Match {
+    /// The whole name.
+    Exact,
+    /// The name starts with the query.
+    Prefix,
+    /// Every query word starts a part of the name, in order.
+    WordStart,
+    /// The query appears somewhere in the name.
+    Substring,
+}
+
+/// The tier at which `name` matches `query` and its `words`, or `None` when it does not match.
+fn classify(name: &str, query: &str, words: &[&str]) -> Option<Match> {
+    if same(name, query) {
+        Some(Match::Exact)
+    } else if starts_with(name, query) {
+        Some(Match::Prefix)
+    } else if word_start(name, words) {
+        Some(Match::WordStart)
+    } else if contains(name, query) {
+        Some(Match::Substring)
+    } else {
+        None
+    }
+}
+
+/// Every query word starts a part of `name`, in the order the words come.
+fn word_start(name: &str, words: &[&str]) -> bool {
+    let mut parts = parts(name);
+    words
+        .iter()
+        .all(|word| parts.any(|part| starts_with(part, word)))
+}
+
+/// The parts of `name`: cut at `_` and where a camel-case word starts.
+fn parts(name: &str) -> impl Iterator<Item = &str> {
+    let mut found = Vec::new();
+    let mut start = 0;
+    let mut previous: Option<char> = None;
+    let mut chars = name.char_indices().peekable();
+    while let Some((index, letter)) = chars.next() {
+        let camel = letter.is_uppercase()
+            && previous.is_some_and(|before| {
+                !before.is_uppercase() || chars.peek().is_some_and(|(_, next)| next.is_lowercase())
+            });
+        if letter == '_' {
+            if index > start {
+                found.push(&name[start..index]);
+            }
+            start = index + letter.len_utf8();
+        } else if camel {
+            if index > start {
+                found.push(&name[start..index]);
+            }
+            start = index;
+        }
+        previous = Some(letter);
+    }
+    if start < name.len() {
+        found.push(&name[start..]);
+    }
+    found.into_iter()
+}
+
+/// `text` and `other` hold the same letters, ignoring case.
+fn same(text: &str, other: &str) -> bool {
+    lower(text).eq(lower(other))
+}
+
+/// `text` starts with `prefix`, ignoring case.
+fn starts_with(text: &str, prefix: &str) -> bool {
+    let mut text = lower(text);
+    lower(prefix).all(|letter| text.next() == Some(letter))
+}
+
+/// `text` holds `needle` somewhere, ignoring case.
+fn contains(text: &str, needle: &str) -> bool {
+    text.char_indices()
+        .any(|(index, _)| starts_with(&text[index..], needle))
+}
+
+/// The letters of `text`, lowercased: one `char` can lowercase to more than one.
+fn lower(text: &str) -> impl Iterator<Item = char> {
+    text.chars().flat_map(char::to_lowercase)
+}
+
+/// The text of a result row: the icon of its kind, then `schema.name`.
+fn row_label(object: &CatalogObject) -> String {
+    format!("{} {}.{}", icon(object.kind), object.schema, object.name)
+}
+
+/// The glyph that names an object's kind in a result row.
+fn icon(kind: ObjectKind) -> &'static str {
+    match kind {
+        ObjectKind::Table => "▦",
+        ObjectKind::View => "▤",
+        ObjectKind::Procedure => "▶",
+        ObjectKind::Function => "ƒ",
+    }
+}
+
+/// What choosing `object` with `modifiers` asks the app to do.
+fn action(modifiers: egui::Modifiers, object: &CatalogObject) -> PaletteAction {
+    if modifiers.ctrl {
+        return PaletteAction::InsertName(format!(
+            "{}.{}",
+            quote_ident(&object.schema),
+            quote_ident(&object.name)
+        ));
+    }
+    let readable = matches!(object.kind, ObjectKind::Table | ObjectKind::View);
+    if modifiers.shift || !readable {
+        return PaletteAction::Definition {
+            schema: object.schema.clone(),
+            name: object.name.clone(),
+        };
+    }
+    PaletteAction::SelectTop {
+        schema: object.schema.clone(),
+        name: object.name.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // the tiers are the point of the palette: an exact hit has to beat the longer name starting with it.
+    #[test]
+    fn an_exact_name_beats_a_name_starting_with_it() {
+        let catalog = [
+            object("dbo", "orders_archive", ObjectKind::Table),
+            object("dbo", "orders", ObjectKind::Table),
+        ];
+        assert_eq!(
+            names(&rank("orders", &catalog, 20)),
+            ["orders", "orders_archive"]
+        );
+    }
+
+    // a name starting with the query outranks one where the query only starts a word of it.
+    #[test]
+    fn a_prefix_beats_a_word_start() {
+        let catalog = [
+            object("dbo", "order_lines", ObjectKind::Table),
+            object("dbo", "line_item", ObjectKind::Table),
+        ];
+        assert_eq!(
+            names(&rank("li", &catalog, 20)),
+            ["line_item", "order_lines"]
+        );
+    }
+
+    // "ord li" has to find both order_lines and OrderLines: matching only whole names, or only
+    // `_`-separated ones, misses one of them.
+    #[test]
+    fn words_match_the_parts_of_a_name() {
+        let catalog = [
+            object("dbo", "lines", ObjectKind::Table),
+            object("dbo", "OrderLines", ObjectKind::Table),
+            object("dbo", "order_lines", ObjectKind::Table),
+        ];
+        assert_eq!(
+            names(&rank("ord li", &catalog, 20)),
+            ["OrderLines", "order_lines"]
+        );
+    }
+
+    // the words match in order: letting every word match any part finds order_lines for "li ord".
+    #[test]
+    fn the_words_have_to_match_in_order() {
+        let catalog = [object("dbo", "order_lines", ObjectKind::Table)];
+        assert!(rank("li ord", &catalog, 20).is_empty());
+    }
+
+    // a name merely holding the query still counts, but comes last: without that tier the user
+    // typing the middle of a name sees nothing.
+    #[test]
+    fn a_substring_still_matches_and_comes_last() {
+        let catalog = [
+            object("dbo", "order_lines", ObjectKind::Table),
+            object("dbo", "dermis", ObjectKind::Table),
+        ];
+        assert_eq!(names(&rank("der", &catalog, 20)), ["dermis", "order_lines"]);
+    }
+
+    // one tier, two names: the shorter one first, and the schema decides between equal lengths, or
+    // the order of two databases decides what the user sees.
+    #[test]
+    fn ties_go_to_the_shorter_name_then_the_schema() {
+        let catalog = [
+            object("sales", "orders", ObjectKind::Table),
+            object("dbo", "orders", ObjectKind::Table),
+            object("dbo", "orders_x", ObjectKind::Table),
+        ];
+        assert_eq!(
+            names(&rank("ord", &catalog, 20)),
+            ["orders", "orders", "orders_x"]
+        );
+    }
+
+    // a common letter in a large database has to cost twenty rows, not thousands.
+    #[test]
+    fn rank_stops_at_the_limit() {
+        let catalog: Vec<CatalogObject> = (0..50)
+            .map(|index| object("dbo", &format!("orders{index}"), ObjectKind::Table))
+            .collect();
+        assert_eq!(rank("orders", &catalog, 20).len(), 20);
+    }
+
+    // the box has to hold the focus from the first frame: without it the letters typed before the
+    // first click are lost and the list stays unfiltered.
+    #[test]
+    fn typing_after_opening_filters_the_list() {
+        let action = choose(
+            &catalog(),
+            "vw",
+            &[key(egui::Key::Enter, egui::Modifiers::NONE)],
+        );
+        assert_eq!(
+            action,
+            Some(PaletteAction::SelectTop {
+                schema: "dbo".to_owned(),
+                name: "vw_orders".to_owned(),
+            })
+        );
+    }
+
+    // Up and Down move the selection; without them Enter always picks the first row, which is how
+    // the user reads the wrong table.
+    #[test]
+    fn up_and_down_move_the_selection() {
+        let events = [
+            key(egui::Key::ArrowDown, egui::Modifiers::NONE),
+            key(egui::Key::ArrowUp, egui::Modifiers::NONE),
+            key(egui::Key::ArrowDown, egui::Modifiers::NONE),
+            key(egui::Key::Enter, egui::Modifiers::NONE),
+        ];
+        assert_eq!(
+            choose(&catalog(), "orders", &events),
+            Some(PaletteAction::SelectTop {
+                schema: "sales".to_owned(),
+                name: "orders".to_owned(),
+            })
+        );
+    }
+
+    // Enter reads a table or a view; a procedure has no rows to read, so Enter shows its source
+    // instead of answering nothing.
+    #[test]
+    fn enter_reads_a_table_and_shows_the_source_of_a_procedure() {
+        assert_eq!(
+            choose(
+                &catalog(),
+                "",
+                &[key(egui::Key::Enter, egui::Modifiers::NONE)]
+            ),
+            Some(PaletteAction::SelectTop {
+                schema: "dbo".to_owned(),
+                name: "orders".to_owned(),
+            })
+        );
+        assert_eq!(
+            choose(
+                &catalog(),
+                "usp",
+                &[key(egui::Key::Enter, egui::Modifiers::NONE)]
+            ),
+            Some(PaletteAction::Definition {
+                schema: "dbo".to_owned(),
+                name: "usp_orders".to_owned(),
+            })
+        );
+    }
+
+    // Shift+Enter asks for the source of any object, a table included: swapped with plain Enter the
+    // user reads a table when they wanted its definition.
+    #[test]
+    fn shift_enter_asks_for_the_definition() {
+        assert_eq!(
+            choose(
+                &catalog(),
+                "",
+                &[key(egui::Key::Enter, egui::Modifiers::SHIFT)],
+            ),
+            Some(PaletteAction::Definition {
+                schema: "dbo".to_owned(),
+                name: "orders".to_owned(),
+            })
+        );
+    }
+
+    // Ctrl+Enter hands over the quoted name: unquoted, a name holding a space or a `]` breaks the
+    // script it is inserted into.
+    #[test]
+    fn ctrl_enter_inserts_the_quoted_name() {
+        assert_eq!(
+            choose(
+                &catalog(),
+                "lines",
+                &[key(egui::Key::Enter, egui::Modifiers::CTRL)],
+            ),
+            Some(PaletteAction::InsertName(
+                "[sales].[order lines]".to_owned()
+            ))
+        );
+        assert_eq!(
+            choose(
+                &[object("dbo", "we]ird", ObjectKind::Table)],
+                "we",
+                &[key(egui::Key::Enter, egui::Modifiers::CTRL)],
+            ),
+            Some(PaletteAction::InsertName("[dbo].[we]]ird]".to_owned()))
+        );
+    }
+
+    // Esc closes the palette: an answer of `None` alone leaves the window over the editor, where it
+    // swallows every key.
+    #[test]
+    fn esc_closes_the_palette() {
+        let ctx = egui::Context::default();
+        let catalog = catalog();
+        let mut palette = Palette::new();
+        palette.open();
+        frame(&ctx, &mut palette, &catalog, &[]);
+        let (answer, _) = frame(
+            &ctx,
+            &mut palette,
+            &catalog,
+            &[key(egui::Key::Escape, egui::Modifiers::NONE)],
+        );
+        assert_eq!(answer, None);
+        assert!(drawn(&frame(&ctx, &mut palette, &catalog, &[]).1).is_empty());
+    }
+
+    // choosing answers once and closes: a palette that stays open answers the same Enter again.
+    #[test]
+    fn choosing_closes_the_palette() {
+        let ctx = egui::Context::default();
+        let catalog = catalog();
+        let mut palette = Palette::new();
+        palette.open();
+        frame(&ctx, &mut palette, &catalog, &[]);
+        frame(
+            &ctx,
+            &mut palette,
+            &catalog,
+            &[key(egui::Key::Enter, egui::Modifiers::NONE)],
+        );
+        assert!(drawn(&frame(&ctx, &mut palette, &catalog, &[]).1).is_empty());
+    }
+
+    // a row says which kind of object it is and which schema it belongs to: two schemas name a
+    // table alike, and without the icon a view reads as a table.
+    #[test]
+    fn a_row_shows_its_kind_and_its_qualified_name() {
+        let ctx = egui::Context::default();
+        let catalog = catalog();
+        let mut palette = Palette::new();
+        palette.open();
+        let text = drawn(&shown(&ctx, &mut palette, &catalog));
+        assert!(text.iter().any(|row| row == "▦ dbo.orders"), "{text:?}");
+        assert!(text.iter().any(|row| row == "▶ dbo.usp_orders"), "{text:?}");
+    }
+
+    // the palette sits where the user looks: a window left where egui puts it lands in a corner of
+    // the screen, over the panel the user was reading.
+    #[test]
+    fn the_palette_is_drawn_in_the_middle_of_the_screen() {
+        let ctx = egui::Context::default();
+        let catalog = catalog();
+        let mut palette = Palette::new();
+        palette.open();
+        let window = window_rect(&shown(&ctx, &mut palette, &catalog));
+        assert!((window.center().x - 600.0).abs() < 2.0, "{window}");
+        assert!((window.center().y - 400.0).abs() < 2.0, "{window}");
+    }
+
+    // a row answers a click like Enter: keyboard-only results leave a mouse user unable to choose.
+    #[test]
+    fn clicking_a_row_chooses_it() {
+        let ctx = egui::Context::default();
+        let catalog = catalog();
+        let mut palette = Palette::new();
+        palette.open();
+        let center = row_center(&shown(&ctx, &mut palette, &catalog), "▤ dbo.vw_orders");
+        let (answer, _) = frame(
+            &ctx,
+            &mut palette,
+            &catalog,
+            &[
+                egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert_eq!(
+            answer,
+            Some(PaletteAction::SelectTop {
+                schema: "dbo".to_owned(),
+                name: "vw_orders".to_owned(),
+            })
+        );
+    }
+
+    /// The objects the palette tests pick from.
+    fn catalog() -> Vec<CatalogObject> {
+        vec![
+            object("dbo", "orders", ObjectKind::Table),
+            object("sales", "orders", ObjectKind::Table),
+            object("sales", "order lines", ObjectKind::Table),
+            object("dbo", "orders_archive", ObjectKind::Table),
+            object("dbo", "vw_orders", ObjectKind::View),
+            object("dbo", "usp_orders", ObjectKind::Procedure),
+        ]
+    }
+
+    /// One catalog object with no columns.
+    fn object(schema: &str, name: &str, kind: ObjectKind) -> CatalogObject {
+        CatalogObject {
+            schema: schema.to_owned(),
+            name: name.to_owned(),
+            kind,
+            columns: Vec::new(),
+        }
+    }
+
+    /// The names of ranked objects, in the order they came back.
+    fn names<'a>(ranked: &[&'a CatalogObject]) -> Vec<&'a str> {
+        ranked.iter().map(|object| object.name.as_str()).collect()
+    }
+
+    /// Opens the palette, types `query`, sends `events`, and returns what it answered.
+    fn choose(
+        catalog: &[CatalogObject],
+        query: &str,
+        events: &[egui::Event],
+    ) -> Option<PaletteAction> {
+        let ctx = egui::Context::default();
+        let mut palette = Palette::new();
+        palette.open();
+        frame(&ctx, &mut palette, catalog, &[]);
+        if !query.is_empty() {
+            frame(
+                &ctx,
+                &mut palette,
+                catalog,
+                &[egui::Event::Text(query.to_owned())],
+            );
+        }
+        frame(&ctx, &mut palette, catalog, events).0
+    }
+
+    /// One frame of the palette: its answer and the output a backend would consume.
+    fn frame(
+        ctx: &egui::Context,
+        palette: &mut Palette,
+        catalog: &[CatalogObject],
+        events: &[egui::Event],
+    ) -> (Option<PaletteAction>, egui::FullOutput) {
+        let mut answer = None;
+        let mut output = ctx.run_pass(raw_input(events), |ctx| answer = palette.show(ctx, catalog));
+        output.textures_delta.clear();
+        (answer, output)
+    }
+
+    /// Frames an open palette until it is on screen: egui paints a freshly opened window one frame
+    /// late.
+    fn shown(
+        ctx: &egui::Context,
+        palette: &mut Palette,
+        catalog: &[CatalogObject],
+    ) -> egui::FullOutput {
+        frame(ctx, palette, catalog, &[]);
+        frame(ctx, palette, catalog, &[]).1
+    }
+
+    /// The rect of the window frame a frame painted: the largest shape without a shadow.
+    fn window_rect(output: &egui::FullOutput) -> egui::Rect {
+        output
+            .shapes
+            .iter()
+            .flat_map(|clipped| match &clipped.shape {
+                egui::Shape::Vec(shapes) => shapes.clone(),
+                shape => vec![shape.clone()],
+            })
+            .filter_map(|shape| match shape {
+                egui::Shape::Rect(rect) if rect.blur_width == 0.0 => Some(rect.rect),
+                _ => None,
+            })
+            .max_by_key(|rect| (rect.width() * rect.height()) as i64)
+            .expect("the drawn window")
+    }
+
+    /// The centre of the drawn row labelled `label`.
+    fn row_center(output: &egui::FullOutput, label: &str) -> egui::Pos2 {
+        output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.job.text == label => {
+                    Some(text.galley.rect.translate(text.pos.to_vec2()).center())
+                }
+                _ => None,
+            })
+            .expect("the drawn row")
+    }
+
+    /// The text one frame painted, one entry per run of text.
+    fn drawn(output: &egui::FullOutput) -> Vec<String> {
+        output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Presses `key` with `modifiers`.
+    fn key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    /// A frame on a screen of a fixed size, with `events` as the only input.
+    fn raw_input(events: &[egui::Event]) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_max(
+                egui::Pos2::ZERO,
+                egui::pos2(1200.0, 800.0),
+            )),
+            events: events.to_vec(),
+            ..Default::default()
+        }
+    }
+}
