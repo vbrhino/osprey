@@ -34,3 +34,4 @@ As an implementer of the app cards, I want the App's methods grouped by concern 
 ## Log
 
 - 2026-11-10 overseer: second half of the split the user chose for app.rs.
+- 2026-11-10 17:35 kanban-flow: implement on local
