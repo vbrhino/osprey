@@ -47,3 +47,4 @@ As a user typing SQL, I want table, column and keyword suggestions from the real
 - 2026-11-10 11:11 kanban-flow: implement on local
 - 2026-11-10 11:59 kanban-flow: STOPPED for the overseer: rework round 2 ended without a report
 - 2026-11-10 12:00 overseer: back to 4-implement; open findings appended to the brief (flow restarted on the new review matrix)
+- 2026-11-10 12:07 kanban-flow: implement on local
