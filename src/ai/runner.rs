@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
-use std::sync::mpsc::{Receiver, RecvError, RecvTimeoutError, Sender, TryRecvError, channel};
+use std::sync::mpsc::{Receiver, RecvError, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
 use crate::store::ai::AiProvider;
@@ -11,6 +11,7 @@ use crate::store::ai::AiProvider;
 /// How often the command loop looks for a command and at the running process.
 const POLL: Duration = Duration::from_millis(50);
 /// How long a process may stay silent before it is killed and the request is called a timeout.
+/// Anything it writes, to stdout or to stderr, starts the clock again.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 /// Stderr lines a failed request reports back.
 const STDERR_TAIL: usize = 20;
@@ -172,7 +173,7 @@ impl Request {
                     self.last_output = Instant::now();
                     self.keep_stderr(line);
                 }
-                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+                Err(_) => break,
             }
         }
         match self.child.try_wait() {
@@ -196,7 +197,9 @@ impl Request {
         None
     }
 
-    /// Kills the process and reaps it; its reader threads see the pipes close and stop.
+    /// Kills the process and reaps it; its reader threads see the pipes close and stop. Only this
+    /// process is killed: a wrapper command keeps its own children running, and killing a whole
+    /// process group would need a dependency this card does not add.
     fn kill(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -233,7 +236,7 @@ impl Request {
                 Ok(ReaderMessage::Stderr(line)) => {
                     self.keep_stderr(line);
                 }
-                Err(RecvTimeoutError::Disconnected) | Err(RecvTimeoutError::Timeout) => break,
+                Err(_) => break,
             }
         }
         let request_id = self.request_id;
@@ -282,15 +285,10 @@ fn run(
                 break;
             }
             Some(AiCommand::Cancel) => {
-                if let Some(mut request) = active.take() {
-                    let request_id = request.request_id;
-                    request.kill();
-                    if !uplink.send(AiEvent::Failed {
-                        request_id,
-                        message: CANCELLED.to_owned(),
-                    }) {
-                        break;
-                    }
+                if let Some(request) = active.take()
+                    && !cancel(request, &uplink)
+                {
+                    break;
                 }
             }
             Some(AiCommand::Run {
@@ -298,15 +296,10 @@ fn run(
                 provider,
                 prompt,
             }) => {
-                if let Some(mut previous) = active.take() {
-                    let request_id = previous.request_id;
-                    previous.kill();
-                    if !uplink.send(AiEvent::Failed {
-                        request_id,
-                        message: CANCELLED.to_owned(),
-                    }) {
-                        break;
-                    }
+                if let Some(previous) = active.take()
+                    && !cancel(previous, &uplink)
+                {
+                    break;
                 }
                 match Request::start(request_id, &provider, prompt) {
                     Ok(request) => active = Some(request),
@@ -331,6 +324,16 @@ fn run(
             }
         }
     }
+}
+
+/// Kills `request` and tells the UI it was cancelled; false when the UI has gone away.
+fn cancel(mut request: Request, uplink: &Uplink<'_>) -> bool {
+    let request_id = request.request_id;
+    request.kill();
+    uplink.send(AiEvent::Failed {
+        request_id,
+        message: CANCELLED.to_owned(),
+    })
 }
 
 /// The last stderr lines of a failed request, with its exit status in front.
@@ -382,12 +385,25 @@ fn read_stdout(mut stdout: ChildStdout, messages: Sender<ReaderMessage>) {
     }
 }
 
-/// Forwards `stderr` as one message per line until it ends.
+/// Forwards `stderr` as one message per line until it ends; a line that is not UTF-8 is forwarded
+/// as it reads, so one byte does not lose the lines after it.
 fn read_stderr(stderr: ChildStderr, messages: Sender<ReaderMessage>) {
-    for line in BufReader::new(stderr).lines() {
-        let Ok(line) = line else { break };
-        if messages.send(ReaderMessage::Stderr(line)).is_err() {
-            return;
+    let mut reader = BufReader::new(stderr);
+    let mut line: Vec<u8> = Vec::new();
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                while line.last() == Some(&b'\n') || line.last() == Some(&b'\r') {
+                    line.pop();
+                }
+                let text = String::from_utf8_lossy(&line).into_owned();
+                if messages.send(ReaderMessage::Stderr(text)).is_err() {
+                    return;
+                }
+            }
+            Err(_) => break,
         }
     }
 }
@@ -402,16 +418,22 @@ fn complete_text(pending: &mut Vec<u8>) -> String {
     if taken == 0 {
         return String::new();
     }
-    let bytes: Vec<u8> = pending.drain(..taken).collect();
-    String::from_utf8_lossy(&bytes).into_owned()
+    let text = String::from_utf8_lossy(&pending[..taken]).into_owned();
+    pending.drain(..taken);
+    text
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// How long a started command may take to answer.
     const ANSWER_WITHIN: Duration = Duration::from_secs(10);
+    /// How long a killed command had to write its marker file, so a missing marker means it died.
+    const MARKER_WAIT: Duration = Duration::from_millis(900);
 
     fn provider(program: &str, args: &[&str]) -> AiProvider {
         AiProvider {
@@ -434,15 +456,18 @@ mod tests {
             .unwrap();
     }
 
-    /// Events until the request that was sent last is over.
+    /// Events until the request that was sent last is over; a Failed is shown as itself.
     fn events_until_done(ai: &AiHandle) -> Vec<AiEvent> {
         let mut events = Vec::new();
         loop {
             let event = ai.events.recv_timeout(ANSWER_WITHIN).unwrap();
-            let done = matches!(event, AiEvent::Done { .. });
-            events.push(event);
-            if done {
-                return events;
+            match event {
+                AiEvent::Chunk { .. } => events.push(event),
+                AiEvent::Done { .. } => {
+                    events.push(event);
+                    return events;
+                }
+                AiEvent::Failed { .. } => panic!("the request failed: {event:?}"),
             }
         }
     }
@@ -451,10 +476,22 @@ mod tests {
         events
             .iter()
             .filter_map(|event| match event {
-                AiEvent::Chunk { text, .. } => Some(text.clone()),
+                AiEvent::Chunk { text, .. } => Some(text.as_str()),
                 _ => None,
             })
             .collect()
+    }
+
+    /// A file in the temporary directory, named for the test that uses it.
+    fn marker(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("mssql-ui-p27-{name}-{}", std::process::id()))
+    }
+
+    /// A command that writes `marker` half a second after it starts: the marker staying away is the
+    /// proof that the runner killed the command instead of only stopping listening to it.
+    fn marks_after(marker: &Path) -> AiProvider {
+        let script = format!("sleep 0.5; touch '{}'", marker.display());
+        provider("sh", &["-c", script.as_str()])
     }
 
     /// The request id of the last event, which every event of a request carries.
@@ -529,45 +566,96 @@ mod tests {
         );
     }
 
-    // A command that fails says why on stderr: the UI has to show those lines, not a bare status.
+    // A command that fails says why on stderr, and only the last 20 lines are kept: the UI has to
+    // see the end of a long complaint rather than its start.
     #[test]
-    fn a_non_zero_exit_fails_with_its_stderr() {
+    fn a_non_zero_exit_fails_with_its_last_stderr_lines() {
         let ai = spawn(|| {});
         run_request(
             &ai,
             1,
-            &provider("sh", &["-c", "printf 'oops\\n' >&2; exit 3"]),
+            &provider(
+                "sh",
+                &[
+                    "-c",
+                    "i=0; while [ $i -lt 25 ]; do i=$((i + 1)); printf 'line %s\\n' \"$i\" >&2; done; exit 3",
+                ],
+            ),
             "prompt",
         );
 
         let event = ai.events.recv_timeout(ANSWER_WITHIN).unwrap();
+        let AiEvent::Failed {
+            request_id: 1,
+            message,
+        } = event
+        else {
+            panic!("the command failed, the UI sees: {event:?}");
+        };
+        assert!(message.contains("exit status 3"), "{message}");
         assert!(
-            matches!(event, AiEvent::Failed { request_id: 1, ref message }
-                if message.contains("oops") && message.contains('3')),
-            "the UI shows this message to the user: {event:?}"
+            message.contains("line 25") && message.contains("line 6"),
+            "the last 20 lines are there: {message}"
+        );
+        assert!(
+            !message.contains("line 5"),
+            "the first five of 25 lines are dropped: {message}"
         );
     }
 
-    // A command that stops answering has to be killed and called a timeout; here the silence budget
-    // is short so the test does not wait for the real 300 s.
+    // A command that stops answering has to be killed and not only given up on; the silence budget
+    // is short here so the test does not wait for the real 300 s.
     #[test]
     fn silence_for_the_idle_timeout_kills_the_command() {
+        let marker = marker("timeout");
+        let _ = std::fs::remove_file(&marker);
         let ai = spawn_with_idle_timeout(|| {}, Duration::from_millis(300));
-        run_request(&ai, 1, &provider("sh", &["-c", "sleep 30"]), "prompt");
+        run_request(&ai, 1, &marks_after(&marker), "prompt");
 
         let event = ai.events.recv_timeout(ANSWER_WITHIN).unwrap();
         assert!(
             matches!(event, AiEvent::Failed { request_id: 1, ref message } if message == "timeout"),
             "the UI shows this message to the user: {event:?}"
         );
+        std::thread::sleep(MARKER_WAIT);
+        assert!(
+            !marker.exists(),
+            "the timed-out command died before it could write {}",
+            marker.display()
+        );
+        let _ = std::fs::remove_file(&marker);
     }
 
-    // Cancel has to kill the process: a sleeping command would otherwise hold the thread for half a
-    // minute and its later output would reach a panel that already moved on.
+    // Answering restarts the silence clock: a command that keeps streaming must not be killed at
+    // the idle timeout, however long it takes.
+    #[test]
+    fn output_resets_the_idle_timeout() {
+        let ai = spawn_with_idle_timeout(|| {}, Duration::from_millis(300));
+        run_request(
+            &ai,
+            1,
+            &provider(
+                "sh",
+                &[
+                    "-c",
+                    "printf a; sleep 0.15; printf b; sleep 0.15; printf c; sleep 0.15; printf d; sleep 0.15; printf e",
+                ],
+            ),
+            "prompt",
+        );
+
+        let events = events_until_done(&ai);
+        assert_eq!(answer(&events), "abcde");
+    }
+
+    // Cancel has to kill the process: dropping the request answers just as fast while the command
+    // keeps running and costing.
     #[test]
     fn cancel_kills_the_running_command() {
+        let marker = marker("cancel");
+        let _ = std::fs::remove_file(&marker);
         let ai = spawn(|| {});
-        run_request(&ai, 1, &provider("sh", &["-c", "sleep 30"]), "prompt");
+        run_request(&ai, 1, &marks_after(&marker), "prompt");
 
         ai.commands.send(AiCommand::Cancel).unwrap();
         let event = ai.events.recv_timeout(Duration::from_secs(1)).unwrap();
@@ -576,14 +664,23 @@ mod tests {
             "cancel answers within a second: {event:?}"
         );
         assert!(ai.events.recv_timeout(Duration::from_millis(100)).is_err());
+        std::thread::sleep(MARKER_WAIT);
+        assert!(
+            !marker.exists(),
+            "the cancelled command died before it could write {}",
+            marker.display()
+        );
+        let _ = std::fs::remove_file(&marker);
     }
 
-    // The panel only follows one request: a new one replaces the running one, whose events must not
-    // be mistaken for the new request's.
+    // The panel only follows one request: a new one replaces the running one, whose command has to
+    // be killed rather than left running behind the new one.
     #[test]
     fn a_new_request_cancels_the_running_one() {
+        let marker = marker("replace");
+        let _ = std::fs::remove_file(&marker);
         let ai = spawn(|| {});
-        run_request(&ai, 1, &provider("sh", &["-c", "sleep 30"]), "prompt");
+        run_request(&ai, 1, &marks_after(&marker), "prompt");
         run_request(&ai, 2, &provider("cat", &[]), "second\n");
 
         let cancelled = ai.events.recv_timeout(ANSWER_WITHIN).unwrap();
@@ -594,5 +691,32 @@ mod tests {
         let events = events_until_done(&ai);
         assert_eq!(answer(&events), "second\n");
         assert_eq!(request_id(&events), 2);
+        std::thread::sleep(MARKER_WAIT);
+        assert!(
+            !marker.exists(),
+            "the replaced command died before it could write {}",
+            marker.display()
+        );
+        let _ = std::fs::remove_file(&marker);
+    }
+
+    // Every event wakes the UI: without that call the answer sits in the channel until the user
+    // happens to cause the next repaint.
+    #[test]
+    fn every_event_wakes_the_ui() {
+        let woken = Arc::new(AtomicUsize::new(0));
+        let counting = Arc::clone(&woken);
+        let ai = spawn(move || {
+            counting.fetch_add(1, Ordering::Relaxed);
+        });
+        run_request(&ai, 1, &provider("cat", &[]), "hello\n");
+
+        let events = events_until_done(&ai);
+        let wakes = woken.load(Ordering::Relaxed);
+        assert!(
+            wakes >= events.len(),
+            "one wake per event: {wakes} wakes for {} events",
+            events.len()
+        );
     }
 }
