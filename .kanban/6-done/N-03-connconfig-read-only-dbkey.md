@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: []
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -27,10 +27,10 @@ As a user with client credentials, I want a connection to carry its read-only fl
 
 ## Acceptance criteria
 
-- [ ] `format!("{:?}", cfg)` never contains the password; a non-empty password prints as `"***"`, an empty one as `""`
-- [ ] `Debug` still shows every other field, including `read_only`
-- [ ] `DbKey` exists exactly as in `architecture.md`
-- [ ] `to_tiberius` and `display_name` are unchanged (existing tests stay green)
+- [x] `format!("{:?}", cfg)` never contains the password; a non-empty password prints as `"***"`, an empty one as `""`
+- [x] `Debug` still shows every other field, including `read_only`
+- [x] `DbKey` exists exactly as in `architecture.md`
+- [x] `to_tiberius` and `display_name` are unchanged (existing tests stay green)
 
 ## Artifacts
 
@@ -45,3 +45,4 @@ As a user with client credentials, I want a connection to carry its read-only fl
 - 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-10 08:02 kanban-flow: implement on local
 - 2026-11-10 08:09 kanban-flow: facets accept after 1 round(s) on local; merged; functional review: overseer
+- 2026-11-10 09:18 overseer: functional accept — gating reviews accepted; verify green; live suite 22/22 on 127.0.0.1:14330 → 6-done
