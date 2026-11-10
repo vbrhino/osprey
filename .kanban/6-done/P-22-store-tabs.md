@@ -5,10 +5,10 @@ type: build
 complexity: mechanical
 depends_on: [P-02]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -25,9 +25,9 @@ As a user, I want my editor tabs back after a restart, so that work in progress 
 
 ## Acceptance criteria
 
-- [ ] `save_tabs` replaces all rows in one transaction, positions 0..n
-- [ ] `tabs()` returns them by position
-- [ ] saving an empty list clears them
+- [x] `save_tabs` replaces all rows in one transaction, positions 0..n
+- [x] `tabs()` returns them by position
+- [x] saving an empty list clears them
 
 ## Artifacts
 
@@ -42,3 +42,4 @@ As a user, I want my editor tabs back after a restart, so that work in progress 
 - 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-10 13:41 kanban-flow: implement on local
 - 2026-11-10 13:54 kanban-flow: facets accept after 2 round(s) on local; merged; functional review: overseer
+- 2026-11-10 14:50 overseer: functional accept — leaf module; ACs covered by its unit tests (431 green on build); visible behaviour re-checked with the app wiring cards → 6-done
