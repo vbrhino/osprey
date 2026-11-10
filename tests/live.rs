@@ -44,7 +44,34 @@ fn live_server() -> ConnConfig {
 
 /// A DB thread with a live connection.
 fn connected_worker() -> WorkerHandle {
-    let config = live_server();
+    connected(live_server())
+}
+
+/// A DB thread with a live connection that the app keeps read-only.
+fn read_only_worker() -> WorkerHandle {
+    let mut config = live_server();
+    config.read_only = true;
+    connected(config)
+}
+
+/// A DB thread connected with `config`, past the `Connected` and the `ContextChanged` that follows it.
+fn connected(config: ConnConfig) -> WorkerHandle {
+    let worker = connect(config);
+    skip_context(&worker);
+    worker
+}
+
+/// Consumes the `ContextChanged` every connect answers with.
+fn skip_context(worker: &WorkerHandle) {
+    let event = worker.events.recv_timeout(QUERY_WITHIN).unwrap();
+    assert!(
+        matches!(event, Event::ContextChanged(key) if !key.database.is_empty()),
+        "the worker names the database queries run in, right after Connected"
+    );
+}
+
+/// A DB thread told to connect with `config`, with only its `Connected` event consumed.
+fn connect(config: ConnConfig) -> WorkerHandle {
     let target = config.display_name();
     let worker = spawn(|| ());
     worker.commands.send(Command::Connect(config)).unwrap();
@@ -55,6 +82,15 @@ fn connected_worker() -> WorkerHandle {
         "no SQL Server answered as {target}"
     );
     worker
+}
+
+/// Sends one `UseDatabase` and returns the event that answers it.
+fn use_database(worker: &WorkerHandle, database: &str) -> Event {
+    worker
+        .commands
+        .send(Command::UseDatabase(database.to_owned()))
+        .unwrap();
+    worker.events.recv_timeout(QUERY_WITHIN).unwrap()
 }
 
 /// Runs `sql` as one query and collects its events, up to and including its end.
@@ -295,5 +331,229 @@ fn a_batch_that_fails_after_its_rows_still_delivers_them() {
     assert!(
         matches!(events.last(), Some(Event::QueryFailed { message, .. }) if message.contains("boom")),
         "the failure is the RAISERROR, not a parse error"
+    );
+}
+
+// The backstop of a read-only connection has to be open while its batches run and closed once they
+// end, without costing it anything it is allowed to read: @@TRANCOUNT is the server's own witness of
+// both halves.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn a_read_only_connection_reads_its_rows_inside_a_transaction_it_undoes() {
+    let worker = read_only_worker();
+
+    let events = run_query(&worker, "SELECT 1 AS one");
+    assert_eq!(sequence(&events), ["started(0)", "rows(0)", "done"]);
+    assert_eq!(chunk_of(&events, 0).cell(0, 0), Some("1"));
+
+    let events = run_query(&worker, "SELECT @@TRANCOUNT AS trancount");
+    assert_eq!(
+        chunk_of(&events, 0).cell(0, 0),
+        Some("1"),
+        "BEGIN TRANSACTION ran before the batches"
+    );
+
+    let events = run_query(&worker, "SELECT @@TRANCOUNT AS trancount");
+    assert_eq!(
+        chunk_of(&events, 0).cell(0, 0),
+        Some("0"),
+        "the rollback ran after the batches before it"
+    );
+}
+
+// A refused script must never reach the server: the gate is the only thing between a read-only
+// profile and a write, and the backstop can only undo what the server already did.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn a_read_only_connection_refuses_a_write_before_sending_it() {
+    let worker = read_only_worker();
+
+    let events = run_query(&worker, "SELECT 1 AS x INTO #written");
+    assert_eq!(
+        sequence(&events),
+        ["failed"],
+        "no set was announced and no row came back: nothing ran"
+    );
+    assert!(
+        matches!(events.last(), Some(Event::QueryFailed { message, .. })
+            if message.starts_with("read-only connection:")),
+        "the user sees the gate's own words: {events:?}"
+    );
+
+    let events = run_query(&worker, "SELECT COUNT(*) AS n FROM #written");
+    assert!(
+        matches!(events.last(), Some(Event::QueryFailed { message, .. })
+            if message.contains("Invalid object name")),
+        "#written exists, so the refused batch ran after all"
+    );
+}
+
+// History and favorites are keyed on the database the server names, so the app has to know that a
+// profile without a database runs its queries in master.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn connecting_without_a_database_reports_master_as_its_context() {
+    let mut config = live_server();
+    config.database = None;
+    let worker = connect(config);
+
+    let event = worker.events.recv_timeout(QUERY_WITHIN).unwrap();
+    assert!(
+        matches!(event, Event::ContextChanged(key)
+            if key.database == "master" && !key.server_name.is_empty()),
+        "the server names itself and the database the connection is in"
+    );
+}
+
+// A script that moves the connection has to report where it landed, or the queries after it are
+// filed under a database they never ran in.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn a_use_in_a_script_reports_the_new_context() {
+    let worker = connected_worker();
+
+    let events = run_query(&worker, "USE tempdb; SELECT DB_NAME() AS db");
+    assert!(matches!(events.last(), Some(Event::QueryDone { .. })));
+    assert_eq!(chunk_of(&events, 0).cell(0, 0), Some("tempdb"));
+
+    let event = worker.events.recv_timeout(QUERY_WITHIN).unwrap();
+    assert!(
+        matches!(event, Event::ContextChanged(key) if key.database == "tempdb"),
+        "the context of the query that moved the connection follows it"
+    );
+}
+
+// Every command re-reads the context, but only a change may reach the UI, which reloads history and
+// favorite tables over it.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn the_same_database_is_reported_once() {
+    let worker = connected_worker();
+
+    assert!(matches!(
+        run_query(&worker, "SELECT 1 AS a").last(),
+        Some(Event::QueryDone { .. })
+    ));
+    assert!(
+        matches!(
+            worker.events.recv_timeout(SILENCE),
+            Err(RecvTimeoutError::Timeout)
+        ),
+        "the context query ran, found no change, and had nothing to say"
+    );
+}
+
+// The explorer and the history panel follow the connection's database, so UseDatabase has to move it
+// and report the database it moved to.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn use_database_moves_the_connection_to_another_database() {
+    let worker = connected_worker();
+
+    let event = use_database(&worker, "tempdb");
+    assert!(matches!(event, Event::ContextChanged(key) if key.database == "tempdb"));
+
+    let events = run_query(&worker, "SELECT DB_NAME() AS db");
+    assert_eq!(
+        chunk_of(&events, 0).cell(0, 0),
+        Some("tempdb"),
+        "the connection itself moved, not only its report"
+    );
+}
+
+// A database the login cannot open has to answer UseFailed with the name it was given, and leave the
+// connection where it was: a silent no-op runs the next query against the wrong database.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn use_database_reports_a_database_it_cannot_open() {
+    let worker = connected_worker();
+
+    let event = use_database(&worker, "NoSuchDatabaseHere");
+    assert!(
+        matches!(event, Event::UseFailed { database, message }
+            if database == "NoSuchDatabaseHere" && !message.is_empty()),
+        "the user is told which database failed, in the server's words"
+    );
+
+    let events = run_query(&worker, "SELECT DB_NAME() AS db");
+    assert_eq!(chunk_of(&events, 0).cell(0, 0), Some("master"));
+}
+
+// The gate and the backstop belong to a read-only connection: on any other one a write runs, and
+// stays run, exactly as it did before.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn a_normal_connection_runs_its_writes_and_keeps_them() {
+    let worker = connected_worker();
+
+    let events = run_query(&worker, "SELECT 1 AS x INTO #kept");
+    assert!(
+        matches!(events.last(), Some(Event::QueryDone { .. })),
+        "a write was refused on a connection that is not read-only"
+    );
+
+    let events = run_query(&worker, "SELECT COUNT(*) AS n FROM #kept");
+    assert_eq!(
+        chunk_of(&events, 0).cell(0, 0),
+        Some("1"),
+        "#kept is gone: a transaction was wrapped around a connection that asked for none"
+    );
+}
+
+// read_only belongs to the connection it was opened with: the connection after a Disconnect is gated
+// by its own profile, not by the one before it.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn disconnecting_clears_the_read_only_of_the_connection_before_it() {
+    let worker = read_only_worker();
+    worker.commands.send(Command::Disconnect).unwrap();
+    assert!(matches!(
+        worker.events.recv_timeout(QUERY_WITHIN).unwrap(),
+        Event::Disconnected
+    ));
+
+    worker
+        .commands
+        .send(Command::Connect(live_server()))
+        .unwrap();
+    assert!(matches!(
+        worker.events.recv_timeout(QUERY_WITHIN).unwrap(),
+        Event::Connected { .. }
+    ));
+    skip_context(&worker);
+
+    let events = run_query(&worker, "SELECT 1 AS x INTO #again");
+    assert!(
+        matches!(events.last(), Some(Event::QueryDone { .. })),
+        "the new connection was still gated by the profile of the old one"
+    );
+}
+
+// A connect that failed is reported as no connection, so the worker may not keep the connection it
+// was replacing: a query after it would run where the UI can no longer see one.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn a_failed_connect_clears_the_connection_it_replaces() {
+    let worker = read_only_worker();
+    let mut unreachable = live_server();
+    unreachable.host = "example.test".to_owned();
+    worker.commands.send(Command::Connect(unreachable)).unwrap();
+
+    assert!(matches!(
+        worker.events.recv_timeout(QUERY_WITHIN).unwrap(),
+        Event::ConnectFailed { .. }
+    ));
+
+    worker
+        .commands
+        .send(Command::Execute {
+            query_id: 3,
+            sql: "SELECT 1".to_owned(),
+        })
+        .unwrap();
+    assert!(
+        matches!(worker.events.recv_timeout(QUERY_WITHIN).unwrap(),
+            Event::QueryFailed { query_id: 3, message } if message == "not connected"),
+        "a query ran on a connection the UI was told had failed"
     );
 }

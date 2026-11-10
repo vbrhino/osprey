@@ -1,21 +1,30 @@
-//! The DB thread: connecting, running batches, streaming rows.
+//! The DB thread: connecting, enforcing read-only, running batches, streaming rows, reporting
+//! which database the connection is in.
 
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use futures_util::TryStreamExt;
-use tiberius::{Client, Column, QueryItem};
+use tiberius::{Client, Column, QueryItem, Row};
 use tokio::net::TcpStream;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 
-use crate::conn::config::ConnConfig;
+use crate::conn::config::{ConnConfig, DbKey};
+use crate::db::catalog::quote_ident;
 use crate::db::protocol::{Batcher, Command, Event};
 use crate::model::cell::write_cell;
 use crate::model::result::{CapacityError, ColumnMeta};
 use crate::sql::batch::split_batches;
+use crate::sql::readonly::check_read_only;
 
 /// How long one connect attempt may take before the UI is told it timed out.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Opens the backstop transaction a read-only connection runs its batches in.
+const BEGIN_TRANSACTION: &str = "BEGIN TRANSACTION";
+/// Closes that transaction again, undoing whatever the batches did to it.
+const ROLLBACK_TRANSACTION: &str = "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION";
+/// The server and database the connection runs in, as the server itself names them.
+const CONTEXT_QUERY: &str = "SELECT CAST(SERVERPROPERTY('ServerName') AS nvarchar(128)), DB_NAME()";
 /// Rows one `Rows` event carries at most.
 const CHUNK_ROWS: usize = 2_000;
 /// How long a chunk of fewer than [`CHUNK_ROWS`] rows may wait for more of them.
@@ -81,45 +90,74 @@ fn run(
         }
     };
 
-    let mut client = None;
+    let mut connection = None;
     while let Ok(cmd) = cmd_rx.recv() {
-        if !runtime.block_on(handle(cmd, &mut client, &evt_tx, &notify, connect_timeout)) {
+        if !runtime.block_on(handle(
+            cmd,
+            &mut connection,
+            &evt_tx,
+            &notify,
+            connect_timeout,
+        )) {
             break;
         }
     }
 }
 
+/// An open connection and what belongs to it: whether it may only read, and the database the server
+/// last reported for it.
+struct Connection {
+    client: Client<Compat<TcpStream>>,
+    read_only: bool,
+    /// `None` until the server has answered the context query on this connection.
+    context: Option<DbKey>,
+}
+
 /// Handles one command; false means the UI dropped its receiver and the thread should end.
 async fn handle(
     cmd: Command,
-    client: &mut Option<Client<Compat<TcpStream>>>,
+    connection: &mut Option<Connection>,
     events: &Sender<Event>,
     notify: &dyn Fn(),
     connect_timeout: Duration,
 ) -> bool {
     match cmd {
-        Command::Connect(cfg) => match tokio::time::timeout(connect_timeout, connect(&cfg)).await {
-            Ok(Ok((connected, server))) => {
-                *client = Some(connected);
-                send(events, notify, Event::Connected { server })
+        // A connect replaces the connection it follows, so a failed one leaves nothing behind that
+        // the UI, which was told it failed, could still run a query on.
+        Command::Connect(cfg) => {
+            *connection = None;
+            let read_only = cfg.read_only;
+            match tokio::time::timeout(connect_timeout, connect(&cfg)).await {
+                Ok(Ok((client, server))) => {
+                    if !send(events, notify, Event::Connected { server }) {
+                        return false;
+                    }
+                    let mut opened = Connection {
+                        client,
+                        read_only,
+                        context: None,
+                    };
+                    let kept = report_context(&mut opened, events, notify).await;
+                    *connection = Some(opened);
+                    kept
+                }
+                Ok(Err(e)) => send(
+                    events,
+                    notify,
+                    Event::ConnectFailed {
+                        message: e.to_string(),
+                    },
+                ),
+                Err(_) => send(
+                    events,
+                    notify,
+                    Event::ConnectFailed {
+                        message: "connect timeout".to_owned(),
+                    },
+                ),
             }
-            Ok(Err(e)) => send(
-                events,
-                notify,
-                Event::ConnectFailed {
-                    message: e.to_string(),
-                },
-            ),
-            Err(_) => send(
-                events,
-                notify,
-                Event::ConnectFailed {
-                    message: "connect timeout".to_owned(),
-                },
-            ),
-        },
-        Command::Execute { query_id, sql } => match client.as_mut() {
-            Some(client) => execute(client, query_id, sql, events, notify).await,
+        }
+        Command::Execute { query_id, sql } => match connection.as_mut() {
             None => send(
                 events,
                 notify,
@@ -128,6 +166,26 @@ async fn handle(
                     message: "not connected".to_owned(),
                 },
             ),
+            Some(connection) => {
+                // Refused before a single byte of the script goes out: a batch that ran already
+                // wrote.
+                if connection.read_only
+                    && let Err(refused) = check_read_only(&sql)
+                {
+                    return send(
+                        events,
+                        notify,
+                        Event::QueryFailed {
+                            query_id,
+                            message: refused.to_string(),
+                        },
+                    );
+                }
+                if !execute(connection, query_id, sql, events, notify).await {
+                    return false;
+                }
+                report_context(connection, events, notify).await
+            }
         },
         Command::Explore { request_id, node } => send(
             events,
@@ -138,20 +196,81 @@ async fn handle(
                 message: "not implemented".to_owned(),
             },
         ),
-        Command::UseDatabase(database) => send(
-            events,
-            notify,
-            Event::UseFailed {
-                database,
-                message: "not implemented".to_owned(),
-            },
-        ),
+        Command::UseDatabase(database) => match connection.as_mut() {
+            None => send(
+                events,
+                notify,
+                Event::UseFailed {
+                    database,
+                    message: "not connected".to_owned(),
+                },
+            ),
+            Some(connection) => {
+                if let Err(message) = use_database(connection, &database).await {
+                    return send(events, notify, Event::UseFailed { database, message });
+                }
+                report_context(connection, events, notify).await
+            }
+        },
         Command::Disconnect => {
-            *client = None;
+            *connection = None;
             send(events, notify, Event::Disconnected)
         }
         Command::Shutdown => false,
     }
+}
+
+/// Switches the connection to another database, naming it the way the server does.
+async fn use_database(connection: &mut Connection, database: &str) -> Result<(), String> {
+    let batch = format!("USE {}", quote_ident(database));
+    drain(&mut connection.client, &batch)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// Re-reads the database of the connection and tells the UI when it moved; false means the UI
+/// dropped its receiver. A context query that fails says nothing: the database the server last
+/// named is still the one the queries ran in.
+async fn report_context(
+    connection: &mut Connection,
+    events: &Sender<Event>,
+    notify: &dyn Fn(),
+) -> bool {
+    let Ok(key) = context(&mut connection.client).await else {
+        return true;
+    };
+    if connection.context.as_ref() == Some(&key) {
+        return true;
+    }
+    connection.context = Some(key.clone());
+    send(events, notify, Event::ContextChanged(key))
+}
+
+/// The server and database this connection runs in, as the server names them.
+async fn context(client: &mut Client<Compat<TcpStream>>) -> Result<DbKey, String> {
+    let Some(row) = client
+        .simple_query(CONTEXT_QUERY)
+        .await
+        .map_err(|error| error.to_string())?
+        .into_row()
+        .await
+        .map_err(|error| error.to_string())?
+    else {
+        return Err("the context query returned no row".to_owned());
+    };
+    Ok(DbKey {
+        server_name: text_of(&row, 0)?,
+        database: text_of(&row, 1)?,
+    })
+}
+
+/// Column `at` of `row` as the server wrote it; a NULL there is a server that does not answer for
+/// itself, which is no key for history.
+fn text_of(row: &Row, at: usize) -> Result<String, String> {
+    row.try_get::<&str, _>(at)
+        .map_err(|error| error.to_string())?
+        .map(str::to_owned)
+        .ok_or_else(|| format!("the context query returned no name for column {at}"))
 }
 
 /// Opens a connection with these settings and reads the server's version line from it.
@@ -193,9 +312,11 @@ enum QueryError {
 }
 
 /// Runs every batch of one script on an open connection, streaming its result sets as they arrive;
-/// false means the UI dropped its receiver.
+/// false means the UI dropped its receiver. On a read-only connection the batches run inside the
+/// backstop transaction, which is closed again before the query is reported, so a write the gate
+/// missed is undone whatever the UI is told about it.
 async fn execute(
-    client: &mut Client<Compat<TcpStream>>,
+    connection: &mut Connection,
     query_id: u64,
     sql: String,
     events: &Sender<Event>,
@@ -204,33 +325,67 @@ async fn execute(
     let started = Instant::now();
     let mut set_index = 0;
     let mut total_rows = 0;
+    let mut failed: Option<String> = None;
 
-    for batch in split_batches(&sql) {
-        match run_batch(client, &batch, query_id, &mut set_index, events, notify).await {
-            Ok(rows) => total_rows += rows,
-            Err(QueryError::Abandoned) => return false,
-            Err(e) => {
-                return send(
-                    events,
-                    notify,
-                    Event::QueryFailed {
-                        query_id,
-                        message: e.to_string(),
-                    },
-                );
+    if connection.read_only
+        && let Err(error) = drain(&mut connection.client, BEGIN_TRANSACTION).await
+    {
+        failed = Some(error.to_string());
+    }
+
+    if failed.is_none() {
+        for batch in split_batches(&sql) {
+            match run_batch(
+                &mut connection.client,
+                &batch,
+                query_id,
+                &mut set_index,
+                events,
+                notify,
+            )
+            .await
+            {
+                Ok(rows) => total_rows += rows,
+                Err(QueryError::Abandoned) => return false,
+                Err(e) => {
+                    failed = Some(e.to_string());
+                    break;
+                }
             }
         }
     }
 
-    send(
-        events,
-        notify,
-        Event::QueryDone {
-            query_id,
-            elapsed: started.elapsed(),
-            total_rows,
-        },
-    )
+    // Also after a batch that failed with the transaction still open, and after a batch that never
+    // ran because opening it failed.
+    if connection.read_only
+        && let Err(error) = drain(&mut connection.client, ROLLBACK_TRANSACTION).await
+    {
+        failed.get_or_insert(error.to_string());
+    }
+
+    match failed {
+        Some(message) => send(events, notify, Event::QueryFailed { query_id, message }),
+        None => send(
+            events,
+            notify,
+            Event::QueryDone {
+                query_id,
+                elapsed: started.elapsed(),
+                total_rows,
+            },
+        ),
+    }
+}
+
+/// Runs a batch whose result the UI never sees, reading its stream to the end so the next query can
+/// be sent on the same connection.
+async fn drain(
+    client: &mut Client<Compat<TcpStream>>,
+    batch: &str,
+) -> Result<(), tiberius::error::Error> {
+    let mut stream = client.simple_query(batch).await?;
+    while stream.try_next().await?.is_some() {}
+    Ok(())
 }
 
 /// Streams one batch to the UI: what the server announces opens a set, its rows go out in chunks,
@@ -387,6 +542,21 @@ mod tests {
         assert!(
             matches!(event, Event::QueryFailed { query_id: 7, message } if message == "not connected")
         );
+    }
+
+    // The UI answers a failed database switch by name; without a connection there is no session to
+    // switch, and the database it asked for still has to come back in the event.
+    #[test]
+    fn use_database_without_a_connection_names_the_database_it_could_not_switch() {
+        let worker = spawn(|| {});
+        worker
+            .commands
+            .send(Command::UseDatabase("tempdb".to_owned()))
+            .unwrap();
+
+        let event = worker.events.recv_timeout(ANSWER_WITHIN).unwrap();
+        assert!(matches!(event, Event::UseFailed { database, message }
+                if database == "tempdb" && message == "not connected"));
     }
 
     // notify fires once per event: zero leaves the window unpainted, twice repaints it every frame.
