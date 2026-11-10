@@ -12,7 +12,7 @@ fn a_query_starts_only_when_connected_and_idle() {
     assert_eq!(app.session.status, Status::Idle);
 
     app.session.server = Some("Microsoft SQL Server 2022".to_owned());
-    app.selected_set = 2;
+    app.tab = ResultsTab::Set(2);
     app.run("SELECT 1".to_owned());
     let command = sent
         .try_recv()
@@ -23,7 +23,11 @@ fn a_query_starts_only_when_connected_and_idle() {
     assert_eq!(query_id, 1);
     assert_eq!(sql, "SELECT 1");
     assert!(app.session.is_running());
-    assert_eq!(app.selected_set, 0, "the tabs start over with the query");
+    assert_eq!(
+        app.tab,
+        ResultsTab::Set(0),
+        "the tabs start over with the query"
+    );
 
     app.run("SELECT 2".to_owned());
     assert!(

@@ -10,6 +10,7 @@ use crate::conn::config::DbKey;
 use crate::db::catalog::{CatalogObject, Item, Node};
 use crate::db::protocol::{Command, Event};
 use crate::db::worker::{self, WorkerHandle};
+use crate::model::plan::{Plan, parse_showplan};
 use crate::store::db::{Store, StoreError};
 use crate::store::favorites::TableRef;
 use crate::store::profiles::Profile;
@@ -39,6 +40,28 @@ impl Default for Keychain {
             delete_password: secrets::delete_password,
         }
     }
+}
+
+/// Which part of the results area is on screen: one of the query's result sets, or its plans.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResultsTab {
+    /// The result set at this index.
+    Set(usize),
+    /// The plans of the query.
+    Plan,
+}
+
+/// What the open run-gate question was asked for: a run, or the plan of a run that really happens.
+#[derive(Clone, Copy)]
+enum Asked {
+    Run,
+    ActualPlan,
+}
+
+/// The question the run gate wants asked, and what confirming it sends.
+struct Question {
+    dialog: ConfirmDialog,
+    asked: Asked,
 }
 
 /// The window: connection bar, SQL editor, result sets and status line, fed by the DB thread.
@@ -71,8 +94,8 @@ pub struct App {
     favorites: BTreeMap<String, Vec<TableRef>>,
     /// The write override of the editor bar: spent by the run it was asked for.
     override_on: bool,
-    /// The run the gate wants asked about, while its dialog is open.
-    confirm: Option<ConfirmDialog>,
+    /// The request the gate wants asked about, while its dialog is open.
+    confirm: Option<Question>,
     /// Confirm-before-write per database of the connected server: the bar shows the entry of the
     /// database queries run in, the tree one check mark per database; unset means off.
     confirm_writes: BTreeMap<String, bool>,
@@ -93,8 +116,13 @@ pub struct App {
     definition_error: Option<String>,
     /// A cancel the DB thread has not answered yet.
     cancelling: bool,
-    selected_set: usize,
+    /// Which part of the results area is on screen.
+    tab: ResultsTab,
     widths: Vec<Vec<f32>>,
+    /// The execution plans of the query on screen, one per statement.
+    plans: Vec<Plan>,
+    /// Why a plan of the query on screen could not be read.
+    plan_error: Option<String>,
     /// The script the result sets on screen came from; an `INSERT` export names its table after it.
     query_sql: Option<String>,
     /// The cell the viewer shows, per result set of the query on screen.
@@ -155,8 +183,10 @@ impl App {
             definition_id: 0,
             definition_error: None,
             cancelling: false,
-            selected_set: 0,
+            tab: ResultsTab::Set(0),
             widths: Vec::new(),
+            plans: Vec::new(),
+            plan_error: None,
             query_sql: None,
             cell: Vec::new(),
             export: None,
@@ -213,6 +243,13 @@ impl App {
                         self.definition_error = Some(message);
                     }
                 }
+                // The plans belong to the query that asked for them: one of a query the user
+                // replaced would take the results of the query now on screen.
+                Event::Plan { query_id, xml } => {
+                    if query_id == self.session.query_id {
+                        self.show_plans(&xml);
+                    }
+                }
                 event => {
                     match &event {
                         Event::ConnectFailed { message } => {
@@ -267,6 +304,25 @@ impl App {
                     }
                 }
             }
+        }
+    }
+
+    /// Files the plans a query reported where the results area draws them: every showplan document
+    /// through the parser, one entry per statement. A document the parser refuses says so in the
+    /// status line, and the plans that did parse stay on screen.
+    fn show_plans(&mut self, xml: &[String]) {
+        let mut parsed = Vec::new();
+        let mut refused = None;
+        for document in xml {
+            match parse_showplan(document) {
+                Ok(plans) => parsed.extend(plans),
+                Err(message) => refused = Some(format!("the plan is not readable: {message}")),
+            }
+        }
+        self.plan_error = refused;
+        self.plans = parsed;
+        if !self.plans.is_empty() {
+            self.tab = ResultsTab::Plan;
         }
     }
 
@@ -533,13 +589,13 @@ impl eframe::App for App {
 
         self.show_search(ui);
 
-        // the plan question is not wired into the app yet.
         match asked {
             Some(EditorAction::Run(sql)) => self.run(sql),
+            Some(EditorAction::Explain { sql, actual }) => self.explain(sql, actual),
             Some(EditorAction::GoToDefinition { schema, name }) => {
                 self.go_to_definition(schema.as_deref(), &name);
             }
-            _ => {}
+            None => {}
         }
         self.show_confirm(ui);
         if self.session.server.is_none() {

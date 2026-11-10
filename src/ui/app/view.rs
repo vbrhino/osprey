@@ -5,12 +5,13 @@ use egui::RichText;
 use crate::db::protocol::Command;
 use crate::store::profiles::Profile;
 use crate::ui::grid::{column_widths, show_grid};
+use crate::ui::plan_view::show_plan;
 use crate::ui::profiles::environment_color;
 use crate::ui::run_gate::ConfirmKind;
 use crate::ui::session::Status;
 
-use super::App;
 use super::now_ms;
+use super::{App, Asked, ResultsTab};
 
 /// Rows of a result set sampled once for its column widths.
 const SAMPLE_ROWS: usize = 200;
@@ -32,6 +33,9 @@ pub(super) const OVERRIDE: &str = "Allow writes for next run";
 
 /// Button that asks the DB thread to stop the query it is running.
 pub(super) const CANCEL: &str = "Cancel";
+
+/// Tab of the results area that shows the execution plans of the query.
+pub(super) const PLAN_TAB: &str = "Plan";
 
 /// What the status line says about a query whose cancel the DB thread has not answered yet.
 pub(super) const CANCELLING: &str = "cancelling…";
@@ -120,21 +124,24 @@ impl App {
             }
         });
     }
-    /// The dialog of the run the gate wants asked about: its answer sends that run, or drops it
-    /// without a command and without a line in the log.
+    /// The dialog of the request the gate wants asked about: its answer sends that request, or
+    /// drops it without a command and without a line in the log.
     pub(super) fn show_confirm(&mut self, ui: &mut egui::Ui) {
-        let Some(mut dialog) = self.confirm.take() else {
+        let Some(mut question) = self.confirm.take() else {
             return;
         };
-        match dialog.show(ui.ctx()) {
+        match question.dialog.show(ui.ctx()) {
             // Only the override lets a write through a gate: a write question confirms a write the
             // connection itself already allows.
-            Some(true) => {
-                let allow_write = dialog.kind() == ConfirmKind::Override;
-                self.send_run(dialog.sql().to_owned(), allow_write);
-            }
+            Some(true) => match question.asked {
+                Asked::Run => {
+                    let allow_write = question.dialog.kind() == ConfirmKind::Override;
+                    self.send_run(question.dialog.sql().to_owned(), allow_write);
+                }
+                Asked::ActualPlan => self.send_explain(question.dialog.sql().to_owned(), true),
+            },
             Some(false) => {}
-            None => self.confirm = Some(dialog),
+            None => self.confirm = Some(question),
         }
     }
     /// The saved connections, and the attempt one of them asks for; the only way in while no
@@ -181,10 +188,10 @@ impl App {
             self.apply_history_action(action);
         }
     }
-    /// The result sets of the latest query: a tab per set, the export and copy menus, and the grid
-    /// of the selected one with the cell the viewer shows.
+    /// What the latest query gave: a tab per result set and, when the query planned, a `Plan` tab;
+    /// the export and copy menus, and below the tabs the grid or the plans that are selected.
     pub(super) fn show_results(&mut self, ui: &mut egui::Ui) {
-        if self.session.sets.is_empty() {
+        if self.session.sets.is_empty() && self.plans.is_empty() {
             return;
         }
 
@@ -192,17 +199,34 @@ impl App {
             for (index, set) in self.session.sets.iter().enumerate() {
                 let label = format!("Result {} ({} rows)", index + 1, set.row_count());
                 if ui
-                    .selectable_label(index == self.selected_set, label)
+                    .selectable_label(self.tab == ResultsTab::Set(index), label)
                     .clicked()
                 {
-                    self.selected_set = index;
+                    self.tab = ResultsTab::Set(index);
                 }
+            }
+            if !self.plans.is_empty()
+                && ui
+                    .selectable_label(self.tab == ResultsTab::Plan, PLAN_TAB)
+                    .clicked()
+            {
+                self.tab = ResultsTab::Plan;
             }
             self.show_result_menus(ui);
         });
         ui.separator();
 
-        let index = self.selected_set;
+        match self.tab {
+            ResultsTab::Plan => {
+                for plan in &self.plans {
+                    show_plan(ui, plan);
+                }
+            }
+            ResultsTab::Set(index) => self.show_set(ui, index),
+        }
+    }
+    /// The grid of result set `index`: its widths sampled once, and the cell the viewer shows.
+    fn show_set(&mut self, ui: &mut egui::Ui, index: usize) {
         let font_id = egui::TextStyle::Body.resolve(ui.style());
         let char_width = ui.fonts_mut(|fonts| fonts.glyph_width(&font_id, '0'));
         self.ensure_widths(index, char_width);
@@ -222,8 +246,8 @@ impl App {
         self.cell[index] = show_grid(ui, set, widths, self.cell[index]);
     }
     /// The status line: why nothing is saved, what a panel could not read or write, why the last
-    /// database switch failed, what the last export and copy did, and what the last query did — the
-    /// failures in red.
+    /// database switch failed, why a plan could not be read, what the last export and copy did, and
+    /// what the last query did — the failures in red.
     pub(super) fn show_status(&self, ui: &mut egui::Ui) {
         let color = ui.visuals().error_fg_color;
         for error in self
@@ -234,6 +258,7 @@ impl App {
             .chain(self.use_error.iter())
             .chain(self.settings_error.iter())
             .chain(self.definition_error.iter())
+            .chain(self.plan_error.iter())
         {
             ui.colored_label(color, error);
         }

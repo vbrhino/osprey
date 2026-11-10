@@ -21,6 +21,7 @@ fn the_override_toggle_asks_once_and_sends_allow_write_for_that_run_only() {
         app.confirm
             .as_ref()
             .expect("the override question is open")
+            .dialog
             .kind(),
         ConfirmKind::Override,
         "the question names what it asks"
@@ -60,6 +61,7 @@ fn cancelling_the_dialog_sends_and_records_nothing() {
         app.confirm
             .as_ref()
             .expect("the write question is open")
+            .dialog
             .kind(),
         ConfirmKind::Write
     );
@@ -69,6 +71,7 @@ fn cancelling_the_dialog_sends_and_records_nothing() {
         app.confirm
             .as_ref()
             .expect("the open question stays open")
+            .dialog
             .sql(),
         "DELETE FROM t",
         "a run asked for while the question is open replaces no script"
