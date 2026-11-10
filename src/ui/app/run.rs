@@ -167,6 +167,12 @@ impl App {
     /// Sends the plan request under a new query id, retiring the results of the query it replaces;
     /// the script is not filed in the log — a plan request is not a query the user ran.
     pub(super) fn send_explain(&mut self, sql: String, actual: bool) {
+        // An actual plan runs its script and went through the gate like a run, so it spends the
+        // write override like a run; an estimated plan runs nothing and leaves the tick for the run
+        // it was ticked for.
+        if actual {
+            self.override_on = false;
+        }
         let query_id = self.session.start_query();
         self.clear_results();
         self.query_sql = Some(sql.clone());

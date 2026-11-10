@@ -1,3 +1,4 @@
+use super::super::export::{COPY, EXPORT};
 use super::*;
 
 /// A showplan document of one statement: `op` over `object`, one batch.
@@ -15,19 +16,37 @@ fn showplan(statement: &str, op: &str, object: &str) -> String {
     )
 }
 
-/// The `Explain` the app sent: its script and whether it asked for the plan of a real run.
-fn sent_explain(sent: &Receiver<Command>) -> (String, bool) {
+/// The `Explain` the app sent: the query it reports under, its script, and whether it asked for the
+/// plan of a real run.
+fn sent_explain(sent: &Receiver<Command>) -> (u64, String, bool) {
     sent.try_iter()
         .find_map(|command| match command {
-            Command::Explain { sql, actual, .. } => Some((sql, actual)),
+            Command::Explain {
+                query_id,
+                sql,
+                actual,
+            } => Some((query_id, sql, actual)),
             _ => None,
         })
         .unwrap_or_else(|| panic!("the app sent no plan request"))
 }
 
+/// What the app sent since the last look.
+fn sent_commands(sent: &Receiver<Command>) -> Vec<Command> {
+    sent.try_iter().collect()
+}
+
+/// Whether the status line says in red that a plan could not be read.
+fn plan_failure_shown(app: &App) -> bool {
+    let color = egui::Visuals::light().error_fg_color;
+    colored(|ui| app.show_status(ui))
+        .iter()
+        .any(|(text, shown)| text.starts_with("the plan is not readable:") && *shown == color)
+}
+
 // an actual plan runs its script, so a write in it writes: skipping the gate would let Ctrl+Shift+L
-// write to a database that asks to be asked, and answering its question with a run instead of a
-// plan request would run the script twice.
+// write to a database that asks to be asked, and answering its question with a run instead of a plan
+// request would run the script twice.
 #[test]
 fn an_actual_plan_goes_through_the_run_gate_and_answers_with_a_plan_request() {
     let (mut app, sent, events) = app_on_test_channels();
@@ -38,10 +57,6 @@ fn an_actual_plan_goes_through_the_run_gate_and_answers_with_a_plan_request() {
     assert!(app.confirm_writes_on(), "prod asks before it writes");
 
     app.explain("DELETE FROM t".to_owned(), true);
-    assert!(
-        app.confirm.is_some(),
-        "an actual plan runs the script: it is asked about first"
-    );
     assert_eq!(
         app.confirm
             .as_ref()
@@ -57,7 +72,11 @@ fn an_actual_plan_goes_through_the_run_gate_and_answers_with_a_plan_request() {
     let confirm = text_center(&ctx, |ui| app.show_confirm(ui), "Confirm");
     frame_of(|ui| app.show_confirm(ui), &ctx, press_and_release(confirm));
 
-    let (sql, actual) = sent_explain(&sent);
+    let (query_id, sql, actual) = sent_explain(&sent);
+    assert_eq!(
+        query_id, app.session.query_id,
+        "the plan reports under the query that asked for it"
+    );
     assert_eq!(sql, "DELETE FROM t", "the plan of the asked script");
     assert!(actual, "the answer asks for the plan of a run");
     assert!(
@@ -66,6 +85,77 @@ fn an_actual_plan_goes_through_the_run_gate_and_answers_with_a_plan_request() {
             .expect("history")
             .is_empty(),
         "a plan request is not a query the user ran: it is not logged"
+    );
+}
+
+// an actual plan the gate allows has to go out at once, and as a plan request: sending the estimate
+// instead answers Ctrl+Shift+L with the plan of a run that never happened.
+#[test]
+fn an_actual_plan_the_gate_allows_goes_out_at_once() {
+    let (mut app, sent, events) = app_on_test_channels();
+    connect_as(&mut app, Environment::Dev, false, "reporting");
+    let key = test_key("reporting");
+    events.send(Event::ContextChanged(key.clone())).unwrap();
+    app.drain_events();
+    assert!(
+        !app.confirm_writes_on(),
+        "dev does not ask before it writes"
+    );
+
+    app.explain("DELETE FROM t".to_owned(), true);
+
+    let (query_id, sql, actual) = sent_explain(&sent);
+    assert_eq!(query_id, app.session.query_id, "a query of its own");
+    assert_eq!(sql, "DELETE FROM t");
+    assert!(actual, "Ctrl+Shift+L asks for the plan of a run");
+    assert!(app.session.is_running(), "the plan request runs");
+    assert!(
+        store(&app)
+            .history(&key, "", 10)
+            .expect("history")
+            .is_empty(),
+        "and is not logged"
+    );
+}
+
+// an actual plan runs its script, so on a read-only connection it needs the same override question
+// as a run — and its answer is a plan request, which carries no write override of its own.
+#[test]
+fn an_actual_plan_asks_for_the_override_and_answers_with_a_plan_request() {
+    let (mut app, sent, _events) = app_on_test_channels();
+    connect_as(&mut app, Environment::Acceptance, true, "reporting");
+    app.override_on = true;
+
+    app.explain("DELETE FROM t".to_owned(), true);
+    assert_eq!(
+        app.confirm
+            .as_ref()
+            .expect("the override question is open")
+            .dialog
+            .kind(),
+        ConfirmKind::Override
+    );
+    assert!(
+        !app.override_on,
+        "the override is spent by the question it was ticked for"
+    );
+
+    let ctx = egui::Context::default();
+    frame_of(|ui| app.show_confirm(ui), &ctx, Vec::new());
+    let confirm = text_center(&ctx, |ui| app.show_confirm(ui), "Confirm");
+    frame_of(|ui| app.show_confirm(ui), &ctx, press_and_release(confirm));
+
+    let asked = sent_commands(&sent);
+    assert!(
+        asked.iter().any(|command| matches!(command,
+            Command::Explain { sql, actual: true, .. } if sql == "DELETE FROM t")),
+        "the answer sends the plan request"
+    );
+    assert!(
+        !asked
+            .iter()
+            .any(|command| matches!(command, Command::Execute { .. })),
+        "a plan request is not a run"
     );
 }
 
@@ -83,12 +173,45 @@ fn an_estimated_plan_asks_nothing_and_spends_no_override() {
         app.confirm.is_none(),
         "an estimated plan runs nothing: nothing to confirm"
     );
-    let (sql, actual) = sent_explain(&sent);
+    let (query_id, sql, actual) = sent_explain(&sent);
+    assert_eq!(query_id, app.session.query_id, "a query of its own");
     assert_eq!(sql, "DELETE FROM t");
     assert!(!actual, "Ctrl+L asks for the estimate");
     assert!(
         app.override_on,
         "the write override waits for the run it was ticked for"
+    );
+}
+
+// a plan request sent while a query runs leaves the worker streaming two queries at once, and one
+// sent with a question open answers a question nobody asked.
+#[test]
+fn a_plan_request_waits_for_the_connection_to_be_free() {
+    let (mut app, sent, events) = app_on_test_channels();
+    app.explain("SELECT 1".to_owned(), false);
+    assert!(sent.try_recv().is_err(), "not connected: nothing to plan");
+
+    connect_as(&mut app, Environment::Production, false, "reporting");
+    events
+        .send(Event::ContextChanged(test_key("reporting")))
+        .unwrap();
+    app.drain_events();
+
+    app.run("SELECT 1".to_owned());
+    sent_execute(&sent);
+    app.explain("SELECT 2".to_owned(), false);
+    assert!(
+        sent.try_recv().is_err(),
+        "a running query is not interrupted by a plan request"
+    );
+
+    finish_query(&mut app, &events);
+    app.run("DELETE FROM t".to_owned());
+    assert!(app.confirm.is_some(), "the write question is open");
+    app.explain("DELETE FROM u".to_owned(), true);
+    assert!(
+        no_run_sent(&sent),
+        "an open question is not answered by a plan request"
     );
 }
 
@@ -161,6 +284,69 @@ fn a_plan_event_shows_one_plan_per_statement_and_selects_the_plan_tab() {
     assert!(names(&drawn, "x"), "and brings its grid back: {drawn:?}");
 }
 
+// the plan of a script that returns no rows is the common case of Ctrl+L: an early return on empty
+// result sets leaves that plan undrawn.
+#[test]
+fn a_plan_without_result_sets_still_gets_its_tab() {
+    let (mut app, sent, events) = app_on_test_channels();
+    connect_to(&mut app, "example.test", "reporting");
+    app.explain("SELECT id FROM dbo.orders".to_owned(), false);
+    let (query_id, _, _) = sent_explain(&sent);
+    events
+        .send(Event::Plan {
+            query_id,
+            xml: vec![showplan(
+                "SELECT id FROM dbo.orders",
+                "Clustered Index Scan",
+                "orders",
+            )],
+        })
+        .unwrap();
+    app.drain_events();
+
+    let drawn = texts(|ui| app.show_results(ui));
+    assert!(
+        names(&drawn, PLAN_TAB),
+        "the plan tab is there without a result tab: {drawn:?}"
+    );
+    assert!(
+        !drawn.iter().any(|text| text.starts_with("Result ")),
+        "and there is no result tab to click: {drawn:?}"
+    );
+    assert!(
+        drawn
+            .iter()
+            .any(|text| text.contains("Clustered Index Scan")),
+        "the plan is drawn: {drawn:?}"
+    );
+}
+
+// the plans that parsed are the answer the user got: a document the parser refuses may not clear
+// them, and may not leave the tab they are on unselected.
+#[test]
+fn a_refused_showplan_keeps_the_plan_that_parsed() {
+    let (mut app, _sent, events) = app_on_test_channels();
+    let query_id = connected_query(&mut app, "SELECT id FROM dbo.orders");
+    events
+        .send(Event::Plan {
+            query_id,
+            xml: vec![
+                showplan(
+                    "SELECT id FROM dbo.orders",
+                    "Clustered Index Scan",
+                    "orders",
+                ),
+                "not a showplan".to_owned(),
+            ],
+        })
+        .unwrap();
+    app.drain_events();
+
+    assert_eq!(app.plans.len(), 1, "the plan that parsed stays on screen");
+    assert_eq!(app.tab, ResultsTab::Plan, "on the tab it belongs to");
+    assert!(plan_failure_shown(&app), "and the refusal is said");
+}
+
 // a showplan the parser refuses must say so where the user reads it: an empty plan tab, or the
 // status line staying silent, leaves no answer at all to the question that was asked.
 #[test]
@@ -176,18 +362,16 @@ fn an_unparsable_plan_says_so_in_the_status() {
     app.drain_events();
 
     assert!(app.plans.is_empty(), "nothing was parsed, nothing is shown");
-    let color = egui::Visuals::light().error_fg_color;
-    assert!(
-        colored(|ui| app.show_status(ui))
-            .iter()
-            .any(|(text, shown)| text.starts_with("the plan is not readable:") && *shown == color),
-        "the status line says why: {:?}",
-        app.plan_error
+    assert_eq!(
+        app.tab,
+        ResultsTab::Set(0),
+        "and no empty plan tab is opened for it"
     );
+    assert!(plan_failure_shown(&app), "the status line says why");
 }
 
 // the worker keeps answering a query the user replaced: the plan of that query would take the tab
-// of the results now on screen, and its parse failure would blame the query that is running.
+// of the results now on screen, and its failure would be blamed on the query that is running.
 #[test]
 fn a_plan_of_a_replaced_query_changes_nothing() {
     let (mut app, _sent, events) = app_on_test_channels();
@@ -210,4 +394,88 @@ fn a_plan_of_a_replaced_query_changes_nothing() {
     assert!(app.plans.is_empty(), "the late plan is not shown");
     assert_eq!(app.plan_error, None, "and its failure is not blamed");
     assert_eq!(app.tab, ResultsTab::Set(0), "the new query keeps its tabs");
+}
+
+// a plan on screen belongs to the query that planned: the next query opening on the plan tab shows
+// the plan of a query that is gone, and a plan failure of that query keeps saying so.
+#[test]
+fn the_next_query_drops_the_plan_on_screen() {
+    let (mut app, _sent, events) = app_on_test_channels();
+    let query_id = connected_query(&mut app, "SELECT id FROM dbo.orders");
+    events
+        .send(Event::Plan {
+            query_id,
+            xml: vec![
+                showplan(
+                    "SELECT id FROM dbo.orders",
+                    "Clustered Index Scan",
+                    "orders",
+                ),
+                "not a showplan".to_owned(),
+            ],
+        })
+        .unwrap();
+    app.drain_events();
+    assert_eq!(
+        app.tab,
+        ResultsTab::Plan,
+        "the plan that parsed is on screen"
+    );
+    assert!(app.plan_error.is_some(), "with the refusal next to it");
+
+    finish_query(&mut app, &events);
+    connected_query(&mut app, "SELECT id FROM dbo.customers");
+    assert!(app.plans.is_empty(), "the plan of the query before is gone");
+    assert_eq!(app.plan_error, None, "and so is its failure");
+    assert_eq!(
+        app.tab,
+        ResultsTab::Set(0),
+        "the new query starts at its first tab"
+    );
+}
+
+// with the plans on screen there is no set to take: menus still indexing a set would export rows the
+// user is not looking at, and the viewer would show a cell of a hidden grid.
+#[test]
+fn the_plan_tab_offers_no_export_and_no_cell_viewer() {
+    let (mut app, _sent, events) = app_on_test_channels();
+    let query_id = connected_query(&mut app, "SELECT id FROM dbo.orders");
+    events
+        .send(Event::ResultStarted {
+            query_id,
+            set_index: 0,
+            columns: columns(1),
+        })
+        .unwrap();
+    events
+        .send(Event::Rows {
+            query_id,
+            set_index: 0,
+            rows: chunk(1, 2, "x"),
+        })
+        .unwrap();
+    app.cell = vec![Some(Selection { row: 0, col: 0 })];
+    events
+        .send(Event::Plan {
+            query_id,
+            xml: vec![showplan(
+                "SELECT id FROM dbo.orders",
+                "Clustered Index Scan",
+                "orders",
+            )],
+        })
+        .unwrap();
+    app.drain_events();
+    assert_eq!(app.tab, ResultsTab::Plan);
+
+    let drawn = texts(|ui| app.show_results(ui));
+    assert!(
+        !names(&drawn, EXPORT),
+        "no export menu over a plan: {drawn:?}"
+    );
+    assert!(!names(&drawn, COPY), "no copy menu over a plan: {drawn:?}");
+    assert!(
+        texts(|ui| app.show_cell_viewer(ui)).is_empty(),
+        "and no cell viewer"
+    );
 }

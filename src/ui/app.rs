@@ -308,15 +308,19 @@ impl App {
     }
 
     /// Files the plans a query reported where the results area draws them: every showplan document
-    /// through the parser, one entry per statement. A document the parser refuses says so in the
-    /// status line, and the plans that did parse stay on screen.
+    /// through the parser, one entry per statement. The first document the parser refuses says so in
+    /// the status line, and the plans that did parse stay on screen.
     fn show_plans(&mut self, xml: &[String]) {
         let mut parsed = Vec::new();
-        let mut refused = None;
+        let mut refused: Option<String> = None;
         for document in xml {
             match parse_showplan(document) {
                 Ok(plans) => parsed.extend(plans),
-                Err(message) => refused = Some(format!("the plan is not readable: {message}")),
+                Err(message) => {
+                    if refused.is_none() {
+                        refused = Some(format!("the plan is not readable: {message}"));
+                    }
+                }
             }
         }
         self.plan_error = refused;
