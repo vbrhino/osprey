@@ -1,5 +1,9 @@
 //! Writing a result set out as CSV, TSV, JSON, Markdown or INSERT.
+//!
+//! Every writer goes row by row into `out`, so an export costs no memory beyond the writer; in exchange
+//! the caller hands a buffered writer (`BufWriter` around a `File`), never a bare file handle.
 
+use std::collections::HashSet;
 use std::io::{self, Write};
 use std::ops::Range;
 
@@ -55,8 +59,6 @@ impl Format {
 }
 
 /// Writes `rows` (all when None) of `rs` in `format`; `table` names the target of Insert ("[dbo].[t]").
-///
-/// Rows are written one at a time, so an export of a million rows costs no memory beyond the writer.
 pub fn export(
     rs: &ResultSet,
     rows: Option<Range<usize>>,
@@ -171,22 +173,19 @@ fn write_json(rs: &ResultSet, rows: Range<usize>, out: &mut dyn Write) -> io::Re
     out.write_all(b"]")
 }
 
-/// The column names as JSON keys: a name used again gets `_2`, `_3`, … so no key is lost.
+/// The column names as JSON keys: a name already taken gets the next free `_2`, `_3`, … so no key is lost.
 fn json_keys(rs: &ResultSet) -> Vec<String> {
-    let columns = rs.columns();
-    columns
+    let mut used: HashSet<String> = HashSet::new();
+    rs.columns()
         .iter()
-        .enumerate()
-        .map(|(index, column)| {
-            let repeats = columns[..index]
-                .iter()
-                .filter(|other| other.name == column.name)
-                .count();
-            if repeats == 0 {
-                column.name.clone()
-            } else {
-                format!("{}_{}", column.name, repeats + 1)
+        .map(|column| {
+            let mut key = column.name.clone();
+            let mut suffix = 1;
+            while !used.insert(key.clone()) {
+                suffix += 1;
+                key = format!("{}_{}", column.name, suffix);
             }
+            key
         })
         .collect()
 }
@@ -222,7 +221,7 @@ fn write_markdown(rs: &ResultSet, rows: Range<usize>, out: &mut dyn Write) -> io
 /// One Markdown cell: a `|` would end the cell and a line break the row, so they become `\|` and `<br>`.
 fn markdown_cell(value: &str, out: &mut dyn Write) -> io::Result<()> {
     const ESCAPED_PIPE: &[u8] = b"\\|";
-    const LINE_BREAK: &[u8] = br"<br>";
+    const LINE_BREAK: &[u8] = b"<br>";
 
     let bytes = value.as_bytes();
     let mut start = 0;
@@ -253,21 +252,15 @@ fn write_insert(
     table: &str,
     out: &mut dyn Write,
 ) -> io::Result<()> {
-    let columns: Vec<String> = rs
+    let names: Vec<String> = rs
         .columns()
         .iter()
         .map(|column| quote_ident(&column.name))
         .collect();
+    let prefix = format!("INSERT INTO {table} ({}) VALUES (", names.join(", "));
     for row in rows {
-        write!(out, "INSERT INTO {table} (")?;
-        for (index, column) in columns.iter().enumerate() {
-            if index > 0 {
-                out.write_all(b", ")?;
-            }
-            out.write_all(column.as_bytes())?;
-        }
-        out.write_all(b") VALUES (")?;
-        for col in 0..columns.len() {
+        out.write_all(prefix.as_bytes())?;
+        for col in 0..names.len() {
             if col > 0 {
                 out.write_all(b", ")?;
             }
@@ -308,14 +301,15 @@ mod tests {
     use super::*;
     use crate::model::result::ColumnMeta;
 
+    fn column(name: &str) -> ColumnMeta {
+        ColumnMeta {
+            name: name.to_owned(),
+            type_name: "nvarchar".to_owned(),
+        }
+    }
+
     fn result_set(columns: &[&str], rows: &[&[Option<&str>]]) -> ResultSet {
-        let columns = columns
-            .iter()
-            .map(|name| ColumnMeta {
-                name: (*name).to_owned(),
-                type_name: "nvarchar".to_owned(),
-            })
-            .collect();
+        let columns = columns.iter().copied().map(column).collect();
         let mut rs = ResultSet::new(columns);
         for row in rows {
             for value in row.iter().copied() {
@@ -349,6 +343,7 @@ mod tests {
                 &[Some("2"), Some("a,b")],
                 &[Some("3"), Some("hij zei \"hallo\"")],
                 &[Some("4"), Some("regel 1\nregel 2\r\n einde")],
+                &[Some("5"), Some("a\rb")],
                 &[None, Some("stort")],
             ],
         );
@@ -358,6 +353,7 @@ mod tests {
             "2,\"a,b\"",
             "3,\"hij zei \"\"hallo\"\"\"",
             "4,\"regel 1\nregel 2\r\n einde\"",
+            "5,\"a\rb\"",
             ",stort",
         ]
         .join("\r\n")
@@ -409,17 +405,47 @@ mod tests {
         );
     }
 
+    // a column that is already named like a suffix (`v`, `v_2`, `v`) must not steal the key of an
+    // earlier column: the next free suffix is taken, so every column keeps a key.
+    #[test]
+    fn json_keys_stay_distinct_when_a_suffix_is_already_taken() {
+        let rs = result_set(&["v", "v_2", "v"], &[&[Some("1"), Some("2"), Some("3")]]);
+        assert_eq!(
+            exported(&rs, None, Format::Json),
+            r#"[{"v":"1","v_2":"2","v_3":"3"}]"#
+        );
+    }
+
     // a `|` in a value would end the cell and a line break would end the row: escaped as \| and <br>,
     // NULL shown as the word NULL, and the --- row has one group per column.
     #[test]
     fn markdown_escapes_pipes_and_line_breaks_and_marks_null() {
         let rs = result_set(
             &["a", "b"],
-            &[&[Some("x|y"), Some("p\nq\r\nr")], &[None, Some("z")]],
+            &[&[Some("x|y"), Some("p\nq\r\nr\rs")], &[None, Some("z")]],
         );
         assert_eq!(
             exported(&rs, None, Format::Markdown),
-            "| a | b |\n| --- | --- |\n| x\\|y | p<br>q<br>r |\n| NULL | z |\n"
+            "| a | b |\n| --- | --- |\n| x\\|y | p<br>q<br>r<br>s |\n| NULL | z |\n"
+        );
+    }
+
+    // a column name is written like any other value: an alias such as `a,b`, `x|y` or `p\tq` must be
+    // escaped in the header row too, or the header lands in the wrong columns.
+    #[test]
+    fn headers_are_escaped_like_values() {
+        let rs = result_set(
+            &["a,b", "x|y", "p\tq"],
+            &[&[Some("1"), Some("2"), Some("3")]],
+        );
+        assert_eq!(
+            exported(&rs, None, Format::Csv),
+            "\"a,b\",x|y,p\tq\r\n1,2,3\r\n"
+        );
+        assert_eq!(exported(&rs, None, Format::Tsv), "a,b\tx|y\tp q\n1\t2\t3\n");
+        assert_eq!(
+            exported(&rs, None, Format::Markdown),
+            "| a,b | x\\|y | p\tq |\n| --- | --- | --- |\n| 1 | 2 | 3 |\n"
         );
     }
 
@@ -448,10 +474,54 @@ mod tests {
         let rs = result_set(&["n"], &[&[Some("1")], &[Some("2")], &[Some("3")]]);
         assert_eq!(exported(&rs, Some(1..99), Format::Csv), "n\r\n2\r\n3\r\n");
         assert_eq!(
+            exported(&rs, Some(1..3), Format::Json),
+            r#"[{"n":"2"},{"n":"3"}]"#
+        );
+        assert_eq!(
             exported(&rs, Some(2..3), Format::Insert),
             "INSERT INTO [dbo].[persoon] ([n]) VALUES (N'3');\n"
         );
         assert_eq!(exported(&rs, Some(3..3), Format::Json), "[]");
+    }
+
+    // no whole-output String: the largest single write stays the size of one cell, not of the result set.
+    #[test]
+    fn export_streams_row_by_row_into_the_writer() {
+        struct LargestWrite {
+            largest: usize,
+            total: usize,
+        }
+        impl Write for LargestWrite {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.largest = self.largest.max(buf.len());
+                self.total += buf.len();
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let cell = "x".repeat(200);
+        let mut rs = ResultSet::new(["a", "b", "c"].into_iter().map(column).collect());
+        for _ in 0..500 {
+            for _ in 0..3 {
+                rs.push_cell(|text| {
+                    text.push_str(&cell);
+                    true
+                })
+                .unwrap();
+            }
+        }
+        let mut out = LargestWrite {
+            largest: 0,
+            total: 0,
+        };
+        export(&rs, None, Format::Csv, "[t]", &mut out).unwrap();
+        assert_eq!(
+            out.total,
+            "a,b,c\r\n".len() + 500 * (3 * cell.len() + 2 + 2)
+        );
+        assert_eq!(out.largest, cell.len());
     }
 
     // the writer belongs to the caller: a write that fails halfway must come back as an error,
