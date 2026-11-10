@@ -134,8 +134,8 @@ impl AiPanel {
             return None;
         }
         self.select_provider(providers);
-        let presses = self.show_controls(ui, providers, has_error);
-        let request = action(&presses, &self.input, self.provider, self.include_rows);
+        let pressed = self.show_controls(ui, providers, has_error);
+        let request = action(&pressed, &self.input, self.provider, self.include_rows);
         let block = self.show_answer(ui);
         request.or(block)
     }
@@ -161,10 +161,13 @@ impl AiPanel {
         ui: &mut egui::Ui,
         providers: &[&AiProvider],
         has_error: bool,
-    ) -> Presses {
+    ) -> Buttons {
         let running = self.request_id.is_some();
         self.show_provider(ui, providers);
 
+        // The shortcut is consumed while the question box has focus, so the editor never sees it,
+        // and it counts no further than the Ask button is usable, so it cannot start a second
+        // request on top of the one being followed.
         let question = ui.make_persistent_id(QUESTION_ID);
         let focused = ui.ctx().memory(|memory| memory.has_focus(question));
         let shortcut = egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::Enter);
@@ -179,29 +182,19 @@ impl AiPanel {
         );
 
         let usable = usable(&self.input, self.provider, has_error, running);
-        let mut presses = Presses::default();
+        let mut pressed = Buttons::default();
         ui.horizontal(|ui| {
-            presses.ask =
-                ui.add_enabled(usable.ask, egui::Button::new(ASK)).clicked() || asked_by_key;
-            presses.explain = ui
-                .add_enabled(usable.explain, egui::Button::new(EXPLAIN))
-                .clicked();
-            presses.optimize = ui
-                .add_enabled(usable.optimize, egui::Button::new(OPTIMIZE))
-                .clicked();
-            presses.format = ui
-                .add_enabled(usable.format, egui::Button::new(FORMAT))
-                .clicked();
-            presses.fix = ui
-                .add_enabled(usable.fix, egui::Button::new(FIX_ERROR))
-                .clicked();
+            let asked = click_button(ui, ASK, usable.ask);
+            pressed.ask = usable.ask && (asked || asked_by_key);
+            pressed.explain = click_button(ui, EXPLAIN, usable.explain);
+            pressed.optimize = click_button(ui, OPTIMIZE, usable.optimize);
+            pressed.format = click_button(ui, FORMAT, usable.format);
+            pressed.fix = click_button(ui, FIX_ERROR, usable.fix);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                presses.cancel = ui
-                    .add_enabled(usable.cancel, egui::Button::new(CANCEL))
-                    .clicked();
+                pressed.cancel = click_button(ui, CANCEL, usable.cancel);
             });
         });
-        presses
+        pressed
     }
 
     /// The provider combo and the `include results` checkbox.
@@ -222,42 +215,32 @@ impl AiPanel {
 
     /// The failure of the last request in red, the answer as text, and a code box per SQL block.
     fn show_answer(&mut self, ui: &mut egui::Ui) -> Option<AiAction> {
-        let mut action = None;
         if let Some(failure) = &self.failure {
             let color = ui.visuals().error_fg_color;
             ui.colored_label(color, failure);
         }
         if self.answer.is_empty() {
-            return action;
+            return None;
         }
         ui.separator();
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.label(&self.answer);
+                let mut asked = None;
                 for block in sql_blocks(&self.answer) {
                     ui.separator();
-                    action = action.or_else(|| show_block(ui, &block));
+                    asked = asked.or(show_block(ui, &block));
                 }
-                action
+                asked
             })
             .inner
     }
 }
 
-/// Which of the panel's buttons the user used this frame.
+/// The panel's buttons: which are usable this frame, and which of those the user used.
 #[derive(Default)]
-struct Presses {
-    ask: bool,
-    explain: bool,
-    optimize: bool,
-    format: bool,
-    fix: bool,
-    cancel: bool,
-}
-
-/// Which of the panel's buttons are usable this frame.
-struct Usable {
+struct Buttons {
     ask: bool,
     explain: bool,
     optimize: bool,
@@ -268,9 +251,9 @@ struct Usable {
 
 /// What the buttons can do: no task without a provider or while a request runs, `Ask` only with a
 /// question, `Fix error` only with an error to fix, `Cancel` only while a request runs.
-fn usable(input: &str, provider: Option<i64>, has_error: bool, running: bool) -> Usable {
+fn usable(input: &str, provider: Option<i64>, has_error: bool, running: bool) -> Buttons {
     let sendable = provider.is_some() && !running;
-    Usable {
+    Buttons {
         ask: sendable && !input.trim().is_empty(),
         explain: sendable,
         optimize: sendable,
@@ -280,18 +263,23 @@ fn usable(input: &str, provider: Option<i64>, has_error: bool, running: bool) ->
     }
 }
 
+/// One button of the panel: true when it is enabled and was clicked.
+fn click_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
+    ui.add_enabled(enabled, egui::Button::new(label)).clicked()
+}
+
 /// What the presses mean: `Cancel` first, else the first pressed task, asked of the selected
 /// provider with the row flag of this frame.
 fn action(
-    presses: &Presses,
+    pressed: &Buttons,
     input: &str,
     provider: Option<i64>,
     include_rows: bool,
 ) -> Option<AiAction> {
-    if presses.cancel {
+    if pressed.cancel {
         return Some(AiAction::Cancel);
     }
-    let task = pressed_task(presses, input)?;
+    let task = pressed_task(pressed, input)?;
     Some(AiAction::Request {
         task,
         include_rows,
@@ -301,21 +289,21 @@ fn action(
 
 /// The task of the first pressed task button; `Ask` carries the question without the whitespace
 /// around it, and nothing when the box holds only whitespace.
-fn pressed_task(presses: &Presses, input: &str) -> Option<Task> {
-    if presses.ask {
+fn pressed_task(pressed: &Buttons, input: &str) -> Option<Task> {
+    if pressed.ask {
         let question = input.trim();
         return (!question.is_empty()).then(|| Task::Ask(question.to_owned()));
     }
-    if presses.explain {
+    if pressed.explain {
         return Some(Task::Explain);
     }
-    if presses.optimize {
+    if pressed.optimize {
         return Some(Task::Optimize);
     }
-    if presses.format {
+    if pressed.format {
         return Some(Task::Format);
     }
-    presses.fix.then_some(Task::FixError)
+    pressed.fix.then_some(Task::FixError)
 }
 
 /// One SQL block of the answer: its code and the three things to do with it.
@@ -359,27 +347,43 @@ mod tests {
         }
     }
 
-    /// A panel following request 1 of provider 7, with a question typed in.
+    /// A panel following request 1, with a question typed in and nothing running around it.
     fn asking() -> AiPanel {
         let mut panel = AiPanel::new();
-        panel.provider = Some(7);
         panel.input = "which orders are late?".to_owned();
         panel.started(1);
         panel
     }
 
-    /// One frame of the panel; `focused` first gives the question box the keyboard.
+    /// One panel on one provider the profile may use, ready to be asked.
+    fn asked_of() -> (AiPanel, egui::Context, Vec<AiProvider>) {
+        (
+            AiPanel::new(),
+            egui::Context::default(),
+            vec![provider(1, "local-model", true)],
+        )
+    }
+
+    /// One frame of the panel: the action it asked for and what it drew.
+    ///
+    /// `focused` first gives the question box the keyboard, `has_error` whether the session has an
+    /// error for `Fix error` to fix.
     fn frame(
         panel: &mut AiPanel,
         ctx: &egui::Context,
-        events: Vec<egui::Event>,
+        events: impl IntoIterator<Item = egui::Event>,
         focused: bool,
+        has_error: bool,
         providers: &[&AiProvider],
-    ) -> Option<AiAction> {
+    ) -> (Option<AiAction>, egui::FullOutput) {
         let mut asked = None;
         let mut output = ctx.run_ui(
             egui::RawInput {
-                events,
+                events: events.into_iter().collect(),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 2000.0),
+                )),
                 ..Default::default()
             },
             |ui| {
@@ -387,11 +391,59 @@ mod tests {
                     let question = ui.make_persistent_id(QUESTION_ID);
                     ui.ctx().memory_mut(|memory| memory.request_focus(question));
                 }
-                asked = panel.show(ui, providers, false);
+                asked = panel.show(ui, providers, has_error);
             },
         );
         output.textures_delta.clear();
-        asked
+        (asked, output)
+    }
+
+    /// The text shapes drawn with exactly this galley text, in draw order.
+    fn drawn(output: &egui::FullOutput, text: &str) -> Vec<egui::epaint::TextShape> {
+        output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(shape) if shape.galley.text() == text => Some(shape.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Press and release on the `index`th widget drawn with this label: one click on it.
+    fn click(output: &egui::FullOutput, label: &str, index: usize) -> Vec<egui::Event> {
+        let shape = drawn(output, label)
+            .into_iter()
+            .nth(index)
+            .unwrap_or_else(|| panic!("`{label}` is not drawn {index}+ times"));
+        let pos = shape.pos + shape.galley.rect.center().to_vec2();
+        [
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+        .to_vec()
+    }
+
+    /// The Ctrl+Enter key press.
+    fn ctrl_enter() -> egui::Event {
+        egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL,
+        }
     }
 
     // The panel follows one request: a chunk of the request it replaced, or of one the app has not
@@ -508,14 +560,17 @@ mod tests {
         assert!(!idle.cancel);
 
         let busy = usable("why?", Some(1), true, true);
-        assert!(!busy.ask && !busy.explain && !busy.optimize && !busy.format && !busy.fix);
+        assert!(
+            !busy.ask && !busy.explain && !busy.optimize && !busy.format && !busy.fix,
+            "the task buttons wait for the running request"
+        );
         assert!(busy.cancel);
     }
 
     // A question of only spaces and a panel without a provider must send nothing: the first makes
     // the provider answer an empty task, the second has no command to run at all.
     #[test]
-    fn a_blank_question_or_a_missing_provider_usables_no_task() {
+    fn a_blank_question_or_a_missing_provider_allows_no_task() {
         let blank = usable("  \n ", Some(1), false, false);
         assert!(!blank.ask);
         assert!(
@@ -532,52 +587,62 @@ mod tests {
     }
 
     // Each button asks for its own task: one swapped arm sends the Optimize prompt under the
-    // Format button and the user gets a rewritten query where they wanted indentation.
+    // Format button and the user gets a rewritten query where they wanted indentation. Two presses
+    // in one frame take the first button, or the answer depends on the order events arrive in.
     #[test]
     fn each_button_asks_for_its_own_task() {
-        let asked = |presses| {
-            action(&presses, "why?", Some(7), false).map(|action| match action {
+        let asked = |buttons| {
+            action(&buttons, "why?", Some(7), false).map(|action| match action {
                 AiAction::Request { task, .. } => task,
                 other => panic!("a task button asks for a request, not {other:?}"),
             })
         };
         assert_eq!(
-            asked(Presses {
+            asked(Buttons {
                 ask: true,
-                ..Presses::default()
+                ..Buttons::default()
             }),
             Some(Task::Ask("why?".to_owned()))
         );
         assert_eq!(
-            asked(Presses {
+            asked(Buttons {
                 explain: true,
-                ..Presses::default()
+                ..Buttons::default()
             }),
             Some(Task::Explain)
         );
         assert_eq!(
-            asked(Presses {
+            asked(Buttons {
                 optimize: true,
-                ..Presses::default()
+                ..Buttons::default()
             }),
             Some(Task::Optimize)
         );
         assert_eq!(
-            asked(Presses {
+            asked(Buttons {
                 format: true,
-                ..Presses::default()
+                ..Buttons::default()
             }),
             Some(Task::Format)
         );
         assert_eq!(
-            asked(Presses {
+            asked(Buttons {
                 fix: true,
-                ..Presses::default()
+                ..Buttons::default()
             }),
             Some(Task::FixError)
         );
         assert_eq!(
-            asked(Presses::default()),
+            asked(Buttons {
+                explain: true,
+                format: true,
+                ..Buttons::default()
+            }),
+            Some(Task::Explain),
+            "the first button wins"
+        );
+        assert_eq!(
+            asked(Buttons::default()),
             None,
             "a frame without a press asks for nothing"
         );
@@ -587,42 +652,19 @@ mod tests {
     // only spaces asks for nothing rather than an empty question.
     #[test]
     fn ask_carries_the_trimmed_question() {
-        let presses = Presses {
+        let buttons = Buttons {
             ask: true,
-            ..Presses::default()
+            ..Buttons::default()
         };
         assert_eq!(
-            action(&presses, "  which orders\n are late? \n", Some(7), false),
+            action(&buttons, "  which orders\n are late? \n", Some(7), false),
             Some(AiAction::Request {
                 task: Task::Ask("which orders\n are late?".to_owned()),
                 include_rows: false,
                 provider_id: 7,
             })
         );
-        assert_eq!(action(&presses, "   \n ", Some(7), false), None);
-    }
-
-    // The checkbox and the combo have to reach the request: a hardcoded false makes `include
-    // results` do nothing, and the default provider instead of the selected one runs a command the
-    // user never picked.
-    #[test]
-    fn a_request_carries_the_row_flag_and_the_selected_provider() {
-        assert_eq!(
-            action(
-                &Presses {
-                    optimize: true,
-                    ..Presses::default()
-                },
-                "",
-                Some(3),
-                true
-            ),
-            Some(AiAction::Request {
-                task: Task::Optimize,
-                include_rows: true,
-                provider_id: 3,
-            })
-        );
+        assert_eq!(action(&buttons, "   \n ", Some(7), false), None);
     }
 
     // Cancel wins over a task pressed in the same frame: turning it into a request would queue a
@@ -631,10 +673,10 @@ mod tests {
     fn cancel_presses_cancel() {
         assert_eq!(
             action(
-                &Presses {
+                &Buttons {
                     ask: true,
                     cancel: true,
-                    ..Presses::default()
+                    ..Buttons::default()
                 },
                 "why?",
                 Some(7),
@@ -646,11 +688,11 @@ mod tests {
 
     // The default provider is preselected, and a provider that left the list (deleted, or not
     // allowed by the profile any more) must not stay selected: the app would be told to run a
-    // command it never offered.
+    // command it never offered. A provider without a stored id cannot be asked at all.
     #[test]
     fn the_default_provider_is_preselected_and_a_gone_one_is_replaced() {
-        let local = provider(1, "local", false);
-        let cloud = provider(2, "cloud", true);
+        let local = provider(1, "local-model", false);
+        let cloud = provider(2, "cloud-model", true);
         let list = [&local, &cloud];
 
         let mut panel = AiPanel::new();
@@ -676,61 +718,357 @@ mod tests {
         let mut panel = AiPanel::new();
         panel.select_provider(&only_local);
         assert_eq!(panel.provider, Some(1), "no default means the first entry");
+
+        let unsaved = AiProvider {
+            id: None,
+            ..provider(0, "not saved yet", true)
+        };
+        panel.select_provider(&[&unsaved]);
+        assert_eq!(
+            panel.provider, None,
+            "a provider with no id cannot be asked"
+        );
     }
 
     // Ctrl+Enter belongs to the question box only: consumed while another widget has focus it
     // steals the editor's run shortcut, ignored in the box it leaves the shortcut of the story dead.
     #[test]
     fn ctrl_enter_asks_only_while_the_question_box_has_focus() {
-        let local = provider(1, "local", true);
-        let list = [&local];
-        let enter = egui::Event::Key {
-            key: egui::Key::Enter,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::CTRL,
-        };
-        let asked = |focused| {
-            let mut panel = AiPanel::new();
-            panel.input = "which orders are late?".to_owned();
-            frame(
-                &mut panel,
-                &egui::Context::default(),
-                vec![enter.clone()],
-                focused,
-                &list,
-            )
-        };
+        let (mut panel, ctx, providers) = asked_of();
+        let list = providers.iter().collect::<Vec<&AiProvider>>();
+        panel.input = "which orders are late?".to_owned();
+
+        let (asked, _) = frame(&mut panel, &ctx, [ctrl_enter()], true, false, &list);
         assert_eq!(
-            asked(true),
+            asked,
             Some(AiAction::Request {
                 task: Task::Ask("which orders are late?".to_owned()),
                 include_rows: false,
                 provider_id: 1,
             })
         );
-        assert_eq!(asked(false), None, "the editor keeps Ctrl+Enter");
+
+        let (mut panel, ctx, providers) = asked_of();
+        let list = providers.iter().collect::<Vec<&AiProvider>>();
+        panel.input = "which orders are late?".to_owned();
+        let (asked, _) = frame(&mut panel, &ctx, [ctrl_enter()], false, false, &list);
+        assert_eq!(asked, None, "the editor keeps Ctrl+Enter");
+    }
+
+    // Ctrl+Enter may not get past the gating of the Ask button: with a request running, or an empty
+    // box, the key would start a second command the app then follows instead of the first. The key
+    // is still taken from the frame, so it neither types a newline nor reaches the editor.
+    #[test]
+    fn ctrl_enter_starts_no_second_request() {
+        let (mut panel, ctx, providers) = asked_of();
+        let list = providers.iter().collect::<Vec<&AiProvider>>();
+        let mut running = asking();
+        let (asked, _) = frame(&mut running, &ctx, [ctrl_enter()], true, false, &list);
+        assert_eq!(asked, None, "a request is already running");
+        assert_eq!(
+            running.input, "which orders are late?",
+            "the key is consumed"
+        );
+
+        let (asked, _) = frame(&mut panel, &ctx, [ctrl_enter()], true, false, &list);
+        assert_eq!(asked, None, "the question box is empty");
+        assert_eq!(panel.input, "", "and not a newline either");
+    }
+
+    // `Fix error` is only there when the session has an error: the flag has to reach the panel
+    // through `show`, or the button is dead on a failed query and alive on a clean one.
+    #[test]
+    fn fix_error_needs_the_error_of_the_session() {
+        let (mut panel, ctx, providers) = asked_of();
+        let list = providers.iter().collect::<Vec<&AiProvider>>();
+        panel.input = "why did that fail?".to_owned();
+
+        let (_, output) = frame(&mut panel, &ctx, [], false, false, &list);
+        let (asked, _) = frame(
+            &mut panel,
+            &ctx,
+            click(&output, "Fix error", 0),
+            false,
+            false,
+            &list,
+        );
+        assert_eq!(asked, None, "nothing to fix");
+
+        let (_, output) = frame(&mut panel, &ctx, [], false, true, &list);
+        let (asked, _) = frame(
+            &mut panel,
+            &ctx,
+            click(&output, "Fix error", 0),
+            false,
+            true,
+            &list,
+        );
+        assert_eq!(
+            asked,
+            Some(AiAction::Request {
+                task: Task::FixError,
+                include_rows: false,
+                provider_id: 1,
+            })
+        );
+    }
+
+    // The combo lists only the providers the app passed (the profile may not use others) and its
+    // choice has to reach the request: a combo bound to the wrong field asks a provider the user
+    // never picked.
+    #[test]
+    fn the_combo_lists_the_allowed_providers_and_reaches_the_request() {
+        let local = provider(1, "local-model", false);
+        let cloud = provider(2, "cloud-model", true);
+        let list = [&local, &cloud];
+        let ctx = egui::Context::default();
+        let mut panel = AiPanel::new();
+        panel.input = "which orders are late?".to_owned();
+
+        let (_, output) = frame(&mut panel, &ctx, [], false, false, &list);
+        assert_eq!(
+            drawn(&output, "cloud-model").len(),
+            1,
+            "the default is preselected"
+        );
+        assert!(
+            drawn(&output, "local-model").is_empty(),
+            "only the closed combo is drawn: the other provider is on the list, waiting"
+        );
+
+        frame(
+            &mut panel,
+            &ctx,
+            click(&output, "cloud-model", 0),
+            false,
+            false,
+            &list,
+        );
+        let (_, output) = frame(&mut panel, &ctx, [], false, false, &list);
+        assert_eq!(
+            drawn(&output, "local-model").len(),
+            1,
+            "the open combo lists every allowed provider"
+        );
+
+        let (picked, output) = frame(
+            &mut panel,
+            &ctx,
+            click(&output, "local-model", 0),
+            false,
+            false,
+            &list,
+        );
+        assert_eq!(picked, None, "choosing a provider asks for nothing yet");
+
+        let (asked, _) = frame(
+            &mut panel,
+            &ctx,
+            click(&output, "Ask", 0),
+            false,
+            false,
+            &list,
+        );
+        assert_eq!(
+            asked,
+            Some(AiAction::Request {
+                task: Task::Ask("which orders are late?".to_owned()),
+                include_rows: false,
+                provider_id: 1,
+            }),
+            "the request goes to the provider picked from the combo"
+        );
+    }
+
+    // `include results` starts off, what the user ticks has to reach the request, and it has to be
+    // off again for the next one: rows would otherwise leave the machine with every later question.
+    #[test]
+    fn the_row_flag_travels_with_the_request_and_resets() {
+        let (mut panel, ctx, providers) = asked_of();
+        let list = providers.iter().collect::<Vec<&AiProvider>>();
+        panel.input = "which orders are late?".to_owned();
+
+        let (_, output) = frame(&mut panel, &ctx, [], false, false, &list);
+        let (asked, output) = frame(
+            &mut panel,
+            &ctx,
+            click(&output, "Ask", 0),
+            false,
+            false,
+            &list,
+        );
+        assert_eq!(
+            asked.map(|action| match action {
+                AiAction::Request { include_rows, .. } => include_rows,
+                other => panic!("Ask asks for a request, not {other:?}"),
+            }),
+            Some(false),
+            "off by default"
+        );
+
+        let (ticked, output) = frame(
+            &mut panel,
+            &ctx,
+            click(&output, INCLUDE_RESULTS, 0),
+            false,
+            false,
+            &list,
+        );
+        assert_eq!(ticked, None, "ticking the box asks for nothing");
+        let (asked, _) = frame(
+            &mut panel,
+            &ctx,
+            click(&output, "Ask", 0),
+            false,
+            false,
+            &list,
+        );
+        assert_eq!(
+            asked.map(|action| match action {
+                AiAction::Request { include_rows, .. } => include_rows,
+                other => panic!("Ask asks for a request, not {other:?}"),
+            }),
+            Some(true),
+            "the tick reaches the request"
+        );
+
+        panel.started(2);
+        panel.apply(&AiEvent::Done { request_id: 2 });
+        let (_, output) = frame(&mut panel, &ctx, [], false, false, &list);
+        let (asked, _) = frame(
+            &mut panel,
+            &ctx,
+            click(&output, "Ask", 0),
+            false,
+            false,
+            &list,
+        );
+        assert_eq!(
+            asked.map(|action| match action {
+                AiAction::Request { include_rows, .. } => include_rows,
+                other => panic!("Ask asks for a request, not {other:?}"),
+            }),
+            Some(false),
+            "off again for the next request"
+        );
+    }
+
+    // One code box per SQL block, and its buttons carry that block: swapped variants, or every
+    // button emitting the same block, puts another query in the editor than the one under the
+    // button the user clicked.
+    #[test]
+    fn each_block_button_carries_its_own_block() {
+        let (mut panel, ctx, providers) = asked_of();
+        let list = providers.iter().collect::<Vec<&AiProvider>>();
+        panel.started(1);
+        panel.apply(&AiEvent::Chunk {
+            request_id: 1,
+            text: "first:\n```sql\nSELECT 1\n```\nsecond:\n```sql\nSELECT 2\n```".to_owned(),
+        });
+        panel.apply(&AiEvent::Done { request_id: 1 });
+
+        let (_, output) = frame(&mut panel, &ctx, [], false, false, &list);
+        assert_eq!(drawn(&output, "Run").len(), 2, "one code box per block");
+        let (asked, _) = frame(
+            &mut panel,
+            &ctx,
+            click(&output, "Insert", 0),
+            false,
+            false,
+            &list,
+        );
+        assert_eq!(asked, Some(AiAction::Insert("SELECT 1".to_owned())));
+        let (asked, _) = frame(
+            &mut panel,
+            &ctx,
+            click(&output, "Replace", 0),
+            false,
+            false,
+            &list,
+        );
+        assert_eq!(asked, Some(AiAction::Replace("SELECT 1".to_owned())));
+        let (asked, _) = frame(
+            &mut panel,
+            &ctx,
+            click(&output, "Run", 1),
+            false,
+            false,
+            &list,
+        );
+        assert_eq!(asked, Some(AiAction::Run("SELECT 2".to_owned())));
+    }
+
+    // The blocks come from `sql_blocks` on the text so far: waiting for the closing fence, or for
+    // Done, keeps the user staring at an answer they cannot use until the command is finished.
+    #[test]
+    fn a_block_is_offered_while_the_answer_is_streaming() {
+        let (mut panel, ctx, providers) = asked_of();
+        let list = providers.iter().collect::<Vec<&AiProvider>>();
+        panel.started(1);
+        let answer = "Sure:\n```sql\nSELECT id\nFROM orders";
+        panel.apply(&AiEvent::Chunk {
+            request_id: 1,
+            text: answer.to_owned(),
+        });
+
+        let (_, output) = frame(&mut panel, &ctx, [], false, false, &list);
+        assert_eq!(
+            drawn(&output, answer).len(),
+            1,
+            "the answer so far is shown as text"
+        );
+        let (asked, _) = frame(
+            &mut panel,
+            &ctx,
+            click(&output, "Insert", 0),
+            false,
+            false,
+            &list,
+        );
+        assert_eq!(
+            asked,
+            Some(AiAction::Insert("SELECT id\nFROM orders".to_owned())),
+            "its open block is already there"
+        );
+    }
+
+    // A failure is the only explanation the user gets, so it is shown in the error colour, and the
+    // next request has to clear it: a red line over a fresh answer reads as a new failure.
+    #[test]
+    fn a_failure_is_shown_in_red_until_the_next_request() {
+        let (mut panel, ctx, providers) = asked_of();
+        let list = providers.iter().collect::<Vec<&AiProvider>>();
+        panel.started(1);
+        panel.apply(&AiEvent::Failed {
+            request_id: 1,
+            message: "exit status 1".to_owned(),
+        });
+
+        let (_, output) = frame(&mut panel, &ctx, [], false, false, &list);
+        let failure = drawn(&output, "exit status 1")
+            .pop()
+            .expect("the failure is shown");
+        assert_eq!(
+            failure.galley.job.sections[0].format.color,
+            ctx.global_style().visuals.error_fg_color,
+            "shown in red"
+        );
+
+        panel.started(2);
+        let (_, output) = frame(&mut panel, &ctx, [], false, false, &list);
+        assert!(
+            drawn(&output, "exit status 1").is_empty(),
+            "the next request clears it"
+        );
     }
 
     // With nothing configured the panel has to say what to do about it, and ask for nothing:
     // otherwise it is a silent row of dead buttons.
     #[test]
     fn no_providers_says_to_configure_one() {
-        let mut panel = AiPanel::new();
-        let mut asked = None;
-        let mut output = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
-            asked = panel.show(ui, &[], false)
-        });
-        output.textures_delta.clear();
+        let (mut panel, ctx, _) = asked_of();
+        let (asked, output) = frame(&mut panel, &ctx, [], false, false, &[]);
         assert_eq!(asked, None);
-        assert!(
-            output
-                .shapes
-                .iter()
-                .any(|clipped| matches!(&clipped.shape, egui::Shape::Text(shape)
-                    if shape.galley.text() == NO_PROVIDERS)),
-            "the panel says: {NO_PROVIDERS}"
-        );
+        assert_eq!(drawn(&output, NO_PROVIDERS).len(), 1);
     }
 }
