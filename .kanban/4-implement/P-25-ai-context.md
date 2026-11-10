@@ -43,3 +43,4 @@ As the AI integration, I want one function that turns the app state into a bound
 - 2026-11-10 `1-requirement` — card written from the user's second feedback round (single-use read-only override, confirm before write per database, cancel, completion, quick search, cell viewer, export/copy, tabs and pinned results, execution plans, definitions, AI via a configured command).
 - 2026-11-10 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
+- 2026-11-10 13:41 kanban-flow: implement on local
