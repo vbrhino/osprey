@@ -351,25 +351,14 @@ fn the_bar_is_filled_with_the_environment_colour_of_the_connected_profile() {
     );
 }
 
-// black on the light test yellow, white on the prod red: an inverted choice makes the bar
-// unreadable exactly where it matters.
+// an inverted choice makes the bar unreadable exactly where it matters: every colour in the
+// palette is light enough to carry dark text.
 #[test]
-fn the_bar_text_is_dark_on_the_light_environments_and_light_on_the_dark_ones() {
-    for environment in [
-        Environment::Local,
-        Environment::Test,
-        Environment::Acceptance,
-    ] {
+fn the_bar_text_stays_readable_on_every_environment_colour() {
+    for environment in Environment::ALL {
         assert_eq!(
             bar_text(environment_color(environment)),
             egui::Color32::BLACK,
-            "{environment:?}"
-        );
-    }
-    for environment in [Environment::Dev, Environment::Production] {
-        assert_eq!(
-            bar_text(environment_color(environment)),
-            egui::Color32::WHITE,
             "{environment:?}"
         );
     }
