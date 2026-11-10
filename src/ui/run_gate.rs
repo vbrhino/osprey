@@ -276,67 +276,74 @@ mod tests {
     }
 
     // Confirm is the answer that lets a write through; if it is wired to the wrong button, the
-    // user's yes is read as a no, or their no as a yes.
+    // user's yes is read as a no.
     #[test]
     fn confirm_button_answers_yes() {
         let ctx = egui::Context::default();
         let mut dialog = dialog();
-        let center = shown(&ctx, &mut dialog)
-            .shapes
-            .iter()
-            .find_map(|clipped| match &clipped.shape {
-                egui::Shape::Text(text) if text.galley.job.text == CONFIRM => {
-                    Some(text.galley.rect.translate(text.pos.to_vec2()).center())
-                }
-                _ => None,
-            })
-            .expect("the drawn Confirm label");
-        let press = egui::Event::PointerButton {
-            pos: center,
-            button: egui::PointerButton::Primary,
-            pressed: true,
-            modifiers: egui::Modifiers::NONE,
-        };
-        let release = egui::Event::PointerButton {
-            pos: center,
-            button: egui::PointerButton::Primary,
-            pressed: false,
-            modifiers: egui::Modifiers::NONE,
-        };
-        let (answer, _) = frame(&ctx, &mut dialog, &[press, release]);
-        assert_eq!(answer, Some(true));
+        assert_eq!(click(&ctx, &mut dialog, CONFIRM), Some(true));
     }
 
-    // The dialog is all that stands between a typed UPDATE and a production database: it names the
-    // question, the database and the reason, and shows only the first ten lines so a long script
-    // still fits on the screen.
+    // Cancel is the only answer that stops a write; if it is wired to `Some(true)`, or dropped, the
+    // user's no runs the script anyway.
     #[test]
-    fn dialog_shows_its_question_and_the_first_ten_lines() {
+    fn cancel_button_answers_no() {
         let ctx = egui::Context::default();
-        let script = (1..=12)
-            .map(|line| format!("SELECT {line}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let mut dialog = ConfirmDialog::new(
-            script,
-            "Sales".to_owned(),
-            ConfirmKind::Write,
-            "DELETE is not allowed".to_owned(),
-        );
-        let text = drawn_text(&shown(&ctx, &mut dialog));
-        assert!(text.contains(&WRITE_TITLE.to_owned()), "{text:?}");
-        assert!(text.contains(&"Database: Sales".to_owned()), "{text:?}");
-        assert!(
-            text.contains(&"DELETE is not allowed".to_owned()),
-            "{text:?}"
-        );
-        let script = text
-            .iter()
-            .find(|drawn| drawn.contains("SELECT 1\n"))
-            .expect("the drawn script");
-        assert!(script.contains("SELECT 10"), "{script}");
-        assert!(!script.contains("SELECT 11"), "{script}");
-        assert!(script.ends_with('\u{2026}'), "{script}");
+        let mut dialog = dialog();
+        assert_eq!(click(&ctx, &mut dialog, CANCEL), Some(false));
+    }
+
+    // The two questions are not the same: one lets a write through a read-only connection for this
+    // run only, the other confirms a write the database allows. A shared or swapped heading tells the
+    // user the wrong thing about what Confirm would do.
+    #[test]
+    fn dialog_names_its_question_for_its_kind() {
+        for (kind, heading) in [
+            (ConfirmKind::Override, OVERRIDE_TITLE),
+            (ConfirmKind::Write, WRITE_TITLE),
+        ] {
+            let ctx = egui::Context::default();
+            let mut dialog = dialog_of(kind);
+            let text = drawn_text(&shown(&ctx, &mut dialog));
+            assert!(
+                text.iter().any(|drawn| drawn == heading),
+                "{kind:?} {text:?}"
+            );
+            assert!(
+                text.iter().any(|drawn| drawn == "Database: Sales"),
+                "{kind:?} {text:?}"
+            );
+            assert!(
+                text.iter().any(|drawn| drawn == "UPDATE is not allowed"),
+                "{kind:?} {text:?}"
+            );
+        }
+    }
+
+    // A long script has to fit on the screen, and the cut has to land exactly at SHOWN_LINES: an
+    // unconditional `…`, or one line too few, hides the statement the user is approving.
+    #[test]
+    fn dialog_cuts_the_script_at_ten_lines() {
+        for (lines, cut) in [(SHOWN_LINES + 2, true), (SHOWN_LINES, false)] {
+            let ctx = egui::Context::default();
+            let mut dialog = ConfirmDialog::new(
+                script(lines),
+                "Sales".to_owned(),
+                ConfirmKind::Write,
+                "UPDATE is not allowed".to_owned(),
+            );
+            let drawn = drawn_text(&shown(&ctx, &mut dialog))
+                .into_iter()
+                .find(|text| text.contains("SELECT 1\n"))
+                .expect("the drawn script");
+            let last = format!("SELECT {}", lines.min(SHOWN_LINES));
+            assert!(drawn.contains(&last), "{drawn}");
+            assert_eq!(drawn.ends_with('\u{2026}'), cut, "{drawn}");
+            if lines > SHOWN_LINES {
+                let first_cut = format!("SELECT {}", SHOWN_LINES + 1);
+                assert!(!drawn.contains(&first_cut), "{drawn}");
+            }
+        }
     }
 
     /// One frame of the dialog: its answer, and the output a backend would consume.
@@ -358,6 +365,33 @@ mod tests {
         frame(ctx, dialog, &[]).1
     }
 
+    /// Presses and releases the left button on the drawn `label`, and returns the dialog's answer.
+    fn click(ctx: &egui::Context, dialog: &mut ConfirmDialog, label: &str) -> Option<bool> {
+        let center = shown(ctx, dialog)
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.job.text == label => {
+                    Some(text.galley.rect.translate(text.pos.to_vec2()).center())
+                }
+                _ => None,
+            })
+            .expect("the drawn label");
+        let press = egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let release = egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(ctx, dialog, &[press, release]).0
+    }
+
     /// The text one frame painted, one entry per run of text.
     fn drawn_text(output: &egui::FullOutput) -> Vec<String> {
         output
@@ -370,12 +404,25 @@ mod tests {
             .collect()
     }
 
+    /// A script of `lines` numbered `SELECT`s, one per line.
+    fn script(lines: usize) -> String {
+        (1..=lines)
+            .map(|line| format!("SELECT {line}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     /// A dialog as the app would open it for a write on a sensitive database.
     fn dialog() -> ConfirmDialog {
+        dialog_of(ConfirmKind::Write)
+    }
+
+    /// The same dialog for one kind of question.
+    fn dialog_of(kind: ConfirmKind) -> ConfirmDialog {
         ConfirmDialog::new(
             "UPDATE t SET a = 1".to_owned(),
             "Sales".to_owned(),
-            ConfirmKind::Write,
+            kind,
             "UPDATE is not allowed".to_owned(),
         )
     }
