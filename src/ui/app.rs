@@ -891,8 +891,8 @@ impl eframe::App for App {
         });
         egui::CentralPanel::default().show(ui, |ui| self.show_results(ui));
 
-        // the plan and definition requests need the objects of the current database, which the app
-        // does not hold yet.
+        // only the run is carried out here; the plan question and the definition are not wired up
+        // in the app yet.
         if let Some(EditorAction::Run(sql)) = asked.inner {
             self.run(sql);
         }

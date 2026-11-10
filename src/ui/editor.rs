@@ -49,13 +49,6 @@ pub enum EditorAction {
     },
 }
 
-/// The SQL a request sends: `Some(sql)` when `requested` was used and the text to run is not blank.
-fn request_sql(requested: bool, text: &str, selection: Option<Range<usize>>) -> Option<String> {
-    requested
-        .then(|| sql_to_run(text, selection).to_owned())
-        .filter(|sql| !sql.is_empty())
-}
-
 /// Shown in an empty editor.
 const HINT: &str = "SQL — Ctrl+Enter or Run";
 
@@ -71,12 +64,15 @@ const LIMIT: usize = 12;
 /// Gap between the text cursor and the popup below it.
 const POPUP_GAP: f32 = 2.0;
 
-/// The completion popup between frames: the word its candidates replace, and which one stands out.
+/// The completion popup between frames: the word its candidates replace, which one stands out,
+/// and whether Ctrl+Space is holding it open.
 struct Completion {
     /// Char range of the word the candidates replace.
     range: Range<usize>,
     /// Index of the selected candidate in the list for that word.
     selected: usize,
+    /// Opened by Ctrl+Space and nothing typed since, so it stays up on a word without letters.
+    held: bool,
 }
 
 /// The keys the editor answers itself, taken out of the input before the `TextEdit` sees them.
@@ -155,46 +151,40 @@ impl Editor {
         let buttons =
             ui.horizontal(|ui| (ui.button("Run").clicked(), ui.button("Explain").clicked()));
 
-        let output = {
-            let mut text = std::mem::take(&mut self.text);
-            let output = egui::TextEdit::multiline(&mut text)
-                .id(id)
-                .code_editor()
-                .desired_width(f32::INFINITY)
-                .desired_rows(12)
-                .hint_text(HINT)
-                .show(ui);
-            self.text = text;
-            output
-        };
+        let output = egui::TextEdit::multiline(&mut self.text)
+            .id(id)
+            .code_editor()
+            .desired_width(f32::INFINITY)
+            .desired_rows(12)
+            .hint_text(HINT)
+            .show(ui);
 
         let cursor = output.cursor_range.map_or(0, |range| range.primary.index.0);
-        let typed_word_char = typed_word_char(ui);
+        let (typed_something, typed_word_char) = typed_chars(ui);
         if keys.dismiss {
             self.completion = None;
         }
-        let was_open = self.completion.is_some();
+        let previous = self.completion.take();
+        let was_open = previous.is_some();
+        let held = previous.as_ref().is_some_and(|previous| previous.held) && !typed_something;
         let (range, candidates) = if keys.complete || typed_word_char || was_open {
             complete(&self.text, cursor, catalog, LIMIT)
         } else {
             (cursor..cursor, Vec::new())
         };
-        let mut selected = self
-            .completion
-            .as_ref()
+        let mut selected = previous
             .filter(|previous| previous.range == range)
             .map_or(0, |previous| previous.selected);
         selected = (selected + keys.down).min(candidates.len().saturating_sub(1));
         selected = selected.saturating_sub(keys.up);
 
-        let accepted = keys
-            .accept
-            .then(|| candidates.get(selected).cloned())
-            .flatten();
+        let accepted = keys.accept.then(|| candidates.get(selected)).flatten();
+        // the popup follows the word under the cursor and closes when a character ends that word;
+        // Ctrl+Space holds it up on a word without letters until something is typed.
         let open = output.response.response.has_focus()
             && accepted.is_none()
             && !candidates.is_empty()
-            && (keys.complete || typed_word_char || was_open);
+            && (keys.complete || typed_word_char || (was_open && (!range.is_empty() || held)));
 
         match accepted {
             Some(candidate) => {
@@ -206,30 +196,25 @@ impl Editor {
                         egui::text::CCursor::new(end),
                     )));
                 state.store(ui.ctx(), id);
-                self.completion = None;
             }
             None if open => {
                 show_popup(ui, popup_pos(&output, cursor), &candidates, selected);
-                self.completion = Some(Completion { range, selected });
+                self.completion = Some(Completion {
+                    range,
+                    selected,
+                    held: held || keys.complete,
+                });
             }
-            None => self.completion = None,
+            None => {}
         }
 
-        let explain = keys.explain.or(buttons.inner.1.then_some(false));
-        if let Some(actual) = explain {
-            return request_sql(true, &self.text, self.selection.clone())
-                .map(|sql| EditorAction::Explain { sql, actual });
-        }
-        if keys.definition {
-            return identifier_at(&self.text, cursor)
-                .map(|(schema, name)| EditorAction::GoToDefinition { schema, name });
-        }
-        request_sql(
-            keys.run || buttons.inner.0,
+        request(
+            &keys,
+            buttons.inner,
             &self.text,
             self.selection.clone(),
+            cursor,
         )
-        .map(EditorAction::Run)
     }
 }
 
@@ -237,6 +222,31 @@ impl Default for Editor {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// The one request a frame makes: a plan question, else a run, else a definition. Blank text asks
+/// for nothing, and a selection narrows the SQL that goes.
+fn request(
+    keys: &Keys,
+    buttons: (bool, bool),
+    text: &str,
+    selection: Option<Range<usize>>,
+    cursor: usize,
+) -> Option<EditorAction> {
+    let (run_clicked, explain_clicked) = buttons;
+    let sql = sql_to_run(text, selection).to_owned();
+    let blank = sql.is_empty();
+    if let Some(actual) = keys.explain.or(explain_clicked.then_some(false)) {
+        return (!blank).then_some(EditorAction::Explain { sql, actual });
+    }
+    if keys.run || run_clicked {
+        return (!blank).then_some(EditorAction::Run(sql));
+    }
+    if keys.definition {
+        return identifier_at(text, cursor)
+            .map(|(schema, name)| EditorAction::GoToDefinition { schema, name });
+    }
+    None
 }
 
 /// The keys the editor answers, taken before the `TextEdit` sees them. While the popup is open it
@@ -298,14 +308,21 @@ fn count_plain_press(input: &mut egui::InputState, key: egui::Key) -> usize {
     presses
 }
 
-/// Was a character that can start a name typed this frame? That is what asks for a popup, and
-/// `complete` reads the word it starts.
-fn typed_word_char(ui: &egui::Ui) -> bool {
+/// What the keyboard typed this frame: whether anything at all, and whether a character that can
+/// start a name was among it. `complete` reads the word such a character starts.
+fn typed_chars(ui: &egui::Ui) -> (bool, bool) {
     ui.input(|input| {
-        input.events.iter().any(|event| {
-            matches!(event, egui::Event::Text(typed) if
-                typed.chars().any(|ch| ch.is_alphabetic() || ch == '_' || ch == '#'))
-        })
+        let mut typed = false;
+        let mut word = false;
+        for event in &input.events {
+            if let egui::Event::Text(text) = event {
+                typed = true;
+                word |= text
+                    .chars()
+                    .any(|ch| ch.is_alphabetic() || ch == '_' || ch == '#');
+            }
+        }
+        (typed, word)
     })
 }
 
@@ -457,27 +474,137 @@ mod tests {
         assert_eq!(sql_to_run(text, Some(20..30)), "");
     }
 
-    // only a trigger asks for something: without one the editor answers nothing.
+    // without a trigger the editor asks for nothing.
     #[test]
-    fn no_press_is_no_request() {
-        assert_eq!(request_sql(false, "SELECT 1", None), None);
-        assert_eq!(request_sql(false, "SELECT 1", Some(0..8)), None);
-    }
-
-    // a trigger on blank text asks for nothing: an empty run would reach the DB thread.
-    #[test]
-    fn a_press_on_blank_text_is_no_request() {
-        assert_eq!(request_sql(true, "   \n ", None), None);
-        assert_eq!(request_sql(true, "SELECT 1;\n   \nGO", Some(9..14)), None);
-    }
-
-    // a trigger sends the trimmed selection, not the whole buffer.
-    #[test]
-    fn a_press_requests_the_trimmed_selection() {
+    fn no_trigger_asks_for_nothing() {
         assert_eq!(
-            request_sql(true, "SELECT 1\nSELECT 2", Some(9..17)),
-            Some("SELECT 2".to_owned())
+            request(&Keys::default(), (false, false), "SELECT 1", None, 0),
+            None
         );
+    }
+
+    // a trigger on blank text asks for nothing: an empty run or an empty plan question would reach
+    // the DB thread.
+    #[test]
+    fn blank_text_asks_for_nothing() {
+        let run = Keys {
+            run: true,
+            ..Default::default()
+        };
+        assert_eq!(request(&run, (false, false), "   \n ", None, 0), None);
+        let explain = Keys {
+            explain: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(
+            request(
+                &explain,
+                (false, false),
+                "SELECT 1;\n   \nGO",
+                Some(9..14),
+                0
+            ),
+            None
+        );
+    }
+
+    // a selection narrows what a run and what a plan question send.
+    #[test]
+    fn a_selection_narrows_the_request() {
+        let run = Keys {
+            run: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            request(&run, (false, false), "SELECT 1\nSELECT 2", Some(9..17), 0),
+            Some(EditorAction::Run("SELECT 2".to_owned()))
+        );
+        let explain = Keys {
+            explain: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(
+            request(
+                &explain,
+                (false, false),
+                "SELECT 1\nSELECT 2",
+                Some(9..17),
+                0
+            ),
+            Some(EditorAction::Explain {
+                sql: "SELECT 2".to_owned(),
+                actual: true
+            })
+        );
+    }
+
+    // a frame answers one thing: the plan question wins over the run, and a definition comes last.
+    #[test]
+    fn one_frame_asks_for_one_thing() {
+        let both = Keys {
+            run: true,
+            explain: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(
+            request(&both, (false, false), "SELECT 1", None, 0),
+            Some(EditorAction::Explain {
+                sql: "SELECT 1".to_owned(),
+                actual: false
+            })
+        );
+        let run_and_definition = Keys {
+            run: true,
+            definition: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            request(
+                &run_and_definition,
+                (false, false),
+                "SELECT * FROM orders",
+                None,
+                18
+            ),
+            Some(EditorAction::Run("SELECT * FROM orders".to_owned()))
+        );
+    }
+
+    // the range counts characters: byte offsets would cut the wrong text after é.
+    #[test]
+    fn apply_candidate_replaces_characters_not_bytes() {
+        let mut text = "SELECT 'héllo' FROM w".to_owned();
+        let cursor = apply_candidate(&mut text, 20..21, "[ware]");
+        assert_eq!(text, "SELECT 'héllo' FROM [ware]");
+        assert_eq!(cursor, 26);
+    }
+
+    // the ends of the range may come in any order: primary..secondary can be reversed.
+    #[test]
+    fn apply_candidate_takes_a_reversed_range() {
+        let (primary, secondary) = (9, 7);
+        let mut text = "SELECT 12".to_owned();
+        let cursor = apply_candidate(&mut text, primary..secondary, "x");
+        assert_eq!(text, "SELECT x");
+        assert_eq!(cursor, 8);
+    }
+
+    // both ends clamp: an unchecked one panics on a non-char boundary past the end.
+    #[test]
+    fn apply_candidate_clamps_a_range_past_the_end() {
+        let mut text = "SELECT é".to_owned();
+        let cursor = apply_candidate(&mut text, 8..12, "1");
+        assert_eq!(text, "SELECT é1");
+        assert_eq!(cursor, 9);
+    }
+
+    // an empty range inserts without eating a character, and the cursor lands behind it.
+    #[test]
+    fn apply_candidate_inserts_on_an_empty_range() {
+        let mut text = "SELECT ".to_owned();
+        let cursor = apply_candidate(&mut text, 7..7, "1");
+        assert_eq!(text, "SELECT 1");
+        assert_eq!(cursor, 8);
     }
 
     /// One frame of the editor: what it asked for, and the shapes it drew.
@@ -816,8 +943,12 @@ mod tests {
         let typed_line = rect_of(&shapes, "SELECT * FROM ord").expect("the typed SQL");
         let candidate = rect_of(&shapes, &label("orders")).expect("the first candidate");
         assert!(
-            candidate.min.y > typed_line.min.y,
+            candidate.min.y >= typed_line.max.y,
             "the popup belongs below the text: {candidate:?} vs {typed_line:?}"
+        );
+        assert!(
+            candidate.min.x > typed_line.min.x,
+            "the popup belongs at the column of the cursor: {candidate:?} vs {typed_line:?}"
         );
     }
 
@@ -882,7 +1013,7 @@ mod tests {
         assert_eq!(editor.text, "SELECT * FROM [orders]");
     }
 
-    // Tab is the other way to accept, and Down decides which candidate it takes.
+    // Down and Up move the selection, and Tab accepts the candidate that stands out.
     #[test]
     fn arrow_keys_move_the_selection_and_tab_accepts() {
         let catalog = many_objects();
@@ -892,12 +1023,18 @@ mod tests {
         let top = top_left(&mut editor, &ctx);
         focus_and_type(&mut editor, &ctx, &catalog, top, "SELECT * FROM obj");
 
-        show(
-            &mut editor,
-            &ctx,
-            &catalog,
-            [key(egui::Key::ArrowDown, egui::Modifiers::NONE)],
-        );
+        for arrow in [
+            egui::Key::ArrowDown,
+            egui::Key::ArrowDown,
+            egui::Key::ArrowUp,
+        ] {
+            show(
+                &mut editor,
+                &ctx,
+                &catalog,
+                [key(arrow, egui::Modifiers::NONE)],
+            );
+        }
         show(
             &mut editor,
             &ctx,
@@ -993,12 +1130,69 @@ mod tests {
         assert!(!drew(&shapes, &label("orders")), "{:?}", drawn(&shapes));
     }
 
+    // a character that cannot be part of a name ends the word: the popup is gone and Enter is the
+    // editor's newline again.
     #[test]
-    fn probe_range() {
-        let cat = many_objects();
-        for text in ["SELECT * FROM obj", "SELECT * FROM obj1"] {
-            let (range, cands) = complete(text, text.chars().count(), &cat, LIMIT);
-            println!("{text:?} range={range:?} n={}", cands.len());
-        }
+    fn typing_a_space_closes_the_popup() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new();
+        let top = top_left(&mut editor, &ctx);
+        focus_and_type(&mut editor, &ctx, &catalog(), top, "SELECT * FROM ord");
+
+        show(&mut editor, &ctx, &catalog(), typed(" "));
+        let shapes = settle(&mut editor, &ctx, &catalog());
+        assert!(!drew(&shapes, &label("orders")), "{:?}", drawn(&shapes));
+
+        show(
+            &mut editor,
+            &ctx,
+            &catalog(),
+            [enter(egui::Modifiers::NONE)],
+        );
+        assert_eq!(editor.text, "SELECT * FROM ord \n");
+    }
+
+    // Shift+Enter is a newline even with the popup open: a consume that ignores the Shift accepts a
+    // candidate instead of the line break the user asked for.
+    #[test]
+    fn shift_enter_writes_a_newline_with_the_popup_open() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new();
+        let top = top_left(&mut editor, &ctx);
+        focus_and_type(&mut editor, &ctx, &catalog(), top, "SELECT * FROM ord");
+
+        show(
+            &mut editor,
+            &ctx,
+            &catalog(),
+            [enter(egui::Modifiers::SHIFT)],
+        );
+        assert_eq!(editor.text, "SELECT * FROM ord\n");
+    }
+
+    // an operator and a digit end the word: what was typed is not a name, so Enter is the newline
+    // the user meant and not a candidate.
+    #[test]
+    fn a_character_that_ends_the_word_closes_the_popup() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new();
+        let top = top_left(&mut editor, &ctx);
+        let shapes = focus_and_type(
+            &mut editor,
+            &ctx,
+            &catalog(),
+            top,
+            "SELECT * FROM orders WHERE note = ",
+        );
+        assert!(!drew(&shapes, "order_id"), "{:?}", drawn(&shapes));
+
+        show(&mut editor, &ctx, &catalog(), typed("1"));
+        show(
+            &mut editor,
+            &ctx,
+            &catalog(),
+            [enter(egui::Modifiers::NONE)],
+        );
+        assert_eq!(editor.text, "SELECT * FROM orders WHERE note = 1\n");
     }
 }
