@@ -636,7 +636,50 @@ mod tests {
                 if database == "tempdb" && message == "not connected"));
     }
 
+    // A plan request waits for an answer under the query_id it sent: an answer of another kind, or
+    // under another id, leaves the plan pane empty while the query it belongs to is still running.
+    #[test]
+    fn explain_answers_its_own_query_while_plans_are_not_implemented() {
+        let worker = spawn(|| {});
+        worker
+            .commands
+            .send(Command::Explain {
+                query_id: 9,
+                sql: "SELECT 1".to_owned(),
+                actual: false,
+            })
+            .unwrap();
+
+        let event = worker.events.recv_timeout(ANSWER_WITHIN).unwrap();
+        assert!(matches!(event, Event::QueryFailed { query_id: 9, message }
+                if message == "not implemented"));
+    }
+
+    // The definition pane matches the answer to the request_id it sent: without one it waits for a
+    // request that can never be answered, and the pane stays empty without a word about why.
+    #[test]
+    fn definition_answers_its_own_request_while_definitions_are_not_implemented() {
+        let worker = spawn(|| {});
+        worker
+            .commands
+            .send(Command::Definition {
+                request_id: 5,
+                database: "tempdb".to_owned(),
+                schema: "dbo".to_owned(),
+                object: "orders".to_owned(),
+            })
+            .unwrap();
+
+        let event = worker.events.recv_timeout(ANSWER_WITHIN).unwrap();
+        assert!(
+            matches!(event, Event::DefinitionFailed { request_id: 5, message }
+                if message == "not implemented")
+        );
+    }
+
     // notify fires once per event: zero leaves the window unpainted, twice repaints it every frame.
+    // A command that answers nothing (LoadCatalog) fires no notify and must not end the thread: the
+    // Disconnect behind it would never be answered.
     #[test]
     fn notify_fires_once_per_event() {
         let notified = Arc::new(AtomicUsize::new(0));
@@ -650,6 +693,9 @@ mod tests {
                 query_id: 1,
                 sql: String::new(),
                 allow_write: false,
+            },
+            Command::LoadCatalog {
+                database: "tempdb".to_owned(),
             },
             Command::Disconnect,
         ] {

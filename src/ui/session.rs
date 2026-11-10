@@ -159,7 +159,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::catalog::{Item, Node};
+    use crate::db::catalog::{CatalogObject, Item, Node, ObjectKind};
     use crate::model::result::ColumnMeta;
 
     fn columns(count: usize) -> Vec<ColumnMeta> {
@@ -534,10 +534,11 @@ mod tests {
         assert_eq!(session.context, None);
     }
 
-    // the app answers the explorer and a failed `USE` itself: if the reducer touched the session
-    // as well, a tree answer would rewrite the status or the rows of the query on screen.
+    // the app answers the explorer, a failed `USE`, plans, definitions and the completion catalog
+    // itself: if the reducer touched the session as well, one of those answers would rewrite the
+    // status or the rows of the query on screen — a `Plan` carries the id of the running query.
     #[test]
-    fn explorer_events_leave_the_session_unchanged() {
+    fn events_the_app_routes_leave_the_session_unchanged() {
         let mut session = Session::default();
         session.apply(Event::Connected {
             server: "Microsoft SQL Server 2022".to_owned(),
@@ -576,6 +577,30 @@ mod tests {
             Event::UseFailed {
                 database: "ontbrekend".to_owned(),
                 message: "Cannot open database".to_owned(),
+            },
+            Event::Plan {
+                query_id: id,
+                xml: vec!["<ShowPlanXML />".to_owned()],
+            },
+            Event::Definition {
+                request_id: 8,
+                text: "CREATE VIEW dbo.orders AS SELECT 1".to_owned(),
+            },
+            Event::DefinitionFailed {
+                request_id: 8,
+                message: "not implemented".to_owned(),
+            },
+            Event::Catalog {
+                database: "master".to_owned(),
+                objects: vec![CatalogObject {
+                    schema: "dbo".to_owned(),
+                    name: "orders".to_owned(),
+                    kind: ObjectKind::Table,
+                    columns: vec![Item {
+                        name: "id".to_owned(),
+                        detail: "int".to_owned(),
+                    }],
+                }],
             },
         ] {
             session.apply(event);
