@@ -221,6 +221,38 @@ fn send_query(worker: &WorkerHandle, sql: &str, allow_write: bool) {
         .unwrap();
 }
 
+/// Sends one `Explain` with `actual`; its answer is read by [`collect`].
+fn send_plan(worker: &WorkerHandle, sql: &str, actual: bool) {
+    worker
+        .commands
+        .send(Command::Explain {
+            query_id: 1,
+            sql: sql.to_owned(),
+            actual,
+        })
+        .unwrap();
+}
+
+/// Asks for the plan of `sql`, estimated or of a real run, and collects its events up to and
+/// including its end.
+fn run_plan(worker: &WorkerHandle, sql: &str, actual: bool) -> Vec<Event> {
+    send_plan(worker, sql, actual);
+    collect(worker, QUERY_WITHIN)
+}
+
+/// The plan XML the UI was given, from the `Plan` event these events answer.
+fn plan_xml(events: &[Event]) -> Vec<&str> {
+    events
+        .iter()
+        .find_map(|event| match event {
+            Event::Plan {
+                query_id: 1, xml, ..
+            } => Some(xml.iter().map(String::as_str).collect()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no Plan event for this query: {events:?}"))
+}
+
 /// Collects events until a query ends, or until `within` has gone by without one.
 fn collect(worker: &WorkerHandle, within: Duration) -> Vec<Event> {
     let deadline = Instant::now() + within;
@@ -328,6 +360,7 @@ fn sequence(events: &[Event]) -> Vec<String> {
             Event::Rows { set_index, .. } => format!("rows({set_index})"),
             Event::QueryDone { .. } => "done".to_owned(),
             Event::QueryFailed { .. } => "failed".to_owned(),
+            Event::Plan { .. } => "plan".to_owned(),
             other => format!("{other:?}"),
         };
         if seen.last().is_none_or(|last| *last != entry) {
@@ -1203,5 +1236,273 @@ fn a_failed_connect_clears_the_connection_it_replaces() {
         matches!(worker.events.recv_timeout(QUERY_WITHIN).unwrap(),
             Event::QueryFailed { query_id: 3, message } if message == "not connected"),
         "a query ran on a connection the UI was told had failed"
+    );
+}
+
+// An estimated plan is the server's own XML for the script, and nothing of that script runs: the UI
+// gets one document per statement, and no result set is announced for it — a set opened for a plan
+// would put plan XML in the grid.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn an_estimated_plan_is_plan_xml_and_opens_no_result_set() {
+    let worker = connected_worker();
+
+    let events = run_plan(&worker, "SELECT * FROM sys.objects", false);
+    assert_eq!(sequence(&events), ["plan", "done"]);
+    assert!(
+        matches!(events.last(), Some(Event::QueryDone { total_rows: 0, .. })),
+        "a script that never ran has no rows to count"
+    );
+
+    let xml = plan_xml(&events);
+    assert_eq!(xml.len(), 1, "one plan for the one statement");
+    assert!(
+        xml[0].contains("<ShowPlanXML"),
+        "the plan is the server's own showplan XML: {}",
+        xml[0]
+    );
+
+    // SHOWPLAN_XML is off again: the run after the plan answers with rows, not with a plan.
+    let events = run_query(&worker, "SELECT 1 AS one");
+    assert_eq!(
+        sequence(&events),
+        ["started(0)", "rows(0)", "done"],
+        "the session was still planning, so this run came back as a plan"
+    );
+    assert_eq!(chunk_of(&events, 0).cell(0, 0), Some("1"));
+}
+
+// Nothing of an estimated plan executes, so the read-only gate is not asked about it — and the write
+// it planned is still not there afterwards. The trancount probe witnesses the backstop transaction
+// being closed again: a rollback sent while the server was still planning would leave it open, and
+// this query's own transaction would nest in it.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn an_estimated_plan_on_a_read_only_connection_is_not_refused_and_writes_nothing() {
+    let worker = read_only_worker();
+
+    let events = run_plan(&worker, "SELECT 1 AS x INTO #planned", false);
+    assert_eq!(
+        sequence(&events),
+        ["plan", "done"],
+        "the gate refused a script the server never runs"
+    );
+
+    let events = run_query(
+        &worker,
+        "SELECT OBJECT_ID('tempdb..#planned') AS t, @@TRANCOUNT AS trancount",
+    );
+    assert_eq!(
+        chunk_of(&events, 0).cell(0, 0),
+        None,
+        "the planned SELECT INTO really ran"
+    );
+    assert_eq!(
+        chunk_of(&events, 0).cell(0, 1),
+        Some("1"),
+        "one transaction for this probe, not one nested in a transaction the plan left open"
+    );
+}
+
+// A script that changes the plan request itself would have its later batches run for real, with the
+// gate skipped because an estimated plan runs nothing: on a read-only connection such a script is
+// refused before a byte of it goes out.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn an_estimated_plan_that_changes_showplan_on_a_read_only_connection_is_refused() {
+    let worker = read_only_worker();
+
+    let events = run_plan(
+        &worker,
+        "SET SHOWPLAN_XML OFF\nGO\nSELECT 1 AS x INTO #planned",
+        false,
+    );
+    assert_eq!(sequence(&events), ["failed"], "no plan came back");
+    assert!(
+        matches!(events.last(), Some(Event::QueryFailed { message, .. })
+            if message.starts_with("read-only connection:")),
+        "the user sees the gate's own words: {events:?}"
+    );
+
+    let events = run_query(&worker, "SELECT OBJECT_ID('tempdb..#planned') AS t");
+    assert_eq!(
+        chunk_of(&events, 0).cell(0, 0),
+        None,
+        "the refused script still ran its SELECT INTO"
+    );
+}
+
+// Every batch of the script is planned for itself: an XML list started over per batch would leave the
+// UI with the plan of the last batch only.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn an_estimated_plan_comes_as_one_document_per_batch() {
+    let worker = connected_worker();
+
+    let events = run_plan(&worker, "SELECT 1 AS one\nGO\nSELECT 2 AS two", false);
+    assert_eq!(sequence(&events), ["plan", "done"]);
+    assert_eq!(
+        plan_xml(&events).len(),
+        2,
+        "one plan for each of the two batches"
+    );
+}
+
+// An actual plan is a run: the grid gets its rows as usual, and the plan of that run comes as one
+// document beside them, without a result set of its own.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn an_actual_plan_streams_its_rows_and_adds_one_plan() {
+    let worker = connected_worker();
+
+    let events = run_plan(&worker, "SELECT TOP 5 name FROM sys.objects", true);
+    assert_eq!(sequence(&events), ["started(0)", "rows(0)", "plan", "done"]);
+    assert_eq!(chunks(&events), [(0, 5)], "the run really read five rows");
+    assert!(
+        matches!(events.last(), Some(Event::QueryDone { total_rows: 5, .. })),
+        "the rows of the run count, the XML of the plan does not"
+    );
+
+    let xml = plan_xml(&events);
+    assert_eq!(xml.len(), 1, "one plan for the one statement");
+    assert!(
+        xml[0].contains("<ShowPlanXML"),
+        "an actual plan is the server's own showplan XML: {}",
+        xml[0]
+    );
+
+    // STATISTICS XML is off again: the run after the plan carries no plan.
+    let events = run_query(&worker, "SELECT 1 AS one");
+    assert_eq!(
+        sequence(&events),
+        ["started(0)", "rows(0)", "done"],
+        "the session was still reporting statistics, so this run came with a plan"
+    );
+}
+
+// A plan set is no set in the grid's numbering and no statement loses its plan: with two statements
+// the second result set is still set 1, and both statements come back planned.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn an_actual_plan_numbers_only_its_result_sets_and_plans_every_statement() {
+    let worker = connected_worker();
+
+    let events = run_plan(&worker, "SELECT 1 AS a; SELECT 2 AS b", true);
+    assert_eq!(
+        sequence(&events),
+        [
+            "started(0)",
+            "rows(0)",
+            "started(1)",
+            "rows(1)",
+            "plan",
+            "done"
+        ],
+        "a plan set numbered as a result set would push the second set to started(2)"
+    );
+    assert_eq!(chunks(&events), [(0, 1), (1, 1)]);
+    assert!(
+        matches!(events.last(), Some(Event::QueryDone { total_rows: 2, .. })),
+        "both statements ran, and neither plan's XML counts as a row"
+    );
+    assert_eq!(
+        plan_xml(&events).len(),
+        2,
+        "one plan for each of the two statements"
+    );
+}
+
+// An actual plan really runs its script, so the read-only gate stands between it and a write, exactly
+// as it does for a run.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn an_actual_plan_on_a_read_only_connection_is_refused_before_it_runs() {
+    let worker = read_only_worker();
+
+    let events = run_plan(&worker, "SELECT 1 AS x INTO #written", true);
+    assert_eq!(
+        sequence(&events),
+        ["failed"],
+        "nothing ran and no plan came back"
+    );
+    assert!(
+        matches!(events.last(), Some(Event::QueryFailed { message, .. })
+            if message.starts_with("read-only connection:")),
+        "the user sees the gate's own words: {events:?}"
+    );
+
+    let events = run_query(&worker, "SELECT OBJECT_ID('tempdb..#written') AS t");
+    assert_eq!(
+        chunk_of(&events, 0).cell(0, 0),
+        None,
+        "the refused plan still ran its SELECT INTO"
+    );
+}
+
+// The plan request is undone after a batch that failed, for both kinds of plan, and the plans of the
+// batches that did come back are still sent: a session left planning would answer every later run
+// with a plan instead of rows.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn a_plan_with_a_failing_batch_still_turns_its_request_off() {
+    for actual in [false, true] {
+        let worker = connected_worker();
+
+        let events = run_plan(
+            &worker,
+            "SELECT 1 AS one\nGO\nSELECT * FROM dbo.no_such_table",
+            actual,
+        );
+        let mut expected = if actual {
+            vec!["started(0)", "rows(0)"]
+        } else {
+            Vec::new()
+        };
+        expected.extend(["plan", "failed"]);
+        assert_eq!(
+            sequence(&events),
+            expected,
+            "the plan of the batch that came back is held back by the one that failed \
+             (actual: {actual})"
+        );
+        assert_eq!(
+            plan_xml(&events).len(),
+            1,
+            "the failed batch has no plan (actual: {actual})"
+        );
+
+        let events = run_query(&worker, "SELECT 1 AS one");
+        assert_eq!(
+            sequence(&events),
+            ["started(0)", "rows(0)", "done"],
+            "the failed plan left the session planning, so this run came back as a plan \
+             (actual: {actual})"
+        );
+    }
+}
+
+// A plan request is cancelled like the run it plans: the query stops, its connection goes with it and
+// reopens, and the session that answers afterwards plans nothing.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn cancelling_a_plan_reopens_the_connection_it_cancelled() {
+    let worker = connected_worker();
+
+    send_plan(&worker, "WAITFOR DELAY '00:00:30'", true);
+    let (events, took) = cancel_and_collect(&worker);
+    assert!(
+        matches!(events.last(), Some(Event::QueryFailed { message, .. }) if message == "cancelled"),
+        "the cancel did not end a plan request that had sent nothing: {events:?}"
+    );
+    assert!(
+        took < CANCEL_WITHIN,
+        "the cancel took {took:?} to reach the plan request and reopen its connection"
+    );
+
+    let events = run_query(&worker, "SELECT 1 AS one");
+    assert_eq!(
+        sequence(&events),
+        ["started(0)", "rows(0)", "done"],
+        "the reopened connection was still asking for plans"
     );
 }
