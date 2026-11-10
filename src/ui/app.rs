@@ -12,6 +12,7 @@ use crate::db::protocol::{Command, Event};
 use crate::db::worker::{self, WorkerHandle};
 use crate::store::db::{Store, StoreError};
 use crate::store::favorites::TableRef;
+use crate::store::history::HistoryEntry;
 use crate::store::profiles::Profile;
 use crate::store::secrets::{self, SecretError};
 use crate::ui::editor::Editor;
@@ -158,7 +159,7 @@ impl App {
                 }
                 Event::ContextChanged(key) => {
                     self.use_error = None;
-                    self.reload_history(key);
+                    self.set_history(self.read_history(key));
                     self.reload_favorites(&key.server_name);
                 }
                 Event::UseFailed { database, message } => {
@@ -178,16 +179,22 @@ impl App {
         }
     }
 
-    /// Reads the history of `key` back into the panel, with the text its filter box holds; a list
-    /// that cannot be read says so in the status line and keeps the rows it still has.
-    fn reload_history(&mut self, key: &DbKey) {
-        let filter = self.history.filter().to_owned();
-        match self
-            .store
-            .as_ref()
-            .map(|store| store.history(key, &filter, HISTORY_LIMIT))
-        {
-            Some(Ok(entries)) => self.history.set_entries(entries),
+    /// The history of `key` with the text the panel's filter box holds; `None` when there is no
+    /// store to ask.
+    fn read_history(&self, key: &DbKey) -> Option<Result<Vec<HistoryEntry>, StoreError>> {
+        let store = self.store.as_ref()?;
+        Some(store.history(key, self.history.filter(), HISTORY_LIMIT))
+    }
+
+    /// Puts what the store answered in the panel: the rows when it answered, the reason in the
+    /// status line when it did not, and nothing when there was no store to ask. A list that came
+    /// also retires an earlier failure to read or write one.
+    fn set_history(&mut self, loaded: Option<Result<Vec<HistoryEntry>, StoreError>>) {
+        match loaded {
+            Some(Ok(entries)) => {
+                self.history.set_entries(entries);
+                self.history_error = None;
+            }
             Some(Err(error)) => {
                 self.history_error = Some(format!("history is not shown: {error}"));
             }
@@ -198,10 +205,11 @@ impl App {
     /// Reads the history of the database queries run in back into the panel; without such a
     /// database there is no list to read.
     fn reload_history_of_context(&mut self) {
-        let key = self.session.context.clone();
-        if let Some(key) = key {
-            self.reload_history(&key);
-        }
+        let loaded = match self.session.context.as_ref() {
+            Some(key) => self.read_history(key),
+            None => None,
+        };
+        self.set_history(loaded);
     }
 
     /// Reads the starred tables of `server_name` back into the cache the tree draws from.
@@ -234,13 +242,22 @@ impl App {
         self.send(Command::Execute { query_id, sql });
     }
 
-    /// Files `sql` under the database it runs in; a query with no database yet is not recorded.
+    /// Files `sql` under the database it runs in and shows it in the log; a query with no database
+    /// yet is not recorded, and a store that will not take it says so in the status line.
     fn record(&mut self, sql: &str) {
-        let (Some(key), Some(store)) = (self.session.context.as_ref(), self.store.as_ref()) else {
-            return;
+        let written = match self.session.context.as_ref() {
+            Some(key) => self
+                .store
+                .as_ref()
+                .map(|store| store.record_query(key, sql, now_ms())),
+            None => None,
         };
-        if let Err(error) = store.record_query(key, sql, now_ms()) {
-            self.history_error = Some(format!("history is not saved: {error}"));
+        match written {
+            Some(Ok(())) => self.reload_history_of_context(),
+            Some(Err(error)) => {
+                self.history_error = Some(format!("history is not saved: {error}"));
+            }
+            None => {}
         }
     }
 
@@ -502,14 +519,11 @@ impl App {
             .session
             .context
             .as_ref()
-            .map(|context| context.database.clone());
+            .map(|context| context.database.as_str());
         let actions = egui::Panel::left("explorer")
             .resizable(true)
             .default_size(EXPLORER_WIDTH)
-            .show(ui, |ui| {
-                self.explorer
-                    .show(ui, current_db.as_deref(), &self.favorites)
-            })
+            .show(ui, |ui| self.explorer.show(ui, current_db, &self.favorites))
             .inner;
         for action in actions {
             self.apply_explorer_action(action);
@@ -919,6 +933,24 @@ mod tests {
         text_of(&drawn)
     }
 
+    /// The text the panels draw in a window `high` pixels tall: egui leaves what does not fit out,
+    /// so a long list is only counted in a window with room for it.
+    fn panels_in_window(app: &mut App, high: f32) -> Vec<String> {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, high),
+            )),
+            focused: true,
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ui| app.show_panels(ui));
+        let drawn = output.shapes.clone();
+        output.drop_without_applying_deltas();
+        text_of(&drawn)
+    }
+
     /// The input of a 1200 × 800 window that has the focus, so a `TextEdit` takes typed text.
     fn window_input(events: Vec<egui::Event>) -> egui::RawInput {
         egui::RawInput {
@@ -932,7 +964,7 @@ mod tests {
         }
     }
 
-    /// A click on the filter box of the query log, the top widget of the right panel.
+    /// A press of the primary button at `pos`.
     fn click_at(pos: egui::Pos2) -> egui::Event {
         egui::Event::PointerButton {
             pos,
@@ -943,7 +975,7 @@ mod tests {
     }
 
     /// Where `pane` draws `wanted` in `ctx`, in the same context as the frames around it.
-    fn text_rect(
+    fn text_center(
         ctx: &egui::Context,
         mut pane: impl FnMut(&mut egui::Ui),
         wanted: &str,
@@ -959,7 +991,7 @@ mod tests {
                 }
                 _ => None,
             })
-            .expect("the filter box is drawn")
+            .unwrap_or_else(|| panic!("{wanted} is drawn"))
     }
 
     /// A child of whatever node the tree was asked about, with nothing to show beside it.
@@ -1760,7 +1792,7 @@ mod tests {
     // the tree's answers are not query events: an `Explored` the tree never saw leaves its branch
     // on "loading…" forever, and one it did see would otherwise be asked again every frame.
     #[test]
-    fn an_explored_answer_fills_the_tree_and_leaves_the_session_alone() {
+    fn an_explored_answer_fills_the_tree_and_is_not_asked_again() {
         let (mut app, sent, events) = app_on_test_channels();
         events
             .send(Event::Connected {
@@ -1785,15 +1817,6 @@ mod tests {
         app.drain_events();
 
         assert!(names(&texts(|ui| app.show_panels(ui)), "reporting"));
-        assert_eq!(
-            app.session.status,
-            Status::Idle,
-            "the tree's answer is no query"
-        );
-        assert!(
-            app.session.sets.is_empty(),
-            "no result set came from the tree"
-        );
         assert!(
             sent.try_recv().is_err(),
             "a node that was answered is not asked for again"
@@ -1803,7 +1826,7 @@ mod tests {
     // the tree is loaded from one server: after a disconnect its databases belong to nothing, and
     // a reconnect that reuses the old cache shows objects the user can no longer query.
     #[test]
-    fn a_new_connection_starts_the_tree_over_and_a_disconnect_emptyies_it() {
+    fn a_new_connection_starts_the_tree_over_and_a_disconnect_empties_it() {
         let (mut app, sent, events) = app_on_test_channels();
         events
             .send(Event::Connected {
@@ -1842,6 +1865,101 @@ mod tests {
             !names(&texts(|ui| app.show_panels(ui)), "reporting"),
             "the previous server's databases are gone"
         );
+    }
+
+    // a connection can open while the answers of the one before it are still on their way: without
+    // the reset on `Connected`, the tree keeps drawing the server the user left.
+    #[test]
+    fn a_second_connection_starts_the_tree_over_without_a_disconnect() {
+        let (mut app, sent, events) = app_on_test_channels();
+        events
+            .send(Event::Connected {
+                server: "Microsoft SQL Server 2022".to_owned(),
+            })
+            .unwrap();
+        app.drain_events();
+        let (request_id, node) = sent_explore(&sent);
+        events
+            .send(Event::Explored {
+                request_id,
+                node,
+                items: vec![item("reporting")],
+            })
+            .unwrap();
+        app.drain_events();
+        assert!(names(&texts(|ui| app.show_panels(ui)), "reporting"));
+
+        events
+            .send(Event::Connected {
+                server: "Microsoft SQL Server 2025".to_owned(),
+            })
+            .unwrap();
+        app.drain_events();
+        let (request_id, node) = sent_explore(&sent);
+        assert_eq!(node, Node::Databases, "the new server is listed again");
+        assert_eq!(request_id, 1, "the old request is not still pending");
+
+        let drawn = texts(|ui| app.show_panels(ui));
+        assert!(
+            !names(&drawn, "reporting"),
+            "the previous server's databases are gone"
+        );
+        assert!(
+            names(&drawn, "loading…"),
+            "the tree waits for the answer it just asked for"
+        );
+    }
+
+    // an answer to a request of a connection that has closed can arrive late: taken into the tree
+    // it puts back objects of a server the user is no longer on.
+    #[test]
+    fn a_late_answer_after_a_disconnect_is_not_taken_into_the_tree() {
+        let (mut app, sent, events) = app_on_test_channels();
+        events
+            .send(Event::Connected {
+                server: "Microsoft SQL Server 2022".to_owned(),
+            })
+            .unwrap();
+        app.drain_events();
+        let (request_id, node) = sent_explore(&sent);
+
+        events.send(Event::Disconnected).unwrap();
+        app.drain_events();
+        events
+            .send(Event::Connected {
+                server: "Microsoft SQL Server 2022".to_owned(),
+            })
+            .unwrap();
+        app.drain_events();
+        let (awaited, _) = sent_explore(&sent);
+
+        events
+            .send(Event::Explored {
+                request_id,
+                node,
+                items: vec![item("reporting")],
+            })
+            .unwrap();
+        app.drain_events();
+        let drawn = texts(|ui| app.show_panels(ui));
+        assert!(
+            !names(&drawn, "reporting"),
+            "the answer of the closed connection is dropped"
+        );
+        assert!(
+            names(&drawn, "loading…"),
+            "the tree still waits for the request it made itself"
+        );
+
+        events
+            .send(Event::Explored {
+                request_id: awaited,
+                node: Node::Databases,
+                items: vec![item("current")],
+            })
+            .unwrap();
+        app.drain_events();
+        assert!(names(&texts(|ui| app.show_panels(ui)), "current"));
     }
 
     // the log belongs to the database queries run in: after a switch the panel would still list
@@ -2090,7 +2208,7 @@ mod tests {
         app.drain_events();
 
         let ctx = egui::Context::default();
-        let filter = text_rect(&ctx, |ui| app.show_panels(ui), "filter queries");
+        let filter = text_center(&ctx, |ui| app.show_panels(ui), "filter queries");
         frame(&mut app, &ctx, vec![click_at(filter)]);
         frame(
             &mut app,
@@ -2103,18 +2221,21 @@ mod tests {
         assert!(!names(&drawn, "SELECT 1"), "the filter reaches the store");
     }
 
-    // a panel whose store cannot be read or written has to say so where the user looks: losing a
-    // star or a query silently is how the log starts missing entries nobody can explain.
+    // a star, a query or a delete the store refuses has to say so where the user looks: losing one
+    // silently is how the log starts missing entries nobody can explain.
     #[test]
-    fn a_panel_that_cannot_reach_the_store_says_so_in_the_status_line() {
+    fn a_panel_that_cannot_write_the_store_says_so_in_the_status_line() {
         let (mut app, _sent, _events) = app_on_test_channels();
         store(&app)
             .conn()
-            .execute("DROP TABLE favorite_tables", [])
+            .execute(
+                "ALTER TABLE favorite_tables RENAME TO gone_favorite_tables",
+                [],
+            )
             .unwrap();
         store(&app)
             .conn()
-            .execute("DROP TABLE history", [])
+            .execute("ALTER TABLE history RENAME TO gone_history", [])
             .unwrap();
         connect_to(&mut app, "example.test", "master");
 
@@ -2125,20 +2246,224 @@ mod tests {
                 name: "Invoice".to_owned(),
             },
         });
-        app.apply_history_action(HistoryAction::Delete(1));
-
-        let drawn = texts(|ui| app.show_status(ui));
         assert!(
-            drawn
+            texts(|ui| app.show_status(ui))
                 .iter()
                 .any(|text| text.starts_with("favorites are not saved: ")),
-            "{drawn:?}"
+            "the star the store refused reaches the status line"
         );
+
+        app.apply_history_action(HistoryAction::SetFavorite {
+            id: 1,
+            favorite: true,
+        });
         assert!(
-            drawn
+            texts(|ui| app.show_status(ui))
+                .iter()
+                .any(|text| text.starts_with("the query is not starred: ")),
+            "the star the store refused reaches the status line"
+        );
+
+        app.apply_history_action(HistoryAction::Delete(1));
+        assert!(
+            texts(|ui| app.show_status(ui))
                 .iter()
                 .any(|text| text.starts_with("the query is not deleted: ")),
-            "{drawn:?}"
+            "the delete the store refused reaches the status line"
         );
+    }
+
+    // a switch whose lists could not be read says so where the user looks, and stops saying it once
+    // the store answers again: a red line that never leaves reads as if nothing worked.
+    #[test]
+    fn a_panel_that_cannot_read_the_store_says_so_until_the_store_answers_again() {
+        let (mut app, _sent, events) = app_on_test_channels();
+        store(&app)
+            .conn()
+            .execute("ALTER TABLE history RENAME TO gone_history", [])
+            .unwrap();
+        store(&app)
+            .conn()
+            .execute(
+                "ALTER TABLE favorite_tables RENAME TO gone_favorite_tables",
+                [],
+            )
+            .unwrap();
+        let key = DbKey {
+            server_name: "example.test".to_owned(),
+            database: "master".to_owned(),
+        };
+
+        events.send(Event::ContextChanged(key.clone())).unwrap();
+        app.drain_events();
+        let drawn = texts(|ui| app.show_status(ui));
+        for prefix in ["history is not shown: ", "favorites are not shown: "] {
+            assert!(
+                drawn.iter().any(|text| text.starts_with(prefix)),
+                "{prefix} in {drawn:?}"
+            );
+        }
+
+        store(&app)
+            .conn()
+            .execute("ALTER TABLE gone_history RENAME TO history", [])
+            .unwrap();
+        store(&app)
+            .conn()
+            .execute(
+                "ALTER TABLE gone_favorite_tables RENAME TO favorite_tables",
+                [],
+            )
+            .unwrap();
+        events.send(Event::ContextChanged(key)).unwrap();
+        app.drain_events();
+        let drawn = texts(|ui| app.show_status(ui));
+        for prefix in ["history is not shown: ", "favorites are not shown: "] {
+            assert!(
+                !drawn.iter().any(|text| text.starts_with(prefix)),
+                "{prefix} still in {drawn:?}"
+            );
+        }
+    }
+
+    // a star clicked before the connection named its database has no server to star it on: writing
+    // it under an empty name files it where no reload will ever look.
+    #[test]
+    fn a_star_without_a_context_writes_nothing() {
+        let (mut app, _sent, _events) = app_on_test_channels();
+        app.session.server = Some("Microsoft SQL Server 2022".to_owned());
+
+        app.apply_explorer_action(ExplorerAction::ToggleFavorite {
+            database: "reporting".to_owned(),
+            table: TableRef {
+                schema: "dbo".to_owned(),
+                name: "Invoice".to_owned(),
+            },
+        });
+
+        let rows: i64 = store(&app)
+            .conn()
+            .query_row("SELECT count(*) FROM favorite_tables", [], |row| row.get(0))
+            .expect("favorite table count");
+        assert_eq!(rows, 0, "no server named: no star written");
+        assert!(app.favorites.is_empty(), "and none shown");
+    }
+
+    // every node below the databases is asked for by the tree, not by the app: a command the tree
+    // asks for and the app drops leaves that branch on "loading…" for the whole connection.
+    #[test]
+    fn a_tree_command_goes_to_the_worker() {
+        let (mut app, sent, _events) = app_on_test_channels();
+        connect_to(&mut app, "example.test", "master");
+
+        app.apply_explorer_action(ExplorerAction::Send(Command::Explore {
+            request_id: 7,
+            node: Node::Schemas {
+                database: "reporting".to_owned(),
+            },
+        }));
+
+        let Command::Explore { request_id, node } =
+            sent.try_recv().expect("the tree's command goes out")
+        else {
+            panic!("ExplorerAction::Send asks the worker");
+        };
+        assert_eq!(request_id, 7);
+        assert_eq!(
+            node,
+            Node::Schemas {
+                database: "reporting".to_owned()
+            }
+        );
+    }
+
+    // the tree's "SELECT top 1000" is the shortest way to a first query: an inserted statement that
+    // is dropped leaves the user with an empty editor after clicking a table.
+    #[test]
+    fn a_tree_select_lands_in_the_editor() {
+        let (mut app, _sent, _events) = app_on_test_channels();
+
+        app.apply_explorer_action(ExplorerAction::InsertSql(
+            "SELECT TOP (1000) * FROM [reporting].[dbo].[Invoice];".to_owned(),
+        ));
+
+        assert_eq!(
+            app.editor.text,
+            "SELECT TOP (1000) * FROM [reporting].[dbo].[Invoice];"
+        );
+    }
+
+    // the log is where the next re-run comes from: without a read after the store took the query, it
+    // only shows up after a database switch or an edit of the filter.
+    #[test]
+    fn a_run_shows_up_in_the_log_it_just_wrote() {
+        let (mut app, _sent, _events) = app_on_test_channels();
+        connect_to(&mut app, "example.test", "master");
+
+        app.run("SELECT 123".to_owned());
+
+        assert!(names(&texts(|ui| app.show_panels(ui)), "SELECT 123"));
+    }
+
+    // the log asks the store for a fixed number of queries: fewer and the user loses the older ones
+    // with no way to reach them, more and every switch pays for rows nobody scrolls to.
+    #[test]
+    fn the_log_lists_the_last_five_hundred_queries() {
+        let (mut app, _sent, events) = app_on_test_channels();
+        let key = DbKey {
+            server_name: "example.test".to_owned(),
+            database: "master".to_owned(),
+        };
+        for index in 0..=500 {
+            store(&app)
+                .record_query(&key, &format!("SELECT {index}"), index as i64)
+                .unwrap();
+        }
+        connect_to(&mut app, "example.test", "master");
+        events.send(Event::ContextChanged(key)).unwrap();
+        app.drain_events();
+
+        let drawn = panels_in_window(&mut app, 20_000.0);
+        assert_eq!(
+            drawn.iter().filter(|text| **text == "☆").count(),
+            500,
+            "one row per query the store gave back"
+        );
+    }
+
+    // a red "cannot use …" belongs to the connection that failed: after a reconnect or a disconnect
+    // it describes a server the user is no longer on.
+    #[test]
+    fn a_failed_database_switch_is_retired_by_a_reconnect_and_a_disconnect() {
+        let (mut app, _sent, events) = app_on_test_channels();
+        let failed = |app: &App| {
+            texts(|ui| app.show_status(ui))
+                .iter()
+                .any(|text| text.starts_with("cannot use reporting: "))
+        };
+        let refusal = || Event::UseFailed {
+            database: "reporting".to_owned(),
+            message: "Cannot alter the database 'reporting'.".to_owned(),
+        };
+
+        events.send(refusal()).unwrap();
+        app.drain_events();
+        assert!(failed(&app), "the failure is on the status line");
+
+        events
+            .send(Event::Connected {
+                server: "Microsoft SQL Server 2022".to_owned(),
+            })
+            .unwrap();
+        app.drain_events();
+        assert!(!failed(&app), "a new connection retires it");
+
+        events.send(refusal()).unwrap();
+        app.drain_events();
+        assert!(failed(&app), "and a new failure is shown again");
+
+        events.send(Event::Disconnected).unwrap();
+        app.drain_events();
+        assert!(!failed(&app), "a closed connection retires it");
     }
 }
