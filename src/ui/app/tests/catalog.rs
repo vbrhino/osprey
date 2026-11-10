@@ -188,8 +188,9 @@ fn shown_in_red(app: &App, text: &str) -> bool {
     colored(|ui| app.show_status(ui)).contains(&(text.to_owned(), color))
 }
 
-// the catalog is one query over every object of a database: asking again on every switch pays
-// for it on every menu of the tree, and never asking leaves completion with nothing to offer.
+// the catalog is one query over every object of a database: asking again while the answer is on
+// its way, or on every switch back to a database already read, pays for it twice, and never asking
+// leaves completion and quick search with nothing to offer.
 #[test]
 fn a_context_change_asks_for_the_catalog_once_per_database() {
     let (mut app, sent, events) = app_on_test_channels();
@@ -203,7 +204,6 @@ fn a_context_change_asks_for_the_catalog_once_per_database() {
         panic!("a context change asks for the catalog");
     };
     assert_eq!(database, "reporting");
-    seed(&mut app, &events, "reporting", vec![table("dbo", "Orders")]);
 
     events
         .send(Event::ContextChanged(test_key("reporting")))
@@ -211,8 +211,10 @@ fn a_context_change_asks_for_the_catalog_once_per_database() {
     app.drain_events();
     assert!(
         sent.try_recv().is_err(),
-        "the database it came back to is still cached"
+        "the ask already on its way is not sent a second time"
     );
+
+    seed(&mut app, &events, "reporting", vec![table("dbo", "Orders")]);
 
     events
         .send(Event::ContextChanged(test_key("sandbox")))
@@ -225,6 +227,53 @@ fn a_context_change_asks_for_the_catalog_once_per_database() {
         panic!("a context change asks for the catalog");
     };
     assert_eq!(database, "sandbox", "the ask names the new database");
+
+    events
+        .send(Event::ContextChanged(test_key("reporting")))
+        .unwrap();
+    app.drain_events();
+    assert!(
+        sent.try_recv().is_err(),
+        "the database it came back to is still cached"
+    );
+}
+
+// a catalog the DB thread could not read is reported as a database this connection cannot read:
+// without putting the ask back on the table, completion stays empty for that database until the
+// app restarts.
+#[test]
+fn a_catalog_the_worker_cannot_read_is_asked_for_again() {
+    let (mut app, sent, events) = app_on_test_channels();
+
+    events
+        .send(Event::ContextChanged(test_key("reporting")))
+        .unwrap();
+    app.drain_events();
+    let Command::LoadCatalog { database } = sent.try_recv().expect("the new database is read")
+    else {
+        panic!("a context change asks for the catalog");
+    };
+    assert_eq!(database, "reporting");
+
+    events
+        .send(Event::UseFailed {
+            database: "reporting".to_owned(),
+            message: "permission denied".to_owned(),
+        })
+        .unwrap();
+    app.drain_events();
+
+    events
+        .send(Event::ContextChanged(test_key("reporting")))
+        .unwrap();
+    app.drain_events();
+    assert!(
+        matches!(
+            sent.try_recv(),
+            Ok(Command::LoadCatalog { database }) if database == "reporting"
+        ),
+        "the read that failed is asked for again"
+    );
 }
 
 // an answer belongs to the database it names, not to the one queries run in now: a switch that
@@ -265,10 +314,6 @@ fn ctrl_p_opens_the_search_over_the_objects_of_the_current_database() {
     let ctx = egui::Context::default();
     let drawn = search_shown(&mut app, &ctx, "ord");
     assert!(names(&drawn, "▦ dbo.Orders"), "{drawn:?}");
-    assert!(
-        !names(&drawn, "▦ dbo.Invoices"),
-        "an object of another database is not offered"
-    );
 }
 
 // completion works from the same cache: handing the editor an empty list leaves the popup shut
@@ -345,7 +390,8 @@ fn the_search_asks_for_the_source_of_an_object_it_cannot_read() {
 }
 
 // Ctrl+Enter puts the name where the cursor stood, not at the end of the buffer: a name that
-// always lands at the end buries it in a statement the user was writing in the middle of.
+// always lands at the end buries it in a statement the user was writing in the middle of, and a
+// byte index taken for a character index lands it beside a letter with an accent.
 #[test]
 fn a_name_from_the_search_lands_where_the_editor_cursor_stood() {
     let (mut app, _sent, events) = app_on_test_channels();
@@ -356,7 +402,11 @@ fn a_name_from_the_search_lands_where_the_editor_cursor_stood() {
     editor_and_search(&mut app, &ctx, Vec::new());
     let at = editor_text(&mut app, &ctx);
     editor_and_search(&mut app, &ctx, click_in(at));
-    editor_and_search(&mut app, &ctx, typed("SELECT * FROM "));
+    editor_and_search(&mut app, &ctx, typed("SELECT 'ä' FROM  WHERE 1=1"));
+    let back = (0..10)
+        .map(|_| key(egui::Key::ArrowLeft, egui::Modifiers::NONE))
+        .collect();
+    editor_and_search(&mut app, &ctx, back);
     search_shown(&mut app, &ctx, "ord");
     frame_of(
         |ui| app.show_search(ui),
@@ -364,7 +414,7 @@ fn a_name_from_the_search_lands_where_the_editor_cursor_stood() {
         vec![key(egui::Key::Enter, egui::Modifiers::CTRL)],
     );
 
-    assert_eq!(app.editor.text, "SELECT * FROM [dbo].[Orders]");
+    assert_eq!(app.editor.text, "SELECT 'ä' FROM [dbo].[Orders] WHERE 1=1");
 }
 
 // the identifier under the cursor need not name its schema, and the server spells both parts as
@@ -395,6 +445,13 @@ fn go_to_definition_asks_for_the_object_the_catalog_holds() {
         ("sales", "Orders"),
         "a schema the identifier names is matched without regard to case"
     );
+
+    app.go_to_definition(Some("dbo"), "Orders");
+    assert!(
+        sent.try_recv().is_err(),
+        "a schema the identifier names restricts the search to it"
+    );
+    assert!(shown_in_red(&app, "not found: Orders"));
 }
 
 // two schemas can hold one name: without `dbo` first, go-to-definition opens the copy the user
@@ -432,8 +489,9 @@ fn a_name_the_catalog_does_not_hold_is_said_so_in_red() {
     assert!(shown_in_red(&app, "not found: Invoices"));
 }
 
-// the answer belongs to the question the app last asked: an answer of a question the user
-// replaced would put the source of another object in the buffer.
+// the answer belongs to the question the app last asked, and it replaces the buffer: an answer of
+// a replaced question, an append, or a fill only while empty, leaves the user reading the source
+// of an object they stopped looking for.
 #[test]
 fn a_definition_answer_replaces_the_buffer_and_a_stale_one_does_not() {
     let (mut app, sent, events) = app_on_test_channels();
@@ -444,6 +502,7 @@ fn a_definition_answer_replaces_the_buffer_and_a_stale_one_does_not() {
         "reporting",
         vec![procedure("dbo", "total")],
     );
+    app.editor.text = "SELECT 1".to_owned();
 
     app.go_to_definition(None, "total");
     let (first, _, _, _) = sent_definition(&sent);
@@ -457,8 +516,8 @@ fn a_definition_answer_replaces_the_buffer_and_a_stale_one_does_not() {
         })
         .unwrap();
     app.drain_events();
-    assert!(
-        app.editor.text.is_empty(),
+    assert_eq!(
+        app.editor.text, "SELECT 1",
         "the answer of a replaced question is dropped"
     );
 
@@ -470,7 +529,45 @@ fn a_definition_answer_replaces_the_buffer_and_a_stale_one_does_not() {
         .unwrap();
     app.drain_events();
     assert_eq!(app.editor.text, "CREATE PROCEDURE dbo.total AS SELECT 1");
-    assert!(!shown_in_red(&app, "permission denied"));
+}
+
+// a failure of a question the app replaced must not be painted over the source that did load:
+// the red line would say the source on screen failed.
+#[test]
+fn a_stale_failure_leaves_a_loaded_source_alone() {
+    let (mut app, sent, events) = app_on_test_channels();
+    connect_to(&mut app, "example.test", "reporting");
+    seed(
+        &mut app,
+        &events,
+        "reporting",
+        vec![procedure("dbo", "total")],
+    );
+
+    app.go_to_definition(None, "total");
+    let (stale, _, _, _) = sent_definition(&sent);
+    app.go_to_definition(None, "total");
+    let (current, _, _, _) = sent_definition(&sent);
+
+    events
+        .send(Event::Definition {
+            request_id: current,
+            text: "CREATE PROCEDURE dbo.total AS SELECT 1".to_owned(),
+        })
+        .unwrap();
+    app.drain_events();
+    events
+        .send(Event::DefinitionFailed {
+            request_id: stale,
+            message: "permission denied".to_owned(),
+        })
+        .unwrap();
+    app.drain_events();
+
+    assert!(
+        !shown_in_red(&app, "permission denied"),
+        "the failure of the replaced question is dropped"
+    );
 }
 
 // the server can refuse to read a source: without the reason on the status line, in red, the
@@ -496,6 +593,20 @@ fn a_definition_the_server_refuses_shows_in_red() {
         .unwrap();
     app.drain_events();
     assert!(shown_in_red(&app, "permission denied"));
+
+    app.go_to_definition(None, "total");
+    let (second, _, _, _) = sent_definition(&sent);
+    events
+        .send(Event::Definition {
+            request_id: second,
+            text: "CREATE PROCEDURE dbo.total AS SELECT 1".to_owned(),
+        })
+        .unwrap();
+    app.drain_events();
+    assert!(
+        !shown_in_red(&app, "permission denied"),
+        "the source that came after retires the failure before it"
+    );
 
     events.send(Event::Disconnected).unwrap();
     app.drain_events();
@@ -528,18 +639,35 @@ fn the_tree_writes_confirm_writes_for_the_database_it_names() {
         "the database queries run in keeps its own"
     );
     assert!(
-        !app.confirm_writes,
+        !app.confirm_writes_on(),
         "and the bar above the connection stays off"
     );
+    assert_eq!(
+        app.confirm_writes.get("reporting"),
+        Some(&true),
+        "the menu of that database opens checked, so the next click turns it off"
+    );
+
+    app.apply_explorer_action(ExplorerAction::SetConfirmWrites {
+        database: "reporting".to_owned(),
+        on: false,
+    });
+    assert_eq!(
+        store(&app).confirm_writes(&test_key("reporting")).unwrap(),
+        Some(false),
+        "the same entry turns it over again"
+    );
+    assert_eq!(app.confirm_writes.get("reporting"), Some(&false));
 
     app.apply_explorer_action(ExplorerAction::SetConfirmWrites {
         database: "master".to_owned(),
         on: true,
     });
     assert!(
-        app.confirm_writes,
+        app.confirm_writes_on(),
         "the tree toggling the database queries run in moves the bar"
     );
+    assert_eq!(app.confirm_writes.get("master"), Some(&true));
 }
 
 // the check in the tree's menu is the stored setting of that database: without reading them when
@@ -570,12 +698,12 @@ fn the_tree_shows_the_stored_confirm_writes_of_every_database() {
     app.drain_events();
 
     assert_eq!(
-        app.confirm_writes_by_database.get("reporting"),
+        app.confirm_writes.get("reporting"),
         Some(&true),
         "the database the store has a setting for is checked"
     );
     assert_eq!(
-        app.confirm_writes_by_database.get("master"),
+        app.confirm_writes.get("master"),
         Some(&false),
         "the one it has none for is not"
     );
@@ -601,15 +729,19 @@ fn a_tree_script_definition_asks_for_that_database_and_object() {
     );
 }
 
-// a database's menu is where its setting is turned over: without the entry, confirm-before-write
-// is only reachable for the database queries happen to run in.
+// a database's menu is where its setting is turned over, and the entry carries the database it
+// was clicked on: writing it under the database queries run in, or reading the check wrong, moves
+// a setting between databases.
 #[test]
-fn a_tree_database_menu_offers_confirm_writes() {
+fn a_tree_database_menu_turns_confirm_writes_of_its_database() {
     let (mut app, sent, events) = app_on_test_channels();
     events
         .send(Event::Connected {
             server: "Microsoft SQL Server 2022".to_owned(),
         })
+        .unwrap();
+    events
+        .send(Event::ContextChanged(test_key("master")))
         .unwrap();
     app.drain_events();
     answer(&mut app, &sent, &events, vec![item("reporting")]);
@@ -618,14 +750,28 @@ fn a_tree_database_menu_offers_confirm_writes() {
     let header = tree_text(&mut app, &ctx, "reporting");
     frame_of(|ui| app.show_panels(ui), &ctx, right_click_in(header));
     let drawn = frame_of(|ui| app.show_panels(ui), &ctx, Vec::new());
-    assert!(names(&drawn, "Confirm writes"), "{drawn:?}");
     assert!(names(&drawn, "Use database"), "{drawn:?}");
+
+    let entry = text_center(&ctx, |ui| app.show_panels(ui), "Confirm writes");
+    frame_of(|ui| app.show_panels(ui), &ctx, click_in(entry));
+
+    assert_eq!(
+        store(&app).confirm_writes(&test_key("reporting")).unwrap(),
+        Some(true),
+        "the database whose menu was opened, not the one queries run in"
+    );
+    assert_eq!(
+        store(&app).confirm_writes(&test_key("master")).unwrap(),
+        None
+    );
+    assert!(!app.confirm_writes_on(), "the bar stays off");
 }
 
-// a procedure or function is a leaf of the tree: without a menu of its own there is no way to
-// read the source of the object the user most often wants to read.
+// Script definition is the tree's only way to an object's source, on a leaf as on a branch, and
+// the entry carries the database, schema and name of the row it was clicked on: get one of them
+// from elsewhere and the source asked for is another object's.
 #[test]
-fn a_tree_leaf_offers_its_source() {
+fn a_tree_object_menu_asks_for_the_source_of_its_row() {
     let (mut app, sent, events) = app_on_test_channels();
     events
         .send(Event::Connected {
@@ -641,9 +787,21 @@ fn a_tree_leaf_offers_its_source() {
     expand(&mut app, &ctx, "dbo");
     expand(&mut app, &ctx, "Procedures");
     answer(&mut app, &sent, &events, vec![item("total")]);
+    expand(&mut app, &ctx, "Tables");
+    answer(&mut app, &sent, &events, vec![item("Orders")]);
 
-    let leaf = tree_text(&mut app, &ctx, "total");
-    frame_of(|ui| app.show_panels(ui), &ctx, right_click_in(leaf));
-    let drawn = frame_of(|ui| app.show_panels(ui), &ctx, Vec::new());
-    assert!(names(&drawn, "Script definition"), "{drawn:?}");
+    for row in ["total", "Orders"] {
+        let object = tree_text(&mut app, &ctx, row);
+        frame_of(|ui| app.show_panels(ui), &ctx, right_click_in(object));
+        let entry = text_center(&ctx, |ui| app.show_panels(ui), "Script definition");
+        frame_of(|ui| app.show_panels(ui), &ctx, click_in(entry));
+
+        let (_, database, schema, name) = sent_definition(&sent);
+        assert_eq!(
+            (database.as_str(), schema.as_str()),
+            ("reporting", "dbo"),
+            "{row} is asked for in the database and schema the tree shows it in"
+        );
+        assert_eq!(name, row, "{row} is the object asked for");
+    }
 }

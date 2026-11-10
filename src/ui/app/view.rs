@@ -69,7 +69,7 @@ impl App {
         let mut disconnect = false;
         let mut toggle_writes = false;
         let has_database = self.session.context.is_some();
-        let writes_confirmed = self.confirm_writes;
+        let writes_confirmed = self.confirm_writes_on();
 
         egui::Frame::new()
             .fill(color)
@@ -164,12 +164,8 @@ impl App {
             .resizable(true)
             .default_size(EXPLORER_WIDTH)
             .show(ui, |ui| {
-                self.explorer.show(
-                    ui,
-                    current_db,
-                    &self.favorites,
-                    &self.confirm_writes_by_database,
-                )
+                self.explorer
+                    .show(ui, current_db, &self.favorites, &self.confirm_writes)
             })
             .inner;
         for action in actions {

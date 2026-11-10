@@ -73,16 +73,18 @@ pub struct App {
     override_on: bool,
     /// The run the gate wants asked about, while its dialog is open.
     confirm: Option<ConfirmDialog>,
-    /// Whether writes to the database queries run in are confirmed first; unset means off.
-    confirm_writes: bool,
-    /// Confirm-before-write of every other database of the connected server, for the check marks
-    /// in its menu; the database queries run in is the one above.
-    confirm_writes_by_database: BTreeMap<String, bool>,
+    /// Confirm-before-write per database of the connected server: the bar shows the entry of the
+    /// database queries run in, the tree one check mark per database; unset means off.
+    confirm_writes: BTreeMap<String, bool>,
     /// The objects of a database, as the server listed them, filled only by `Catalog` events.
     catalog: HashMap<DbKey, Vec<CatalogObject>>,
+    /// The database whose objects are on their way: switching to it again before the answer comes
+    /// back should not ask for them a second time.
+    catalog_pending: Option<DbKey>,
     /// The quick object search of Ctrl+P.
     palette: Palette,
-    /// Char index in the buffer where a name from the search goes: the cursor when it opened.
+    /// Char index in the buffer where a name from the search goes: the editor's cursor, as egui
+    /// holds it for the buffer.
     insert_at: usize,
     /// Id of the definition the app last asked for; an answer under another id is stale.
     definition_id: u64,
@@ -145,9 +147,9 @@ impl App {
             settings_error: None,
             override_on: false,
             confirm: None,
-            confirm_writes: false,
-            confirm_writes_by_database: BTreeMap::new(),
+            confirm_writes: BTreeMap::new(),
             catalog: HashMap::new(),
+            catalog_pending: None,
             palette: Palette::new(),
             insert_at: 0,
             definition_id: 0,
@@ -182,84 +184,99 @@ impl App {
                 }
                 continue;
             }
-            match &event {
-                Event::ConnectFailed { message } => {
-                    self.connected = None;
-                    self.profiles.set_error(Some(message.clone()));
-                }
-                Event::Connected { .. } => {
-                    self.profiles.set_error(None);
-                    self.use_error = None;
-                    self.settings_error = None;
-                    self.definition_error = None;
-                    self.retire_run_state();
-                    self.explorer.reset();
-                    self.request_databases();
-                }
-                Event::Disconnected => {
-                    self.connected = None;
-                    self.profiles.set_error(None);
-                    self.use_error = None;
-                    self.definition_error = None;
-                    self.retire_run_state();
-                    self.explorer.reset();
-                }
-                Event::ContextChanged(key) => {
-                    self.use_error = None;
-                    // The question names the database its script runs in, so it goes with the
-                    // database it was asked for; answering it after a switch would run the script
-                    // somewhere the user never agreed to.
-                    self.confirm = None;
-                    self.load_confirm_writes(key);
-                    self.set_history(self.read_history(key));
-                    self.reload_favorites(&key.server_name);
-                    self.request_catalog(key);
-                }
-                Event::UseFailed { database, message } => {
-                    self.use_error = Some(format!("cannot use {database}: {message}"));
-                }
-                // The answer names the database it was read from, which need not be the one
+            match event {
+                // The app routes these three; the session has nothing to do with them.
+                // A catalog answer names the database it was read from, which need not be the one
                 // queries run in now: a switch that came between the ask and the answer would
                 // otherwise file these objects under the database the user switched to.
                 Event::Catalog { database, objects } => {
-                    if let Some(server_name) = self
-                        .session
-                        .context
-                        .as_ref()
-                        .map(|context| context.server_name.clone())
-                    {
+                    self.catalog_pending = None;
+                    if let Some(context) = self.session.context.as_ref() {
                         let key = DbKey {
-                            server_name,
-                            database: database.clone(),
+                            server_name: context.server_name.clone(),
+                            database,
                         };
-                        self.catalog.insert(key, objects.clone());
+                        self.catalog.insert(key, objects);
                     }
                 }
-                Event::Definition { request_id, text } if *request_id == self.definition_id => {
-                    self.editor.set_text(text.clone());
-                    self.definition_error = None;
+                Event::Definition { request_id, text } => {
+                    if request_id == self.definition_id {
+                        self.editor.set_text(text);
+                        self.definition_error = None;
+                    }
                 }
                 Event::DefinitionFailed {
                     request_id,
                     message,
-                } if *request_id == self.definition_id => {
-                    self.definition_error = Some(message.clone());
+                } => {
+                    if request_id == self.definition_id {
+                        self.definition_error = Some(message);
+                    }
                 }
-                _ => {}
-            }
-            self.session.apply(event);
-            if !self.session.is_running() {
-                self.cancelling = false;
+                event => {
+                    match &event {
+                        Event::ConnectFailed { message } => {
+                            self.connected = None;
+                            self.profiles.set_error(Some(message.clone()));
+                        }
+                        Event::Connected { .. } => {
+                            self.profiles.set_error(None);
+                            self.use_error = None;
+                            self.settings_error = None;
+                            self.definition_error = None;
+                            self.retire_run_state();
+                            self.explorer.reset();
+                            self.request_databases();
+                        }
+                        Event::Disconnected => {
+                            self.connected = None;
+                            self.profiles.set_error(None);
+                            self.use_error = None;
+                            self.definition_error = None;
+                            self.retire_run_state();
+                            self.explorer.reset();
+                        }
+                        Event::ContextChanged(key) => {
+                            self.use_error = None;
+                            // The question names the database its script runs in, so it goes with
+                            // the database it was asked for; answering it after a switch would run
+                            // the script somewhere the user never agreed to.
+                            self.confirm = None;
+                            self.load_confirm_writes(key);
+                            self.set_history(self.read_history(key));
+                            self.reload_favorites(&key.server_name);
+                            self.request_catalog(key);
+                        }
+                        Event::UseFailed { database, message } => {
+                            // A catalog the DB thread could not read is reported as a database this
+                            // connection cannot read, so the ask goes back on the table.
+                            if self
+                                .catalog_pending
+                                .as_ref()
+                                .is_some_and(|pending| pending.database == *database)
+                            {
+                                self.catalog_pending = None;
+                            }
+                            self.use_error = Some(format!("cannot use {database}: {message}"));
+                        }
+                        _ => {}
+                    }
+                    self.session.apply(event);
+                    if !self.session.is_running() {
+                        self.cancelling = false;
+                    }
+                }
             }
         }
     }
 
-    /// Asks the DB thread for the objects of `key` unless they are already cached for it;
+    /// Asks the DB thread for the objects of `key` unless they are cached for it or on their way;
     /// completion, quick search and go-to-definition have nothing to offer without them.
     fn request_catalog(&mut self, key: &DbKey) {
-        if self.catalog.contains_key(key) {
+        if self.catalog.contains_key(key) || self.catalog_pending.as_ref() == Some(key) {
             return;
         }
+        self.catalog_pending = Some(key.clone());
         self.send(Command::LoadCatalog {
             database: key.database.clone(),
         });
@@ -272,19 +289,21 @@ impl App {
     }
 
     /// The editor bar and the buffer of this frame, over the objects of the database queries run
-    /// in: what the buffer asks for comes back to the frame that drew it.
+    /// in: what the buffer asks for comes back to the frame that drew it. The cursor egui keeps
+    /// for the buffer is remembered with it, because that is where a name from the search goes.
     pub(super) fn show_editor(&mut self, ui: &mut egui::Ui) -> Option<EditorAction> {
         self.show_editor_bar(ui);
         let objects = objects_of(&self.catalog, self.session.context.as_ref());
-        self.editor.show(ui, objects)
+        let asked = self.editor.show(ui, objects);
+        self.insert_at = editor_cursor(ui, &self.editor.text);
+        asked
     }
 
-    /// The tree and the search of the current frame: Ctrl+P opens the search over the objects of
-    /// the database queries run in, and what it chose is carried out.
+    /// The search of the current frame: Ctrl+P opens it over the objects of the database queries
+    /// run in, and what it chose is carried out.
     pub(super) fn show_search(&mut self, ui: &egui::Ui) {
         let ctx = ui.ctx();
         if ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::P)) {
-            self.insert_at = cursor_of_focus(ctx);
             self.palette.open();
         }
         let objects = objects_of(&self.catalog, self.session.context.as_ref());
@@ -323,8 +342,8 @@ impl App {
             .map(|context| context.database.clone())
     }
 
-    /// Puts `name` in the buffer where the cursor stood when the search opened, leaving the rest
-    /// of the buffer where it is.
+    /// Puts `name` in the buffer where its cursor stood, leaving the rest of the buffer where it
+    /// is; the cursor index counts characters, the buffer is cut at a byte.
     fn insert_at_cursor(&mut self, name: &str) {
         let at = self.insert_at.min(self.editor.text.chars().count());
         let byte = self
@@ -377,7 +396,7 @@ impl App {
     }
 
     /// Turns confirm-before-write for `database` over in the store and shows the tree what it
-    /// took; the database queries run in is the one the bar above shows too.
+    /// took; a store that refuses leaves the app on what it still holds.
     pub(super) fn set_confirm_writes(&mut self, database: &str, on: bool) {
         let Some(server_name) = self
             .session
@@ -397,7 +416,7 @@ impl App {
             .map(|store| store.set_confirm_writes(&key, on));
         match written {
             Some(Ok(())) => {
-                self.remember_confirm_writes(&key.database, on);
+                self.confirm_writes.insert(key.database, on);
                 self.settings_error = None;
             }
             Some(Err(error)) => {
@@ -407,31 +426,21 @@ impl App {
         }
     }
 
-    /// Records the confirm-before-write setting of `database` where it is shown: the check in the
-    /// menu of that database in the tree, and the bar above the connection when it is the database
-    /// queries run in.
-    fn remember_confirm_writes(&mut self, database: &str, on: bool) {
-        self.confirm_writes_by_database
-            .insert(database.to_owned(), on);
-        if self
-            .session
-            .context
-            .as_ref()
-            .is_some_and(|context| context.database == database)
-        {
-            self.confirm_writes = on;
-        }
+    /// Whether writes to the database queries run in are confirmed first: what the app holds for
+    /// it, which is what the bar above the connection shows.
+    pub(super) fn confirm_writes_on(&self) -> bool {
+        self.session.context.as_ref().is_some_and(|context| {
+            self.confirm_writes
+                .get(&context.database)
+                .is_some_and(|on| *on)
+        })
     }
 
     /// The stored setting of every database the tree just listed, so its menu shows the check
-    /// where the store has one; the database queries run in keeps what the bar shows, which can
-    /// be a default the app has not been asked to store yet.
+    /// where the store has one.
     pub(super) fn show_confirm_writes_of(&mut self, databases: &[Item]) {
-        let Some(context) = self.session.context.clone() else {
-            return;
-        };
-        let read: Vec<(String, Result<Option<bool>, StoreError>)> = match self.store.as_ref() {
-            Some(store) => databases
+        let read = match (self.session.context.as_ref(), self.store.as_ref()) {
+            (Some(context), Some(store)) => databases
                 .iter()
                 .map(|database| {
                     let key = DbKey {
@@ -440,22 +449,19 @@ impl App {
                     };
                     (database.name.clone(), store.confirm_writes(&key))
                 })
-                .collect(),
-            None => return,
+                .collect::<Vec<_>>(),
+            _ => return,
         };
         for (database, setting) in read {
             match setting {
                 Ok(on) => {
-                    self.confirm_writes_by_database
-                        .insert(database, on.unwrap_or(false));
+                    self.confirm_writes.insert(database, on.unwrap_or(false));
                 }
                 Err(error) => {
                     self.settings_error = Some(format!("confirm writes is not shown: {error}"));
                 }
             }
         }
-        let on = self.confirm_writes;
-        self.confirm_writes_by_database.insert(context.database, on);
     }
 }
 
@@ -477,12 +483,16 @@ fn named(object: &CatalogObject, name: &str, schema: Option<&str>) -> bool {
         && schema.is_none_or(|schema| object.schema.eq_ignore_ascii_case(schema))
 }
 
-/// Char index of the cursor of the `TextEdit` that has the focus, 0 when none has one.
-fn cursor_of_focus(ctx: &egui::Context) -> usize {
-    ctx.memory(|memory| memory.focused())
-        .and_then(|id| ctx.data(|data| data.get_temp::<egui::text_edit::TextEditState>(id)))
+/// Stable id of the editor's `TextEdit` — `TEXT_ID` of [`crate::ui::editor`] — in the scope its
+/// panel draws it, so egui's cursor for the buffer can be read back.
+const EDITOR_ID: &str = "sql-editor";
+
+/// Char index of the editor's cursor: the end of `buffer` while egui holds no cursor for it, which
+/// is the case right after the buffer was replaced.
+fn editor_cursor(ui: &egui::Ui, buffer: &str) -> usize {
+    egui::text_edit::TextEditState::load(ui.ctx(), ui.make_persistent_id(EDITOR_ID))
         .and_then(|state| state.cursor.char_range())
-        .map_or(0, |range| range.secondary.index.0)
+        .map_or(buffer.chars().count(), |range| range.secondary.index.0)
 }
 
 /// The store profiles and history are kept in, and why it is not the file on disk.
@@ -529,8 +539,7 @@ impl eframe::App for App {
             Some(EditorAction::GoToDefinition { schema, name }) => {
                 self.go_to_definition(schema.as_deref(), &name);
             }
-            Some(EditorAction::Explain { .. }) => {}
-            None => {}
+            _ => {}
         }
         self.show_confirm(ui);
         if self.session.server.is_none() {
