@@ -134,17 +134,19 @@ mod tests {
         );
     }
 
-    // A DELETE keyed on less than all four columns also unstars the same name in another schema or database.
+    // A DELETE keyed on less than all four columns also unstars the same table on another server,
+    // or the same name in another schema or database.
     #[test]
     fn unstarring_removes_only_the_one_table() {
         let store = Store::open_in_memory().expect("in memory");
-        for (database, table) in [
-            ("master", table("dbo", "Orders")),
-            ("master", table("sales", "Orders")),
-            ("model", table("dbo", "Orders")),
+        for (server, database, table) in [
+            ("example.test", "master", table("dbo", "Orders")),
+            ("example.test", "master", table("sales", "Orders")),
+            ("example.test", "model", table("dbo", "Orders")),
+            ("other.example.test", "master", table("dbo", "Orders")),
         ] {
             store
-                .set_favorite_table(&key("example.test", database), &table, true)
+                .set_favorite_table(&key(server, database), &table, true)
                 .expect("star");
         }
 
@@ -161,7 +163,9 @@ mod tests {
             [
                 "example.test/master.sales.Orders",
                 "example.test/model.dbo.Orders",
-            ]
+                "other.example.test/master.dbo.Orders",
+            ],
+            "the star of another server, database or schema survives"
         );
     }
 
