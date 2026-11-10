@@ -570,9 +570,9 @@ impl App {
         let set = &self.session.sets[index];
         if self.widths[index].is_empty() {
             let flat = vec![MIN_SAMPLED_WIDTH; set.columns().len()];
-            show_grid(ui, set, &flat);
+            show_grid(ui, set, &flat, None);
         } else {
-            show_grid(ui, set, &self.widths[index]);
+            show_grid(ui, set, &self.widths[index], None);
         }
     }
 
