@@ -1,6 +1,9 @@
-//! The SQL editor pane and the text it asks to run.
+//! The SQL editor pane: the buffer, completion over the catalog, and what it asks the app to do.
 
 use std::ops::Range;
+
+use crate::db::catalog::CatalogObject;
+use crate::ui::complete::{Candidate, complete, identifier_at};
 
 /// The SQL to run: the selected text if the selection is non-empty, else the whole buffer, trimmed.
 ///
@@ -25,10 +28,30 @@ fn byte_of_char(text: &str, index: usize) -> usize {
         .map_or(text.len(), |(byte, _)| byte)
 }
 
-/// The run request behind Ctrl+Enter or the Run button: `Some(sql)` only when one of them was used
-/// and the text to run is not blank.
-fn run_request(pressed: bool, text: &str, selection: Option<Range<usize>>) -> Option<String> {
-    pressed
+/// What the editor asks the app to do with the buffer.
+#[derive(Clone, Debug, PartialEq)]
+pub enum EditorAction {
+    /// Run this SQL.
+    Run(String),
+    /// Ask for the execution plan of this SQL.
+    Explain {
+        /// The SQL to plan.
+        sql: String,
+        /// The plan with the rows and timings of a run, rather than the estimate.
+        actual: bool,
+    },
+    /// Show the definition of the object named at the cursor.
+    GoToDefinition {
+        /// Schema the identifier names; `None` lets the app pick the usual one.
+        schema: Option<String>,
+        /// Object the cursor stands on.
+        name: String,
+    },
+}
+
+/// The SQL a request sends: `Some(sql)` when `requested` was used and the text to run is not blank.
+fn request_sql(requested: bool, text: &str, selection: Option<Range<usize>>) -> Option<String> {
+    requested
         .then(|| sql_to_run(text, selection).to_owned())
         .filter(|sql| !sql.is_empty())
 }
@@ -39,7 +62,44 @@ const HINT: &str = "SQL — Ctrl+Enter or Run";
 /// Stable id of the `TextEdit`, so its cursor can be dropped when the buffer is loaded.
 const TEXT_ID: &str = "sql-editor";
 
-/// The SQL editor: the buffer being edited plus the selection egui holds for it.
+/// Id of the completion popup, so egui keeps it in place across frames.
+const POPUP_ID: &str = "sql-completion";
+
+/// Candidates the popup lists at most.
+const LIMIT: usize = 12;
+
+/// Gap between the text cursor and the popup below it.
+const POPUP_GAP: f32 = 2.0;
+
+/// The completion popup between frames: the word its candidates replace, and which one stands out.
+struct Completion {
+    /// Char range of the word the candidates replace.
+    range: Range<usize>,
+    /// Index of the selected candidate in the list for that word.
+    selected: usize,
+}
+
+/// The keys the editor answers itself, taken out of the input before the `TextEdit` sees them.
+#[derive(Default)]
+struct Keys {
+    /// Ctrl+Enter.
+    run: bool,
+    /// Ctrl+L and Ctrl+Shift+L: `Some(actual)`.
+    explain: Option<bool>,
+    /// F12.
+    definition: bool,
+    /// Ctrl+Space.
+    complete: bool,
+    /// Arrow keys while the popup is open.
+    up: usize,
+    down: usize,
+    /// Tab or Enter while the popup is open.
+    accept: bool,
+    /// Esc while the popup is open.
+    dismiss: bool,
+}
+
+/// The SQL editor: the buffer being edited plus the selection and completion popup egui holds for it.
 pub struct Editor {
     pub text: String,
     /// Read at the start of the frame, so a click on Run cannot take the selection away in the
@@ -47,15 +107,18 @@ pub struct Editor {
     selection: Option<Range<usize>>,
     /// The cursor egui keeps for the buffer that was shown last no longer describes `text`.
     stale_cursor: bool,
+    /// The completion popup, while it is open.
+    completion: Option<Completion>,
 }
 
 impl Editor {
-    /// An editor with an empty buffer and no selection.
+    /// An editor with an empty buffer, no selection and no popup.
     pub fn new() -> Self {
         Self {
             text: String::new(),
             selection: None,
             stale_cursor: false,
+            completion: None,
         }
     }
 
@@ -64,39 +127,109 @@ impl Editor {
         self.text = text;
         self.selection = None;
         self.stale_cursor = true;
+        self.completion = None;
     }
 
-    /// Show the editor; on Ctrl+Enter or a click on Run `Some(sql)` for the text to run, `None` on
-    /// every other frame.
-    pub fn show(&mut self, ui: &mut egui::Ui) -> Option<String> {
+    /// Show the editor and the buttons below its bar.
+    ///
+    /// Ctrl+Enter or Run gives [`EditorAction::Run`], Ctrl+L and the Explain button
+    /// `Explain { actual: false }`, Ctrl+Shift+L `Explain { actual: true }`, and F12
+    /// [`EditorAction::GoToDefinition`] for the identifier at the cursor. Ctrl+Space, or typing a
+    /// word character, opens a popup of at most [`LIMIT`] candidates from `catalog` below the
+    /// cursor: Up and Down select, Tab and Enter accept one by replacing the word it stands on,
+    /// Esc closes it, and typing narrows it.
+    pub fn show(&mut self, ui: &mut egui::Ui, catalog: &[CatalogObject]) -> Option<EditorAction> {
         let id = ui.make_persistent_id(TEXT_ID);
         if self.stale_cursor {
             ui.ctx()
                 .data_mut(|data| data.remove::<egui::text_edit::TextEditState>(id));
             self.stale_cursor = false;
+            self.completion = None;
         }
         self.selection = egui::text_edit::TextEditState::load(ui.ctx(), id)
             .and_then(|state| state.cursor.char_range())
             .map(|cursor| cursor.primary.index.0..cursor.secondary.index.0);
 
-        let pressed = ui.input_mut(|i| {
-            i.consume_shortcut(&egui::KeyboardShortcut::new(
-                egui::Modifiers::CTRL,
-                egui::Key::Enter,
-            ))
-        });
+        let keys = request_keys(ui, self.completion.is_some());
 
-        let clicked = ui.horizontal(|ui| ui.button("Run").clicked()).inner;
+        let buttons =
+            ui.horizontal(|ui| (ui.button("Run").clicked(), ui.button("Explain").clicked()));
 
-        egui::TextEdit::multiline(&mut self.text)
-            .id(id)
-            .code_editor()
-            .desired_width(f32::INFINITY)
-            .desired_rows(12)
-            .hint_text(HINT)
-            .show(ui);
+        let output = {
+            let mut text = std::mem::take(&mut self.text);
+            let output = egui::TextEdit::multiline(&mut text)
+                .id(id)
+                .code_editor()
+                .desired_width(f32::INFINITY)
+                .desired_rows(12)
+                .hint_text(HINT)
+                .show(ui);
+            self.text = text;
+            output
+        };
 
-        run_request(pressed || clicked, &self.text, self.selection.clone())
+        let cursor = output.cursor_range.map_or(0, |range| range.primary.index.0);
+        let typed_word_char = typed_word_char(ui);
+        if keys.dismiss {
+            self.completion = None;
+        }
+        let was_open = self.completion.is_some();
+        let (range, candidates) = if keys.complete || typed_word_char || was_open {
+            complete(&self.text, cursor, catalog, LIMIT)
+        } else {
+            (cursor..cursor, Vec::new())
+        };
+        let mut selected = self
+            .completion
+            .as_ref()
+            .filter(|previous| previous.range == range)
+            .map_or(0, |previous| previous.selected);
+        selected = (selected + keys.down).min(candidates.len().saturating_sub(1));
+        selected = selected.saturating_sub(keys.up);
+
+        let accepted = keys
+            .accept
+            .then(|| candidates.get(selected).cloned())
+            .flatten();
+        let open = output.response.response.has_focus()
+            && accepted.is_none()
+            && !candidates.is_empty()
+            && (keys.complete || typed_word_char || was_open);
+
+        match accepted {
+            Some(candidate) => {
+                let end = apply_candidate(&mut self.text, range, &candidate.insert);
+                let mut state = output.state;
+                state
+                    .cursor
+                    .set_char_range(Some(egui::text::CCursorRange::one(
+                        egui::text::CCursor::new(end),
+                    )));
+                state.store(ui.ctx(), id);
+                self.completion = None;
+            }
+            None if open => {
+                show_popup(ui, popup_pos(&output, cursor), &candidates, selected);
+                self.completion = Some(Completion { range, selected });
+            }
+            None => self.completion = None,
+        }
+
+        let explain = keys.explain.or(buttons.inner.1.then_some(false));
+        if let Some(actual) = explain {
+            return request_sql(true, &self.text, self.selection.clone())
+                .map(|sql| EditorAction::Explain { sql, actual });
+        }
+        if keys.definition {
+            return identifier_at(&self.text, cursor)
+                .map(|(schema, name)| EditorAction::GoToDefinition { schema, name });
+        }
+        request_sql(
+            keys.run || buttons.inner.0,
+            &self.text,
+            self.selection.clone(),
+        )
+        .map(EditorAction::Run)
     }
 }
 
@@ -106,9 +239,180 @@ impl Default for Editor {
     }
 }
 
+/// The keys the editor answers, taken before the `TextEdit` sees them. While the popup is open it
+/// also takes the keys that move its selection or answer it, so Enter never inserts a newline there.
+fn request_keys(ui: &egui::Ui, popup_open: bool) -> Keys {
+    ui.input_mut(|input| {
+        // most specific first: `consume_shortcut` ignores a Shift it was not told about.
+        let explain = if input.consume_shortcut(&shortcut(
+            egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+            egui::Key::L,
+        )) {
+            Some(true)
+        } else if input.consume_shortcut(&shortcut(egui::Modifiers::CTRL, egui::Key::L)) {
+            Some(false)
+        } else {
+            None
+        };
+        let mut keys = Keys {
+            explain,
+            run: input.consume_shortcut(&shortcut(egui::Modifiers::CTRL, egui::Key::Enter)),
+            definition: input.consume_shortcut(&shortcut(egui::Modifiers::NONE, egui::Key::F12)),
+            complete: input.consume_shortcut(&shortcut(egui::Modifiers::CTRL, egui::Key::Space)),
+            ..Default::default()
+        };
+        if popup_open {
+            keys.up = count_plain_press(input, egui::Key::ArrowUp);
+            keys.down = count_plain_press(input, egui::Key::ArrowDown);
+            keys.accept = count_plain_press(input, egui::Key::Enter)
+                + count_plain_press(input, egui::Key::Tab)
+                > 0;
+            keys.dismiss = count_plain_press(input, egui::Key::Escape) > 0;
+        }
+        keys
+    })
+}
+
+/// A shortcut of one key under one set of modifiers.
+fn shortcut(modifiers: egui::Modifiers, key: egui::Key) -> egui::KeyboardShortcut {
+    egui::KeyboardShortcut::new(modifiers, key)
+}
+
+/// Presses of `key` held with no modifiers, removed from the input. `consume_key` would take
+/// Shift+Enter for Enter, which would cost the editor its newline.
+fn count_plain_press(input: &mut egui::InputState, key: egui::Key) -> usize {
+    let mut presses = 0;
+    input.events.retain(|event| {
+        let plain = matches!(
+            event,
+            egui::Event::Key {
+                key: event_key,
+                modifiers,
+                pressed: true,
+                ..
+            } if *event_key == key && modifiers.is_none()
+        );
+        presses += usize::from(plain);
+        !plain
+    });
+    presses
+}
+
+/// Was a character that can start a name typed this frame? That is what asks for a popup, and
+/// `complete` reads the word it starts.
+fn typed_word_char(ui: &egui::Ui) -> bool {
+    ui.input(|input| {
+        input.events.iter().any(|event| {
+            matches!(event, egui::Event::Text(typed) if
+                typed.chars().any(|ch| ch.is_alphabetic() || ch == '_' || ch == '#'))
+        })
+    })
+}
+
+/// `text` with the characters of `range` replaced by `insert`, and the cursor index at the end of
+/// what was inserted. Range ends are character indices and may come in any order.
+fn apply_candidate(text: &mut String, range: Range<usize>, insert: &str) -> usize {
+    let (start, end) = if range.start <= range.end {
+        (range.start, range.end)
+    } else {
+        (range.end, range.start)
+    };
+    text.replace_range(byte_of_char(text, start)..byte_of_char(text, end), insert);
+    start + insert.chars().count()
+}
+
+/// Where the popup starts: just below the text cursor, in its column.
+fn popup_pos(output: &egui::text_edit::TextEditOutput, cursor: usize) -> egui::Pos2 {
+    let cursor_rect = output
+        .galley
+        .pos_from_cursor(egui::text::CCursor::new(cursor))
+        .translate(output.galley_pos.to_vec2() - egui::vec2(output.galley.rect.left(), 0.0));
+    egui::pos2(cursor_rect.left(), cursor_rect.bottom() + POPUP_GAP)
+}
+
+/// The popup: one row per candidate, the selected one standing out.
+fn show_popup(ui: &egui::Ui, pos: egui::Pos2, candidates: &[Candidate], selected: usize) {
+    egui::Area::new(ui.make_persistent_id(POPUP_ID))
+        .fixed_pos(pos)
+        .order(egui::Order::Foreground)
+        .constrain(true)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::menu(ui.style().as_ref())
+                .inner_margin(egui::Margin::same(4))
+                .show(ui, |ui| {
+                    for (index, candidate) in candidates.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            if index == selected {
+                                ui.strong(candidate.label.as_str());
+                            } else {
+                                ui.label(candidate.label.as_str());
+                            }
+                            if !candidate.detail.is_empty() {
+                                ui.weak(candidate.detail.as_str());
+                            }
+                        });
+                    }
+                });
+        });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::catalog::{Item, ObjectKind};
+
+    /// A candidate is shown by its label, which is not always what accepting inserts.
+    fn label(name: &str) -> String {
+        format!("dbo.{name}")
+    }
+
+    fn object(
+        schema: &str,
+        name: &str,
+        kind: ObjectKind,
+        columns: &[(&str, &str)],
+    ) -> CatalogObject {
+        CatalogObject {
+            schema: schema.into(),
+            name: name.into(),
+            kind,
+            columns: columns
+                .iter()
+                .map(|(name, detail)| Item {
+                    name: (*name).into(),
+                    detail: (*detail).into(),
+                })
+                .collect(),
+        }
+    }
+
+    fn catalog() -> Vec<CatalogObject> {
+        vec![
+            object(
+                "dbo",
+                "orders",
+                ObjectKind::Table,
+                &[("order_id", "int"), ("note", "nvarchar(200)")],
+            ),
+            object("sales", "lines", ObjectKind::Table, &[("line_id", "int")]),
+            object("reporting", "total_orders", ObjectKind::Procedure, &[]),
+        ]
+    }
+
+    /// A catalog whose objects all start with `obj`, to count the candidates shown.
+    fn many_objects() -> Vec<CatalogObject> {
+        (b'a'..=b'c')
+            .flat_map(|first| (b'a'..=b'j').map(move |second| (first, second)))
+            .map(|(first, second)| {
+                object(
+                    "dbo",
+                    &format!("obj{}{}", first as char, second as char),
+                    ObjectKind::Table,
+                    &[],
+                )
+            })
+            .collect()
+    }
 
     // an empty selection must fall back to the whole buffer, not slice out nothing.
     #[test]
@@ -153,51 +457,66 @@ mod tests {
         assert_eq!(sql_to_run(text, Some(20..30)), "");
     }
 
-    // only Ctrl+Enter or the Run button asks for a run; every other frame must return None.
+    // only a trigger asks for something: without one the editor answers nothing.
     #[test]
-    fn no_press_is_no_run_request() {
-        assert_eq!(run_request(false, "SELECT 1", None), None);
-        assert_eq!(run_request(false, "SELECT 1", Some(0..8)), None);
+    fn no_press_is_no_request() {
+        assert_eq!(request_sql(false, "SELECT 1", None), None);
+        assert_eq!(request_sql(false, "SELECT 1", Some(0..8)), None);
     }
 
-    // a press on blank text asks for nothing: an empty run would reach the DB thread.
+    // a trigger on blank text asks for nothing: an empty run would reach the DB thread.
     #[test]
-    fn a_press_on_blank_text_is_no_run_request() {
-        assert_eq!(run_request(true, "   \n ", None), None);
-        assert_eq!(run_request(true, "SELECT 1;\n   \nGO", Some(9..14)), None);
+    fn a_press_on_blank_text_is_no_request() {
+        assert_eq!(request_sql(true, "   \n ", None), None);
+        assert_eq!(request_sql(true, "SELECT 1;\n   \nGO", Some(9..14)), None);
     }
 
-    // a press runs the trimmed selection, not the whole buffer.
+    // a trigger sends the trimmed selection, not the whole buffer.
     #[test]
     fn a_press_requests_the_trimmed_selection() {
         assert_eq!(
-            run_request(true, "SELECT 1\nSELECT 2", Some(9..17)),
+            request_sql(true, "SELECT 1\nSELECT 2", Some(9..17)),
             Some("SELECT 2".to_owned())
         );
     }
 
-    // one frame of the editor: what it asked to run, and the shapes it drew.
+    /// One frame of the editor: what it asked for, and the shapes it drew.
     fn show(
         editor: &mut Editor,
         ctx: &egui::Context,
+        catalog: &[CatalogObject],
         events: impl IntoIterator<Item = egui::Event>,
-    ) -> (Option<String>, Vec<egui::epaint::ClippedShape>) {
+    ) -> (Option<EditorAction>, Vec<egui::epaint::ClippedShape>) {
         let input = egui::RawInput {
             events: events.into_iter().collect(),
+            screen_rect: Some(egui::Rect::from_min_max(
+                egui::pos2(0.0, 0.0),
+                egui::pos2(1200.0, 800.0),
+            )),
             ..Default::default()
         };
-        let mut run = None;
-        let mut output = ctx.run_ui(input, |ui| run = editor.show(ui));
+        let mut asked = None;
+        let mut output = ctx.run_ui(input, |ui| asked = editor.show(ui, catalog));
         output.textures_delta.clear();
-        (run, output.shapes)
+        (asked, output.shapes)
     }
 
-    // a frame with no events: the corner where this editor starts drawing, Run button first.
+    /// A frame with nothing pressed. egui lays out the text of a `TextEdit` before the events of a
+    /// frame reach it, so what a frame changed is only on screen in the frame after it.
+    fn settle(
+        editor: &mut Editor,
+        ctx: &egui::Context,
+        catalog: &[CatalogObject],
+    ) -> Vec<egui::epaint::ClippedShape> {
+        show(editor, ctx, catalog, []).1
+    }
+
+    /// A frame with no events: the corner where this editor starts drawing, Run button first.
     fn top_left(editor: &mut Editor, ctx: &egui::Context) -> egui::Pos2 {
         let mut top = egui::Pos2::ZERO;
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             top = ui.cursor().min;
-            editor.show(ui);
+            editor.show(ui, &[]);
         });
         output.textures_delta.clear();
         top
@@ -217,7 +536,7 @@ mod tests {
         key(egui::Key::Enter, modifiers)
     }
 
-    // press and release at `pos`: one click on whatever is drawn there.
+    /// Press and release at `pos`: one click on whatever is drawn there.
     fn click(pos: egui::Pos2) -> [egui::Event; 3] {
         [
             egui::Event::PointerMoved(pos),
@@ -236,6 +555,27 @@ mod tests {
         ]
     }
 
+    /// Types `text` one character at a time, the way a keyboard does.
+    fn typed(text: &str) -> Vec<egui::Event> {
+        text.chars()
+            .map(|ch| egui::Event::Text(ch.to_string()))
+            .collect()
+    }
+
+    /// Focuses the editor, types `text` into it and settles: the cursor ends behind the last
+    /// character and the shapes are the ones on screen.
+    fn focus_and_type(
+        editor: &mut Editor,
+        ctx: &egui::Context,
+        catalog: &[CatalogObject],
+        top: egui::Pos2,
+        text: &str,
+    ) -> Vec<egui::epaint::ClippedShape> {
+        show(editor, ctx, catalog, click(top + egui::vec2(8.0, 30.0)));
+        show(editor, ctx, catalog, typed(text));
+        settle(editor, ctx, catalog)
+    }
+
     fn drew(shapes: &[egui::epaint::ClippedShape], text: &str) -> bool {
         shapes.iter().any(|clipped| {
             matches!(
@@ -245,23 +585,54 @@ mod tests {
         })
     }
 
+    /// Where a drawn piece of text landed, by its exact galley text.
+    fn rect_of(shapes: &[egui::epaint::ClippedShape], text: &str) -> Option<egui::Rect> {
+        shapes.iter().find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(shape) if shape.galley.text() == text => {
+                Some(clipped.shape.visual_bounding_rect())
+            }
+            _ => None,
+        })
+    }
+
+    /// The text on screen, to name what a popup assertion did not find.
+    fn drawn(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(shape) => Some(shape.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The candidates of the popup on screen, in the order they are drawn.
+    fn shown(shapes: &[egui::epaint::ClippedShape], catalog: &[CatalogObject]) -> Vec<String> {
+        catalog
+            .iter()
+            .filter(|object| drew(shapes, &format!("{}.{}", object.schema, object.name)))
+            .map(|object| object.name.clone())
+            .collect()
+    }
+
     // the shortcut is the Control key, not Cmd: Cmd+Enter belongs to Karabiner here.
     #[test]
     fn ctrl_enter_runs_and_cmd_enter_does_not() {
         let mut editor = Editor::new();
         editor.text = "SELECT 1".to_owned();
-        let (run, _) = show(
+        let (asked, _) = show(
             &mut editor,
             &egui::Context::default(),
+            &[],
             [enter(egui::Modifiers::CTRL)],
         );
-        assert_eq!(run, Some("SELECT 1".to_owned()));
+        assert_eq!(asked, Some(EditorAction::Run("SELECT 1".to_owned())));
 
         let mut editor = Editor::new();
         editor.text = "SELECT 1".to_owned();
         let cmd = egui::Modifiers::MAC_CMD | egui::Modifiers::COMMAND;
-        let (run, _) = show(&mut editor, &egui::Context::default(), [enter(cmd)]);
-        assert_eq!(run, None);
+        let (asked, _) = show(&mut editor, &egui::Context::default(), &[], [enter(cmd)]);
+        assert_eq!(asked, None);
     }
 
     // a selection runs on its own, through the shortcut and through the Run button.
@@ -271,19 +642,20 @@ mod tests {
         let mut editor = Editor::new();
         editor.text = "SELECT 1\nSELECT 2".to_owned();
         let top = top_left(&mut editor, &ctx);
-        show(&mut editor, &ctx, click(top + egui::vec2(8.0, 30.0)));
+        show(&mut editor, &ctx, &[], click(top + egui::vec2(8.0, 30.0)));
         show(
             &mut editor,
             &ctx,
+            &[],
             [key(egui::Key::ArrowDown, egui::Modifiers::SHIFT)],
         );
         assert_eq!(
-            show(&mut editor, &ctx, [enter(egui::Modifiers::CTRL)]).0,
-            Some("SELECT 1".to_owned())
+            show(&mut editor, &ctx, &[], [enter(egui::Modifiers::CTRL)]).0,
+            Some(EditorAction::Run("SELECT 1".to_owned()))
         );
         assert_eq!(
-            show(&mut editor, &ctx, click(top + egui::vec2(4.0, 4.0))).0,
-            Some("SELECT 1".to_owned())
+            show(&mut editor, &ctx, &[], click(top + egui::vec2(4.0, 4.0))).0,
+            Some(EditorAction::Run("SELECT 1".to_owned()))
         );
     }
 
@@ -294,43 +666,339 @@ mod tests {
         let mut editor = Editor::new();
         editor.text = "SELECT 1".to_owned();
         let top = top_left(&mut editor, &ctx);
-        show(&mut editor, &ctx, click(top + egui::vec2(8.0, 30.0)));
+        show(&mut editor, &ctx, &[], click(top + egui::vec2(8.0, 30.0)));
         show(
             &mut editor,
             &ctx,
+            &[],
             [key(egui::Key::A, egui::Modifiers::COMMAND)],
         );
         editor.set_text("SELECT 1234567890".to_owned());
         assert_eq!(
-            show(&mut editor, &ctx, [enter(egui::Modifiers::CTRL)]).0,
-            Some("SELECT 1234567890".to_owned())
+            show(&mut editor, &ctx, &[], [enter(egui::Modifiers::CTRL)]).0,
+            Some(EditorAction::Run("SELECT 1234567890".to_owned()))
         );
     }
 
     // a blank buffer must not reach the DB thread; the shortcut half of that is
-    // a_press_on_blank_text_is_no_run_request, this checks the Run button is wired the same.
+    // a_press_on_blank_text_is_no_request, this checks the Run button is wired the same.
     #[test]
     fn a_blank_buffer_runs_nothing() {
         let ctx = egui::Context::default();
         let mut editor = Editor::new();
         let top = top_left(&mut editor, &ctx);
-        let (run, _) = show(&mut editor, &ctx, click(top + egui::vec2(4.0, 4.0)));
-        assert_eq!(run, None);
+        let (asked, _) = show(&mut editor, &ctx, &[], click(top + egui::vec2(4.0, 4.0)));
+        assert_eq!(asked, None);
 
         let mut editor = Editor::new();
-        let (run, _) = show(
+        let (asked, _) = show(
             &mut editor,
             &egui::Context::default(),
+            &[],
             [enter(egui::Modifiers::CTRL)],
         );
-        assert_eq!(run, None);
+        assert_eq!(asked, None);
     }
 
     // an empty editor says how to run it.
     #[test]
     fn an_empty_editor_shows_the_hint() {
         let mut editor = Editor::new();
-        let (_, shapes) = show(&mut editor, &egui::Context::default(), []);
+        let (_, shapes) = show(&mut editor, &egui::Context::default(), &[], []);
         assert!(drew(&shapes, "SQL — Ctrl+Enter or Run"));
+    }
+
+    // Ctrl+Shift+L must be matched before Ctrl+L, or the actual plan asks for the estimate.
+    #[test]
+    fn ctrl_l_asks_for_the_plan_and_ctrl_shift_l_for_the_actual_one() {
+        let mut editor = Editor::new();
+        editor.text = "SELECT 1".to_owned();
+        let (asked, _) = show(
+            &mut editor,
+            &egui::Context::default(),
+            &[],
+            [key(egui::Key::L, egui::Modifiers::CTRL)],
+        );
+        assert_eq!(
+            asked,
+            Some(EditorAction::Explain {
+                sql: "SELECT 1".to_owned(),
+                actual: false
+            })
+        );
+
+        let mut editor = Editor::new();
+        editor.text = "SELECT 1".to_owned();
+        let (asked, _) = show(
+            &mut editor,
+            &egui::Context::default(),
+            &[],
+            [key(
+                egui::Key::L,
+                egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+            )],
+        );
+        assert_eq!(
+            asked,
+            Some(EditorAction::Explain {
+                sql: "SELECT 1".to_owned(),
+                actual: true
+            })
+        );
+    }
+
+    // the Explain button is the mouse way to the same plan request.
+    #[test]
+    fn the_explain_button_asks_for_the_plan() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new();
+        editor.text = "SELECT 1".to_owned();
+        let shapes = settle(&mut editor, &ctx, &[]);
+        let explain = rect_of(&shapes, "Explain").expect("an Explain button");
+        let (asked, _) = show(&mut editor, &ctx, &[], click(explain.center()));
+        assert_eq!(
+            asked,
+            Some(EditorAction::Explain {
+                sql: "SELECT 1".to_owned(),
+                actual: false
+            })
+        );
+    }
+
+    // F12 answers with the identifier the cursor stands on, not with the whole buffer.
+    #[test]
+    fn f12_asks_for_the_definition_at_the_cursor() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new();
+        let top = top_left(&mut editor, &ctx);
+        focus_and_type(&mut editor, &ctx, &[], top, "SELECT * FROM dbo.orders");
+        let (asked, _) = show(
+            &mut editor,
+            &ctx,
+            &[],
+            [key(egui::Key::F12, egui::Modifiers::NONE)],
+        );
+        assert_eq!(
+            asked,
+            Some(EditorAction::GoToDefinition {
+                schema: Some("dbo".to_owned()),
+                name: "orders".to_owned()
+            })
+        );
+    }
+
+    // F12 with the cursor on nothing asks for nothing: there is no object to open.
+    #[test]
+    fn f12_without_an_identifier_asks_for_nothing() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new();
+        let top = top_left(&mut editor, &ctx);
+        focus_and_type(&mut editor, &ctx, &[], top, "SELECT ");
+        let (asked, _) = show(
+            &mut editor,
+            &ctx,
+            &[],
+            [key(egui::Key::F12, egui::Modifiers::NONE)],
+        );
+        assert_eq!(asked, None);
+    }
+
+    // typing a word character is what opens the popup, and it belongs below the text so it does not
+    // cover what the user is looking at.
+    #[test]
+    fn typing_a_word_character_opens_the_popup_below_the_text() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new();
+        let top = top_left(&mut editor, &ctx);
+        let shapes = focus_and_type(&mut editor, &ctx, &catalog(), top, "SELECT * FROM ord");
+        assert_eq!(shown(&shapes, &catalog()), ["orders"]);
+
+        let typed_line = rect_of(&shapes, "SELECT * FROM ord").expect("the typed SQL");
+        let candidate = rect_of(&shapes, &label("orders")).expect("the first candidate");
+        assert!(
+            candidate.min.y > typed_line.min.y,
+            "the popup belongs below the text: {candidate:?} vs {typed_line:?}"
+        );
+    }
+
+    // Ctrl+Space opens the popup where typing cannot: the cursor stands behind a space, so there
+    // is no word to have typed.
+    #[test]
+    fn ctrl_space_opens_the_popup_on_an_empty_word() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new();
+        let top = top_left(&mut editor, &ctx);
+        show(
+            &mut editor,
+            &ctx,
+            &catalog(),
+            click(top + egui::vec2(8.0, 30.0)),
+        );
+        editor.set_text("SELECT * FROM ".to_owned());
+        let shapes = settle(&mut editor, &ctx, &catalog());
+        assert!(
+            shown(&shapes, &catalog()).is_empty(),
+            "{:?}",
+            drawn(&shapes)
+        );
+
+        show(
+            &mut editor,
+            &ctx,
+            &catalog(),
+            [key(egui::Key::Space, egui::Modifiers::CTRL)],
+        );
+        let shapes = settle(&mut editor, &ctx, &catalog());
+        assert_eq!(shown(&shapes, &catalog()), ["orders", "lines"]);
+    }
+
+    // the popup lists a screenful, not every object of a big catalog.
+    #[test]
+    fn the_popup_lists_at_most_twelve_candidates() {
+        let catalog = many_objects();
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new();
+        let top = top_left(&mut editor, &ctx);
+        let shapes = focus_and_type(&mut editor, &ctx, &catalog, top, "SELECT * FROM obj");
+        assert_eq!(shown(&shapes, &catalog).len(), LIMIT);
+    }
+
+    // Enter with the popup open belongs to the popup: it replaces the word it stands on and must
+    // not also insert the newline the editor would have taken.
+    #[test]
+    fn enter_accepts_the_candidate_instead_of_a_newline() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new();
+        let top = top_left(&mut editor, &ctx);
+        focus_and_type(&mut editor, &ctx, &catalog(), top, "SELECT * FROM ord");
+
+        let (asked, _) = show(
+            &mut editor,
+            &ctx,
+            &catalog(),
+            [enter(egui::Modifiers::NONE)],
+        );
+        assert_eq!(asked, None, "accepting is not a run");
+        assert_eq!(editor.text, "SELECT * FROM [orders]");
+    }
+
+    // Tab is the other way to accept, and Down decides which candidate it takes.
+    #[test]
+    fn arrow_keys_move_the_selection_and_tab_accepts() {
+        let catalog = many_objects();
+        let (_, candidates) = complete("SELECT * FROM obj", 17, &catalog, LIMIT);
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new();
+        let top = top_left(&mut editor, &ctx);
+        focus_and_type(&mut editor, &ctx, &catalog, top, "SELECT * FROM obj");
+
+        show(
+            &mut editor,
+            &ctx,
+            &catalog,
+            [key(egui::Key::ArrowDown, egui::Modifiers::NONE)],
+        );
+        show(
+            &mut editor,
+            &ctx,
+            &catalog,
+            [key(egui::Key::Tab, egui::Modifiers::NONE)],
+        );
+        assert!(
+            editor.text.ends_with(&candidates[1].insert),
+            "{}",
+            editor.text
+        );
+    }
+
+    // Down past the last candidate must not run off the list: an unchecked index panics, a wrapped
+    // one accepts something the user never selected.
+    #[test]
+    fn the_selection_stops_at_the_end_of_the_list() {
+        let catalog = many_objects();
+        let (_, candidates) = complete("SELECT * FROM obj", 17, &catalog, LIMIT);
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new();
+        let top = top_left(&mut editor, &ctx);
+        focus_and_type(&mut editor, &ctx, &catalog, top, "SELECT * FROM obj");
+
+        for _ in 0..20 {
+            show(
+                &mut editor,
+                &ctx,
+                &catalog,
+                [key(egui::Key::ArrowDown, egui::Modifiers::NONE)],
+            );
+        }
+        show(&mut editor, &ctx, &catalog, [enter(egui::Modifiers::NONE)]);
+        assert_eq!(candidates.len(), LIMIT);
+        assert!(
+            editor.text.ends_with(&candidates[LIMIT - 1].insert),
+            "{}",
+            editor.text
+        );
+    }
+
+    // the cursor must land behind the inserted text: at its start the next letter splits it.
+    #[test]
+    fn accepting_leaves_the_cursor_behind_the_inserted_text() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new();
+        let top = top_left(&mut editor, &ctx);
+        focus_and_type(&mut editor, &ctx, &catalog(), top, "SELECT * FROM ord");
+        show(
+            &mut editor,
+            &ctx,
+            &catalog(),
+            [enter(egui::Modifiers::NONE)],
+        );
+
+        show(&mut editor, &ctx, &catalog(), typed(" WHERE"));
+        assert_eq!(editor.text, "SELECT * FROM [orders] WHERE");
+    }
+
+    // the popup follows what is typed: candidates for the shorter old word are useless.
+    #[test]
+    fn typing_narrows_the_candidates() {
+        let catalog = many_objects();
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new();
+        let top = top_left(&mut editor, &ctx);
+        let shapes = focus_and_type(&mut editor, &ctx, &catalog, top, "SELECT * FROM obj");
+        let names = shown(&shapes, &catalog);
+        assert_eq!(names.len(), LIMIT, "{names:?}");
+
+        show(&mut editor, &ctx, &catalog, typed("a"));
+        let shapes = settle(&mut editor, &ctx, &catalog);
+        let names = shown(&shapes, &catalog);
+        assert_eq!(names.len(), 10, "{names:?}");
+        assert!(!names.contains(&"objba".to_owned()), "{names:?}");
+    }
+
+    // Esc closes the popup: the candidates are off the screen again.
+    #[test]
+    fn escape_closes_the_popup() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new();
+        let top = top_left(&mut editor, &ctx);
+        focus_and_type(&mut editor, &ctx, &catalog(), top, "SELECT * FROM ord");
+
+        show(
+            &mut editor,
+            &ctx,
+            &catalog(),
+            [key(egui::Key::Escape, egui::Modifiers::NONE)],
+        );
+        let shapes = settle(&mut editor, &ctx, &catalog());
+        assert!(!drew(&shapes, &label("orders")), "{:?}", drawn(&shapes));
+    }
+
+    #[test]
+    fn probe_range() {
+        let cat = many_objects();
+        for text in ["SELECT * FROM obj", "SELECT * FROM obj1"] {
+            let (range, cands) = complete(text, text.chars().count(), &cat, LIMIT);
+            println!("{text:?} range={range:?} n={}", cands.len());
+        }
     }
 }
