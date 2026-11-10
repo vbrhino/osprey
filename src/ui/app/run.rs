@@ -6,11 +6,11 @@ use crate::conn::config::DbKey;
 use crate::db::protocol::Command;
 use crate::store::profiles::Environment;
 use crate::ui::profiles::ProfileAction;
-use crate::ui::run_gate::{ConfirmDialog, Gate, decide};
+use crate::ui::run_gate::{ConfirmDialog, ConfirmKind, Gate, decide};
 use crate::ui::session::Status;
 
-use super::App;
 use super::now_ms;
+use super::{App, Asked, Question, ResultsTab};
 
 impl App {
     /// The run state a connection leaves behind: its open question, the override that was ticked
@@ -96,7 +96,7 @@ impl App {
     /// instead of running. A query already running, a question already open, or no connection to run
     /// it on, ignores it.
     pub(super) fn run(&mut self, sql: String) {
-        if self.session.server.is_none() || self.session.is_running() || self.confirm.is_some() {
+        if self.busy() {
             return;
         }
         match decide(
@@ -106,16 +106,49 @@ impl App {
             self.confirm_writes_on(),
         ) {
             Gate::Run { allow_write } => self.send_run(sql, allow_write),
-            Gate::Confirm { kind, reason } => {
-                self.override_on = false;
-                let database = self
-                    .session
-                    .context
-                    .as_ref()
-                    .map_or(String::new(), |context| context.database.clone());
-                self.confirm = Some(ConfirmDialog::new(sql, database, kind, reason));
-            }
+            Gate::Confirm { kind, reason } => self.ask(sql, kind, reason, Asked::Run),
         }
+    }
+    /// Starts `sql` as a plan request. An estimated plan runs nothing, so no question is asked of
+    /// it; an actual plan runs the script and goes through the same gate as a run.
+    pub(super) fn explain(&mut self, sql: String, actual: bool) {
+        if self.busy() {
+            return;
+        }
+        if !actual {
+            self.send_explain(sql, false);
+            return;
+        }
+        match decide(
+            &sql,
+            self.read_only(),
+            self.override_on,
+            self.confirm_writes_on(),
+        ) {
+            // A plan request carries no `allow_write`: on a read-only connection the worker keeps
+            // every plan request inside the backstop transaction.
+            Gate::Run { .. } => self.send_explain(sql, true),
+            Gate::Confirm { kind, reason } => self.ask(sql, kind, reason, Asked::ActualPlan),
+        }
+    }
+    /// Whether nothing can start now: a query is in flight, a question is open, or there is no
+    /// connection to send on.
+    fn busy(&self) -> bool {
+        self.session.server.is_none() || self.session.is_running() || self.confirm.is_some()
+    }
+    /// Opens the question the gate wants asked, naming the database its script runs in and what
+    /// confirming it sends; the override is spent by the question it was ticked for.
+    fn ask(&mut self, sql: String, kind: ConfirmKind, reason: String, asked: Asked) {
+        self.override_on = false;
+        let database = self
+            .session
+            .context
+            .as_ref()
+            .map_or(String::new(), |context| context.database.clone());
+        self.confirm = Some(Question {
+            dialog: ConfirmDialog::new(sql, database, kind, reason),
+            asked,
+        });
     }
     /// Sends the run the gate allowed: the override is spent by it, the script is filed under the
     /// database it runs in, and the session counts it under a new id.
@@ -123,16 +156,47 @@ impl App {
         self.override_on = false;
         self.record(&sql);
         let query_id = self.session.start_query();
-        self.selected_set = 0;
-        self.widths.clear();
-        self.cell.clear();
-        self.copy_error = None;
+        self.clear_results();
         self.query_sql = Some(sql.clone());
         self.send(Command::Execute {
             query_id,
             sql,
             allow_write,
         });
+    }
+    /// Sends the plan request under a new query id, retiring the results of the query it replaces;
+    /// the script is not filed in the log — a plan request is not a query the user ran.
+    pub(super) fn send_explain(&mut self, sql: String, actual: bool) {
+        // An actual plan runs its script and went through the gate like a run, so it spends the
+        // write override like a run; an estimated plan runs nothing and leaves the tick for the run
+        // it was ticked for.
+        if actual {
+            self.override_on = false;
+        }
+        let query_id = self.session.start_query();
+        self.clear_results();
+        self.query_sql = Some(sql.clone());
+        self.send(Command::Explain {
+            query_id,
+            sql,
+            actual,
+        });
+    }
+    /// Retires what the query on screen showed: the next one starts at its first tab.
+    fn clear_results(&mut self) {
+        self.tab = ResultsTab::Set(0);
+        self.widths.clear();
+        self.cell.clear();
+        self.copy_error = None;
+        self.plans.clear();
+        self.plan_error = None;
+    }
+    /// The result set the results area draws: none while the plans are on screen.
+    pub(super) fn set_on_screen(&self) -> Option<usize> {
+        match self.tab {
+            ResultsTab::Set(index) => Some(index),
+            ResultsTab::Plan => None,
+        }
     }
     /// Files `sql` under the database it runs in and shows it in the log; a query with no database
     /// yet is not recorded, and a store that will not take it says so in the status line.

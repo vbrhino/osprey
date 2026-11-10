@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use super::connection::PASSWORD_NOT_TOUCHED;
 use super::panels::HISTORY_LIMIT;
 use super::view::{
-    CANCEL, CANCELLING, EXPLORER_WIDTH, HISTORY_WIDTH, OVERRIDE, bar_text, status_text,
+    CANCEL, CANCELLING, EXPLORER_WIDTH, HISTORY_WIDTH, OVERRIDE, PLAN_TAB, bar_text, status_text,
 };
 use super::*;
 use crate::conn::config::{ConnConfig, DbKey};
@@ -477,4 +477,5 @@ mod connection;
 mod export;
 mod gate;
 mod panels;
+mod plan;
 mod run;

@@ -63,8 +63,12 @@ impl App {
         }
     }
     /// The `Export ▾` and `Copy ▾` menus of the result sets, one entry per format, and what a
-    /// click on one of them asked for.
+    /// click on one of them asked for. While the plans are on screen there is no set to take, so the
+    /// menus are not drawn.
     pub(super) fn show_result_menus(&mut self, ui: &mut egui::Ui) {
+        let Some(index) = self.set_on_screen() else {
+            return;
+        };
         let mut asked_export = None;
         let mut asked_copy = None;
         ui.menu_button(EXPORT, |ui| {
@@ -84,7 +88,6 @@ impl App {
             }
         });
 
-        let index = self.selected_set;
         self.apply_asks(ui.ctx(), index, asked_export, asked_copy);
     }
     /// What this frame's menus asked for, carried out once the toolbar is done: an export beats a
@@ -163,7 +166,9 @@ impl App {
     /// The viewer of the selected cell: a bottom panel the user resizes and closes, showing the
     /// cell of the result set on screen.
     pub(super) fn show_cell_viewer(&mut self, ui: &mut egui::Ui) {
-        let index = self.selected_set;
+        let Some(index) = self.set_on_screen() else {
+            return;
+        };
         let Some(cell) = self.cell.get(index).copied().flatten() else {
             return;
         };

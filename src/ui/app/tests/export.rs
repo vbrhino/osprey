@@ -375,7 +375,7 @@ fn a_click_selects_the_cell_of_the_set_on_screen() {
     let (mut app, _sent, _events) = app_on_test_channels();
     app.session.sets = vec![chunk(2, 1, "left"), chunk(2, 1, "right")];
     app.cell = vec![Some(Selection { row: 0, col: 1 }), None];
-    app.selected_set = 1;
+    app.tab = ResultsTab::Set(1);
 
     let ctx = egui::Context::default();
     let at = results_at(&mut app, &ctx, "right");
