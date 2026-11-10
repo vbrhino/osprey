@@ -240,7 +240,8 @@ fn a_context_change_asks_for_the_catalog_once_per_database() {
 
 // a catalog the DB thread could not read is reported as a database this connection cannot read:
 // without putting the ask back on the table, completion stays empty for that database until the
-// app restarts.
+// app restarts. Only the failure of that database itself does: a failed `Use database` of another
+// one would have the objects read twice.
 #[test]
 fn a_catalog_the_worker_cannot_read_is_asked_for_again() {
     let (mut app, sent, events) = app_on_test_channels();
@@ -254,6 +255,23 @@ fn a_catalog_the_worker_cannot_read_is_asked_for_again() {
         panic!("a context change asks for the catalog");
     };
     assert_eq!(database, "reporting");
+
+    events
+        .send(Event::UseFailed {
+            database: "sandbox".to_owned(),
+            message: "cannot open sandbox".to_owned(),
+        })
+        .unwrap();
+    app.drain_events();
+
+    events
+        .send(Event::ContextChanged(test_key("reporting")))
+        .unwrap();
+    app.drain_events();
+    assert!(
+        sent.try_recv().is_err(),
+        "a failure of another database leaves the ask on its way"
+    );
 
     events
         .send(Event::UseFailed {
@@ -415,6 +433,44 @@ fn a_name_from_the_search_lands_where_the_editor_cursor_stood() {
     );
 
     assert_eq!(app.editor.text, "SELECT 'ä' FROM [dbo].[Orders] WHERE 1=1");
+}
+
+// egui holds no cursor for a buffer that was just replaced, and the name then goes at its end:
+// landing it at index 0, or where the old buffer's cursor stood, cuts the script that is on screen.
+#[test]
+fn a_name_from_the_search_lands_at_the_end_of_a_replaced_buffer() {
+    let (mut app, sent, events) = app_on_test_channels();
+    connect_to(&mut app, "example.test", "reporting");
+    seed(
+        &mut app,
+        &events,
+        "reporting",
+        vec![table("dbo", "Orders"), procedure("dbo", "total")],
+    );
+
+    app.go_to_definition(None, "total");
+    let (request_id, _, _, _) = sent_definition(&sent);
+    events
+        .send(Event::Definition {
+            request_id,
+            text: "CREATE PROCEDURE dbo.total AS SELECT 1".to_owned(),
+        })
+        .unwrap();
+    app.drain_events();
+
+    let ctx = egui::Context::default();
+    editor_and_search(&mut app, &ctx, Vec::new());
+    search_shown(&mut app, &ctx, "ord");
+    frame_of(
+        |ui| app.show_search(ui),
+        &ctx,
+        vec![key(egui::Key::Enter, egui::Modifiers::CTRL)],
+    );
+
+    assert_eq!(
+        app.editor.text,
+        "CREATE PROCEDURE dbo.total AS SELECT 1[dbo].[Orders]"
+    );
 }
 
 // the identifier under the cursor need not name its schema, and the server spells both parts as
@@ -729,9 +785,9 @@ fn a_tree_script_definition_asks_for_that_database_and_object() {
     );
 }
 
-// a database's menu is where its setting is turned over, and the entry carries the database it
-// was clicked on: writing it under the database queries run in, or reading the check wrong, moves
-// a setting between databases.
+// a database's menu is where its setting is turned over, and the entry carries the database it was
+// clicked on: writing it under the database queries run in moves a setting between databases, and
+// an entry that always emits `on: true` can never turn one off.
 #[test]
 fn a_tree_database_menu_turns_confirm_writes_of_its_database() {
     let (mut app, sent, events) = app_on_test_channels();
@@ -765,6 +821,22 @@ fn a_tree_database_menu_turns_confirm_writes_of_its_database() {
         None
     );
     assert!(!app.confirm_writes_on(), "the bar stays off");
+
+    let header = tree_text(&mut app, &ctx, "reporting");
+    frame_of(|ui| app.show_panels(ui), &ctx, right_click_in(header));
+    let entry = text_center(&ctx, |ui| app.show_panels(ui), "Confirm writes");
+    frame_of(|ui| app.show_panels(ui), &ctx, click_in(entry));
+
+    assert_eq!(
+        store(&app).confirm_writes(&test_key("reporting")).unwrap(),
+        Some(false),
+        "the menu opened on a checked entry turns it off"
+    );
+    assert_eq!(
+        app.confirm_writes.get("reporting"),
+        Some(&false),
+        "and the tree shows what the store now holds"
+    );
 }
 
 // Script definition is the tree's only way to an object's source, on a leaf as on a branch, and
