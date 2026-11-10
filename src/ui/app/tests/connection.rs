@@ -352,7 +352,7 @@ fn the_bar_is_filled_with_the_environment_colour_of_the_connected_profile() {
 }
 
 // an inverted choice makes the bar unreadable exactly where it matters: every colour in the
-// palette is light enough to carry dark text.
+// palette is light enough to carry dark text, and a dark fill has to carry light text.
 #[test]
 fn the_bar_text_stays_readable_on_every_environment_colour() {
     for environment in Environment::ALL {
@@ -362,6 +362,11 @@ fn the_bar_text_stays_readable_on_every_environment_colour() {
             "{environment:?}"
         );
     }
+    assert_eq!(
+        bar_text(egui::Color32::from_rgb(0x10, 0x10, 0x10)),
+        egui::Color32::WHITE,
+        "a dark fill"
+    );
 }
 
 // a Save that writes no row, or writes it without telling the list, loses the connection the

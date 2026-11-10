@@ -26,8 +26,11 @@ const REDIS: &str = "Redis";
 /// The button that hands the pill colour back to the environment.
 const DEFAULT_COLOUR: &str = "Default";
 
-/// The modal holding the form: one per manager, so its fields survive the frames it stays open.
+/// The modal holding the form: one for the app, so its fields survive the frames it stays open.
 const FORM: &str = "profile-form";
+
+/// The highest database index a Redis server numbers its databases up to.
+const LAST_DATABASE_INDEX: u8 = 15;
 
 /// What the connection manager asks the app to do.
 #[derive(Clone, PartialEq)]
@@ -117,6 +120,7 @@ impl ProfileForm {
     fn draw(&mut self, ui: &mut egui::Ui) -> Option<FormAction> {
         let editing = self.profile.id.is_some();
         let redis = self.profile.kind == Kind::Redis;
+        let mut database = self.profile.cfg.database.clone().unwrap_or_default();
         ui.heading(if editing {
             EDIT_CONNECTION
         } else {
@@ -186,14 +190,12 @@ impl ProfileForm {
                 ui.end_row();
 
                 ui.label(if redis { "Database index" } else { "Database" });
-                let database = self.profile.cfg.database.get_or_insert_default();
                 ui.add(
-                    egui::TextEdit::singleline(database)
+                    egui::TextEdit::singleline(&mut database)
                         .desired_width(FIELD_WIDTH)
                         .hint_text(if redis { "0" } else { "the login's default" }),
                 );
                 ui.end_row();
-
                 ui.label(if redis {
                     "User (ACL, optional)"
                 } else {
@@ -248,16 +250,11 @@ impl ProfileForm {
                 ui.end_row();
             });
 
-        self.profile.cfg.database = self
-            .profile
-            .cfg
-            .database
-            .take()
-            .filter(|database| !database.trim().is_empty());
-
         let mut answer = None;
         ui.horizontal(|ui| {
             if ui.button("Save").clicked() {
+                let database = database.trim();
+                self.profile.cfg.database = (!database.is_empty()).then(|| database.to_owned());
                 self.error = validate(&self.profile).err();
                 if self.error.is_none() {
                     answer = Some(FormAction::Save {
@@ -280,7 +277,7 @@ impl ProfileForm {
 }
 
 /// The port a profile of this kind starts on.
-pub(crate) fn default_port(kind: Kind) -> u16 {
+fn default_port(kind: Kind) -> u16 {
     match kind {
         Kind::Mssql => 1433,
         Kind::Redis => 6379,
@@ -289,7 +286,7 @@ pub(crate) fn default_port(kind: Kind) -> u16 {
 
 /// The port after a switch to `to`: the new kind's default while the port still was the old kind's,
 /// the typed port once the user put a number there themselves.
-pub(crate) fn switched_port(port: u16, from: Kind, to: Kind) -> u16 {
+fn switched_port(port: u16, from: Kind, to: Kind) -> u16 {
     if port == default_port(from) {
         default_port(to)
     } else {
@@ -563,7 +560,32 @@ fn validate(profile: &Profile) -> Result<(), String> {
     if profile.name.trim().is_empty() {
         return Err("Enter a name for this connection.".into());
     }
-    connect::validate(profile.kind, &profile.cfg)
+    if profile.kind == Kind::Redis {
+        return validate_redis(&profile.cfg);
+    }
+    connect::validate(&profile.cfg)
+}
+
+/// What a Redis connection needs to be worth saving: an address to knock on, and a database the
+/// server has an index for. Its user stays optional: the default ACL user has no name.
+fn validate_redis(cfg: &ConnConfig) -> Result<(), String> {
+    if cfg.host.trim().is_empty() {
+        return Err("Enter a host name or address.".into());
+    }
+    if cfg.port == 0 {
+        return Err("Enter a port between 1 and 65535.".into());
+    }
+    let index = match cfg.database.as_deref().map(str::trim) {
+        Some(database) if !database.is_empty() => database,
+        _ => return Ok(()),
+    };
+    match index.parse::<u8>() {
+        Ok(index) if index <= LAST_DATABASE_INDEX => Ok(()),
+        _ => Err(format!(
+            "Enter a database index between 0 and {}.",
+            LAST_DATABASE_INDEX
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -699,6 +721,86 @@ mod tests {
     /// The form of the profile being edited.
     fn form(manager: &ProfileManager) -> &ProfileForm {
         manager.form.as_ref().expect("the form is open")
+    }
+
+    /// What the form has in its database field.
+    fn typed_database(manager: &mut ProfileManager, database: &str) {
+        manager
+            .form
+            .as_mut()
+            .expect("the form is open")
+            .profile
+            .cfg
+            .database = Some(database.into());
+    }
+
+    /// The Escape key: the way a modal is told to leave the profile alone.
+    fn escape() -> [egui::Event; 1] {
+        [egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            modifiers: egui::Modifiers::NONE,
+            repeat: false,
+            pressed: true,
+        }]
+    }
+
+    /// Open the Kind selector, whose button reads `from`, and pick the entry `to`.
+    fn pick_kind(manager: &mut ProfileManager, ctx: &egui::Context, from: &str, to: &str) {
+        let (_, shapes) = frame(manager, ctx, []);
+        frame(manager, ctx, click(center(&shapes, from)));
+        let (_, shapes) = frame(manager, ctx, []);
+        frame(manager, ctx, click(center(&shapes, to)));
+    }
+
+    /// The middle of the first text that starts with `start`.
+    fn center_from(shapes: &[egui::epaint::ClippedShape], start: &str) -> egui::Pos2 {
+        shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text().starts_with(start) => {
+                    Some(text.pos + text.galley.rect.center().to_vec2())
+                }
+                _ => None,
+            })
+            .expect("text is drawn")
+    }
+
+    /// The middle of the swatch filled with `color`: the colour picker's button.
+    fn swatch(shapes: &[egui::epaint::ClippedShape], color: egui::Color32) -> egui::Pos2 {
+        shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) if rect.fill == color => Some(rect.rect.center()),
+                _ => None,
+            })
+            .expect("the swatch is drawn")
+    }
+
+    /// Press at `pos`, pull `dx` pixels to the right over the frames, let go: a DragValue drag.
+    fn drag(manager: &mut ProfileManager, ctx: &egui::Context, pos: egui::Pos2, dx: f32) {
+        let press = egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(manager, ctx, [egui::Event::PointerMoved(pos), press]);
+        for step in 1..=4 {
+            let pulled = pos + egui::vec2(dx * step as f32 / 4.0, 0.0);
+            frame(manager, ctx, [egui::Event::PointerMoved(pulled)]);
+        }
+        let pulled = pos + egui::vec2(dx, 0.0);
+        frame(
+            manager,
+            ctx,
+            [egui::Event::PointerButton {
+                pos: pulled,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
     }
 
     // Grouping the unsorted list, or putting the folderless profiles last, splits a folder in two pieces.
@@ -1019,29 +1121,70 @@ mod tests {
     // a kind switch that always rewrites the port throws away a typed one; one that never does
     // leaves a Redis profile knocking on the SQL Server port.
     #[test]
-    fn switching_kind_moves_a_default_port_and_keeps_a_typed_one() {
-        assert_eq!(switched_port(1433, Kind::Mssql, Kind::Redis), 6379);
-        assert_eq!(switched_port(6379, Kind::Redis, Kind::Mssql), 1433);
-        assert_eq!(switched_port(14330, Kind::Mssql, Kind::Redis), 14330);
-        assert_eq!(switched_port(6379, Kind::Mssql, Kind::Redis), 6379);
-    }
-
-    // a Kind selector that never reaches switched_port leaves the form on the port of the other kind.
-    #[test]
-    fn the_kind_selector_carries_the_form_to_the_other_default_port() {
+    fn the_kind_selector_moves_a_default_port_and_keeps_a_typed_one() {
         let ctx = egui::Context::default();
         let mut manager = ProfileManager::new(Vec::new());
         press(&mut manager, &ctx, "New");
         settle(&mut manager, &ctx);
 
-        let (_, shapes) = frame(&mut manager, &ctx, []);
-        let selector = center(&shapes, MSSQL);
-        frame(&mut manager, &ctx, click(selector));
-        let (_, shapes) = frame(&mut manager, &ctx, []);
-        frame(&mut manager, &ctx, click(center(&shapes, REDIS)));
-
+        pick_kind(&mut manager, &ctx, MSSQL, REDIS);
         assert_eq!(form(&manager).profile.kind, Kind::Redis);
         assert_eq!(form(&manager).profile.cfg.port, 6379);
+
+        pick_kind(&mut manager, &ctx, REDIS, MSSQL);
+        assert_eq!(form(&manager).profile.cfg.port, 1433);
+
+        manager
+            .form
+            .as_mut()
+            .expect("the form stays open")
+            .profile
+            .cfg
+            .port = 14_330;
+        pick_kind(&mut manager, &ctx, MSSQL, REDIS);
+        assert_eq!(form(&manager).profile.cfg.port, 14_330);
+    }
+
+    // the switch belongs to the form, saved profile included: a saved Redis profile that turns into
+    // a SQL Server one on 6379 connects to nothing.
+    #[test]
+    fn a_saved_profile_switches_its_default_port_with_its_kind() {
+        let ctx = egui::Context::default();
+        let mut cache = saved(1, "cache");
+        cache.kind = Kind::Redis;
+        cache.cfg.port = 6379;
+        let mut manager = ProfileManager::new(vec![cache]);
+        editing(&mut manager, &ctx, "cache");
+
+        pick_kind(&mut manager, &ctx, REDIS, MSSQL);
+        assert_eq!(form(&manager).profile.cfg.port, 1433);
+    }
+
+    // a Cancel that leaves the form open, or one that answers with a Save, keeps a half-edited
+    // profile on screen; the same for the Escape and the click outside the modal.
+    #[test]
+    fn cancel_and_escape_close_the_form_without_saving() {
+        let ctx = egui::Context::default();
+        let mut manager = ProfileManager::new(vec![saved(1, "acerta")]);
+        editing(&mut manager, &ctx, "acerta");
+        manager
+            .form
+            .as_mut()
+            .expect("the form is open")
+            .profile
+            .name = "renamed".into();
+        assert_eq!(press(&mut manager, &ctx, "Cancel"), None);
+        assert!(manager.form.is_none(), "Cancel closes the form");
+
+        editing(&mut manager, &ctx, "acerta");
+        manager
+            .form
+            .as_mut()
+            .expect("the form is open")
+            .profile
+            .name = "renamed".into();
+        assert_eq!(frame(&mut manager, &ctx, escape()).0, None);
+        assert!(manager.form.is_none(), "Escape closes the form");
     }
 
     // Redis labels left as "Database" and "User" send the user after a name Redis numbers, and after
@@ -1139,24 +1282,19 @@ mod tests {
         );
     }
 
-    // a Redis index the server does not have opens database 0, or fails on the first command.
+    // a Redis index the server does not have opens database 0, or fails on the first command; an
+    // index saved with the spaces around it reaches the server as text nobody can parse.
     #[test]
-    fn a_redis_database_outside_0_to_15_is_not_saved() {
+    fn a_redis_database_is_an_index_the_server_has() {
         let ctx = egui::Context::default();
         let mut cache = saved(1, "cache");
         cache.kind = Kind::Redis;
         cache.cfg.port = 6379;
-        let mut manager = ProfileManager::new(vec![cache]);
-        editing(&mut manager, &ctx, "cache");
 
         for database in ["16", "-1", "cache"] {
-            manager
-                .form
-                .as_mut()
-                .expect("the form stays open")
-                .profile
-                .cfg
-                .database = Some(database.into());
+            let mut manager = ProfileManager::new(vec![cache.clone()]);
+            editing(&mut manager, &ctx, "cache");
+            typed_database(&mut manager, database);
             assert_eq!(press(&mut manager, &ctx, "Save"), None, "{database}");
             assert_eq!(
                 form(&manager).error.as_deref(),
@@ -1165,17 +1303,56 @@ mod tests {
             );
         }
 
-        manager
-            .form
-            .as_mut()
-            .expect("the form stays open")
-            .profile
-            .cfg
-            .database = Some("15".into());
+        for (typed, index) in [("15", Some("15")), (" 7 ", Some("7")), ("  ", None)] {
+            let mut manager = ProfileManager::new(vec![cache.clone()]);
+            editing(&mut manager, &ctx, "cache");
+            typed_database(&mut manager, typed);
+            let Some(ProfileAction::Save { profile, .. }) = press(&mut manager, &ctx, "Save")
+            else {
+                panic!("{typed:?} saves");
+            };
+            assert_eq!(profile.cfg.database.as_deref(), index, "{typed:?}");
+        }
+    }
+
+    // the default Redis ACL user has no name: a form that demands a user locks out the only login a
+    // server without ACLs has.
+    #[test]
+    fn a_redis_profile_saves_without_a_user() {
+        let ctx = egui::Context::default();
+        let mut cache = saved(1, "cache");
+        cache.kind = Kind::Redis;
+        cache.cfg.port = 6379;
+        cache.cfg.user = String::new();
+        let mut manager = ProfileManager::new(vec![cache]);
+        editing(&mut manager, &ctx, "cache");
+
         let action = press(&mut manager, &ctx, "Save");
-        let Some(ProfileAction::Save { profile, .. }) = action else {
-            panic!("index 15 saves");
+        let Some(ProfileAction::Save { profile, password }) = action else {
+            panic!("a Redis profile without a user saves");
         };
-        assert_eq!(profile.cfg.database.as_deref(), Some("15"));
+        assert_eq!(profile.cfg.user, "");
+        assert_eq!(password, None);
+    }
+
+    // a picker whose change is never read leaves the pill, and the saved profile, on the old colour.
+    #[test]
+    fn the_colour_picker_writes_its_colour_into_the_profile() {
+        let ctx = egui::Context::default();
+        let mut manager = ProfileManager::new(vec![saved(1, "acerta")]);
+        editing(&mut manager, &ctx, "acerta");
+        assert_eq!(form(&manager).profile.color, None, "an untouched swatch");
+
+        let (_, shapes) = frame(&mut manager, &ctx, []);
+        let swatch = swatch(&shapes, environment_color(Environment::Acceptance));
+        frame(&mut manager, &ctx, click(swatch));
+        let (_, shapes) = frame(&mut manager, &ctx, []);
+        let red = center_from(&shapes, "R ");
+        drag(&mut manager, &ctx, red, 40.0);
+
+        assert!(
+            form(&manager).profile.color.is_some(),
+            "the picker wrote a colour"
+        );
     }
 }
