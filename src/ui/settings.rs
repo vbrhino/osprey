@@ -164,7 +164,7 @@ impl Settings {
                 ui.add(
                     egui::TextEdit::singleline(&mut form.command)
                         .desired_width(FIELD_WIDTH)
-                        .hint_text(EXAMPLES[0]),
+                        .hint_text("the program, then its arguments"),
                 );
                 ui.end_row();
 
@@ -303,11 +303,11 @@ pub fn split_command(line: &str) -> Result<(String, Vec<String>), String> {
         words.push(word);
     }
 
-    if words.is_empty() {
-        return Err("Enter a command, for example: claude -p".into());
+    let mut words = words.into_iter();
+    match words.next() {
+        None => Err("Enter a command, for example: claude -p".into()),
+        Some(program) => Ok((program, words.collect())),
     }
-    let program = words.remove(0);
-    Ok((program, words))
 }
 
 /// The provider a `New` form starts from: nothing filled in, the first provider becoming the default.
@@ -535,23 +535,46 @@ mod tests {
         );
     }
 
-    // an unclosed quote silently swallows the rest of the line: the runner starts a command with
-    // half an argument and the user reads that as the model refusing.
+    // an unclosed quote or escape silently swallows the rest of the line: the runner starts a command
+    // with half an argument and the user reads that as the model refusing.
     #[test]
-    fn an_unclosed_quote_is_an_error() {
+    fn an_unclosed_quote_or_escape_is_an_error() {
         assert_eq!(
             split_command("claude -p 'answer in SQL"),
             Err("Close the ' in the command.".into())
         );
         assert!(split_command("claude \"say \\\"hi\\\"").is_err());
+        assert_eq!(
+            split_command("claude -p \\"),
+            Err("A command may not end in a backslash.".into())
+        );
     }
 
-    // an empty command saved as program "" makes the AI panel fail on every request.
+    // an empty command saved as program "" makes the AI panel fail on every request, and a line of
+    // only spaces is the same empty command.
     #[test]
-    fn a_command_of_only_spaces_is_an_error() {
+    fn an_empty_command_is_an_error() {
+        assert_eq!(
+            split_command(""),
+            Err("Enter a command, for example: claude -p".into())
+        );
         assert_eq!(
             split_command("   "),
             Err("Enter a command, for example: claude -p".into())
+        );
+    }
+
+    // a quoted empty argument is one argument the command expects, and a quote glued to a word is one
+    // word: treating a quote as a separator, or an empty word as no word, loses both.
+    #[test]
+    fn an_empty_quoted_argument_and_a_quote_glued_to_a_word_stay_arguments() {
+        assert_eq!(
+            split_command("claude -p \"\""),
+            Ok(("claude".into(), vec!["-p".into(), "".into()]))
+        );
+        assert_eq!(
+            split_command("claude 'a'\"b c\"d"),
+            Ok(("claude".into(), vec!["ab cd".into()]))
         );
     }
 
@@ -590,10 +613,21 @@ mod tests {
 
         press(&mut settings, &ctx, &mut open, "New");
         let drawn = texts(&mut settings, &ctx, &mut open);
-        for label in EXAMPLES {
+        for label in ["claude -p", "qwen", "ollama run qwen3"] {
             assert!(drawn.iter().any(|text| text == label), "{label}");
         }
-        assert!(drawn.iter().any(|text| text == NOTE));
+        let note = drawn
+            .iter()
+            .find(|text| text.contains("prompt"))
+            .expect("the note is drawn");
+        for fact in [
+            "schema",
+            "SQL",
+            "result rows",
+            "without tool or file permissions",
+        ] {
+            assert!(note.contains(fact), "{note}");
+        }
     }
 
     // the runner starts `program` with `args`: a Save that hands over the whole line, or forgets the
@@ -687,17 +721,27 @@ mod tests {
         );
     }
 
-    // an argument holding a space has to come back quoted: unquoted, the next save of that form splits
-    // it into two arguments and the model name is gone.
+    // an argument holding a space, a quote or a backslash has to come back quoted and escaped: left
+    // bare, the next save of that form splits it or drops the character.
     #[test]
-    fn an_argument_with_a_space_survives_the_form_round_trip() {
+    fn an_argument_with_spaces_or_quotes_survives_the_form_round_trip() {
         let ctx = egui::Context::default();
         let mut open = true;
-        let saved = stored(7, "Ollama", "ollama", &["run", "qwen3 7b"], true, false);
+        let saved = stored(
+            7,
+            "Ollama",
+            "ollama",
+            &["run", "qwen3 7b", "say \"hi\"", "C:\\x", "it's"],
+            true,
+            false,
+        );
         let mut settings = Settings::new(vec![saved.clone()]);
 
         press(&mut settings, &ctx, &mut open, "Ollama");
-        assert_eq!(the_form(&settings).command, "ollama run \"qwen3 7b\"");
+        assert_eq!(
+            the_form(&settings).command,
+            "ollama run \"qwen3 7b\" \"say \\\"hi\\\"\" \"C:\\\\x\" \"it's\""
+        );
         assert_eq!(
             press(&mut settings, &ctx, &mut open, "Save"),
             Some(SettingsAction::Save(saved))
@@ -753,23 +797,66 @@ mod tests {
         assert!(!the_form(&settings).confirm_delete);
     }
 
-    // a click guard dropped, or a Save that answers every frame, resaves or redeletes on its own.
+    // Cancel throws the form away: a Cancel that saves, or that leaves the form open, writes half an
+    // edit over the provider and keeps its fields on screen.
     #[test]
-    fn a_frame_without_a_press_asks_for_nothing() {
+    fn cancel_closes_the_form_without_saving_anything() {
         let ctx = egui::Context::default();
         let mut open = true;
-        let mut settings = Settings::new(vec![stored(
-            1,
-            "Ollama",
-            "ollama",
-            &["run", "qwen3"],
-            true,
-            true,
-        )]);
+        let saved = stored(7, "Ollama", "ollama", &["run", "qwen3"], true, false);
+        let mut settings = Settings::new(vec![saved.clone()]);
 
-        assert_eq!(frame(&mut settings, &ctx, &mut open, []).0, None);
         press(&mut settings, &ctx, &mut open, "Ollama");
-        assert_eq!(frame(&mut settings, &ctx, &mut open, []).0, None);
+        settings
+            .form
+            .as_mut()
+            .expect("the row opens the form")
+            .provider
+            .name = "renamed".into();
+
+        assert_eq!(press(&mut settings, &ctx, &mut open, "Cancel"), None);
+        assert!(settings.form.is_none(), "Cancel closes the form");
+        assert_eq!(settings.providers, vec![saved], "nothing was written");
+    }
+
+    // Delete on a provider the store has never seen has no id to hand over: it would ask the app to
+    // remove something it cannot find.
+    #[test]
+    fn delete_stays_off_for_a_provider_that_was_never_saved() {
+        let ctx = egui::Context::default();
+        let mut open = true;
+        let mut settings = Settings::new(Vec::new());
+
+        press(&mut settings, &ctx, &mut open, "New");
+        assert_eq!(press(&mut settings, &ctx, &mut open, "Delete"), None);
+        let form = the_form(&settings);
+        assert!(
+            form.provider.id.is_none() && !form.confirm_delete,
+            "the New form stays open and asks for nothing"
+        );
+    }
+
+    // a checkbox bound to a copy the save never reads, or one left out of the form, keeps sending a
+    // sensitive prompt to a cloud model whatever the user ticked.
+    #[test]
+    fn the_checkboxes_travel_into_the_saved_provider() {
+        let ctx = egui::Context::default();
+        let mut open = true;
+        let saved = stored(7, "Ollama", "ollama", &["run", "qwen3"], false, false);
+        let mut settings = Settings::new(vec![saved.clone()]);
+
+        press(&mut settings, &ctx, &mut open, "Ollama");
+        press(&mut settings, &ctx, &mut open, "Local model");
+        press(&mut settings, &ctx, &mut open, "Default");
+
+        assert_eq!(
+            press(&mut settings, &ctx, &mut open, "Save"),
+            Some(SettingsAction::Save(AiProvider {
+                local: true,
+                is_default: true,
+                ..saved
+            }))
+        );
     }
 
     // the app closes the window by setting `open` to false: drawing it anyway keeps its buttons alive
