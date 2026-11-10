@@ -39,12 +39,13 @@ pub enum ExplorerAction {
 }
 
 /// What this explorer knows of one node.
+#[derive(Debug, PartialEq)]
 enum Loaded {
     /// Asked for under this request id, answer not seen yet.
     Loading(u64),
     /// Its children, as the server listed them.
     Ready(Vec<Item>),
-    /// Listing them failed; collapsing and expanding the node asks again.
+    /// Listing them failed, and the node is open showing that; toggling its header asks again.
     Failed(String),
 }
 
@@ -96,27 +97,19 @@ impl Explorer {
     /// Stores the answer of an `Explored` or `ExploreFailed` this explorer awaits; false, and
     /// nothing stored, when its request id is not the one pending for that node.
     pub fn apply(&mut self, ev: &Event) -> bool {
-        let (request_id, node, loaded) = match ev {
+        match ev {
             Event::Explored {
                 request_id,
                 node,
                 items,
-            } => (*request_id, node.clone(), Loaded::Ready(items.clone())),
+            } => self.store(*request_id, node, || Loaded::Ready(items.clone())),
             Event::ExploreFailed {
                 request_id,
                 node,
                 message,
-            } => (*request_id, node.clone(), Loaded::Failed(message.clone())),
-            _ => return false,
-        };
-        let awaited = matches!(
-            self.loaded.get(&node),
-            Some(Loaded::Loading(pending)) if *pending == request_id
-        );
-        if awaited {
-            self.loaded.insert(node, loaded);
+            } => self.store(*request_id, node, || Loaded::Failed(message.clone())),
+            _ => false,
         }
-        awaited
     }
 
     /// The filter box and the tree; returns everything the user set off in this frame. Objects
@@ -146,21 +139,48 @@ impl Explorer {
         actions
     }
 
-    /// The root of the tree: the databases of the connected server, open from the first frame.
-    fn show_root(&mut self, ui: &mut egui::Ui, frame: &mut Frame<'_>) {
-        let node = Node::Databases;
-        egui::CollapsingHeader::new("Databases")
-            .id_salt(node.clone())
-            .default_open(true)
-            .show(ui, |ui| self.show_children(ui, node, frame));
+    /// Stores `loaded` under `node`, and only when `request_id` is the one pending for it; the
+    /// answer is only built once that is known, so a stale one is not copied around.
+    fn store(&mut self, request_id: u64, node: &Node, loaded: impl FnOnce() -> Loaded) -> bool {
+        let awaited = matches!(
+            self.loaded.get(node),
+            Some(Loaded::Loading(pending)) if *pending == request_id
+        );
+        if awaited {
+            self.loaded.insert(node.clone(), loaded());
+        }
+        awaited
     }
 
-    /// Asks for `node` now that this frame opened it, then draws its children.
+    /// The retry of a node that failed: asking marks it loading again, so one failure costs one
+    /// query however often its header is toggled.
+    fn retry(&mut self, node: &Node) -> Option<Command> {
+        if !matches!(self.loaded.get(node), Some(Loaded::Failed(_))) {
+            return None;
+        }
+        self.request(node.clone())
+    }
+
+    /// The root of the tree: the databases of the connected server, open from the first frame.
+    fn show_root(&mut self, ui: &mut egui::Ui, frame: &mut Frame<'_>) {
+        let response = egui::CollapsingHeader::new("Databases")
+            .id_salt(Node::Databases)
+            .default_open(true)
+            .show(ui, |ui| self.show_children(ui, Node::Databases, frame));
+        self.retry_toggled(&response, || Node::Databases, frame);
+    }
+
+    /// Asks for `node` when this frame opened it, then draws its children.
+    ///
+    /// A node that failed is not asked from here: that would query again every frame its header
+    /// stays open. [`Explorer::retry_toggled`] handles the retry, on the toggle.
     ///
     /// The entry leaves the cache while its rows are drawn, so a row can open a node of its own;
     /// it is put back before this returns.
     fn show_children(&mut self, ui: &mut egui::Ui, node: Node, frame: &mut Frame<'_>) {
-        if let Some(command) = self.request(node.clone()) {
+        if !self.loaded.contains_key(&node)
+            && let Some(command) = self.request(node.clone())
+        {
             frame.actions.push(ExplorerAction::Send(command));
         }
 
@@ -222,34 +242,38 @@ impl Explorer {
             state => database_label(&format!("{name} ({state})"), current),
         };
 
-        let node = Node::Schemas {
-            database: database.name.clone(),
-        };
         let starred = frame.favorites.get(name);
-        let header = egui::CollapsingHeader::new(label)
-            .id_salt(node.clone())
+        let response = egui::CollapsingHeader::new(label)
+            .id_salt(("schemas", name))
             .show(ui, |ui| {
                 if let Some(starred) = starred {
                     self.show_starred(ui, name, starred, frame);
                 }
+                let node = Node::Schemas {
+                    database: database.name.clone(),
+                };
                 self.show_children(ui, node, frame);
             });
 
-        header.header_response.context_menu(|ui| {
+        response.header_response.context_menu(|ui| {
             if ui.button("Use database").clicked() {
-                frame
-                    .actions
-                    .push(ExplorerAction::Send(Command::UseDatabase(
-                        database.name.clone(),
-                    )));
+                let use_database = Command::UseDatabase(database.name.clone());
+                frame.actions.push(ExplorerAction::Send(use_database));
                 ui.close();
             }
         });
+        self.retry_toggled(
+            &response,
+            || Node::Schemas {
+                database: database.name.clone(),
+            },
+            frame,
+        );
     }
 
     /// The starred tables of a database, above its schemas.
     fn show_starred(
-        &mut self,
+        &self,
         ui: &mut egui::Ui,
         database: &str,
         starred: &[TableRef],
@@ -278,14 +302,25 @@ impl Explorer {
             .id_salt(("schema", database, schema))
             .show(ui, |ui| {
                 for (kind, branch) in KINDS {
-                    let node = Node::Objects {
-                        database: database.to_owned(),
-                        schema: schema.to_owned(),
-                        kind,
-                    };
-                    egui::CollapsingHeader::new(branch)
-                        .id_salt(node.clone())
-                        .show(ui, |ui| self.show_children(ui, node, frame));
+                    let response = egui::CollapsingHeader::new(branch)
+                        .id_salt(("objects", database, schema, kind))
+                        .show(ui, |ui| {
+                            let node = Node::Objects {
+                                database: database.to_owned(),
+                                schema: schema.to_owned(),
+                                kind,
+                            };
+                            self.show_children(ui, node, frame);
+                        });
+                    self.retry_toggled(
+                        &response,
+                        || Node::Objects {
+                            database: database.to_owned(),
+                            schema: schema.to_owned(),
+                            kind,
+                        },
+                        frame,
+                    );
                 }
             });
     }
@@ -307,26 +342,54 @@ impl Explorer {
         match kind {
             ObjectKind::Table | ObjectKind::View => {
                 let starred = is_favorite(frame.favorites, database, schema, name);
-                let node = Node::Columns {
-                    database: database.to_owned(),
-                    schema: schema.to_owned(),
-                    object: name.to_owned(),
-                };
-                let header = egui::CollapsingHeader::new(object_label(name, starred))
-                    .id_salt(node.clone())
-                    .show(ui, |ui| self.show_children(ui, node, frame));
+                let response = egui::CollapsingHeader::new(object_label(name, starred))
+                    .id_salt(("columns", database, schema, name))
+                    .show(ui, |ui| {
+                        let node = Node::Columns {
+                            database: database.to_owned(),
+                            schema: schema.to_owned(),
+                            object: name.to_owned(),
+                        };
+                        self.show_children(ui, node, frame);
+                    });
                 object_menu(
-                    &header.header_response,
+                    &response.header_response,
                     database,
                     schema,
                     name,
                     starred,
                     frame,
                 );
+                self.retry_toggled(
+                    &response,
+                    || Node::Columns {
+                        database: database.to_owned(),
+                        schema: schema.to_owned(),
+                        object: name.to_owned(),
+                    },
+                    frame,
+                );
             }
             ObjectKind::Procedure | ObjectKind::Function => {
                 ui.label(name);
             }
+        }
+    }
+
+    /// A header that was just collapsed or expanded and whose last answer failed asks again; while
+    /// a header stays open the error stays on screen and no query goes out. `node` is built only on
+    /// a toggle, the only frame this can do anything.
+    fn retry_toggled(
+        &mut self,
+        response: &egui::CollapsingResponse<()>,
+        node: impl FnOnce() -> Node,
+        frame: &mut Frame<'_>,
+    ) {
+        if !response.header_response.changed() {
+            return;
+        }
+        if let Some(command) = self.retry(&node()) {
+            frame.actions.push(ExplorerAction::Send(command));
         }
     }
 
@@ -384,8 +447,7 @@ fn object_menu(
             ui.close();
         }
         if ui.button("Copy name").clicked() {
-            let qualified = format!("{}.{}", quote_ident(schema), quote_ident(name));
-            ui.ctx().copy_text(qualified);
+            ui.ctx().copy_text(qualified_name(schema, name));
             ui.close();
         }
         if ui.button(if starred { UNSTAR } else { STAR }).clicked() {
@@ -405,6 +467,11 @@ fn object_label(name: &str, starred: bool) -> egui::WidgetText {
     } else {
         egui::WidgetText::from(name)
     }
+}
+
+/// `schema`.`name` as the tree names it, every part bracketed.
+fn qualified_name(schema: &str, name: &str) -> String {
+    format!("{}.{}", quote_ident(schema), quote_ident(name))
 }
 
 /// `schema`.`name` as the tree names it.
@@ -447,10 +514,9 @@ fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
 /// The SQL that reads the first thousand rows of `table` in `database`.
 pub fn select_top_sql(database: &str, table: &TableRef) -> String {
     format!(
-        "SELECT TOP (1000) * FROM {}.{}.{};",
+        "SELECT TOP (1000) * FROM {}.{};",
         quote_ident(database),
-        quote_ident(&table.schema),
-        quote_ident(&table.name)
+        qualified_name(&table.schema, &table.name)
     )
 }
 
@@ -483,6 +549,14 @@ mod tests {
         }
     }
 
+    /// The children the explorer has for `node`.
+    fn stored(explorer: &Explorer, node: &Node) -> Option<Vec<Item>> {
+        match explorer.loaded.get(node) {
+            Some(Loaded::Ready(items)) => Some(items.clone()),
+            _ => None,
+        }
+    }
+
     // an open node is drawn every frame: asking again each frame queues a catalog query per frame
     // and makes the branch flicker as answers arrive.
     #[test]
@@ -500,9 +574,14 @@ mod tests {
         let answer = Event::Explored {
             request_id,
             node: node.clone(),
-            items: vec![item("Orders")],
+            items: vec![item("Orders"), item("Invoices")],
         };
         assert!(explorer.apply(&answer), "the answer awaited for that node");
+        assert_eq!(
+            stored(&explorer, &node),
+            Some(vec![item("Orders"), item("Invoices")]),
+            "the answer's own items are stored"
+        );
         assert!(
             explorer.request(node).is_none(),
             "loaded: nothing to ask for"
@@ -538,14 +617,16 @@ mod tests {
         };
         assert!(!explorer.apply(&unknown_id));
 
+        let schemas = Node::Schemas {
+            database: "Sales".to_owned(),
+        };
         let other_node = Event::Explored {
             request_id,
-            node: Node::Schemas {
-                database: "Sales".to_owned(),
-            },
+            node: schemas.clone(),
             items: vec![item("dbo")],
         };
         assert!(!explorer.apply(&other_node));
+        assert_eq!(stored(&explorer, &schemas), None);
 
         assert!(
             !explorer.apply(&Event::Disconnected),
@@ -558,9 +639,10 @@ mod tests {
             message: "timeout".to_owned(),
         };
         assert!(!explorer.apply(&stale_failure));
-        assert!(
-            explorer.request(node.clone()).is_none(),
-            "the node is still loading: a rejected answer changed nothing"
+        assert_eq!(
+            explorer.loaded.get(&node),
+            Some(&Loaded::Loading(request_id)),
+            "a rejected answer changed nothing"
         );
 
         let answer = Event::Explored {
@@ -569,6 +651,7 @@ mod tests {
             items: vec![item("Orders")],
         };
         assert!(explorer.apply(&answer));
+        assert_eq!(stored(&explorer, &node), Some(vec![item("Orders")]));
     }
 
     // one failed catalog query must not leave that branch empty forever: collapsing and
@@ -587,6 +670,11 @@ mod tests {
             message: "permission denied".to_owned(),
         };
         assert!(explorer.apply(&failure));
+        assert_eq!(
+            explorer.loaded.get(&node),
+            Some(&Loaded::Failed("permission denied".to_owned())),
+            "the node is kept as failed, with the message to show"
+        );
 
         let (retry, asked) = explore(explorer.request(node.clone()));
         assert_ne!(retry, failed);
@@ -598,7 +686,39 @@ mod tests {
             items: vec![item("dbo")],
         };
         assert!(explorer.apply(&answer));
-        assert!(explorer.request(node).is_none(), "the retry loaded it");
+        assert_eq!(stored(&explorer, &node), Some(vec![item("dbo")]));
+    }
+
+    // a failed branch whose header stays open is drawn every frame: asking again from there turns
+    // one failure into a query per frame, in front of the user's own queries on the one DB thread,
+    // with the red error flipping back to "loading…" before it can be read.
+    #[test]
+    fn one_failure_costs_one_retry() {
+        let mut explorer = Explorer::new();
+        let node = Node::Databases;
+        let (failed, _) = explore(explorer.request(node.clone()));
+        let failure = Event::ExploreFailed {
+            request_id: failed,
+            node: node.clone(),
+            message: "permission denied".to_owned(),
+        };
+        assert!(explorer.apply(&failure));
+
+        let (retry, _) = explore(explorer.retry(&node));
+        assert_ne!(retry, failed, "the failure is retried under a new id");
+        assert!(
+            explorer.retry(&node).is_none(),
+            "the retry is on its way: no second query for one failure"
+        );
+
+        let second_failure = Event::ExploreFailed {
+            request_id: retry,
+            node: node.clone(),
+            message: "still down".to_owned(),
+        };
+        assert!(explorer.apply(&second_failure));
+        let (again, _) = explore(explorer.retry(&node));
+        assert_ne!(again, retry);
     }
 
     // the cache is keyed by node, not by connection: after a disconnect the next server would be
@@ -606,25 +726,89 @@ mod tests {
     #[test]
     fn reset_forgets_loaded_nodes_and_pending_requests() {
         let mut explorer = Explorer::new();
-        let node = Node::Databases;
-        let (request_id, _) = explore(explorer.request(node.clone()));
+        let loaded_node = Node::Databases;
+        let pending_node = tables();
+
+        let (loaded_id, _) = explore(explorer.request(loaded_node.clone()));
         let answer = Event::Explored {
-            request_id,
-            node: node.clone(),
+            request_id: loaded_id,
+            node: loaded_node.clone(),
             items: vec![item("Sales")],
         };
         assert!(explorer.apply(&answer));
+        let (pending_id, _) = explore(explorer.request(pending_node.clone()));
 
         explorer.reset();
 
-        let (fresh, _) = explore(explorer.request(node.clone()));
-        assert_ne!(fresh, request_id, "ids are never reused");
+        assert_eq!(explorer.loaded.get(&loaded_node), None);
+        assert_eq!(explorer.loaded.get(&pending_node), None);
+
+        let (fresh, _) = explore(explorer.request(loaded_node.clone()));
+        assert_ne!(fresh, loaded_id, "ids are never reused");
         let late = Event::Explored {
-            request_id,
-            node,
+            request_id: loaded_id,
+            node: loaded_node,
             items: vec![item("Sales")],
         };
         assert!(!explorer.apply(&late), "the old request is gone");
+
+        let (fresh, _) = explore(explorer.request(pending_node.clone()));
+        assert_ne!(fresh, pending_id);
+        let late = Event::ExploreFailed {
+            request_id: pending_id,
+            node: pending_node,
+            message: "timeout".to_owned(),
+        };
+        assert!(
+            !explorer.apply(&late),
+            "a request that never got reset is gone"
+        );
+    }
+
+    // the filter is a hand-rolled matcher: matching only from the start, comparing one side's case
+    // only, or giving up after a partial prefix match all pass a test that only tries one name.
+    #[test]
+    fn the_filter_matches_a_part_of_the_name_ignoring_case() {
+        let mut explorer = Explorer::new();
+
+        assert!(explorer.matches("Orders"), "no filter: everything stays");
+
+        for filter in ["", "O", "Ord", "der", "rs", "eRs", "ORDERS", "orders"] {
+            explorer.filter = filter.to_owned();
+            assert!(explorer.matches("Orders"), "filter {filter:?}");
+        }
+
+        for filter in ["ordersx", "Order s", "rdersx", "ses", "x"] {
+            explorer.filter = filter.to_owned();
+            assert!(!explorer.matches("Orders"), "filter {filter:?}");
+        }
+
+        explorer.filter = "ab".to_owned();
+        assert!(
+            explorer.matches("aab"),
+            "a partial prefix, then a real match"
+        );
+        explorer.filter = "ä".to_owned();
+        assert!(explorer.matches("Ärger"), "a case-folded non-ASCII letter");
+        explorer.filter = "日".to_owned();
+        assert!(explorer.matches("a日b"), "a letter without case at all");
+    }
+
+    // a star belongs to one schema in one database: comparing the name alone stars sales.Orders
+    // when only dbo.Orders is starred, and picks the wrong label for the context menu.
+    #[test]
+    fn a_favorite_is_a_schema_and_a_name_in_one_database() {
+        let mut favorites: BTreeMap<String, Vec<TableRef>> = BTreeMap::new();
+        favorites.insert(
+            "Sales".to_owned(),
+            vec![table_ref("dbo", "Orders"), table_ref("sales", "Lines")],
+        );
+
+        assert!(is_favorite(&favorites, "Sales", "dbo", "Orders"));
+        assert!(is_favorite(&favorites, "Sales", "sales", "Lines"));
+        assert!(!is_favorite(&favorites, "Sales", "sales", "Orders"));
+        assert!(!is_favorite(&favorites, "master", "dbo", "Orders"));
+        assert!(!is_favorite(&favorites, "Sales", "dbo", "Lines"));
     }
 
     // a part that is not bracketed, or a `]` that is not doubled, ends the quoted name and turns
@@ -648,5 +832,13 @@ mod tests {
             select_top_sql("we]ird", &table),
             "SELECT TOP (1000) * FROM [we]]ird].[a]]b].[c]]d];"
         );
+    }
+
+    // `Copy name` hands the same name the tree shows to the clipboard: an unbracketed `]` there is
+    // the same broken name the SELECT guards against.
+    #[test]
+    fn qualified_name_brackets_both_parts() {
+        assert_eq!(qualified_name("dbo", "Orders"), "[dbo].[Orders]");
+        assert_eq!(qualified_name("a]b", "c]d"), "[a]]b].[c]]d]");
     }
 }
