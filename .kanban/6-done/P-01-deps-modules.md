@@ -5,10 +5,10 @@ type: build
 complexity: mechanical
 depends_on: []
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -28,9 +28,9 @@ As the developer, I want the new dependencies pinned and every new module file p
 
 ## Acceptance criteria
 
-- [ ] `cargo build`, clippy, fmt and `cargo test -q` are green
-- [ ] `[dependencies]` gains exactly the three lines of the brief
-- [ ] every file of the module tree in `architecture.md` exists and is declared
+- [x] `cargo build`, clippy, fmt and `cargo test -q` are green
+- [x] `[dependencies]` gains exactly the three lines of the brief
+- [x] every file of the module tree in `architecture.md` exists and is declared
 
 ## Artifacts
 
@@ -45,3 +45,4 @@ As the developer, I want the new dependencies pinned and every new module file p
 - 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-10 10:09 kanban-flow: implement on local
 - 2026-11-10 10:11 kanban-flow: facets accept after 1 round(s) on local; merged; functional review: overseer
+- 2026-11-10 14:50 overseer: functional accept — build green, deps and modules present → 6-done
