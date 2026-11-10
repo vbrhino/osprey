@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: []
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -27,11 +27,11 @@ As a user whose Cmd+Enter belongs to Karabiner, I want Ctrl+Enter and a Run butt
 
 ## Acceptance criteria
 
-- [ ] Ctrl+Enter (the physical Control key, also on macOS) returns `Some(sql_to_run(..))`; Cmd+Enter does not
-- [ ] a `Run` button above the editor returns the same `Some(sql)` when clicked
-- [ ] a blank buffer runs nothing (both ways)
-- [ ] `set_text` replaces the buffer and clears the remembered selection, so the next run sends the whole new text
-- [ ] an empty editor shows the hint `SQL — Ctrl+Enter or Run`
+- [x] Ctrl+Enter (the physical Control key, also on macOS) returns `Some(sql_to_run(..))`; Cmd+Enter does not
+- [x] a `Run` button above the editor returns the same `Some(sql)` when clicked
+- [x] a blank buffer runs nothing (both ways)
+- [x] `set_text` replaces the buffer and clears the remembered selection, so the next run sends the whole new text
+- [x] an empty editor shows the hint `SQL — Ctrl+Enter or Run`
 
 ## Artifacts
 
@@ -46,3 +46,4 @@ As a user whose Cmd+Enter belongs to Karabiner, I want Ctrl+Enter and a Run butt
 - 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-10 07:56 kanban-flow: implement on local
 - 2026-11-10 08:08 kanban-flow: facets accept after 2 round(s) on local; merged; functional review: overseer
+- 2026-11-10 09:18 overseer: functional accept — gating reviews accepted; verify green; live suite 22/22 on 127.0.0.1:14330 → 6-done
