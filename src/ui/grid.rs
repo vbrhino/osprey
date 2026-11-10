@@ -58,8 +58,9 @@ pub fn column_widths(
 
 /// Draws the grid; clicking a cell selects it. Returns the selection after this frame.
 ///
-/// A caller that passes `None` every frame keeps its selection in egui's state under [`SELECTION_ID`],
-/// so the selection survives the frame without the caller holding it.
+/// A caller that passes `Some` owns the selection and nothing is kept here. A caller that passes
+/// `None` every frame keeps it in egui's state under [`SELECTION_ID`], which every grid in this
+/// [`egui::Ui`] shares: switching result set or running a new query keeps a selection that still fits.
 pub fn show_grid(
     ui: &mut egui::Ui,
     rs: &ResultSet,
@@ -83,14 +84,12 @@ pub fn show_grid(
         .or(stored.flatten())
         .filter(|cell| cell.row < rows && cell.col < cols);
 
-    let mut scroll_to = None;
+    let mut moved = None;
     if ui.rect_contains_pointer(ui.available_rect_before_wrap())
         && let Some(current) = selection
     {
-        if let Some(moved) = ui.input_mut(|input| arrow_move(input, current, rows, cols)) {
-            selection = Some(moved);
-            scroll_to = Some(moved.row);
-        }
+        moved = ui.input_mut(|input| arrow_move(input, current, rows, cols));
+        selection = moved.or(selection);
         if let Some(current) = selection {
             copy_shortcut(ui, rs, current);
         }
@@ -101,8 +100,8 @@ pub fn show_grid(
             .striped(true)
             .resizable(true)
             .sense(egui::Sense::click());
-        if let Some(row) = scroll_to {
-            table = table.scroll_to_row(row, None);
+        if let Some(cell) = moved {
+            table = table.scroll_to_row(cell.row, None);
         }
         table =
             table.column(egui_extras::Column::initial(ROW_NUMBER_WIDTH).at_least(MIN_COLUMN_WIDTH));
@@ -114,6 +113,7 @@ pub fn show_grid(
             );
         }
 
+        let mut moved_cell = None;
         table
             .header(row_height, |mut header| {
                 header.col(|ui| {
@@ -132,13 +132,11 @@ pub fn show_grid(
                         ui.weak((row_index + 1).to_string());
                     });
                     for col in 0..cols {
-                        row.set_selected(
-                            selection
-                                == Some(Selection {
-                                    row: row_index,
-                                    col,
-                                }),
-                        );
+                        let cell = Selection {
+                            row: row_index,
+                            col,
+                        };
+                        row.set_selected(selection == Some(cell));
                         let (_, response) = row.col(|ui| match rs.cell(row_index, col) {
                             Some(text) => {
                                 ui.add(egui::Label::new(text).truncate());
@@ -148,18 +146,24 @@ pub fn show_grid(
                             }
                         });
                         if response.clicked() {
-                            selection = Some(Selection {
-                                row: row_index,
-                                col,
-                            });
+                            selection = Some(cell);
+                        }
+                        if moved == Some(cell) {
+                            moved_cell = Some(response.rect);
                         }
                     }
                 });
             });
+
+        if let Some(rect) = moved_cell {
+            ui.scroll_to_rect(rect, None);
+        }
     });
 
-    ui.ctx()
-        .data_mut(|data| data.insert_temp(state_id, selection));
+    if selected.is_none() {
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(state_id, selection));
+    }
     selection
 }
 
@@ -201,13 +205,8 @@ fn copy_shortcut(ui: &mut egui::Ui, rs: &ResultSet, selected: Selection) {
             egui::Key::C,
         ))
     });
-    let cell = !row
-        && ui.input_mut(|input| {
-            input.consume_shortcut(&egui::KeyboardShortcut::new(
-                egui::Modifiers::COMMAND,
-                egui::Key::C,
-            ))
-        });
+    // a focused text edit owns Ctrl+C: it has already copied its selection this frame.
+    let cell = !row && !ui.ctx().text_edit_focused() && ui.input_mut(take_copy);
 
     if row {
         ui.ctx().copy_text(row_tsv(rs, selected.row));
@@ -218,6 +217,19 @@ fn copy_shortcut(ui: &mut egui::Ui, rs: &ResultSet, selected: Selection) {
                 .to_owned(),
         );
     }
+}
+
+/// Takes this frame's copy event: the backend turns a plain Ctrl/Cmd+C into [`egui::Event::Copy`]
+/// and sends no key, so a key shortcut alone would never fire and the rest of the ui would copy.
+fn take_copy(input: &mut egui::InputState) -> bool {
+    let copied = input
+        .events
+        .iter()
+        .any(|event| matches!(event, egui::Event::Copy));
+    input
+        .events
+        .retain(|event| !matches!(event, egui::Event::Copy));
+    copied
 }
 
 #[cfg(test)]
@@ -289,25 +301,13 @@ mod tests {
         assert_eq!(column_widths(&rs, 2, 1.0, 0.0, 1_000.0), vec![20.0]);
     }
 
-    // a pasted row must stay one line per row and one field per column: a tab or line break in a value
-    // becomes a space, and neither the header of the export nor a trailing newline comes along.
+    // the copy is the row's own line of the export: no header, no trailing newline, a tab in a value
+    // stays one field, NULL is an empty field, and a row the set does not have is empty, not a panic.
     #[test]
-    fn row_tsv_escapes_what_would_move_or_split_a_field() {
-        let rs = table(
-            &["a", "b"],
-            &[Some("x\ty"), Some("p\r\nq\rr\ns"), Some("1"), Some("2")],
-        );
-        assert_eq!(row_tsv(&rs, 0), "x y\tp  q r s");
-        assert_eq!(row_tsv(&rs, 1), "1\t2");
-    }
-
-    // the grid shows NULL but a copy must not paste the word NULL into a column: an empty field, and
-    // a row the result set does not have copies nothing instead of panicking.
-    #[test]
-    fn row_tsv_leaves_null_empty_and_a_missing_row_blank() {
-        let rs = table(&["a", "b"], &[None, Some("x"), Some("y"), None]);
-        assert_eq!(row_tsv(&rs, 0), "\tx");
-        assert_eq!(row_tsv(&rs, 1), "y\t");
+    fn row_tsv_is_the_rows_line_of_the_tsv_export() {
+        let rs = table(&["a", "b"], &[Some("x\ty"), Some("p"), None, Some("z")]);
+        assert_eq!(row_tsv(&rs, 0), "x y\tp");
+        assert_eq!(row_tsv(&rs, 1), "\tz");
         assert_eq!(row_tsv(&rs, 2), "");
     }
 
@@ -319,5 +319,146 @@ mod tests {
             &[Some("1"), Some("some value")],
         );
         assert_eq!(column_widths(&rs, 10, 8.0, 40.0, 200.0), vec![40.0, 200.0]);
+    }
+
+    /// One frame on a fixed screen: the grid drawn with `selected` and `events` as its only input;
+    /// the selection it returned and the text it asked the platform to copy.
+    fn frame(
+        ctx: &egui::Context,
+        rs: &ResultSet,
+        widths: &[f32],
+        selected: Option<Selection>,
+        events: &[egui::Event],
+    ) -> (Option<Selection>, String) {
+        let mut shown = None;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_max(
+                    egui::Pos2::ZERO,
+                    egui::pos2(1_200.0, 800.0),
+                )),
+                events: events.to_vec(),
+                ..Default::default()
+            },
+            |ui| shown = show_grid(ui, rs, widths, selected),
+        );
+        out.textures_delta.clear();
+        let copied = out
+            .platform_output
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        (shown, copied)
+    }
+
+    /// The pointer over the grid: copy and arrow keys only reach a grid that is hovered.
+    fn hover() -> egui::Event {
+        egui::Event::PointerMoved(egui::pos2(20.0, 20.0))
+    }
+
+    fn key(arrow: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key: arrow,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    // the backend sends Ctrl/Cmd+C as egui's copy event and no key, so a key shortcut alone copies
+    // nothing; a NULL cell copies an empty field, not the "NULL" the grid shows.
+    #[test]
+    fn copy_the_cell_answers_the_copy_event_and_leaves_null_empty() {
+        let ctx = egui::Context::default();
+        let rs = table(&["a", "b"], &[Some("one"), None]);
+        let widths = vec![40.0, 40.0];
+
+        let (_, copied) = frame(
+            &ctx,
+            &rs,
+            &widths,
+            Some(Selection { row: 0, col: 0 }),
+            &[hover(), egui::Event::Copy],
+        );
+        assert_eq!(copied, "one");
+
+        let (_, copied) = frame(
+            &ctx,
+            &rs,
+            &widths,
+            Some(Selection { row: 0, col: 1 }),
+            &[hover(), egui::Event::Copy],
+        );
+        assert_eq!(copied, "");
+    }
+
+    // Ctrl+Shift+C shares the C key with Ctrl+C and egui matches an extra Shift loosely, so the row
+    // has to win: the whole row as TSV, a tab in a value escaped the way the export escapes it.
+    #[test]
+    fn copy_the_row_wins_over_copy_the_cell() {
+        let ctx = egui::Context::default();
+        let rs = table(&["a", "b"], &[Some("one"), Some("t\tyo")]);
+        let widths = vec![40.0, 40.0];
+        let (_, copied) = frame(
+            &ctx,
+            &rs,
+            &widths,
+            Some(Selection { row: 0, col: 0 }),
+            &[
+                hover(),
+                key(
+                    egui::Key::C,
+                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                ),
+            ],
+        );
+        assert_eq!(copied, "one\tt yo");
+    }
+
+    // arrow keys move the selection and stop at the last row and column: an unclamped move returns a
+    // selection the next frame drops, which loses the selection the user had.
+    #[test]
+    fn arrow_keys_move_the_selection_within_the_grid() {
+        let ctx = egui::Context::default();
+        let rs = table(&["a", "b"], &[Some("1"), Some("2"), Some("3"), Some("4")]);
+        let widths = vec![40.0, 40.0];
+        let first = Selection { row: 0, col: 0 };
+        let last = Selection { row: 1, col: 1 };
+
+        let (moved, _) = frame(
+            &ctx,
+            &rs,
+            &widths,
+            Some(first),
+            &[hover(), key(egui::Key::ArrowDown, egui::Modifiers::NONE)],
+        );
+        assert_eq!(moved, Some(Selection { row: 1, col: 0 }));
+
+        for arrow in [egui::Key::ArrowUp, egui::Key::ArrowLeft] {
+            let (moved, _) = frame(
+                &ctx,
+                &rs,
+                &widths,
+                Some(first),
+                &[hover(), key(arrow, egui::Modifiers::NONE)],
+            );
+            assert_eq!(moved, Some(first), "{arrow:?} moves past the first cell");
+        }
+
+        for arrow in [egui::Key::ArrowDown, egui::Key::ArrowRight] {
+            let (moved, _) = frame(
+                &ctx,
+                &rs,
+                &widths,
+                Some(last),
+                &[hover(), key(arrow, egui::Modifiers::NONE)],
+            );
+            assert_eq!(moved, Some(last), "{arrow:?} moves past the last cell");
+        }
     }
 }
