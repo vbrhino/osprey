@@ -19,6 +19,7 @@ keychain, and a read-only connection is gated by the app itself, never by the lo
 | JSON | `serde_json =1.0.154` | export as JSON, pretty JSON in the cell viewer, AI provider args |
 | file dialogs | `rfd =0.18.0` | native save dialog for exports |
 | XML | `roxmltree =0.21.2` | showplan XML → plan tree, pretty XML in the cell viewer |
+| Redis | `redis =1.8.1` (`tls-rustls`, `tls-rustls-insecure`, `tls-rustls-webpki-roots`, no default features) | sync client on the connection's thread, `rediss://` |
 
 Rejected: `mssql-client` (one org, first release 2025-12, ~7.5k downloads); a JSONL history (no upsert, no
 indexed filter); a master-password vault (user choice: OS keychain); sync between machines (per machine).
@@ -138,6 +139,9 @@ One SQLite file `<data dir>/mssql-ui/store.sqlite3`, WAL, `PRAGMA user_version` 
 | `ai_providers` (v2) | `id`, `name`, `program`, `args` (JSON array), `local`, `is_default` | `id` |
 | `tabs` (v2) | `position`, `title`, `sql` | `position` |
 | `profiles.ai_local_only` (v2) | `INTEGER NOT NULL DEFAULT 0` | — |
+| `profiles.kind` (v3) | `TEXT NOT NULL DEFAULT 'mssql'` | — |
+| `profiles.color` (v3) | `TEXT` (`#rrggbb`, NULL = environment default) | — |
+| `tabs.profile_id` (v3) | `INTEGER` (NULL = no connection) | — |
 
 Passwords: keychain service `mssql-ui`, account `profile-<id>`. `ConnConfig`'s `Debug` prints `***` for a
 password, so no panic, log or `{:?}` leaks one.
@@ -146,7 +150,7 @@ password, so no panic, log or `{:?}` leaks one.
 
 ```
 src/
-  lib.rs            pub mod sql; pub mod model; pub mod conn; pub mod db; pub mod store; pub mod ai; pub mod ui;
+  lib.rs            pub mod sql; pub mod model; pub mod conn; pub mod db; pub mod kv; pub mod store; pub mod ai; pub mod ui;
   main.rs           eframe::run_native → ui::app::App
   sql/mod.rs        pub mod batch; pub mod lex; pub mod readonly;
   sql/batch.rs      M-02
@@ -198,6 +202,16 @@ src/
   ui/ai_panel.rs    P-30
   ui/settings.rs    P-29
   ui/app.rs         M-13, N-19, N-20, P-10, P-14, P-18, P-21, P-24, P-31
+  ui/app/*.rs       P-35 split; Q-06, Q-24, Q-25, Q-13, Q-15, Q-17, Q-23 (in that order)
+  ui/explorer.rs    Q-12 (OpenTable)  ui/grid.rs Q-09  ui/tabs.rs Q-10, Q-14  ui/profiles.rs Q-05
+  ui/icons.rs       Q-02          ui/theme.rs        Q-02
+  ui/filter_bar.rs  Q-11          ui/link.rs         Q-13
+  ui/conn_tree.rs   Q-16          ui/key_tree.rs     Q-22
+  model/sort.rs     Q-07          sql/table_query.rs Q-08
+  kv/mod.rs         pub mod command; pub mod readonly; pub mod reply; pub mod protocol; pub mod worker;
+  kv/command.rs     Q-18          kv/readonly.rs     Q-19
+  kv/reply.rs       Q-20          kv/protocol.rs, kv/worker.rs Q-21
+  assets/fonts/     Inter, JetBrains Mono, Phosphor + licences (overseer)
 examples/bench_ingest.rs   M-14
 tests/live.rs              M-08, M-15, N-08, N-09 (ignored; MSSQL_TEST_HOST/PORT/PASSWORD, user sa)
 ```
@@ -682,16 +696,260 @@ impl AiPanel {
 ## Window layout
 
 ```
-┌ connection bar (environment colour) ── profile · env · READ ONLY · server ── Disconnect ┐
-├ explorer (left, resizable) ┬ editor [Run] (Ctrl+Enter) ─────────────────┬ history (right)┤
-│ ▸ db                       │                                           │ filter         │
-│   ★ favorites              ├ Result 1 (n rows) │ Result 2 …            │ ★ SELECT …     │
-│   ▸ schema                 │ grid (visible rows only)                  │   SELECT …     │
-│     ▸ Tables ▸ Views …     │                                           │                │
-├────────────────────────────┴───────────────────────────────────────────┴────────────────┤
-│ status: n rows in 1.23 s / error in red                                                  │
-└──────────────────────────────────────────────────────────────────────────────────────────┘
- Not connected: the connection manager window (folders → profiles, edit form) instead.
+┌ connection bar: (tst) profile · db ▾ · READ ONLY · confirm writes · server (weak) ── Disconnect ⚙ ┐
+├ connections tree (left) ┬ tabs: ● Query 1 │ ● sales.orders × │ +                 ┬ History │ AI ┤
+│ ▾ Acerta                │ editor  [Run] [Explain]                                │ filter        │
+│   ▸ ● CE (tst)          ├ filter bar (table tabs): [name LIKE %ab%] × … Apply    │ ★ SELECT …    │
+│   ▾ ● DICCO (prod) RO   ├ Result 1 (n rows) │ Plan │ …        Export  Copy       │   SELECT …    │
+│     ▸ db ▸ schema …     │ grid ▲▼ headers (visible rows only)                    │               │
+│ ▸ ● cache (redis)       │                                                        │               │
+├─────────────────────────┴────────────────────────────────────────────────────────┴───────────────┤
+│ status: n rows in 1.23 s / error in red                                                          │
+└──────────────────────────────────────────────────────────────────────────────────────────────────┘
+ ● = the profile's pill colour. No connection open: the tree alone, with New connection.
+```
+
+## Connections, table tabs, look, Redis
+
+### Libraries and assets
+
+`redis =1.8.1` (`default-features = false`, features `tls-rustls`, `tls-rustls-insecure`,
+`tls-rustls-webpki-roots`): sync client, fits the one-thread-per-connection model; `rediss://` for hosted
+Redis. Fonts are files, not crates: `assets/fonts/` holds Inter (body), JetBrains Mono (editor, grid) and
+Phosphor (icons), each with its licence, loaded with `include_bytes!`. Rejected: `egui-phosphor` (0.14 is
+for egui 0.36) and its one-person fork for 0.37; a generic datasource trait (an enum does it).
+
+### Connections tree (several connections at once)
+
+The left panel is the connections tree, IntelliJ style. Roots are profile folders, then profiles (pill dot in
+the profile colour, name, `RO` lock when read-only). Expanding a profile opens its connection; it stays open
+until Disconnect, so several are open at once. Under an open SQL Server profile hangs its object tree
+(`Explorer`), under an open Redis profile its key tree. The connection manager window is gone: New, Edit,
+Duplicate, Delete, Connect, Disconnect and New query live in the tree's context menus; the profile form opens
+as a modal window.
+
+```
+ App
+  ├ links: Vec<Link>            one per open profile, keyed by profile id
+  │   Link { profile, backend: Backend::Sql(WorkerHandle) | Backend::Kv(KvHandle), session, explorer | keys,
+  │          favorites, confirm_writes, catalog, catalog_pending, override_on, cancelling }
+  ├ tabs: Tabs                  every tab is bound to one profile id (or none: "no connection")
+  └ the active link = the link of the active tab; history, AI, palette and the connection bar follow it
+```
+
+- Every link drains its own event channel each frame; an event is routed to the tab running
+  `(profile_id, query_id)`. Each link runs one command at a time; two links run in parallel.
+- Confirm and override dialogs carry the profile id they were asked for and send to that link only.
+- New query on a profile (or Ctrl+T with a profile selected) opens a tab bound to it. Saved tabs keep their
+  `profile_id`; a restored tab whose profile is not open shows "not connected" and connects on Run.
+- Closing a connection keeps its tabs (results stay), marks them not connected.
+
+### Look
+
+`ui::theme::install` sets fonts and style once in `App::new`: soft dark surfaces (not black), 6 px rounding,
+roomier spacing, accent blue for selection, weak text for metadata. Icons come only from `ui::icons`
+(Phosphor codepoints); no other symbol glyph appears in UI strings, because the fonts lack them (□ boxes).
+The environment shows as a **pill** (rounded, tinted fill, label `tst`/`prod`/…) in the profile colour: tree
+rows, the connection bar and tab titles. The connection bar is a normal bar, not a coloured one: pill, profile
+name, database selector, `READ ONLY` chip, confirm-writes toggle, server version (weak), Disconnect. A
+production profile adds a 2 px line in its colour under the bar.
+Profile colour: `profiles.color` (`#rrggbb`, NULL = the environment default: local grey, dev green, tst amber,
+acc orange, prod red).
+
+### Table tabs, sorting and filtering
+
+Clicking a table or view name in the tree opens a **table tab** (the arrow expands the columns): the tab's
+`TableQuery` generates the SQL, the editor shows it, the tab runs it. One table tab per table: clicking it
+again focuses it. Editing the SQL by hand turns the tab into a free query tab (its `TableQuery` is dropped).
+
+- **Filter bar** above the grid of a table tab: one chip per filter (column, operator, value box, ×), Apply
+  (Enter), Clear. Column header menu → "Filter on column" adds a chip with the type's default operator and
+  puts the cursor in its value box. Cell menu → "Filter on this value" / "Exclude this value" adds the chip
+  and runs at once (NULL → `IS NULL` / `IS NOT NULL`).
+- Defaults by `ColumnMeta.type_name`: text (`char`, `varchar`, `nchar`, `nvarchar`, `text`, `ntext`, `xml`,
+  `sysname`) → `LIKE N'%v%'`; numbers (`int` family, `decimal`, `numeric`, `float`, `real`, `money`) → `= v`;
+  dates (`date`, `datetime*`, `time`, `datetimeoffset`) → `>= 'v'`; `bit` → `= 1`; anything else → `= N'v'`.
+- Values become literals, never raw SQL: text and other values quoted with `'` doubled; a number must
+  parse as a number, a bit must be 0 or 1, or the filter is refused with a message. Generated SQL passes the
+  same gate as typed SQL (it is a SELECT, so it runs on read-only connections).
+- **Sorting.** Clicking a header cycles ascending → descending → off (▲/▼ icon in the header). Table tab:
+  the order becomes `ORDER BY` and the tab re-runs (sorting a TOP 1000 locally would lie). Free query tab:
+  the loaded rows are sorted locally into a permutation `Vec<u32>` (the arena is never reordered), computed
+  on a short-lived thread like an export; NULL sorts first ascending, numbers numerically, text ignoring
+  case. No sorting while the query still streams.
+- Display order is what the user sees and gets: selection, cell viewer, row copy and export follow the
+  permutation.
+
+### Redis (`src/kv/`, a key-value datasource)
+
+A profile has a `kind`: `mssql` (default) or `redis`. A Redis profile uses host, port, user (ACL user,
+empty = default), password (keychain), database (index, empty = 0), `encrypt` (→ `rediss://`), `trust_cert`
+(→ insecure TLS), `read_only`. AI, Explain, completion and the palette are off for Redis tabs in this round.
+
+- `kv::worker` is the Redis twin of `db::worker`: its own thread, `KvCommand` in, the shared `db::protocol::
+  Event` out (`Connected`, `ConnectFailed`, `Disconnected`, `ContextChanged`, `ResultStarted`, `Rows`,
+  `QueryDone`, `QueryFailed`, and `KeysScanned` for the tree), so tabs, grid, history and export work
+  unchanged. `DbKey` of Redis: `server_name` = `redis://host:port`, `database` = the index as text.
+- A tab's script runs one command per non-empty line (`kv::command::parse_line`: redis-cli quoting); each
+  reply becomes a result set through `kv::reply::shape`.
+- **Read-only** is enforced on the worker, per command, before it is sent: `kv::readonly::check_read_only`
+  allows a fixed list of read commands and refuses everything else. There is no backstop (Redis has no
+  rollback), so the list is the only line and fails closed. Refused even though they look like reads:
+  `GETDEL`, `GETEX`, `SORT` (allowed: `SORT_RO`), `XREADGROUP`, blocking `B*` commands, `EVAL*`, `FCALL*`,
+  `PUBLISH`, `PFCOUNT` (may write), `CLIENT` other than `INFO`/`LIST`/`GETNAME`/`ID`, `CONFIG` other than
+  `GET`, `KEYS` (blocks a shared server; the tree uses `SCAN`), `MULTI`/`EXEC`/`WATCH`, `MONITOR`,
+  `SUBSCRIBE`. The single-use override and confirm-before-write work as for SQL (the classifier is this
+  function).
+- Key tree: `SCAN cursor MATCH <prefix>* COUNT 1000` until 10 000 keys or the cursor ends, with `TYPE` of each
+  key pipelined; keys are grouped into folders on `:`. Clicking a key opens a key tab running
+  `kv::reply::view_command(key, kind)`: `GET`, `HGETALL`, `LRANGE k 0 999`, `SMEMBERS`, `ZRANGE k 0 999
+  WITHSCORES`, `XRANGE k - + COUNT 1000`.
+
+### Interfaces: connections, table tabs, look, Redis (fixed)
+
+```rust
+// ui/icons.rs — Phosphor codepoints; the only symbol glyphs the UI uses
+pub const STAR: &str = "\u{E46A}";  /* … one const per icon in use … */
+pub const ALL: &[&str];             // every const above, for the glyph test
+
+// ui/theme.rs
+pub fn fonts() -> egui::FontDefinitions;   // Inter proportional, JetBrains Mono monospace, Phosphor fallback in both
+pub fn apply_style(style: &mut egui::Style);
+pub fn install(ctx: &egui::Context);       // fonts() + apply_style, once at start
+/// A rounded label with a fill tinted from `color` and text readable on it.
+pub fn pill(ui: &mut egui::Ui, text: &str, color: egui::Color32) -> egui::Response;
+
+// store/profiles.rs (schema v3 in store/db.rs: profiles.color, profiles.kind, tabs.profile_id)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
+pub enum Kind { #[default] Mssql, Redis }
+impl Kind { pub fn label(self) -> &'static str; /* "mssql", "redis" */ pub fn parse(s: &str) -> Option<Self>; }
+// Profile gains `pub kind: Kind` and `pub color: Option<[u8; 3]>` (None = environment default)
+// store/tabs.rs: SavedTab gains `pub profile_id: Option<i64>`
+
+// ui/profiles.rs
+pub fn environment_color(env: Environment) -> egui::Color32;   // the defaults above
+pub fn profile_color(profile: &Profile) -> egui::Color32;      // color, else environment_color
+pub struct ProfileForm { /* private */ }                        // the edit form, shown as a modal window
+pub enum FormAction { Save { profile: Profile, password: Option<String> }, Cancel }
+impl ProfileForm { pub fn new(profile: Profile) -> Self; pub fn show(&mut self, ctx: &egui::Context) -> Option<FormAction>; }
+
+// model/sort.rs
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ValueKind { Text, Number, Date, Bit, Other }
+pub fn value_kind(type_name: &str) -> ValueKind;               // case-insensitive, ignores "(n)" suffixes
+/// Row order of `rs` sorted on `col`: stable; NULL first ascending, last descending.
+pub fn sort_order(rs: &ResultSet, col: usize, kind: ValueKind, descending: bool) -> Vec<u32>;
+
+// sql/table_query.rs
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilterOp { Like, Equals, NotEquals, AtLeast, AtMost, IsNull, IsNotNull }
+#[derive(Clone, Debug, PartialEq)]
+pub struct Filter { pub column: String, pub kind: ValueKind, pub op: FilterOp, pub value: String }
+impl Filter {
+    pub fn new(column: &str, type_name: &str) -> Self;                       // the type's default operator, empty value
+    pub fn on_value(column: &str, type_name: &str, value: Option<&str>, exclude: bool) -> Self;
+    /// The predicate, e.g. `[name] LIKE N'%ab''c%'`; Ok(None) for an empty value of a valued operator.
+    pub fn predicate(&self) -> Result<Option<String>, String>;
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct TableQuery { pub database: String, pub schema: String, pub table: String, pub top: u32,
+                        pub filters: Vec<Filter>, pub order: Option<(String, bool)> }  // (column, descending)
+impl TableQuery {
+    pub fn new(database: &str, schema: &str, table: &str) -> Self;         // top 1000, no filters, no order
+    /// `SELECT TOP (n) * FROM [db].[s].[t] WHERE p1 AND p2 ORDER BY [c] DESC;`
+    pub fn sql(&self) -> Result<String, String>;
+    pub fn cycle_order(&mut self, column: &str);                            // asc → desc → off; another column starts asc
+}
+
+// ui/grid.rs (show_grid changes)
+pub struct GridView<'a> { pub order: Option<&'a [u32]>, pub sorted: Option<(usize, bool)>, pub filterable: bool }
+pub enum GridAction { Sort(usize), FilterColumn(usize), FilterValue { col: usize, row: usize, exclude: bool } } // row = source row
+/// `Selection.row` is a display row; the caller maps it through `order`.
+pub fn show_grid(ui: &mut egui::Ui, rs: &ResultSet, widths: &[f32], selected: Option<Selection>,
+                 view: &GridView<'_>) -> (Option<Selection>, Option<GridAction>);
+// model/export.rs: export gains `order: Option<&[u32]>` after `rows`; `rows` counts display rows
+
+// ui/filter_bar.rs
+pub enum FilterBarAction { Apply, Remove(usize), Clear }
+/// Chips of `filters`; `focus` = index of the chip whose value box takes the keyboard this frame.
+pub fn show_filter_bar(ui: &mut egui::Ui, filters: &mut [Filter], focus: Option<usize>) -> Option<FilterBarAction>;
+
+// ui/tabs.rs (changes)
+// Tab gains `pub profile_id: Option<i64>`, `pub table: Option<TableQuery>`, `pub key: Option<String>` (Redis key tab),
+//           `pub order: Option<(usize, bool, Vec<u32>)>` (local sort: column, descending, permutation)
+impl Tabs {
+    pub fn add_for(&mut self, profile_id: Option<i64>) -> usize;
+    /// Focuses the tab of this table on this profile, else adds one titled `schema.table`; returns its index.
+    pub fn open_table(&mut self, profile_id: i64, query: TableQuery) -> usize;
+    pub fn open_key(&mut self, profile_id: i64, key: &str) -> usize;
+    pub fn start(&mut self, profile_id: i64, query_id: u64);                  // marks the ACTIVE tab
+    pub fn running(&mut self, profile_id: i64, query_id: u64) -> Option<&mut Tab>;
+    pub fn finish(&mut self, profile_id: i64);
+    pub fn disconnected(&mut self, profile_id: i64);                          // ends its running tab, keeps results
+}
+
+// ui/explorer.rs: ExplorerAction gains `OpenTable { database: String, schema: String, name: String }`;
+// a table or view row: arrow toggles the columns, a click on the name sends OpenTable.
+
+// ui/link.rs — one open connection
+pub enum Backend { Sql(WorkerHandle), Kv(KvHandle) }
+pub struct Link {
+    pub profile: Profile,                     // password cleared
+    pub backend: Backend, pub session: Session, pub explorer: Explorer, pub keys: KeyTree,
+    pub favorites: BTreeMap<String, Vec<TableRef>>, pub confirm_writes: BTreeMap<String, bool>,
+    pub catalog: HashMap<DbKey, Vec<CatalogObject>>, pub catalog_pending: Option<DbKey>,
+    pub override_on: bool, pub cancelling: bool,
+}
+impl Link {
+    pub fn events(&self) -> &std::sync::mpsc::Receiver<Event>;
+    pub fn cancel_flag(&self) -> &std::sync::Arc<std::sync::atomic::AtomicBool>;
+}
+
+// ui/conn_tree.rs
+pub enum TreeAction { Connect(i64), Disconnect(i64), NewQuery(i64), New { folder: String }, Edit(i64),
+                      Duplicate(i64), Delete(i64), Explorer { profile_id: i64, action: ExplorerAction },
+                      OpenKey { profile_id: i64, key: String } }
+/// Folders → profiles; an open profile shows its explorer (SQL) or key tree (Redis) below it.
+pub fn show_tree(ui: &mut egui::Ui, profiles: &[Profile], links: &mut [Link], filter: &str,
+                 favorites_of: impl Fn(i64) -> ..., /* exact params in Q-16's brief */) -> Vec<TreeAction>;
+
+// kv/command.rs
+/// One redis-cli line into arguments: whitespace splits, "…" (with \" \\ \n \t \xHH escapes) and '…' quote.
+pub fn parse_line(line: &str) -> Result<Vec<String>, String>;
+/// An argument as `parse_line` reads it back: bare when safe, else double-quoted with escapes.
+pub fn quote_arg(arg: &str) -> String;
+
+// kv/readonly.rs
+pub fn check_read_only(args: &[String]) -> Result<(), crate::sql::readonly::Refused>;   // command name case-insensitive
+
+// kv/reply.rs
+/// The reply of `args` as a table: scalars one cell `value`; HGETALL/CONFIG GET pairs `field`,`value`;
+/// … WITHSCORES `member`,`score`; XRANGE `id`,`field`,`value`; other arrays `#`,`value`; nested as text; nil NULL.
+pub fn shape(args: &[String], reply: &redis::Value) -> ResultSet;
+pub fn view_command(key: &str, kind: &str) -> String;          // kind = TYPE reply ("string", "hash", …)
+
+// kv/protocol.rs
+pub struct KvConfig { pub host: String, pub port: u16, pub user: String, pub password: String, pub db: i64,
+                      pub tls: bool, pub insecure: bool, pub read_only: bool }   // Debug prints password as ***
+impl KvConfig { pub fn from_conn(cfg: &ConnConfig) -> Result<Self, String>; pub fn url(&self) -> String; }
+pub enum KvCommand { Connect(KvConfig), Execute { query_id: u64, script: String, allow_write: bool },
+                     Scan { request_id: u64, prefix: String }, Disconnect, Shutdown }
+// db/protocol.rs Event gains:
+//   KeysScanned { request_id: u64, prefix: String, keys: Vec<Item> /* name = key, detail = TYPE */, complete: bool }
+//   ScanFailed { request_id: u64, prefix: String, message: String }
+
+// kv/worker.rs
+pub struct KvHandle { pub commands: Sender<KvCommand>, pub events: Receiver<Event>, pub cancel: Arc<AtomicBool> }
+pub fn spawn(notify: impl Fn() + Send + 'static) -> KvHandle;
+
+// ui/key_tree.rs
+pub enum KeyNode { Folder { name: String, prefix: String, count: usize }, Key { name: String, key: String, kind: String } }
+/// Children of `prefix` among `keys` (sorted, folders first): the part after `prefix` up to the next ':'.
+pub fn children(keys: &[Item], prefix: &str) -> Vec<KeyNode>;
+pub struct KeyTree { /* private: keys per scanned prefix, pending */ }
+impl KeyTree { pub fn new() -> Self; pub fn reset(&mut self); pub fn request(&mut self, prefix: &str) -> Option<KvCommand>;
+               pub fn apply(&mut self, ev: &Event) -> bool; pub fn show(&mut self, ui: &mut egui::Ui) -> Vec<KeyTreeAction>; }
+pub enum KeyTreeAction { Send(KvCommand), Open(String) }
 ```
 
 ## Performance rules
@@ -709,5 +967,5 @@ impl AiPanel {
 ## Deferred scope (no card touches this)
 
 Query timeouts, Windows/Kerberos auth, syntax highlighting, SQL formatter (the AI formats), snippets,
-parameters, comparing results or plans, HTTP AI providers, AI tool loop, sync between machines, multiple
-connections, editing data, result sorting/filtering.
+parameters, comparing results or plans, HTTP AI providers, AI tool loop, sync between machines, editing data,
+filtering free-query results, AI/Explain/completion for Redis, Redis pub/sub and cluster mode.

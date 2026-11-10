@@ -1,0 +1,41 @@
+---
+id: Q-01
+title: Pin the redis crate
+type: build
+complexity: mechanical
+depends_on: []
+reviews:
+  architecture: pending
+  code-guidelines: pending
+  functional: pending
+  test-coverage: pending
+---
+
+## Story
+
+As the developer, I want the Redis client pinned, so that the Redis cards build on it.
+
+## Scope
+
+- `Cargo.toml`: one line
+
+## Out of scope
+
+- any code
+
+## Acceptance criteria
+
+- [ ] `[dependencies]` gains exactly the line of the brief; `cargo build`, clippy, fmt and `cargo test -q` are green
+- [ ] `cargo tree -d -e normal` shows no second `rustls` major version brought in by redis (paste its rustls lines in the report)
+
+## Artifacts
+
+- brief (= plan): `.kanban/briefs/Q-01.md`
+- design: `.kanban/architecture.md`
+- reports: `.kanban/reports/Q-01-*.md`
+
+## Log
+
+- 2026-11-10 `1-requirement` — card written from the user's third feedback round (table click opens rows, sort, filter, nicer UI with pills, IntelliJ-style connections tree, Redis as a datasource).
+- 2026-11-10 `2-plan` — brief written by the overseer (plan = brief).
+- 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
