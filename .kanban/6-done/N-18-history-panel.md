@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [N-13]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -25,11 +25,11 @@ As a user, I want a panel listing my earlier queries on this database, newest fi
 
 ## Acceptance criteria
 
-- [ ] `preview` collapses whitespace runs (newlines included) to one space, trims, and cuts at `max_chars` characters (not bytes) with `…`
-- [ ] `relative_time`: < 1 min `just now`, < 1 h `N min ago`, < 24 h `N h ago`, < 7 d `N d ago`, else `YYYY-MM-DD` (UTC); a future time reads `just now`
-- [ ] a filter box on top; editing it returns `FilterChanged` (the app reloads with `filter()`)
-- [ ] each row: `★`/`☆` toggle (→ `SetFavorite`), the preview (hover: full SQL), run count and relative time; click → `Load(sql)`, double-click → `Run(sql)`, context menu `Delete` → `Delete(id)`
-- [ ] an empty list says `No queries yet on this database`
+- [x] `preview` collapses whitespace runs (newlines included) to one space, trims, and cuts at `max_chars` characters (not bytes) with `…`
+- [x] `relative_time`: < 1 min `just now`, < 1 h `N min ago`, < 24 h `N h ago`, < 7 d `N d ago`, else `YYYY-MM-DD` (UTC); a future time reads `just now`
+- [x] a filter box on top; editing it returns `FilterChanged` (the app reloads with `filter()`)
+- [x] each row: `★`/`☆` toggle (→ `SetFavorite`), the preview (hover: full SQL), run count and relative time; click → `Load(sql)`, double-click → `Run(sql)`, context menu `Delete` → `Delete(id)`
+- [x] an empty list says `No queries yet on this database`
 
 ## Artifacts
 
@@ -44,3 +44,4 @@ As a user, I want a panel listing my earlier queries on this database, newest fi
 - 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-10 09:28 kanban-flow: implement on local
 - 2026-11-10 09:46 kanban-flow: facets accept after 2 round(s) on local; merged; functional review: overseer
+- 2026-11-10 10:09 overseer: functional accept — gating reviews accepted; build HEAD verify green (247 tests), live 22/22 → 6-done
