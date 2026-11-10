@@ -285,7 +285,7 @@ impl AiContext {
     /// request; empty sections are left out.
     pub fn render(&self) -> String {
         let mut out = String::new();
-        if self.database.is_some() || self.environment.is_some() {
+        if self.database.is_some() || self.environment.is_some() || self.read_only {
             section(&mut out, "Database");
             if let Some(database) = &self.database {
                 let _ = writeln!(out, "- server: {}", database.server_name);
@@ -539,11 +539,7 @@ fn result_mark(result: &ResultSummary) -> String {
             .collect::<Vec<_>>()
             .join("|")
     );
-    let _ = writeln!(
-        out,
-        "|{}|",
-        "|---".repeat(result.columns.len()).trim_start_matches('|')
-    );
+    let _ = writeln!(out, "|{}|", vec!["---"; result.columns.len()].join("|"));
     for row in &result.rows {
         let _ = writeln!(
             out,
@@ -551,9 +547,7 @@ fn result_mark(result: &ResultSummary) -> String {
             row.iter()
                 .map(|cell| format!(
                     " {} ",
-                    cell.as_deref()
-                        .map(mark)
-                        .unwrap_or_else(|| "NULL".to_owned())
+                    cell.as_deref().map_or_else(|| "NULL".to_owned(), mark)
                 ))
                 .collect::<Vec<_>>()
                 .join("|")
@@ -580,20 +574,33 @@ fn mark(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{ContextInput, build};
-    use crate::conn::config::{ConnConfig, DbKey};
+    use crate::conn::config::DbKey;
     use crate::db::catalog::{CatalogObject, Item, ObjectKind};
     use crate::model::result::{ColumnMeta, ResultSet};
     use crate::store::profiles::Environment;
 
+    /// A table with one `id` column.
     fn object(schema: &str, name: &str) -> CatalogObject {
+        described(schema, name, ObjectKind::Table, &[("id", "int")])
+    }
+
+    fn described(
+        schema: &str,
+        name: &str,
+        kind: ObjectKind,
+        columns: &[(&str, &str)],
+    ) -> CatalogObject {
         CatalogObject {
             schema: schema.to_owned(),
             name: name.to_owned(),
-            kind: ObjectKind::Table,
-            columns: vec![Item {
-                name: "id".to_owned(),
-                detail: "int".to_owned(),
-            }],
+            kind,
+            columns: columns
+                .iter()
+                .map(|(name, detail)| Item {
+                    name: (*name).to_owned(),
+                    detail: (*detail).to_owned(),
+                })
+                .collect(),
         }
     }
 
@@ -622,6 +629,11 @@ mod tests {
         set
     }
 
+    /// The rows of a fixture as one slice per row.
+    fn slices_of<'a>(rows: &'a [Vec<Option<&'a str>>]) -> Vec<&'a [Option<&'a str>]> {
+        rows.iter().map(Vec::as_slice).collect()
+    }
+
     fn input<'a>(sql: &'a str, catalog: &'a [CatalogObject]) -> ContextInput<'a> {
         ContextInput {
             database: None,
@@ -634,6 +646,12 @@ mod tests {
             result: None,
             include_rows: false,
         }
+    }
+
+    /// The same result set, with its rows allowed.
+    fn with_rows<'a>(input: &mut ContextInput<'a>, set: &'a ResultSet) {
+        input.result = Some(set);
+        input.include_rows = true;
     }
 
     // A bare table name lives in an unknown schema: matching only `dbo` would drop it, matching in
@@ -659,22 +677,54 @@ mod tests {
         );
     }
 
-    // `[my schema].[odd name]` and `my.other` name one object each: a matcher that split on `.`
-    // without unquoting would find neither.
+    // T-SQL is written in any case: a case-sensitive name, schema, `dbo` or dedup comparison drops
+    // or duplicates objects from `## Schema`.
     #[test]
-    fn bracketed_and_dotted_names_match_their_object() {
+    fn names_match_whatever_case_they_are_written_in() {
         let catalog = [
-            object("my schema", "odd name"),
-            object("my", "other"),
-            object("dbo", "orders"),
+            object("SALES", "Orders"),
+            object("DBO", "orders"),
+            object("sales", "CUSTOMERS"),
         ];
         let context = build(&input(
-            "SELECT * FROM [my schema].[odd name] JOIN my.other ON 1 = 1",
+            "SELECT * FROM Orders JOIN Sales.Orders ON 1 = 1 JOIN CUSTOMERS ON 1 = 1 JOIN ORDERS ON 1 = 1",
             &catalog,
         ));
         assert_eq!(
             context.tables,
-            vec![object("my schema", "odd name"), object("my", "other")]
+            vec![
+                object("DBO", "orders"),
+                object("SALES", "Orders"),
+                object("sales", "CUSTOMERS"),
+            ]
+        );
+    }
+
+    // `[a]]b]` and `"dbo"` are one name each: a matcher that split on `.` without unquoting, or that
+    // kept the doubled `]`, would find none of these objects.
+    #[test]
+    fn bracketed_and_quoted_names_match_their_object() {
+        let catalog = [
+            object("my schema", "odd name"),
+            object("my", "other"),
+            object("a]b", "c"),
+            object("dbo", "orders"),
+        ];
+        let context = build(&input(
+            "SELECT * FROM [my schema].[odd name] \
+             JOIN my.other ON 1 = 1 \
+             JOIN [a]]b].[c] ON 1 = 1 \
+             JOIN \"dbo\".\"orders\" ON 1 = 1",
+            &catalog,
+        ));
+        assert_eq!(
+            context.tables,
+            vec![
+                object("my schema", "odd name"),
+                object("my", "other"),
+                object("a]b", "c"),
+                object("dbo", "orders"),
+            ]
         );
     }
 
@@ -739,36 +789,97 @@ mod tests {
         assert_eq!(build(&input(&sql, &catalog)).tables.len(), 30);
     }
 
+    // A view or a procedure named in the SQL has to be described too, and a routine has no columns
+    // to list.
+    #[test]
+    fn every_kind_of_object_is_described() {
+        let catalog = [
+            described(
+                "dbo",
+                "v_orders",
+                ObjectKind::View,
+                &[("id", "int"), ("note", "")],
+            ),
+            described("dbo", "p_orders", ObjectKind::Procedure, &[]),
+            described(
+                "sales",
+                "f_total",
+                ObjectKind::Function,
+                &[("total", "money")],
+            ),
+        ];
+        let text = build(&input(
+            "SELECT dbo.v_orders.id, sales.f_total() FROM dbo.v_orders; EXEC p_orders",
+            &catalog,
+        ))
+        .render();
+        assert!(
+            text.contains(
+                "CREATE VIEW [dbo].[v_orders] ([id] int, [note])\n\
+                 CREATE FUNCTION [sales].[f_total] ([total] money)\n\
+                 CREATE PROCEDURE [dbo].[p_orders]\n"
+            ),
+            "{text}"
+        );
+    }
+
     // The tick decides: unticked, no row leaves the machine however full the result is.
     #[test]
     fn result_is_absent_when_rows_are_not_included() {
         let set = result(&["id"], &[&[Some("1")], &[Some("2")]]);
         let mut input = input("SELECT id FROM t", &[]);
         input.result = Some(&set);
-        let context = build(&input);
-        assert!(context.result.is_none());
+        assert!(build(&input).result.is_none());
         input.include_rows = true;
         assert_eq!(build(&input).result.unwrap().row_count, 2);
     }
 
-    // 60 rows of 250 characters each: 50 rows reach the context, the count stays 60, and cutting at
-    // 200 bytes instead of characters would panic inside the accented text.
+    // 60 rows of 250 accented characters each: 50 rows reach the context, the count stays 60, the
+    // table says it is partial, and cutting at 200 bytes instead of characters would panic.
     #[test]
     fn rows_and_cells_are_cut_to_their_limits() {
         let long = "é".repeat(250);
         let rows: Vec<Vec<Option<&str>>> = (0..60).map(|_| vec![Some(long.as_str())]).collect();
-        let rows: Vec<&[Option<&str>]> = rows.iter().map(Vec::as_slice).collect();
-        let set = result(&["text"], &rows);
+        let set = result(&["text"], &slices_of(&rows));
         let mut input = input("SELECT text FROM t", &[]);
-        input.result = Some(&set);
-        input.include_rows = true;
-        let summary = build(&input).result.unwrap();
+        with_rows(&mut input, &set);
+        let context = build(&input);
+        let summary = context.result.as_ref().unwrap();
         assert_eq!(summary.row_count, 60);
         assert_eq!(summary.rows.len(), 50);
         assert_eq!(
             summary.rows[0][0].as_deref().unwrap(),
             format!("{}…", "é".repeat(200))
         );
+        assert!(context.render().contains("\n(50 of 60 rows)\n"));
+    }
+
+    // A cell of exactly 200 characters is whole; one character more is cut and marked.
+    #[test]
+    fn a_cell_is_cut_after_two_hundred_characters() {
+        let whole = "a".repeat(200);
+        let over = "b".repeat(201);
+        let set = result(&["a", "b"], &[&[Some(whole.as_str()), Some(over.as_str())]]);
+        let mut input = input("SELECT a, b FROM t", &[]);
+        with_rows(&mut input, &set);
+        let summary = build(&input).result.unwrap();
+        assert_eq!(summary.rows[0][0].as_deref().unwrap(), whole);
+        assert_eq!(
+            summary.rows[0][1].as_deref().unwrap(),
+            format!("{}…", "b".repeat(200))
+        );
+    }
+
+    // A result that fits the limit must not be announced as partial: the model would doubt every
+    // row it is shown.
+    #[test]
+    fn a_result_that_fits_says_nothing_about_its_rows() {
+        let rows: Vec<Vec<Option<&str>>> = (0..50).map(|_| vec![Some("x")]).collect();
+        let set = result(&["text"], &slices_of(&rows));
+        let mut input = input("SELECT text FROM t", &[]);
+        with_rows(&mut input, &set);
+        let text = build(&input).render();
+        assert!(!text.contains(" of "), "{text}");
     }
 
     // A NULL cell rendered as an empty string would read as a value the server never sent.
@@ -776,102 +887,117 @@ mod tests {
     fn null_cells_stay_null() {
         let set = result(&["a", "b"], &[&[None, Some("x")]]);
         let mut input = input("SELECT a, b FROM t", &[]);
-        input.result = Some(&set);
-        input.include_rows = true;
+        with_rows(&mut input, &set);
         assert_eq!(
             build(&input).result.unwrap().rows,
             vec![vec![None, Some("x".to_owned())]]
         );
     }
 
-    // Nothing selected, no error, no result: an empty heading teaches the model to expect content
-    // that is not there.
+    // Nothing selected, no error, no result, an empty editor: an empty heading teaches the model to
+    // expect content that is not there.
     #[test]
     fn render_omits_empty_sections() {
+        let mut filled = input("SELECT 1", &[]);
+        filled.selection = Some("  ");
+        filled.last_error = Some("\n");
         assert_eq!(
-            build(&input("SELECT 1", &[])).render(),
-            "## SQL\n```sql\nSELECT 1\n```\n"
+            build(&filled).render(),
+            "## Database\n- read-only: yes\n\n## SQL\n```sql\nSELECT 1\n```\n"
         );
+
+        let mut empty = input("  \n", &[]);
+        empty.read_only = false;
+        empty.selection = Some("  ");
+        assert_eq!(build(&empty).render(), "");
     }
 
-    // The schema has to come before the parts that change per request so a provider can cache it, and
-    // the same context has to render the same text twice.
+    // Order, content, fences and the blank lines between sections, all at once: the provider caches
+    // this text, so it has to be exactly this every time.
     #[test]
-    fn render_keeps_section_order_stable() {
+    fn render_of_a_whole_session() {
         let key = DbKey {
             server_name: "erp-tst".to_owned(),
             database: "AdventureWorks".to_owned(),
         };
         let catalog = [object("dbo", "orders")];
-        let set = result(&["id"], &[&[Some("1")]]);
-        let mut input = input("SELECT id FROM orders", &catalog);
-        input.database = Some(&key);
-        input.environment = Some(Environment::Test);
-        input.selection = Some("FROM orders");
-        input.last_error = Some("Invalid column name 'id'.");
-        input.result = Some(&set);
-        input.include_rows = true;
-        let context = build(&input);
-        let text = context.render();
-        assert_eq!(text, context.render());
-        let mut after = 0;
-        for heading in [
-            "## Database",
-            "## Schema",
-            "## SQL",
-            "## Selection",
-            "## Last error",
-            "## Result",
-        ] {
-            let at = text[after..]
-                .find(heading)
-                .unwrap_or_else(|| panic!("{heading} missing"));
-            after += at + heading.len();
-        }
-        assert!(text.contains("CREATE TABLE [dbo].[orders] ([id] int)"));
-    }
-
-    // Rows render as a Markdown table, NULL spelled out, and the rows left out are named.
-    #[test]
-    fn result_rows_render_as_a_markdown_table() {
         let set = result(
             &["id", "name"],
             &[&[Some("1"), None], &[Some("2"), Some("a")]],
         );
+        let mut input = input("SELECT id, name FROM orders", &catalog);
+        input.database = Some(&key);
+        input.environment = Some(Environment::Test);
+        input.selection = Some("FROM orders");
+        input.last_error = Some("Invalid column name 'name'.");
+        with_rows(&mut input, &set);
+        assert_eq!(
+            build(&input).render(),
+            r#"## Database
+- server: erp-tst
+- database: AdventureWorks
+- environment: tst
+- read-only: yes
+
+## Schema
+CREATE TABLE [dbo].[orders] ([id] int)
+
+## SQL
+```sql
+SELECT id, name FROM orders
+```
+
+## Selection
+```sql
+FROM orders
+```
+
+## Last error
+```
+Invalid column name 'name'.
+```
+
+## Result
+| id | name |
+|---|---|
+| 1 | NULL |
+| 2 | a |
+"#
+        );
+    }
+
+    // Rows render as a Markdown table with the columns it names and NULL spelled out.
+    #[test]
+    fn result_rows_render_as_a_markdown_table() {
+        let set = result(&["id", "name"], &[&[Some("1"), None]]);
         let mut input = input("SELECT id, name FROM t", &[]);
-        input.result = Some(&set);
-        input.include_rows = true;
+        with_rows(&mut input, &set);
         let text = build(&input).render();
         assert!(
-            text.contains("| id | name |\n|---|---|\n| 1 | NULL |\n| 2 | a |\n"),
+            text.contains("## Result\n| id | name |\n|---|---|\n| 1 | NULL |\n"),
             "{text}"
         );
     }
 
-    // A cell holding `|` or a line break would otherwise add a column or a row to the table.
+    // A cell holding `|`, a line break or a Windows one would otherwise add a column or a row to
+    // the table.
     #[test]
     fn render_escapes_pipes_and_line_breaks_in_cells() {
-        let set = result(&["a", "b"], &[&[Some("x|y"), Some("p\nq")]]);
-        let mut input = input("SELECT a, b FROM t", &[]);
-        input.result = Some(&set);
-        input.include_rows = true;
+        let set = result(
+            &["a", "b", "c", "d"],
+            &[&[Some("x|y"), Some("p\nq"), Some("r\r\ns"), Some("t\ru")]],
+        );
+        let mut input = input("SELECT a, b, c, d FROM t", &[]);
+        with_rows(&mut input, &set);
         let text = build(&input).render();
-        assert!(text.contains("| x\\|y | p q |\n"), "{text}");
+        assert!(text.contains("| x\\|y | p q | r s | t u |\n"), "{text}");
         assert_eq!(text.lines().filter(|line| line.starts_with('|')).count(), 3);
     }
 
-    // The app builds this from a full ConnConfig: what reaches the provider is the database key the
-    // server reports, never the host, login or password.
+    // `ContextInput` carries no host, user or password to begin with; the exact text is the proof
+    // that nothing else reaches the provider either.
     #[test]
     fn render_holds_no_host_user_or_password() {
-        let config = ConnConfig {
-            host: "db.internal.example.test".to_owned(),
-            port: 1433,
-            database: Some("AdventureWorks".to_owned()),
-            user: "sa".to_owned(),
-            password: "secret".to_owned(),
-            ..ConnConfig::default()
-        };
         let key = DbKey {
             server_name: "erp-tst".to_owned(),
             database: "AdventureWorks".to_owned(),
@@ -880,17 +1006,10 @@ mod tests {
         input.database = Some(&key);
         input.environment = Some(Environment::Test);
         input.read_only = false;
-        let text = build(&input).render();
         assert_eq!(
-            text,
+            build(&input).render(),
             "## Database\n- server: erp-tst\n- database: AdventureWorks\n- environment: tst\n\
              - read-only: no\n\n## SQL\n```sql\nSELECT 1\n```\n"
         );
-        for secret in [&config.host, &config.user, &config.password] {
-            assert!(
-                !text.contains(secret.as_str()),
-                "{secret} reached the prompt"
-            );
-        }
     }
 }
