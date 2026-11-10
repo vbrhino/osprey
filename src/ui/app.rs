@@ -134,9 +134,9 @@ pub struct App {
     cancelling: bool,
     /// Which part of the tab on screen its results area shows.
     tab: ResultsTab,
-    /// The tab `tab`, `widths`, `cell` and `query_sql` belong to: another tab on screen retires
-    /// them with it.
-    results_of: ShownTab,
+    /// Id of the tab `tab`, `widths`, `cell` and `query_sql` belong to: another tab on screen
+    /// retires them with it.
+    results_of: u64,
     widths: Vec<Vec<f32>>,
     /// Why a plan of the tab on screen could not be read.
     plan_error: Option<String>,
@@ -181,10 +181,7 @@ impl App {
         let (export_tx, export_rx) = std::sync::mpsc::channel();
         let (mut tabs, tabs_error) = open_tabs(store.as_ref());
         let saved_tabs = tabs.saved();
-        let results_of = ShownTab {
-            address: tab_address(tabs.active()),
-            tabs: saved_tabs.len(),
-        };
+        let results_of = tabs.active().id;
         let mut app = Self {
             worker,
             session: Session::default(),
@@ -437,11 +434,11 @@ impl App {
     /// through the parser, one entry per statement. The first document the parser refuses says so
     /// in the status line, and the plans that did parse stay on screen.
     fn show_plans(&mut self, query_id: u64, xml: &[String]) {
-        let active = tab_address(self.tabs.active());
+        let active = self.tabs.active().id;
         let Some(tab) = self.tabs.running(query_id) else {
             return;
         };
-        let on_screen = tab_address(tab) == active;
+        let on_screen = tab.id == active;
         let mut parsed = Vec::new();
         let mut refused: Option<String> = None;
         for document in xml {
@@ -725,23 +722,6 @@ fn open_tabs(store: Option<&Store>) -> (Tabs, Option<String>) {
         ),
         None => (Tabs::new(Vec::new()), None),
     }
-}
-
-/// The tab the results area's state belongs to. `Tabs` names no tab, so the app recognises the tab
-/// on screen by where it sits in the list and by how many tabs the list holds: closing a tab moves
-/// the tab beside it into its place, at the address the closed tab had and under whatever it is
-/// called, and the number of tabs is what says a tab went away.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ShownTab {
-    /// Where the tab sits in `Tabs`' list.
-    address: usize,
-    /// How many tabs the strip holds.
-    tabs: usize,
-}
-
-/// The address of `tab` in `Tabs`' list: whether two `&Tab` are the same tab in one frame.
-fn tab_address(tab: &Tab) -> usize {
-    std::ptr::from_ref(tab).addr()
 }
 
 /// The set at `set_index` of `tab`, filling any gap before it with empty sets.

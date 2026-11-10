@@ -986,6 +986,122 @@ fn closing_the_tab_on_screen_gives_the_tab_that_takes_its_place_its_own_results(
     );
 }
 
+// a tab closed somewhere else in the strip leaves the tab being looked at alone: its selected result
+// tab, its sampled widths, its open cell and its script are of that tab, not of the strip around it.
+#[test]
+fn closing_another_tab_keeps_the_results_area_of_the_tab_on_screen() {
+    let (mut app, _sent, events) = app_on_test_channels();
+    let query_id = connected_query(
+        &mut app,
+        "SELECT a, b, c FROM dbo.orders; SELECT a, b, c FROM dbo.lines",
+    );
+    for set_index in 0..2 {
+        events
+            .send(Event::ResultStarted {
+                query_id,
+                set_index,
+                columns: columns(3),
+            })
+            .unwrap();
+        events
+            .send(Event::Rows {
+                query_id,
+                set_index,
+                rows: chunk(3, 2, "x"),
+            })
+            .unwrap();
+    }
+    app.drain_events();
+    finish_query(&mut app, &events);
+
+    app.tabs.add();
+    app.tabs.select(0);
+    let ctx = egui::Context::default();
+    frame_of(|ui| app.show_results(ui), &ctx, Vec::new());
+    let second = text_center(&ctx, |ui| app.show_results(ui), "Result 2 (2 rows)");
+    frame_of(|ui| app.show_results(ui), &ctx, press_and_release(second));
+    app.cell[1] = Some(Selection { row: 0, col: 0 });
+    assert_eq!(
+        app.tab,
+        ResultsTab::Set(1),
+        "the second set of the tab on screen"
+    );
+    assert_eq!(app.widths[1].len(), 3, "sampled for its three columns");
+
+    app.tabs.close(1);
+    frame_of(|ui| app.show_results(ui), &ctx, Vec::new());
+
+    assert_eq!(app.tab, ResultsTab::Set(1), "still on that second set");
+    assert_eq!(
+        app.cell[1],
+        Some(Selection { row: 0, col: 0 }),
+        "the open cell stays"
+    );
+    assert_eq!(app.widths[1].len(), 3, "and the widths are its own");
+    assert_eq!(
+        app.query_sql.as_deref(),
+        Some("SELECT a, b, c FROM dbo.orders; SELECT a, b, c FROM dbo.lines"),
+        "and the script of its sets"
+    );
+}
+
+// a tab closed and a new one opened in its place is a new tab, not the closed one come back: what
+// the results area held for the closed tab goes with it, instead of drawing the new tab's empty
+// grid with the other tab's widths, cell and script.
+#[test]
+fn closing_a_tab_and_adding_one_leaves_the_new_tab_a_fresh_results_area() {
+    let (mut app, _sent, events) = app_on_test_channels();
+    let query_id = connected_query(&mut app, "SELECT a, b, c FROM dbo.orders");
+    events
+        .send(Event::ResultStarted {
+            query_id,
+            set_index: 0,
+            columns: columns(3),
+        })
+        .unwrap();
+    events
+        .send(Event::Rows {
+            query_id,
+            set_index: 0,
+            rows: chunk(3, 2, "x"),
+        })
+        .unwrap();
+    app.drain_events();
+    finish_query(&mut app, &events);
+
+    app.tabs.add();
+    app.tabs.select(0);
+    let ctx = egui::Context::default();
+    frame_of(|ui| app.show_results(ui), &ctx, Vec::new());
+    app.cell[0] = Some(Selection { row: 0, col: 0 });
+    assert_eq!(app.widths[0].len(), 3, "the tab on screen is sampled");
+    assert_eq!(
+        app.query_sql.as_deref(),
+        Some("SELECT a, b, c FROM dbo.orders")
+    );
+
+    app.tabs.close(0);
+    app.tabs.add();
+    frame_of(|ui| app.show_results(ui), &ctx, Vec::new());
+
+    assert_eq!(
+        app.tab,
+        ResultsTab::Set(0),
+        "the new tab starts at its first set"
+    );
+    assert!(
+        app.widths.is_empty(),
+        "with widths of its own: {:?}",
+        app.widths
+    );
+    assert!(
+        app.cell.is_empty(),
+        "no cell of the closed tab: {:?}",
+        app.cell
+    );
+    assert_eq!(app.query_sql, None, "and no script of the closed tab");
+}
+
 // cell offsets are u32: a chunk that no longer fits the arena has to fail the query in the tab
 // that ran it, not wrap the offset and hand its grid garbage. Fills a 4 GiB arena: run with
 // `cargo test -- --ignored`.

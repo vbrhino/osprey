@@ -11,7 +11,7 @@ use crate::ui::run_gate::ConfirmKind;
 use crate::ui::session::Status;
 
 use super::now_ms;
-use super::{App, Asked, ResultsTab, ShownTab, set_of, slot_count, slot_index, tab_address};
+use super::{App, Asked, ResultsTab, set_of, slot_count, slot_index};
 
 /// Button that forgets a pinned result set.
 pub(super) const UNPIN: &str = "×";
@@ -51,10 +51,7 @@ impl App {
     /// result tab, its own sampled widths, its own open cell, and its own script. A tab that took
     /// another's place when one was closed is another tab; a tab that was only renamed is not.
     pub(super) fn show_tab_results(&mut self) {
-        let tab = ShownTab {
-            address: tab_address(self.tabs.active()),
-            tabs: self.tabs.saved().len(),
-        };
+        let tab = self.tabs.active().id;
         if self.results_of == tab {
             return;
         }
