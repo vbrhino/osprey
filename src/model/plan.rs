@@ -158,7 +158,7 @@ fn number(element: Node<'_, '_>, name: &str) -> f64 {
 mod tests {
     use super::*;
 
-    /// Estimated plan: a hash join over a scan and a nested-loops join, three operators deep.
+    /// Estimated plan: two batches, the first a hash join over a scan and a nested-loops join.
     const ESTIMATED: &str = r#"<?xml version="1.0" encoding="UTF-16"?>
 <ShowPlanXML xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Version="1.6" Build="16.0.4015.1">
   <BatchSequence>
@@ -212,6 +212,10 @@ mod tests {
           </QueryPlan>
           <StatementSetOptions QUOTED_IDENTIFIER="true" ARITHABORT="true" ANSI_NULLS="true" />
         </StmtSimple>
+      </Statements>
+    </Batch>
+    <Batch>
+      <Statements>
         <StmtSimple StatementText="SELECT DB_NAME()" StatementSubTreeCost="0.25" StatementEstRows="1"
                     StatementOptmLevel="TRIVIAL" Retries="0">
           <QueryPlan DegreeOfParallelism="0">
@@ -277,7 +281,7 @@ mod tests {
         parse_showplan(ACTUAL).unwrap().remove(0)
     }
 
-    // a batch of two statements must yield two plans, each with its own text and total cost
+    // statements sit under Batch/Statements, so every statement of every batch yields its own plan
     #[test]
     fn one_plan_per_statement_with_its_own_cost() {
         let plans = parse_showplan(ESTIMATED).unwrap();
