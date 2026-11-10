@@ -51,14 +51,14 @@ pub fn complete(
     let (references, table_list) = scan_tables(tokens);
     let mut matches: Vec<(u8, Match<'_>)> = Vec::new();
     match trigger(tokens, &references, table_list, catalog) {
-        Some(Trigger::Columns(qualifier)) => {
-            for object in named(&qualifier, &references, catalog) {
+        Some(Trigger::Columns(objects)) => {
+            for object in objects {
                 columns_of(object, &needle, &mut matches);
             }
         }
         Some(Trigger::Objects(schema)) => {
             let qualified = schema.is_none();
-            objects_in(catalog, schema.as_deref(), qualified, &needle, &mut matches);
+            objects_in(catalog, schema, qualified, &needle, &mut matches);
         }
         None => {
             for object in statement_objects(&references, catalog) {
@@ -107,11 +107,11 @@ pub fn identifier_at(text: &str, cursor: usize) -> Option<(Option<String>, Strin
 }
 
 /// What the token before the cursor asks for.
-enum Trigger {
+enum Trigger<'a> {
     /// Tables and views; the `Some` schema is the one typed before the dot.
-    Objects(Option<String>),
-    /// Columns of the object the word before the dot names.
-    Columns(String),
+    Objects(Option<&'a str>),
+    /// Columns of the objects the word before the dot names.
+    Columns(Vec<&'a CatalogObject>),
 }
 
 /// A table or view a statement names, with the schema it was named under and its alias.
@@ -206,33 +206,33 @@ fn statement<'a, 't>(tokens: &'t [Token<'a>]) -> &'t [Token<'a>] {
 }
 
 /// What the last token of the statement asks for, or nothing where the cursor sits in open text.
-fn trigger(
+fn trigger<'a>(
     tokens: &[Token<'_>],
     references: &[Reference],
     table_list: bool,
-    catalog: &[CatalogObject],
-) -> Option<Trigger> {
-    let last = *tokens.last()?;
-    if last.kind == TokenKind::Punct && last.text == "." {
-        let before = *tokens.get(tokens.len().checked_sub(2)?)?;
-        if !matches!(before.kind, TokenKind::Word | TokenKind::QuotedIdent) {
-            return None;
-        }
-        let qualifier = unquote(before.text);
-        if !named(&qualifier, references, catalog).is_empty() {
-            return Some(Trigger::Columns(qualifier));
+    catalog: &'a [CatalogObject],
+) -> Option<Trigger<'a>> {
+    let (before, last) = match tokens {
+        [.., before, last] if is_dot(last) => (Some(before), last),
+        [.., last] => (None, last),
+        [] => return None,
+    };
+    if is_dot(last) {
+        let name =
+            before.filter(|token| matches!(token.kind, TokenKind::Word | TokenKind::QuotedIdent))?;
+        let qualifier = unquote(name.text);
+        let objects = named(&qualifier, references, catalog);
+        if !objects.is_empty() {
+            return Some(Trigger::Columns(objects));
         }
         return catalog
             .iter()
             .find(|object| {
                 is_object_kind(object.kind) && object.schema.eq_ignore_ascii_case(&qualifier)
             })
-            .map(|object| Trigger::Objects(Some(object.schema.clone())));
+            .map(|object| Trigger::Objects(Some(object.schema.as_str())));
     }
-    if last.kind == TokenKind::Word && is_table_word(&last) {
-        return Some(Trigger::Objects(None));
-    }
-    if last.kind == TokenKind::Punct && last.text == "," && table_list {
+    if is_table_word(last) || is_comma(last) && table_list {
         return Some(Trigger::Objects(None));
     }
     None
@@ -293,7 +293,7 @@ fn scan_tables(tokens: &[Token<'_>]) -> (Vec<Reference>, bool) {
             }
         } else if is_clause_word(&token) {
             list = false;
-        } else if token.kind == TokenKind::Punct && token.text == "," {
+        } else if is_comma(&token) {
             open = list && depth == 0;
             if open && let Some((reference, next)) = reference_at(tokens, index + 1) {
                 references.push(reference);
@@ -316,7 +316,7 @@ fn reference_at(tokens: &[Token<'_>], index: usize) -> Option<(Reference, usize)
         }
         parts.push(unquote(token.text));
         next += 1;
-        if !dotted(tokens.get(next)) {
+        if !tokens.get(next).is_some_and(is_dot) {
             break;
         }
         next += 1;
@@ -449,8 +449,13 @@ fn is_name(token: &Token<'_>, first: bool) -> bool {
 }
 
 /// Whether `token` is the `.` between two name parts.
-fn dotted(token: Option<&Token<'_>>) -> bool {
-    token.is_some_and(|token| token.kind == TokenKind::Punct && token.text == ".")
+fn is_dot(token: &Token<'_>) -> bool {
+    token.kind == TokenKind::Punct && token.text == "."
+}
+
+/// Whether `token` is a `,`.
+fn is_comma(token: &Token<'_>) -> bool {
+    token.kind == TokenKind::Punct && token.text == ","
 }
 
 /// 0 when the filter is a case-insensitive prefix of `name`, 1 when it is a substring, none when neither.
