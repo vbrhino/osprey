@@ -36,10 +36,17 @@ fn run_request(pressed: bool, text: &str, selection: Option<Range<usize>>) -> Op
 /// Shown in an empty editor.
 const HINT: &str = "SQL — Ctrl+Enter or Run";
 
-/// The SQL editor: the buffer being edited plus the selection the widget last reported.
+/// Stable id of the `TextEdit`, so its cursor can be dropped when the buffer is loaded.
+const TEXT_ID: &str = "sql-editor";
+
+/// The SQL editor: the buffer being edited plus the selection egui holds for it.
 pub struct Editor {
     pub text: String,
+    /// Read at the start of the frame, so a click on Run cannot take the selection away in the
+    /// very frame it runs.
     selection: Option<Range<usize>>,
+    /// The cursor egui keeps for the buffer that was shown last no longer describes `text`.
+    stale_cursor: bool,
 }
 
 impl Editor {
@@ -48,6 +55,7 @@ impl Editor {
         Self {
             text: String::new(),
             selection: None,
+            stale_cursor: false,
         }
     }
 
@@ -55,11 +63,22 @@ impl Editor {
     pub fn set_text(&mut self, text: String) {
         self.text = text;
         self.selection = None;
+        self.stale_cursor = true;
     }
 
     /// Show the editor; on Ctrl+Enter or a click on Run `Some(sql)` for the text to run, `None` on
     /// every other frame.
     pub fn show(&mut self, ui: &mut egui::Ui) -> Option<String> {
+        let id = ui.make_persistent_id(TEXT_ID);
+        if self.stale_cursor {
+            ui.ctx()
+                .data_mut(|data| data.remove::<egui::text_edit::TextEditState>(id));
+            self.stale_cursor = false;
+        }
+        self.selection = egui::text_edit::TextEditState::load(ui.ctx(), id)
+            .and_then(|state| state.cursor.char_range())
+            .map(|cursor| cursor.primary.index.0..cursor.secondary.index.0);
+
         let pressed = ui.input_mut(|i| {
             i.consume_shortcut(&egui::KeyboardShortcut::new(
                 egui::Modifiers::CTRL,
@@ -69,15 +88,13 @@ impl Editor {
 
         let clicked = ui.horizontal(|ui| ui.button("Run").clicked()).inner;
 
-        let output = egui::TextEdit::multiline(&mut self.text)
+        egui::TextEdit::multiline(&mut self.text)
+            .id(id)
             .code_editor()
             .desired_width(f32::INFINITY)
             .desired_rows(12)
             .hint_text(HINT)
             .show(ui);
-        self.selection = output
-            .cursor_range
-            .map(|cursor| cursor.primary.index.0..cursor.secondary.index.0);
 
         run_request(pressed || clicked, &self.text, self.selection.clone())
     }
@@ -159,19 +176,6 @@ mod tests {
         );
     }
 
-    // a loaded buffer must not run under the selection remembered from the previous one.
-    #[test]
-    fn set_text_clears_the_remembered_selection() {
-        let mut editor = Editor::new();
-        editor.text = "SELECT 1".to_owned();
-        editor.selection = Some(0..8);
-        editor.set_text("SELECT 1234567890".to_owned());
-        assert_eq!(
-            sql_to_run(&editor.text, editor.selection.clone()),
-            "SELECT 1234567890"
-        );
-    }
-
     // one frame of the editor: what it asked to run, and the shapes it drew.
     fn show(
         editor: &mut Editor,
@@ -188,9 +192,20 @@ mod tests {
         (run, output.shapes)
     }
 
-    fn enter(modifiers: egui::Modifiers) -> egui::Event {
+    // a frame with no events: the corner where this editor starts drawing, Run button first.
+    fn top_left(editor: &mut Editor, ctx: &egui::Context) -> egui::Pos2 {
+        let mut top = egui::Pos2::ZERO;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            top = ui.cursor().min;
+            editor.show(ui);
+        });
+        output.textures_delta.clear();
+        top
+    }
+
+    fn key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
         egui::Event::Key {
-            key: egui::Key::Enter,
+            key,
             physical_key: None,
             pressed: true,
             repeat: false,
@@ -198,43 +213,35 @@ mod tests {
         }
     }
 
-    // a layout pass to locate the Run button, then a frame that clicks it.
-    fn click_run(editor: &mut Editor) -> Option<String> {
-        let ctx = egui::Context::default();
-        let mut button = egui::Pos2::ZERO;
-        let mut layout = ctx.run_ui(egui::RawInput::default(), |ui| {
-            button = ui.cursor().min;
-            editor.show(ui);
-        });
-        layout.textures_delta.clear();
+    fn enter(modifiers: egui::Modifiers) -> egui::Event {
+        key(egui::Key::Enter, modifiers)
+    }
 
-        let inside = button + egui::vec2(4.0, 4.0);
-        show(
-            editor,
-            &ctx,
-            [
-                egui::Event::PointerMoved(inside),
-                egui::Event::PointerButton {
-                    pos: inside,
-                    button: egui::PointerButton::Primary,
-                    pressed: true,
-                    modifiers: egui::Modifiers::NONE,
-                },
-                egui::Event::PointerButton {
-                    pos: inside,
-                    button: egui::PointerButton::Primary,
-                    pressed: false,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ],
-        )
-        .0
+    // press and release at `pos`: one click on whatever is drawn there.
+    fn click(pos: egui::Pos2) -> [egui::Event; 3] {
+        [
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
     }
 
     fn drew(shapes: &[egui::epaint::ClippedShape], text: &str) -> bool {
-        shapes.iter().any(|clipped| match &clipped.shape {
-            egui::Shape::Text(text_shape) => text_shape.galley.text() == text,
-            _ => false,
+        shapes.iter().any(|clipped| {
+            matches!(
+                &clipped.shape,
+                egui::Shape::Text(shape) if shape.galley.text() == text
+            )
         })
     }
 
@@ -257,17 +264,59 @@ mod tests {
         assert_eq!(run, None);
     }
 
-    // the Run button runs the same text, so running never depends on a shortcut.
+    // a selection runs on its own, through the shortcut and through the Run button.
     #[test]
-    fn the_run_button_runs_like_the_shortcut() {
+    fn a_selection_runs_whichever_trigger_is_used() {
+        let ctx = egui::Context::default();
         let mut editor = Editor::new();
-        editor.text = "SELECT 1".to_owned();
-        assert_eq!(click_run(&mut editor), Some("SELECT 1".to_owned()));
+        editor.text = "SELECT 1\nSELECT 2".to_owned();
+        let top = top_left(&mut editor, &ctx);
+        show(&mut editor, &ctx, click(top + egui::vec2(8.0, 30.0)));
+        show(
+            &mut editor,
+            &ctx,
+            [key(egui::Key::ArrowDown, egui::Modifiers::SHIFT)],
+        );
+        assert_eq!(
+            show(&mut editor, &ctx, [enter(egui::Modifiers::CTRL)]).0,
+            Some("SELECT 1".to_owned())
+        );
+        assert_eq!(
+            show(&mut editor, &ctx, click(top + egui::vec2(4.0, 4.0))).0,
+            Some("SELECT 1".to_owned())
+        );
     }
 
-    // a blank buffer must not reach the DB thread, whichever trigger was used.
+    // a load while the editor is focused drops the cursor egui remembers for the old buffer.
+    #[test]
+    fn set_text_loads_the_whole_buffer() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new();
+        editor.text = "SELECT 1".to_owned();
+        let top = top_left(&mut editor, &ctx);
+        show(&mut editor, &ctx, click(top + egui::vec2(8.0, 30.0)));
+        show(
+            &mut editor,
+            &ctx,
+            [key(egui::Key::A, egui::Modifiers::COMMAND)],
+        );
+        editor.set_text("SELECT 1234567890".to_owned());
+        assert_eq!(
+            show(&mut editor, &ctx, [enter(egui::Modifiers::CTRL)]).0,
+            Some("SELECT 1234567890".to_owned())
+        );
+    }
+
+    // a blank buffer must not reach the DB thread; the shortcut half of that is
+    // a_press_on_blank_text_is_no_run_request, this checks the Run button is wired the same.
     #[test]
     fn a_blank_buffer_runs_nothing() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new();
+        let top = top_left(&mut editor, &ctx);
+        let (run, _) = show(&mut editor, &ctx, click(top + egui::vec2(4.0, 4.0)));
+        assert_eq!(run, None);
+
         let mut editor = Editor::new();
         let (run, _) = show(
             &mut editor,
@@ -275,9 +324,6 @@ mod tests {
             [enter(egui::Modifiers::CTRL)],
         );
         assert_eq!(run, None);
-
-        let mut editor = Editor::new();
-        assert_eq!(click_run(&mut editor), None);
     }
 
     // an empty editor says how to run it.
@@ -285,6 +331,6 @@ mod tests {
     fn an_empty_editor_shows_the_hint() {
         let mut editor = Editor::new();
         let (_, shapes) = show(&mut editor, &egui::Context::default(), []);
-        assert!(drew(&shapes, HINT));
+        assert!(drew(&shapes, "SQL — Ctrl+Enter or Run"));
     }
 }
