@@ -158,41 +158,65 @@ fn number(element: Node<'_, '_>, name: &str) -> f64 {
 mod tests {
     use super::*;
 
-    /// Estimated plan: a hash join of two scans, one warning, one scan without an index.
+    /// Estimated plan: a hash join over a scan and a nested-loops join, three operators deep.
     const ESTIMATED: &str = r#"<?xml version="1.0" encoding="UTF-16"?>
 <ShowPlanXML xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Version="1.6" Build="16.0.4015.1">
   <BatchSequence>
     <Batch>
       <Statements>
-        <StmtSimple StatementText="SELECT * FROM dbo.orders AS o JOIN dbo.customers AS c ON c.id = o.customer_id"
-                    StatementSubTreeCost="2.5" StatementEstRows="128" StatementOptmLevel="FULL" Retries="0">
-          <QueryPlan DegreeOfParallelism="0" CachedPlanSize="24" CompileTime="4">
+        <StmtSimple StatementText="SELECT * FROM dbo.orders AS o JOIN dbo.customers AS c ON c.id = o.customer_id JOIN dbo.shipments AS s ON s.order_id = o.id"
+                    StatementSubTreeCost="4.5" StatementEstRows="128" StatementOptmLevel="FULL" Retries="0">
+          <QueryPlan DegreeOfParallelism="0" CachedPlanSize="32" CompileTime="7" CompileCPU="7" CompileMemory="624">
             <RelOp NodeId="0" PhysicalOp="Hash Match" LogicalOp="Inner Join" EstimateRows="128"
-                   EstimateCPU="0.5" AvgRowSize="80" EstimatedTotalSubtreeCost="2.5" Parallel="0">
-              <OutputList />
-              <Hash>
-                <RelOp NodeId="1" PhysicalOp="Clustered Index Scan" LogicalOp="Clustered Index Scan"
-                       EstimateRows="1000" EstimateCPU="1" EstimatedTotalSubtreeCost="1.5" Parallel="0">
-                  <Object Database="[example]" Schema="[dbo]" Table="[orders]" Index="[PK_orders]" IndexKind="Clustered" />
-                  <IndexScan Ordered="1" ScanDirection="FORWARD" Optimized="1" />
-                </RelOp>
-                <RelOp NodeId="2" PhysicalOp="Table Scan" LogicalOp="Table Scan"
-                       EstimateRows="40" EstimateCPU="0.5" EstimatedTotalSubtreeCost="0.5" Parallel="0">
-                  <Object Database="[example]" Schema="[dbo]" Table="[customers]" />
-                  <TableScan Lookup="1" />
-                </RelOp>
-              </Hash>
+                   EstimateCPU="0.5" AvgRowSize="80" EstimatedTotalSubtreeCost="4.5" Parallel="0"
+                   EstimateRebinds="0" EstimateRewinds="0" EstimatedExecutionMode="Row">
+              <OutputList>
+                <ColumnReference Database="[example]" Schema="[dbo]" Table="[orders]" Column="customer_id" />
+              </OutputList>
               <Warnings>
+                <PlanAffectingConvert ConvertIssue="Cardinality Estimate" Expression="CONVERT_BIGINT([example].[dbo].[customers].[id])" />
                 <NoJoinPredicate />
               </Warnings>
+              <Hash>
+                <RelOp NodeId="1" PhysicalOp="Clustered Index Scan" LogicalOp="Clustered Index Scan"
+                       EstimateRows="1000" EstimateCPU="1" AvgRowSize="60" EstimatedTotalSubtreeCost="1.5" Parallel="0">
+                  <Object Database="[example]" Schema="[dbo]" Table="[orders]" Index="[PK_orders]" IndexKind="Clustered" Storage="RowStore" />
+                  <IndexScan Ordered="1" ScanDirection="FORWARD" Optimized="1" />
+                </RelOp>
+                <RelOp NodeId="2" PhysicalOp="Nested Loops" LogicalOp="Inner Join" EstimateRows="40"
+                       EstimateCPU="0.5" AvgRowSize="70" EstimatedTotalSubtreeCost="2.5" Parallel="0">
+                  <OutputList>
+                    <ColumnReference Database="[example]" Schema="[dbo]" Table="[customers]" Column="id" />
+                  </OutputList>
+                  <NestedLoops>
+                    <RelOp NodeId="3" PhysicalOp="Table Scan" LogicalOp="Table Scan"
+                           EstimateRows="40" EstimateCPU="1.5" AvgRowSize="50" EstimatedTotalSubtreeCost="1.5" Parallel="0">
+                      <Object Database="[example]" Schema="[dbo]" Table="[customers]" />
+                      <TableScan Lookup="1" />
+                      <Warnings>
+                        <UnmatchedTableIndexHint />
+                      </Warnings>
+                    </RelOp>
+                    <RelOp NodeId="4" PhysicalOp="Clustered Index Scan" LogicalOp="Clustered Index Scan"
+                           EstimateRows="1" EstimateCPU="0.5" AvgRowSize="30" EstimatedTotalSubtreeCost="0.5" Parallel="0">
+                      <Object Database="[example]" Schema="[dbo]" Table="[shipments]" Index="[PK_shipments]" IndexKind="Clustered" />
+                      <Warnings />
+                      <IndexScan Ordered="1" ScanDirection="FORWARD" Optimized="1" />
+                    </RelOp>
+                  </NestedLoops>
+                </RelOp>
+              </Hash>
             </RelOp>
+            <MemoryGrantInfo SerialRequiredMemory="1024" SerialDesiredMemory="2048" GrantedMemory="0" MemoryUsed="0" />
+            <OptimizerHardwareDependentProperties EstimatedAvailableMemoryGrant="262144" EstimatedPagesCached="65536" EstimatedAvailableDegreeOfParallelism="2" />
           </QueryPlan>
+          <StatementSetOptions QUOTED_IDENTIFIER="true" ARITHABORT="true" ANSI_NULLS="true" />
         </StmtSimple>
         <StmtSimple StatementText="SELECT DB_NAME()" StatementSubTreeCost="0.25" StatementEstRows="1"
                     StatementOptmLevel="TRIVIAL" Retries="0">
           <QueryPlan DegreeOfParallelism="0">
             <RelOp NodeId="0" PhysicalOp="Compute Scalar" LogicalOp="Compute Scalar"
-                   EstimateRows="1" EstimateCPU="0.25" EstimatedTotalSubtreeCost="0.25" Parallel="0">
+                   EstimateRows="1" EstimateCPU="0.25" AvgRowSize="12" EstimatedTotalSubtreeCost="0.25" Parallel="0">
               <ComputeScalar />
             </RelOp>
           </QueryPlan>
@@ -211,13 +235,16 @@ mod tests {
         <StmtSimple StatementText="SELECT id FROM dbo.orders" StatementSubTreeCost="1.5" StatementEstRows="1000">
           <QueryPlan DegreeOfParallelism="2">
             <RelOp NodeId="0" PhysicalOp="Parallelism" LogicalOp="Gather Streams"
-                   EstimateRows="1000" EstimatedTotalSubtreeCost="1.5" Parallel="1">
+                   EstimateRows="1000" EstimateCPU="0.5" EstimatedTotalSubtreeCost="1.5" Parallel="1">
+              <OutputList>
+                <ColumnReference Database="[example]" Schema="[dbo]" Table="[orders]" Column="id" />
+              </OutputList>
               <RunTimeInformation>
                 <RunTimeCountersPerThread Thread="0" ActualRows="900" ActualEndOfScans="1" ActualExecutions="1" />
               </RunTimeInformation>
               <Parallelism>
                 <RelOp NodeId="1" PhysicalOp="Clustered Index Scan" LogicalOp="Clustered Index Scan"
-                       EstimateRows="1000" EstimatedTotalSubtreeCost="1" Parallel="1">
+                       EstimateRows="1000" EstimateCPU="1" EstimatedTotalSubtreeCost="1" Parallel="1">
                   <Object Database="[example]" Schema="[dbo]" Table="[orders]" Index="[PK_orders]" IndexKind="Clustered" />
                   <RunTimeInformation>
                     <RunTimeCountersPerThread Thread="0" ActualRows="600" ActualEndOfScans="1" ActualExecutions="1" />
@@ -227,12 +254,20 @@ mod tests {
                 </RelOp>
               </Parallelism>
             </RelOp>
+            <MemoryGrantInfo SerialRequiredMemory="0" SerialDesiredMemory="0" GrantedMemory="0" MemoryUsed="0" />
           </QueryPlan>
         </StmtSimple>
       </Statements>
     </Batch>
   </BatchSequence>
 </ShowPlanXML>"#;
+
+    /// A one-statement document around these operators, for the cases the fixtures cannot hold.
+    fn showplan(operators: &str) -> String {
+        format!(
+            r#"<ShowPlanXML xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><BatchSequence><Batch><Statements><StmtSimple StatementText="SELECT 1" StatementSubTreeCost="1">{operators}</StmtSimple></Statements></Batch></BatchSequence></ShowPlanXML>"#
+        )
+    }
 
     fn estimated_plan() -> Plan {
         parse_showplan(ESTIMATED).unwrap().remove(0)
@@ -249,54 +284,72 @@ mod tests {
         assert_eq!(plans.len(), 2);
         assert_eq!(
             plans[0].statement,
-            "SELECT * FROM dbo.orders AS o JOIN dbo.customers AS c ON c.id = o.customer_id"
+            "SELECT * FROM dbo.orders AS o JOIN dbo.customers AS c ON c.id = o.customer_id \
+             JOIN dbo.shipments AS s ON s.order_id = o.id"
         );
-        assert_eq!(plans[0].total_cost, 2.5);
+        assert_eq!(plans[0].total_cost, 4.5);
         assert_eq!(plans[1].statement, "SELECT DB_NAME()");
         assert_eq!(plans[1].total_cost, 0.25);
     }
 
-    // the scans sit inside the join's <Hash> element, so children are the nearest RelOp descendants
+    // a statement without a QueryPlan is still a Plan, and a document without statements is empty, not an error
+    #[test]
+    fn statements_without_a_plan_and_documents_without_statements() {
+        let plans = parse_showplan(
+            r#"<ShowPlanXML xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan">
+                 <BatchSequence><Batch><Statements>
+                   <StmtSimple StatementText="SET NOCOUNT ON" StatementSubTreeCost="0" />
+                 </Statements></Batch></BatchSequence>
+               </ShowPlanXML>"#,
+        )
+        .unwrap();
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].statement, "SET NOCOUNT ON");
+        assert!(plans[0].roots.is_empty());
+        let no_statements = r#"<ShowPlanXML xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><BatchSequence /></ShowPlanXML>"#;
+        assert!(parse_showplan(no_statements).unwrap().is_empty());
+    }
+
+    // the scans sit inside their operator element, so children are the nearest RelOp descendants, not all of them
     #[test]
     fn children_are_the_nearest_relop_descendants() {
-        let plan = estimated_plan();
-        assert_eq!(plan.roots.len(), 1);
-        let join = &plan.roots[0];
+        let join = &estimated_plan().roots[0];
         assert_eq!(join.physical_op, "Hash Match");
         assert_eq!(join.logical_op, "Inner Join");
         assert_eq!(join.estimated_rows, 128.0);
         assert_eq!(join.children.len(), 2);
         assert_eq!(join.children[0].physical_op, "Clustered Index Scan");
-        assert_eq!(join.children[1].physical_op, "Table Scan");
-        assert!(join.children[0].children.is_empty());
+        let loops = &join.children[1];
+        assert_eq!(loops.physical_op, "Nested Loops");
+        assert_eq!(loops.children.len(), 2);
+        assert_eq!(loops.children[0].physical_op, "Table Scan");
+        assert_eq!(loops.children[1].physical_op, "Clustered Index Scan");
+        assert!(loops.children[0].children.is_empty());
     }
 
-    // a leaf's own cost is its subtree cost; a parent's is what the children do not account for
+    // a leaf's own cost is its subtree cost; every other node keeps only what its children do not account for
     #[test]
     fn own_cost_is_the_subtree_cost_minus_the_children() {
         let join = &estimated_plan().roots[0];
-        assert_eq!(join.subtree_cost, 2.5);
+        assert_eq!(join.subtree_cost, 4.5);
         assert_eq!(join.own_cost, 0.5);
-        assert_eq!(join.children[0].own_cost, 1.5);
+        let loops = &join.children[1];
+        assert_eq!(loops.subtree_cost, 2.5);
+        assert_eq!(loops.own_cost, 0.5);
+        assert_eq!(loops.children[0].own_cost, 1.5);
     }
 
     // the server can report children that together cost more than their parent: own cost stops at 0
     #[test]
     fn own_cost_never_goes_below_zero() {
-        let xml = r#"<ShowPlanXML xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan">
-  <BatchSequence><Batch><Statements>
-    <StmtSimple StatementText="SELECT 1" StatementSubTreeCost="1">
-      <QueryPlan>
-        <RelOp PhysicalOp="Nested Loops" LogicalOp="Inner Join" EstimatedTotalSubtreeCost="1">
-          <NestedLoops>
-            <RelOp PhysicalOp="Clustered Index Scan" LogicalOp="Clustered Index Scan" EstimatedTotalSubtreeCost="2" />
-          </NestedLoops>
-        </RelOp>
-      </QueryPlan>
-    </StmtSimple>
-  </Statements></Batch></BatchSequence>
-</ShowPlanXML>"#;
-        let join = &parse_showplan(xml).unwrap().remove(0).roots[0];
+        let xml = showplan(
+            r#"<RelOp PhysicalOp="Nested Loops" LogicalOp="Inner Join" EstimatedTotalSubtreeCost="1">
+                 <NestedLoops>
+                   <RelOp PhysicalOp="Clustered Index Scan" LogicalOp="Clustered Index Scan" EstimatedTotalSubtreeCost="2" />
+                 </NestedLoops>
+               </RelOp>"#,
+        );
+        let join = &parse_showplan(&xml).unwrap().remove(0).roots[0];
         assert_eq!(join.subtree_cost, 1.0);
         assert_eq!(join.own_cost, 0.0);
     }
@@ -310,33 +363,100 @@ mod tests {
             Some("[example].[dbo].[orders].[PK_orders]")
         );
         assert_eq!(
-            join.children[1].object.as_deref(),
+            join.children[1].children[0].object.as_deref(),
             Some("[example].[dbo].[customers]")
         );
         assert_eq!(join.object, None);
     }
 
+    // a missing leading or middle part leaves no empty segment, and only the first Object child counts
+    #[test]
+    fn object_takes_only_the_first_object_child() {
+        let xml = showplan(
+            r#"<RelOp PhysicalOp="Clustered Index Scan" LogicalOp="Clustered Index Scan">
+                 <Object Schema="[dbo]" Table="[orders]" Index="[PK_orders]" />
+               </RelOp>
+               <RelOp PhysicalOp="Clustered Index Scan" LogicalOp="Clustered Index Scan">
+                 <Object Database="[example]" Table="[orders]" />
+               </RelOp>
+               <RelOp PhysicalOp="Merge Join" LogicalOp="Inner Join">
+                 <Object Database="[example]" Schema="[dbo]" Table="[first]" />
+                 <Object Database="[example]" Schema="[dbo]" Table="[second]" />
+               </RelOp>
+               <RelOp PhysicalOp="Table Scan" LogicalOp="Table Scan">
+                 <Object IndexKind="Heap" />
+               </RelOp>"#,
+        );
+        let plan = parse_showplan(&xml).unwrap().remove(0);
+        assert_eq!(
+            plan.roots[0].object.as_deref(),
+            Some("[dbo].[orders].[PK_orders]"),
+            "no Database"
+        );
+        assert_eq!(
+            plan.roots[1].object.as_deref(),
+            Some("[example].[orders]"),
+            "no Schema"
+        );
+        assert_eq!(
+            plan.roots[2].object.as_deref(),
+            Some("[example].[dbo].[first]"),
+            "second Object ignored"
+        );
+        assert_eq!(plan.roots[3].object, None, "Object naming no part");
+    }
+
     // a parallel operator reports its rows per thread, so its rows are the sum over the threads
     #[test]
     fn actual_rows_sums_the_threads() {
-        let gather = &actual_plan().roots[0];
-        let scan = &gather.children[0];
+        let scan = &actual_plan().roots[0].children[0];
         assert_eq!(scan.actual_rows, Some(950));
         assert_eq!(estimated_plan().roots[0].actual_rows, None);
     }
 
-    // a parent has its own counters; counting the ones below it would double the rows
+    // a parent has its own counters; counting the ones of the operators below it would double the rows
     #[test]
     fn actual_rows_ignores_the_counters_of_lower_operators() {
         assert_eq!(actual_plan().roots[0].actual_rows, Some(900));
     }
 
-    // a warning is its element name, not an attribute or the text under Warnings
+    // a counter without ActualRows is zero rows, a RunTimeInformation without counters is no actual plan
+    #[test]
+    fn actual_rows_without_a_row_count_or_without_counters() {
+        let xml = showplan(
+            r#"<RelOp PhysicalOp="Table Scan" LogicalOp="Table Scan">
+                 <RunTimeInformation>
+                   <RunTimeCountersPerThread Thread="0" ActualEndOfScans="1" ActualExecutions="1" />
+                 </RunTimeInformation>
+               </RelOp>
+               <RelOp PhysicalOp="Table Scan" LogicalOp="Table Scan">
+                 <RunTimeInformation />
+               </RelOp>"#,
+        );
+        let plan = parse_showplan(&xml).unwrap().remove(0);
+        assert_eq!(
+            plan.roots[0].actual_rows,
+            Some(0),
+            "counter without ActualRows"
+        );
+        assert_eq!(
+            plan.roots[1].actual_rows, None,
+            "RunTimeInformation without counters"
+        );
+    }
+
+    // a warning is its element name, in order, and belongs to its own operator only
     #[test]
     fn warnings_are_the_child_element_names() {
         let join = &estimated_plan().roots[0];
-        assert_eq!(join.warnings, ["NoJoinPredicate"]);
-        assert!(join.children[0].warnings.is_empty());
+        assert_eq!(join.warnings, ["PlanAffectingConvert", "NoJoinPredicate"]);
+        let loops = &join.children[1];
+        assert!(loops.warnings.is_empty(), "warning of the scan below");
+        assert_eq!(loops.children[0].warnings, ["UnmatchedTableIndexHint"]);
+        assert!(
+            loops.children[1].warnings.is_empty(),
+            "empty Warnings element"
+        );
     }
 
     // a plan written with a prefixed showplan namespace must parse like one with a default namespace
@@ -346,9 +466,16 @@ mod tests {
   <sp:BatchSequence><sp:Batch><sp:Statements>
     <sp:StmtSimple StatementText="SELECT 1" StatementSubTreeCost="0.5">
       <sp:QueryPlan>
-        <sp:RelOp PhysicalOp="Compute Scalar" LogicalOp="Compute Scalar"
+        <sp:RelOp PhysicalOp="Clustered Index Scan" LogicalOp="Clustered Index Scan"
                   EstimateRows="1" EstimatedTotalSubtreeCost="0.5">
-          <sp:ComputeScalar />
+          <sp:Object Database="[example]" Schema="[dbo]" Table="[orders]" Index="[PK_orders]" />
+          <sp:RunTimeInformation>
+            <sp:RunTimeCountersPerThread Thread="0" ActualRows="7" ActualEndOfScans="1" ActualExecutions="1" />
+          </sp:RunTimeInformation>
+          <sp:Warnings>
+            <sp:NoJoinPredicate />
+          </sp:Warnings>
+          <sp:IndexScan Ordered="1" />
         </sp:RelOp>
       </sp:QueryPlan>
     </sp:StmtSimple>
@@ -356,7 +483,14 @@ mod tests {
 </sp:ShowPlanXML>"#;
         let plan = parse_showplan(xml).unwrap().remove(0);
         assert_eq!(plan.statement, "SELECT 1");
-        assert_eq!(plan.roots[0].physical_op, "Compute Scalar");
+        let scan = &plan.roots[0];
+        assert_eq!(scan.physical_op, "Clustered Index Scan");
+        assert_eq!(
+            scan.object.as_deref(),
+            Some("[example].[dbo].[orders].[PK_orders]")
+        );
+        assert_eq!(scan.actual_rows, Some(7));
+        assert_eq!(scan.warnings, ["NoJoinPredicate"]);
     }
 
     // a truncated document must be an error, not an empty list of plans
