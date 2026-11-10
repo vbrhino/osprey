@@ -820,6 +820,7 @@ mod tests {
             folder: folder.to_owned(),
             name: name.to_owned(),
             environment: env,
+            ai_local_only: false,
             cfg: ConnConfig {
                 host: "example.test".to_owned(),
                 port: 1433,
