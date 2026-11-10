@@ -65,7 +65,7 @@ fn copied(mut output: egui::FullOutput) -> String {
 fn copy_of(app: &mut App, format: Format) -> String {
     let ctx = egui::Context::default();
     copied(ctx.run_ui(window_input(Vec::new()), |ui| {
-        app.copy_set(ui.ctx(), 0, format);
+        app.copy_set(ui.ctx(), format);
     }))
 }
 
@@ -116,7 +116,7 @@ fn the_export_dialog_is_offered_the_set_number_and_the_format_extension() {
 #[test]
 fn the_export_menu_lists_every_format_and_a_click_exports_through_the_dialog() {
     let (mut app, _sent, _events) = app_on_test_channels();
-    app.session.sets = vec![sample_set()];
+    app.tabs.active().sets = vec![sample_set()];
     let path = temp_file("P-14-menu.csv");
     save_to(&mut app, path.clone());
 
@@ -153,12 +153,12 @@ fn the_export_menu_lists_every_format_and_a_click_exports_through_the_dialog() {
 #[test]
 fn an_export_asked_for_in_the_same_frame_as_a_copy_wins() {
     let (mut app, _sent, _events) = app_on_test_channels();
-    app.session.sets = vec![sample_set()];
+    app.tabs.active().sets = vec![sample_set()];
     save_to(&mut app, temp_file("P-14-both.csv"));
 
     let ctx = egui::Context::default();
     let output = ctx.run_ui(window_input(Vec::new()), |ui| {
-        app.apply_asks(ui.ctx(), 0, Some(Format::Csv), Some(Format::Markdown));
+        app.apply_asks(ui.ctx(), Some(Format::Csv), Some(Format::Markdown));
     });
     assert_eq!(copied(output), "", "the copy was not carried out");
     assert!(
@@ -174,7 +174,7 @@ fn an_export_asked_for_in_the_same_frame_as_a_copy_wins() {
 #[test]
 fn an_insert_names_the_table_the_query_reads() {
     let (mut app, _sent, _events) = app_on_test_channels();
-    app.session.sets = vec![sample_set()];
+    app.tabs.active().sets = vec![sample_set()];
     for (sql, table) in [
         ("SELECT * FROM orders", "orders"),
         ("SELECT TOP (1000) * FROM [dbo].[orders];", "[dbo].[orders]"),
@@ -202,7 +202,7 @@ fn an_insert_names_the_table_the_query_reads() {
 #[test]
 fn an_insert_names_the_fallback_for_any_other_query() {
     let (mut app, _sent, _events) = app_on_test_channels();
-    app.session.sets = vec![sample_set()];
+    app.tabs.active().sets = vec![sample_set()];
     for sql in [
         None,
         Some("SELECT 1"),
@@ -228,7 +228,7 @@ fn an_insert_names_the_fallback_for_any_other_query() {
 #[test]
 fn an_insert_export_names_the_table_in_the_file_it_writes() {
     let (mut app, _sent, _events) = app_on_test_channels();
-    app.session.sets = vec![sample_set()];
+    app.tabs.active().sets = vec![sample_set()];
 
     for (sql, table) in [
         (Some("SELECT * FROM orders"), "orders"),
@@ -240,7 +240,7 @@ fn an_insert_export_names_the_table_in_the_file_it_writes() {
             table.replace("[", "").replace("]", "")
         );
         let path = temp_file(&name);
-        app.write_export(&egui::Context::default(), 0, Format::Insert, path.clone());
+        app.write_export(&egui::Context::default(), Format::Insert, path.clone());
         await_export(&mut app, |export| matches!(export, Export::Done { .. }));
         let written = std::fs::read_to_string(&path).unwrap_or_default();
         let _ = std::fs::remove_file(&path);
@@ -256,11 +256,11 @@ fn an_insert_export_names_the_table_in_the_file_it_writes() {
 #[test]
 fn an_export_writes_the_set_on_its_thread_and_names_the_file_in_the_status_line() {
     let (mut app, _sent, _events) = app_on_test_channels();
-    app.session.sets = vec![sample_set()];
+    app.tabs.active().sets = vec![sample_set()];
     app.query_sql = Some("SELECT * FROM orders".to_owned());
     let path = temp_file("P-14-export.csv");
 
-    app.write_export(&egui::Context::default(), 0, Format::Csv, path.clone());
+    app.write_export(&egui::Context::default(), Format::Csv, path.clone());
     let while_running = texts(|ui| app.show_status(ui));
     assert!(
         names(&while_running, "exporting…"),
@@ -289,10 +289,11 @@ fn an_export_writes_the_set_on_its_thread_and_names_the_file_in_the_status_line(
 #[test]
 fn exporting_the_second_of_two_sets_writes_the_second_set() {
     let (mut app, _sent, _events) = app_on_test_channels();
-    app.session.sets = vec![chunk(1, 2, "first"), chunk(1, 3, "second")];
+    app.tabs.active().sets = vec![chunk(1, 2, "first"), chunk(1, 3, "second")];
     let path = temp_file("P-14-second.csv");
 
-    app.write_export(&egui::Context::default(), 1, Format::Csv, path.clone());
+    app.tab = ResultsTab::Set(1);
+    app.write_export(&egui::Context::default(), Format::Csv, path.clone());
     await_export(&mut app, |export| matches!(export, Export::Done { .. }));
     let Some(Export::Done { rows, .. }) = app.export else {
         panic!("the export reports the rows it wrote");
@@ -308,12 +309,12 @@ fn exporting_the_second_of_two_sets_writes_the_second_set() {
 #[test]
 fn an_export_that_cannot_write_says_why() {
     let (mut app, _sent, _events) = app_on_test_channels();
-    app.session.sets = vec![sample_set()];
+    app.tabs.active().sets = vec![sample_set()];
     let path = std::env::temp_dir()
         .join("mssql-ui-no-such-directory")
         .join("result-1.csv");
 
-    app.write_export(&egui::Context::default(), 0, Format::Csv, path);
+    app.write_export(&egui::Context::default(), Format::Csv, path);
     await_export(&mut app, |export| matches!(export, Export::Failed(_)));
     let drawn = texts(|ui| app.show_status(ui));
     assert!(
@@ -329,7 +330,7 @@ fn an_export_that_cannot_write_says_why() {
 #[test]
 fn a_copy_puts_the_whole_set_on_the_clipboard_and_forgets_an_earlier_failure() {
     let (mut app, _sent, _events) = app_on_test_channels();
-    app.session.sets = vec![sample_set()];
+    app.tabs.active().sets = vec![sample_set()];
     app.copy_error = Some("the set is not on the clipboard".to_owned());
     assert_eq!(copy_of(&mut app, Format::Csv), SAMPLE_CSV);
     assert_eq!(app.copy_error, None, "a copy that worked says nothing");
@@ -340,7 +341,7 @@ fn a_copy_puts_the_whole_set_on_the_clipboard_and_forgets_an_earlier_failure() {
 #[test]
 fn a_copy_above_the_guard_asks_for_an_export_instead() {
     let (mut app, _sent, _events) = app_on_test_channels();
-    app.session.sets = vec![chunk(1, COPY_MAX_ROWS + 1, "x")];
+    app.tabs.active().sets = vec![chunk(1, COPY_MAX_ROWS + 1, "x")];
     assert_eq!(
         copy_of(&mut app, Format::Csv),
         "",
@@ -359,7 +360,7 @@ fn a_copy_above_the_guard_asks_for_an_export_instead() {
 #[test]
 fn a_copy_of_exactly_the_guarded_number_of_rows_still_copies() {
     let (mut app, _sent, _events) = app_on_test_channels();
-    app.session.sets = vec![chunk(1, COPY_MAX_ROWS, "x")];
+    app.tabs.active().sets = vec![chunk(1, COPY_MAX_ROWS, "x")];
     let copied = copy_of(&mut app, Format::Csv);
     assert_eq!(
         copied.lines().count(),
@@ -373,7 +374,7 @@ fn a_copy_of_exactly_the_guarded_number_of_rows_still_copies() {
 #[test]
 fn a_click_selects_the_cell_of_the_set_on_screen() {
     let (mut app, _sent, _events) = app_on_test_channels();
-    app.session.sets = vec![chunk(2, 1, "left"), chunk(2, 1, "right")];
+    app.tabs.active().sets = vec![chunk(2, 1, "left"), chunk(2, 1, "right")];
     app.cell = vec![Some(Selection { row: 0, col: 1 }), None];
     app.tab = ResultsTab::Set(1);
 
@@ -397,7 +398,7 @@ fn a_click_selects_the_cell_of_the_set_on_screen() {
 #[test]
 fn the_viewer_shows_the_cell_the_grid_handed_back_and_close_forgets_it() {
     let (mut app, _sent, _events) = app_on_test_channels();
-    app.session.sets = vec![sample_set()];
+    app.tabs.active().sets = vec![sample_set()];
     app.cell = vec![Some(Selection { row: 1, col: 0 })];
 
     let drawn = viewer(&mut app);
@@ -424,7 +425,7 @@ fn the_viewer_shows_the_cell_the_grid_handed_back_and_close_forgets_it() {
 #[test]
 fn a_new_query_forgets_the_cells_and_the_copy_failure() {
     let (mut app, _sent, _events) = app_on_test_channels();
-    app.session.sets = vec![sample_set()];
+    app.tabs.active().sets = vec![sample_set()];
     app.cell = vec![Some(Selection { row: 1, col: 1 })];
     app.copy_error = Some("the set is not on the clipboard".to_owned());
 

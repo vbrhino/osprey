@@ -66,7 +66,7 @@ impl App {
     pub(super) fn apply_explorer_action(&mut self, action: ExplorerAction) {
         match action {
             ExplorerAction::Send(command) => self.send(command),
-            ExplorerAction::InsertSql(sql) => self.editor.set_text(sql),
+            ExplorerAction::InsertSql(sql) => self.tabs.active().editor.set_text(sql),
             ExplorerAction::ToggleFavorite { database, table } => {
                 self.toggle_favorite(&database, &table);
             }
@@ -115,9 +115,9 @@ impl App {
     /// Carries out what the query log asked for, against the editor, the worker and the store.
     pub(super) fn apply_history_action(&mut self, action: HistoryAction) {
         match action {
-            HistoryAction::Load(sql) => self.editor.set_text(sql),
+            HistoryAction::Load(sql) => self.tabs.active().editor.set_text(sql),
             HistoryAction::Run(sql) => {
-                self.editor.set_text(sql.clone());
+                self.tabs.active().editor.set_text(sql.clone());
                 self.run(sql);
             }
             HistoryAction::SetFavorite { id, favorite } => self.set_history_favorite(id, favorite),

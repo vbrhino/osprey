@@ -183,7 +183,7 @@ fn sent_definition(sent: &Receiver<Command>) -> (u64, String, String, String) {
 }
 
 /// Whether the status line shows `text` in the colour of a failure.
-fn shown_in_red(app: &App, text: &str) -> bool {
+fn shown_in_red(app: &mut App, text: &str) -> bool {
     let color = egui::Visuals::light().error_fg_color;
     colored(|ui| app.show_status(ui)).contains(&(text.to_owned(), color))
 }
@@ -369,11 +369,15 @@ fn the_search_reads_the_first_rows_of_the_object_it_picked() {
     );
 
     assert_eq!(
-        app.editor.text,
+        app.tabs.active().editor.text,
         "SELECT TOP (1000) * FROM [reporting].[dbo].[Orders];"
     );
     let (sql, allow_write) = sent_execute(&sent);
-    assert_eq!(sql, app.editor.text, "and runs what it put there");
+    assert_eq!(
+        sql,
+        app.tabs.active().editor.text,
+        "and runs what it put there"
+    );
     assert!(!allow_write, "reading the first rows is not a write");
 }
 
@@ -432,7 +436,10 @@ fn a_name_from_the_search_lands_where_the_editor_cursor_stood() {
         vec![key(egui::Key::Enter, egui::Modifiers::CTRL)],
     );
 
-    assert_eq!(app.editor.text, "SELECT 'ä' FROM [dbo].[Orders] WHERE 1=1");
+    assert_eq!(
+        app.tabs.active().editor.text,
+        "SELECT 'ä' FROM [dbo].[Orders] WHERE 1=1"
+    );
 }
 
 // egui holds no cursor for a buffer that was just replaced, and the name then goes at its end:
@@ -468,7 +475,7 @@ fn a_name_from_the_search_lands_at_the_end_of_a_replaced_buffer() {
     );
 
     assert_eq!(
-        app.editor.text,
+        app.tabs.active().editor.text,
         "CREATE PROCEDURE dbo.total AS SELECT 1[dbo].[Orders]"
     );
 }
@@ -507,7 +514,7 @@ fn go_to_definition_asks_for_the_object_the_catalog_holds() {
         sent.try_recv().is_err(),
         "a schema the identifier names restricts the search to it"
     );
-    assert!(shown_in_red(&app, "not found: Orders"));
+    assert!(shown_in_red(&mut app, "not found: Orders"));
 }
 
 // two schemas can hold one name: without `dbo` first, go-to-definition opens the copy the user
@@ -542,14 +549,13 @@ fn a_name_the_catalog_does_not_hold_is_said_so_in_red() {
         sent.try_recv().is_err(),
         "nothing is asked for a name the catalog does not hold"
     );
-    assert!(shown_in_red(&app, "not found: Invoices"));
+    assert!(shown_in_red(&mut app, "not found: Invoices"));
 }
 
-// the answer belongs to the question the app last asked, and it replaces the buffer: an answer of
-// a replaced question, an append, or a fill only while empty, leaves the user reading the source
-// of an object they stopped looking for.
+// the answer belongs to the question the app last asked: an answer of a replaced question would
+// open a tab for a source the user stopped looking for, next to the one they are reading.
 #[test]
-fn a_definition_answer_replaces_the_buffer_and_a_stale_one_does_not() {
+fn a_definition_answer_opens_its_tab_and_a_stale_one_does_not() {
     let (mut app, sent, events) = app_on_test_channels();
     connect_to(&mut app, "example.test", "reporting");
     seed(
@@ -558,7 +564,7 @@ fn a_definition_answer_replaces_the_buffer_and_a_stale_one_does_not() {
         "reporting",
         vec![procedure("dbo", "total")],
     );
-    app.editor.text = "SELECT 1".to_owned();
+    app.tabs.active().editor.text = "SELECT 1".to_owned();
 
     app.go_to_definition(None, "total");
     let (first, _, _, _) = sent_definition(&sent);
@@ -573,7 +579,11 @@ fn a_definition_answer_replaces_the_buffer_and_a_stale_one_does_not() {
         .unwrap();
     app.drain_events();
     assert_eq!(
-        app.editor.text, "SELECT 1",
+        app.tabs.saved(),
+        [SavedTab {
+            title: "Query 1".to_owned(),
+            sql: "SELECT 1".to_owned()
+        }],
         "the answer of a replaced question is dropped"
     );
 
@@ -584,7 +594,10 @@ fn a_definition_answer_replaces_the_buffer_and_a_stale_one_does_not() {
         })
         .unwrap();
     app.drain_events();
-    assert_eq!(app.editor.text, "CREATE PROCEDURE dbo.total AS SELECT 1");
+    assert_eq!(
+        app.tabs.active().editor.text,
+        "CREATE PROCEDURE dbo.total AS SELECT 1"
+    );
 }
 
 // a failure of a question the app replaced must not be painted over the source that did load:
@@ -621,7 +634,7 @@ fn a_stale_failure_leaves_a_loaded_source_alone() {
     app.drain_events();
 
     assert!(
-        !shown_in_red(&app, "permission denied"),
+        !shown_in_red(&mut app, "permission denied"),
         "the failure of the replaced question is dropped"
     );
 }
@@ -648,7 +661,7 @@ fn a_definition_the_server_refuses_shows_in_red() {
         })
         .unwrap();
     app.drain_events();
-    assert!(shown_in_red(&app, "permission denied"));
+    assert!(shown_in_red(&mut app, "permission denied"));
 
     app.go_to_definition(None, "total");
     let (second, _, _, _) = sent_definition(&sent);
@@ -660,14 +673,14 @@ fn a_definition_the_server_refuses_shows_in_red() {
         .unwrap();
     app.drain_events();
     assert!(
-        !shown_in_red(&app, "permission denied"),
+        !shown_in_red(&mut app, "permission denied"),
         "the source that came after retires the failure before it"
     );
 
     events.send(Event::Disconnected).unwrap();
     app.drain_events();
     assert!(
-        !shown_in_red(&app, "permission denied"),
+        !shown_in_red(&mut app, "permission denied"),
         "a closed connection retires the reason of the one it closed"
     );
 }

@@ -12,6 +12,9 @@ use crate::ui::session::Status;
 use super::now_ms;
 use super::{App, Asked, Question, ResultsTab};
 
+/// What the status line says about a run the app refused because a query already runs.
+pub(super) const ANOTHER_RUNNING: &str = "another query is running";
+
 impl App {
     /// The run state a connection leaves behind: its open question, the override that was ticked
     /// for it, and the setting of the database it ran in belong to that connection, not the next.
@@ -92,13 +95,19 @@ impl App {
         let on = !self.confirm_writes_on();
         self.set_confirm_writes(&database, on);
     }
-    /// Starts `sql` as a query, through the run gate: what the gate wants asked about opens a dialog
-    /// instead of running. A query already running, a question already open, or no connection to run
-    /// it on, ignores it.
+    /// Starts `sql` as a query in the tab on screen, through the run gate: what the gate wants
+    /// asked about opens a dialog instead of running. While another query runs the run is refused
+    /// with a word in the status line; a question already open, or no connection to run it on,
+    /// ignores it.
     pub(super) fn run(&mut self, sql: String) {
-        if self.busy() {
+        if self.blocked() {
             return;
         }
+        if self.session.is_running() {
+            self.run_error = Some(ANOTHER_RUNNING.to_owned());
+            return;
+        }
+        self.run_error = None;
         match decide(
             &sql,
             self.read_only(),
@@ -109,12 +118,18 @@ impl App {
             Gate::Confirm { kind, reason } => self.ask(sql, kind, reason, Asked::Run),
         }
     }
-    /// Starts `sql` as a plan request. An estimated plan runs nothing, so no question is asked of
-    /// it; an actual plan runs the script and goes through the same gate as a run.
+    /// Starts `sql` as a plan request for the tab on screen. An estimated plan runs nothing, so no
+    /// question is asked of it; an actual plan runs the script and goes through the same gate as a
+    /// run. While another query runs, the request is refused with the same word as a run.
     pub(super) fn explain(&mut self, sql: String, actual: bool) {
-        if self.busy() {
+        if self.blocked() {
             return;
         }
+        if self.session.is_running() {
+            self.run_error = Some(ANOTHER_RUNNING.to_owned());
+            return;
+        }
+        self.run_error = None;
         if !actual {
             self.send_explain(sql, false);
             return;
@@ -131,10 +146,9 @@ impl App {
             Gate::Confirm { kind, reason } => self.ask(sql, kind, reason, Asked::ActualPlan),
         }
     }
-    /// Whether nothing can start now: a query is in flight, a question is open, or there is no
-    /// connection to send on.
-    fn busy(&self) -> bool {
-        self.session.server.is_none() || self.session.is_running() || self.confirm.is_some()
+    /// Whether nothing can start now: a question is open, or there is no connection to send on.
+    fn blocked(&self) -> bool {
+        self.session.server.is_none() || self.confirm.is_some()
     }
     /// Opens the question the gate wants asked, naming the database its script runs in and what
     /// confirming it sends; the override is spent by the question it was ticked for.
@@ -151,11 +165,13 @@ impl App {
         });
     }
     /// Sends the run the gate allowed: the override is spent by it, the script is filed under the
-    /// database it runs in, and the session counts it under a new id.
+    /// database it runs in, and the tab on screen is the one its rows belong to.
     pub(super) fn send_run(&mut self, sql: String, allow_write: bool) {
         self.override_on = false;
+        self.run_error = None;
         self.record(&sql);
         let query_id = self.session.start_query();
+        self.tabs.start(query_id);
         self.clear_results();
         self.query_sql = Some(sql.clone());
         self.send(Command::Execute {
@@ -164,8 +180,8 @@ impl App {
             allow_write,
         });
     }
-    /// Sends the plan request under a new query id, retiring the results of the query it replaces;
-    /// the script is not filed in the log — a plan request is not a query the user ran.
+    /// Sends the plan request under a new query id, retiring the results of the tab's query it
+    /// replaces; the script is not filed in the log — a plan request is not a query the user ran.
     pub(super) fn send_explain(&mut self, sql: String, actual: bool) {
         // An actual plan runs its script and went through the gate like a run, so it spends the
         // write override like a run; an estimated plan runs nothing and leaves the tick for the run
@@ -173,7 +189,9 @@ impl App {
         if actual {
             self.override_on = false;
         }
+        self.run_error = None;
         let query_id = self.session.start_query();
+        self.tabs.start(query_id);
         self.clear_results();
         self.query_sql = Some(sql.clone());
         self.send(Command::Explain {
@@ -182,21 +200,14 @@ impl App {
             actual,
         });
     }
-    /// Retires what the query on screen showed: the next one starts at its first tab.
+    /// Retires what the results area showed of the query before: the next one starts at its first
+    /// tab, with its own widths and its own cell open. The tab keeps what it pinned.
     fn clear_results(&mut self) {
         self.tab = ResultsTab::Set(0);
         self.widths.clear();
         self.cell.clear();
         self.copy_error = None;
-        self.plans.clear();
         self.plan_error = None;
-    }
-    /// The result set the results area draws: none while the plans are on screen.
-    pub(super) fn set_on_screen(&self) -> Option<usize> {
-        match self.tab {
-            ResultsTab::Set(index) => Some(index),
-            ResultsTab::Plan => None,
-        }
     }
     /// Files `sql` under the database it runs in and shows it in the log; a query with no database
     /// yet is not recorded, and a store that will not take it says so in the status line.
@@ -224,11 +235,15 @@ impl App {
             ProfileAction::Delete(id) => self.delete(id),
         }
     }
-    /// Sends `command` to the DB thread; a closed channel means that thread stopped.
+    /// Sends `command` to the DB thread; a closed channel means that thread stopped, which ends
+    /// the query it was running in the session and in the tab that ran it.
     pub(super) fn send(&mut self, command: Command) {
-        if self.worker.commands.send(command).is_err() {
-            self.session.status = Status::Failed("the database thread stopped".to_owned());
+        if self.worker.commands.send(command).is_ok() {
+            return;
         }
+        let message = "the database thread stopped";
+        self.session.status = Status::Failed(message.to_owned());
+        self.end_running_tab(message);
     }
     /// Asks the DB thread to stop the query it is running: the flag is the only way to reach a
     /// thread that reads no commands while it is inside a query.

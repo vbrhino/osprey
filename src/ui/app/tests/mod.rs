@@ -479,3 +479,4 @@ mod gate;
 mod panels;
 mod plan;
 mod run;
+mod tabs;
