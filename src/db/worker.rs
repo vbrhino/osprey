@@ -1,5 +1,6 @@
-//! The DB thread: connecting, enforcing read-only, running batches, streaming rows, stopping a
-//! query the UI cancels, listing the catalog, reporting which database the connection is in.
+//! The DB thread: connecting, enforcing read-only, running batches, streaming rows, asking the
+//! server for execution plans, stopping a query the UI cancels, listing the catalog, reporting which
+//! database the connection is in.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,6 +31,16 @@ const CANCELLED: &str = "cancelled";
 const BEGIN_TRANSACTION: &str = "BEGIN TRANSACTION";
 /// Closes that transaction again, undoing whatever the batches did to it.
 const ROLLBACK_TRANSACTION: &str = "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION";
+/// Asks the server for the plan of every batch it is sent, compiling them without running them.
+const SHOWPLAN_XML_ON: &str = "SET SHOWPLAN_XML ON";
+/// Takes the server back to running the batches it is sent.
+const SHOWPLAN_XML_OFF: &str = "SET SHOWPLAN_XML OFF";
+/// Asks the server for the plan of every batch it runs, next to the rows of that run.
+const STATISTICS_XML_ON: &str = "SET STATISTICS XML ON";
+/// Takes the server back to running batches without reporting their plans.
+const STATISTICS_XML_OFF: &str = "SET STATISTICS XML OFF";
+/// The one column of a result set the server sends a plan XML document in.
+const SHOWPLAN_COLUMN: &str = "Microsoft SQL Server 2005 XML Showplan";
 /// The server and database the connection runs in, as the server itself names them.
 const CONTEXT_QUERY: &str = "SELECT CAST(SERVERPROPERTY('ServerName') AS nvarchar(128)), DB_NAME()";
 /// Rows one `Rows` event carries at most.
@@ -95,29 +106,47 @@ fn run(
         Ok(runtime) => runtime,
         Err(e) => {
             // Deliberate: the thread's last word, and no other Event says it never started.
-            send(
-                &evt_tx,
-                &notify,
-                Event::ConnectFailed {
-                    message: e.to_string(),
-                },
-            );
+            let uplink = Uplink {
+                events: &evt_tx,
+                notify: &notify,
+                cancel: &cancel,
+            };
+            uplink.send(Event::ConnectFailed {
+                message: e.to_string(),
+            });
             return;
         }
     };
 
     let mut connection = None;
     while let Ok(cmd) = cmd_rx.recv() {
-        if !runtime.block_on(handle(
-            cmd,
-            &mut connection,
-            &cancel,
-            &evt_tx,
-            &notify,
-            connect_timeout,
-        )) {
+        let uplink = Uplink {
+            events: &evt_tx,
+            notify: &notify,
+            cancel: &cancel,
+        };
+        if !runtime.block_on(handle(cmd, &mut connection, uplink, connect_timeout)) {
             break;
         }
+    }
+}
+
+/// The way back to the UI, and the flag it raises to stop the query the DB thread is running.
+#[derive(Clone, Copy)]
+struct Uplink<'a> {
+    events: &'a Sender<Event>,
+    notify: &'a dyn Fn(),
+    cancel: &'a AtomicBool,
+}
+
+impl Uplink<'_> {
+    /// Sends one event, then wakes the UI; false when the UI dropped its receiver.
+    fn send(&self, event: Event) -> bool {
+        if self.events.send(event).is_err() {
+            return false;
+        }
+        (self.notify)();
+        true
     }
 }
 
@@ -135,9 +164,7 @@ struct Connection {
 async fn handle(
     cmd: Command,
     connection: &mut Option<Connection>,
-    cancel: &AtomicBool,
-    events: &Sender<Event>,
-    notify: &dyn Fn(),
+    uplink: Uplink<'_>,
     connect_timeout: Duration,
 ) -> bool {
     match cmd {
@@ -147,7 +174,7 @@ async fn handle(
             *connection = None;
             match timeout(connect_timeout, connect(&cfg)).await {
                 Ok(Ok((client, server))) => {
-                    if !send(events, notify, Event::Connected { server }) {
+                    if !uplink.send(Event::Connected { server }) {
                         return false;
                     }
                     let mut opened = Connection {
@@ -155,24 +182,16 @@ async fn handle(
                         config: cfg,
                         context: None,
                     };
-                    let kept = report_context(&mut opened, events, notify).await;
+                    let kept = report_context(&mut opened, uplink).await;
                     *connection = Some(opened);
                     kept
                 }
-                Ok(Err(e)) => send(
-                    events,
-                    notify,
-                    Event::ConnectFailed {
-                        message: e.to_string(),
-                    },
-                ),
-                Err(_) => send(
-                    events,
-                    notify,
-                    Event::ConnectFailed {
-                        message: "connect timeout".to_owned(),
-                    },
-                ),
+                Ok(Err(e)) => uplink.send(Event::ConnectFailed {
+                    message: e.to_string(),
+                }),
+                Err(_) => uplink.send(Event::ConnectFailed {
+                    message: "connect timeout".to_owned(),
+                }),
             }
         }
         Command::Execute {
@@ -180,68 +199,57 @@ async fn handle(
             sql,
             allow_write,
         } => {
-            // A flag set for a query that already ended, or for none at all, may not eat this one.
-            cancel.store(false, Ordering::Relaxed);
-            // The connection is held out of its slot for the length of its query: a cancel hands it
-            // to the reconnect, which may leave the UI without one.
-            let Some(mut open) = connection.take() else {
-                return send(
-                    events,
-                    notify,
-                    Event::QueryFailed {
-                        query_id,
-                        message: "not connected".to_owned(),
-                    },
-                );
-            };
             // The single-use override: for this command alone the gate and the backstop transaction
             // stay closed, whatever the connection itself allows.
-            let guarded = open.config.read_only && !allow_write;
-            // Refused before a single byte of the script goes out: a batch that ran already
-            // wrote.
-            if guarded && let Err(refused) = check_read_only(&sql) {
-                *connection = Some(open);
-                return send(
-                    events,
-                    notify,
-                    Event::QueryFailed {
-                        query_id,
-                        message: refused.to_string(),
-                    },
-                );
-            }
-            match execute(&mut open, query_id, sql, guarded, cancel, events, notify).await {
-                Ended::Gone => false,
-                Ended::Reported => {
-                    let kept = report_context(&mut open, events, notify).await;
-                    *connection = Some(open);
-                    kept
-                }
-                Ended::Cancelled => {
-                    reconnect_after_cancel(
-                        connection,
-                        open,
-                        query_id,
-                        connect_timeout,
-                        events,
-                        notify,
-                    )
-                    .await
-                }
-            }
+            let guarded = connection
+                .as_ref()
+                .is_some_and(|open| open.config.read_only && !allow_write);
+            query(
+                connection,
+                query_id,
+                sql,
+                guarded,
+                Plans::None,
+                connect_timeout,
+                uplink,
+            )
+            .await
+        }
+        // An estimated plan never reaches the server as a run, so the read-only gate has nothing to
+        // refuse; its batches still go inside the backstop transaction. An actual plan is a run:
+        // gate and backstop as for `Execute`, and no write override comes with it.
+        Command::Explain {
+            query_id,
+            sql,
+            actual,
+        } => {
+            let guarded = connection
+                .as_ref()
+                .is_some_and(|open| open.config.read_only);
+            let plans = if actual {
+                Plans::Actual
+            } else {
+                Plans::Estimated
+            };
+            query(
+                connection,
+                query_id,
+                sql,
+                guarded,
+                plans,
+                connect_timeout,
+                uplink,
+            )
+            .await
         }
         // No context query after it: the explorer reads databases other than the current one, and
         // the UI would reload its history and favorites over a database nothing moved to.
         Command::Explore { request_id, node } => match connection.as_mut() {
-            None => send(
-                events,
-                notify,
-                Event::ExploreFailed {
-                    request_id,
-                    node,
-                    message: "not connected".to_owned(),
-                },
-            ),
+            None => uplink.send(Event::ExploreFailed {
+                request_id,
+                node,
+                message: "not connected".to_owned(),
+            }),
             Some(connection) => {
                 let answer = match catalog::children(&mut connection.client, &node).await {
                     Ok(items) => Event::Explored {
@@ -255,50 +263,80 @@ async fn handle(
                         message,
                     },
                 };
-                send(events, notify, answer)
+                uplink.send(answer)
             }
         },
         Command::UseDatabase(database) => match connection.as_mut() {
-            None => send(
-                events,
-                notify,
-                Event::UseFailed {
-                    database,
-                    message: "not connected".to_owned(),
-                },
-            ),
+            None => uplink.send(Event::UseFailed {
+                database,
+                message: "not connected".to_owned(),
+            }),
             Some(connection) => {
                 if let Err(message) = use_database(connection, &database).await {
-                    return send(events, notify, Event::UseFailed { database, message });
+                    return uplink.send(Event::UseFailed { database, message });
                 }
-                report_context(connection, events, notify).await
+                report_context(connection, uplink).await
             }
         },
-        // Placeholder until the plans card: the shape is fixed so the UI can send it.
-        Command::Explain { query_id, .. } => send(
-            events,
-            notify,
-            Event::QueryFailed {
-                query_id,
-                message: "not implemented".to_owned(),
-            },
-        ),
         // Placeholder until the definitions card.
-        Command::Definition { request_id, .. } => send(
-            events,
-            notify,
-            Event::DefinitionFailed {
-                request_id,
-                message: "not implemented".to_owned(),
-            },
-        ),
+        Command::Definition { request_id, .. } => uplink.send(Event::DefinitionFailed {
+            request_id,
+            message: "not implemented".to_owned(),
+        }),
         // Placeholder until the completion catalog card: a catalog has no answer to give back yet.
         Command::LoadCatalog { .. } => true,
         Command::Disconnect => {
             *connection = None;
-            send(events, notify, Event::Disconnected)
+            uplink.send(Event::Disconnected)
         }
         Command::Shutdown => false,
+    }
+}
+
+/// Runs one script on the connection it takes out of its slot, gated and backstopped while
+/// `guarded`, and reports how it ended; false means the UI dropped its receiver. `plans` asks the
+/// server for the plan of the script, estimated or of a real run.
+async fn query(
+    connection: &mut Option<Connection>,
+    query_id: u64,
+    sql: String,
+    guarded: bool,
+    plans: Plans,
+    connect_timeout: Duration,
+    uplink: Uplink<'_>,
+) -> bool {
+    // A flag set for a query that already ended, or for none at all, may not eat this one.
+    uplink.cancel.store(false, Ordering::Relaxed);
+    // The connection is held out of its slot for the length of its query: a cancel hands it to the
+    // reconnect, which may leave the UI without one.
+    let Some(mut open) = connection.take() else {
+        return uplink.send(Event::QueryFailed {
+            query_id,
+            message: "not connected".to_owned(),
+        });
+    };
+    // Refused before a single byte of the script goes out: a batch that ran already wrote. An
+    // estimated plan is not a run, so the gate is not asked about it.
+    if guarded
+        && plans.runs()
+        && let Err(refused) = check_read_only(&sql)
+    {
+        *connection = Some(open);
+        return uplink.send(Event::QueryFailed {
+            query_id,
+            message: refused.to_string(),
+        });
+    }
+    match execute(&mut open, query_id, sql, guarded, plans, uplink).await {
+        Ended::Gone => false,
+        Ended::Reported => {
+            let kept = report_context(&mut open, uplink).await;
+            *connection = Some(open);
+            kept
+        }
+        Ended::Cancelled => {
+            reconnect_after_cancel(connection, open, query_id, connect_timeout, uplink).await
+        }
     }
 }
 
@@ -319,8 +357,7 @@ async fn reconnect_after_cancel(
     dropped: Connection,
     query_id: u64,
     connect_timeout: Duration,
-    events: &Sender<Event>,
-    notify: &dyn Fn(),
+    uplink: Uplink<'_>,
 ) -> bool {
     // Dropping the client of the cancelled connection, and with it its socket, is what stops the
     // query on the server; its settings and last known database are what the new one opens with.
@@ -338,25 +375,21 @@ async fn reconnect_after_cancel(
             context,
         });
 
-    if !send(
-        events,
-        notify,
-        Event::QueryFailed {
-            query_id,
-            message: CANCELLED.to_owned(),
-        },
-    ) {
+    if !uplink.send(Event::QueryFailed {
+        query_id,
+        message: CANCELLED.to_owned(),
+    }) {
         return false;
     }
     let Some(mut reopened) = reopened else {
-        return send(events, notify, Event::Disconnected);
+        return uplink.send(Event::Disconnected);
     };
     if let Some(database) = database {
         // A database the reopened connection cannot open is no failure of its own: the context
         // query below names the one it did land in, and the UI follows that.
         let _ = use_database(&mut reopened, &database).await;
     }
-    let kept = report_context(&mut reopened, events, notify).await;
+    let kept = report_context(&mut reopened, uplink).await;
     *connection = Some(reopened);
     kept
 }
@@ -364,11 +397,7 @@ async fn reconnect_after_cancel(
 /// Re-reads the database of the connection and tells the UI when it moved; false means the UI
 /// dropped its receiver. A context query that fails says nothing: the database the server last
 /// named is still the one the queries ran in.
-async fn report_context(
-    connection: &mut Connection,
-    events: &Sender<Event>,
-    notify: &dyn Fn(),
-) -> bool {
+async fn report_context(connection: &mut Connection, uplink: Uplink<'_>) -> bool {
     let Ok(key) = context(&mut connection.client).await else {
         return true;
     };
@@ -376,7 +405,7 @@ async fn report_context(
         return true;
     }
     connection.context = Some(key.clone());
-    send(events, notify, Event::ContextChanged(key))
+    uplink.send(Event::ContextChanged(key))
 }
 
 /// The server and database this connection runs in, as the server names them.
@@ -447,6 +476,33 @@ enum QueryError {
     Cancelled,
 }
 
+/// What a query is asked to do with execution plans.
+#[derive(Clone, Copy)]
+enum Plans {
+    /// A run: no plan is asked for.
+    None,
+    /// The plan of a script the server compiles but never runs.
+    Estimated,
+    /// The plan of a run that really happens.
+    Actual,
+}
+
+impl Plans {
+    /// The batch that asks the server for these plans, and the batch that stops asking again.
+    fn request(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Plans::None => None,
+            Plans::Estimated => Some((SHOWPLAN_XML_ON, SHOWPLAN_XML_OFF)),
+            Plans::Actual => Some((STATISTICS_XML_ON, STATISTICS_XML_OFF)),
+        }
+    }
+
+    /// Whether the server runs the script: an estimated plan is only compiled.
+    fn runs(self) -> bool {
+        !matches!(self, Plans::Estimated)
+    }
+}
+
 /// How an `Execute` ended, and what that means for the connection it ran on.
 enum Ended {
     /// Its result is reported and the connection is still there.
@@ -478,28 +534,42 @@ async fn wait_for<T>(
     }
 }
 
-/// Runs every batch of one script on an open connection, streaming its result sets as they arrive.
-/// While `guarded`, the batches run inside the backstop transaction, which is closed again before
-/// the query is reported, so a write the gate missed is undone whatever the UI is told about it; the
-/// single-use override runs the same script with `guarded` off. A set cancel flag ends the query and
-/// costs the connection.
+/// Runs every batch of one script on an open connection, streaming its result sets as they arrive
+/// and collecting the plans the server reports for it. While `guarded`, the batches run inside the
+/// backstop transaction, which is closed again before the query is reported, so a write the gate
+/// missed is undone whatever the UI is told about it; the single-use override runs the same script
+/// with `guarded` off. A set cancel flag ends the query and costs the connection.
 async fn execute(
     connection: &mut Connection,
     query_id: u64,
     sql: String,
     guarded: bool,
-    cancel: &AtomicBool,
-    events: &Sender<Event>,
-    notify: &dyn Fn(),
+    plans: Plans,
+    uplink: Uplink<'_>,
 ) -> Ended {
     let started = Instant::now();
     let mut set_index = 0;
     let mut total_rows = 0;
+    let mut xml = Vec::new();
     let mut failed: Option<String> = None;
     let mut cancelled = false;
 
     if guarded && let Err(error) = drain(&mut connection.client, BEGIN_TRANSACTION).await {
         failed = Some(error.to_string());
+    }
+
+    // The plan request goes out as a batch of its own: the server answers it in the batch it is
+    // written in, so it cannot share one with the statements it plans. A script whose request failed
+    // never goes out: an estimated plan that could not be asked for must not run the script instead.
+    let request = plans.request();
+    let mut asked = false;
+    if failed.is_none()
+        && let Some((on, _)) = request
+    {
+        match drain(&mut connection.client, on).await {
+            Ok(()) => asked = true,
+            Err(error) => failed = Some(error.to_string()),
+        }
     }
 
     if failed.is_none() {
@@ -509,9 +579,8 @@ async fn execute(
                 &batch,
                 query_id,
                 &mut set_index,
-                cancel,
-                events,
-                notify,
+                &mut xml,
+                uplink,
             )
             .await
             {
@@ -527,6 +596,24 @@ async fn execute(
                 }
             }
         }
+    }
+
+    // The plan request is undone before anything else the query still owes it: with SHOWPLAN_XML on,
+    // the server answers a batch with a plan instead of running it, so a rollback that came first
+    // would never roll back. Also after a batch that failed, and after a script that never ran
+    // because its plan request or its transaction failed to open. A cancelled query is not asked to
+    // undo it: its connection, and with it its settings, is already on its way out.
+    if !cancelled
+        && asked
+        && let Some((_, off)) = request
+        && let Err(error) = drain(&mut connection.client, off).await
+    {
+        failed = Some(match failed {
+            Some(message) => {
+                format!("{message}; the plan request could not be turned off: {error}")
+            }
+            None => error.to_string(),
+        });
     }
 
     // Also after a batch that failed with the transaction still open, and after a batch that never
@@ -546,6 +633,12 @@ async fn execute(
     if cancelled {
         return Ended::Cancelled;
     }
+    // The plans go out before the query is reported, and a query that failed still sends the plans
+    // of the batches that did come back: they are what the user asked for, and the failure of one
+    // batch says nothing about the plan of the one before it.
+    if !xml.is_empty() && !uplink.send(Event::Plan { query_id, xml }) {
+        return Ended::Gone;
+    }
     let ended = match failed {
         Some(message) => Event::QueryFailed { query_id, message },
         None => Event::QueryDone {
@@ -554,7 +647,7 @@ async fn execute(
             total_rows,
         },
     };
-    if send(events, notify, ended) {
+    if uplink.send(ended) {
         Ended::Reported
     } else {
         Ended::Gone
@@ -575,22 +668,23 @@ async fn drain(
 /// Streams one batch to the UI: what the server announces opens a set, its rows go out in chunks,
 /// and a set ends with its batch — the last chunk goes out even when the batch fails, and even when
 /// a cancel interrupts it. `set_index` numbers the sets across all batches; the result is the number
-/// of rows the batch read.
+/// of rows the batch read. A set the server sent a plan in is the exception: its XML is collected in
+/// `xml` for the `Plan` event, costing the query neither a set number nor a row.
 async fn run_batch(
     client: &mut Client<Compat<TcpStream>>,
     batch: &str,
     query_id: u64,
     set_index: &mut usize,
-    cancel: &AtomicBool,
-    events: &Sender<Event>,
-    notify: &dyn Fn(),
+    xml: &mut Vec<String>,
+    uplink: Uplink<'_>,
 ) -> Result<u64, QueryError> {
-    let mut stream = wait_for(client.simple_query(batch), cancel).await?;
+    let mut stream = wait_for(client.simple_query(batch), uplink.cancel).await?;
     let mut open: Option<(usize, Batcher)> = None;
+    let mut plan_set = false;
     let mut rows = 0;
 
     let emit = |event| {
-        if send(events, notify, event) {
+        if uplink.send(event) {
             Ok(())
         } else {
             Err(QueryError::Abandoned)
@@ -614,18 +708,32 @@ async fn run_batch(
     // Streaming in a block of its own: however it ends — stream end, server error, an oversized
     // result, a cancel — the flush below still ships what the open set holds.
     let streamed: Result<u64, QueryError> = async {
-        while let Some(item) = wait_for(stream.try_next(), cancel).await? {
+        while let Some(item) = wait_for(stream.try_next(), uplink.cancel).await? {
             match item {
                 QueryItem::Metadata(meta) => {
                     flush(&mut open)?;
                     let columns = columns_of(meta.columns());
-                    emit(Event::ResultStarted {
-                        query_id,
-                        set_index: *set_index,
-                        columns: columns.clone(),
-                    })?;
-                    open = Some((*set_index, Batcher::new(columns, CHUNK_ROWS, CHUNK_AGE)));
-                    *set_index += 1;
+                    if is_plan_set(&columns) {
+                        // A plan is no result set: nothing is announced for it and no set is opened.
+                        plan_set = true;
+                    } else {
+                        plan_set = false;
+                        emit(Event::ResultStarted {
+                            query_id,
+                            set_index: *set_index,
+                            columns: columns.clone(),
+                        })?;
+                        open = Some((*set_index, Batcher::new(columns, CHUNK_ROWS, CHUNK_AGE)));
+                        *set_index += 1;
+                    }
+                }
+                QueryItem::Row(row) if plan_set => {
+                    // One cell, holding the whole showplan XML document of one statement.
+                    let mut text = String::new();
+                    for (_, data) in row.cells() {
+                        write_cell(data, &mut text);
+                    }
+                    xml.push(text);
                 }
                 QueryItem::Row(row) => {
                     // The server always announces a set before its rows, so a row without one is a
@@ -667,13 +775,10 @@ fn columns_of(columns: &[Column]) -> Vec<ColumnMeta> {
         .collect()
 }
 
-/// Sends one event, then wakes the UI; false when the UI dropped its receiver.
-fn send(events: &Sender<Event>, notify: &dyn Fn(), event: Event) -> bool {
-    if events.send(event).is_err() {
-        return false;
-    }
-    notify();
-    true
+/// The set the server sent a plan in: one column, named for the showplan XML it carries. That name
+/// is what tells a plan apart from the result sets of a script that asked for statistics itself.
+fn is_plan_set(columns: &[ColumnMeta]) -> bool {
+    columns.len() == 1 && columns[0].name == SHOWPLAN_COLUMN
 }
 
 #[cfg(test)]
@@ -789,10 +894,10 @@ mod tests {
                 if database == "tempdb" && message == "not connected"));
     }
 
-    // A plan request waits for an answer under the query_id it sent: an answer of another kind, or
-    // under another id, leaves the plan pane empty while the query it belongs to is still running.
+    // The plan pane waits for an answer under the query_id it sent: without a connection there is no
+    // session to plan on, and the query it asked about still has to come back in the event.
     #[test]
-    fn explain_answers_its_own_query_while_plans_are_not_implemented() {
+    fn explain_without_a_connection_answers_its_own_query() {
         let worker = spawn(|| {});
         worker
             .commands
@@ -804,8 +909,9 @@ mod tests {
             .unwrap();
 
         let event = worker.events.recv_timeout(ANSWER_WITHIN).unwrap();
-        assert!(matches!(event, Event::QueryFailed { query_id: 9, message }
-                if message == "not implemented"));
+        assert!(
+            matches!(event, Event::QueryFailed { query_id: 9, message } if message == "not connected")
+        );
     }
 
     // The definition pane matches the answer to the request_id it sent: without one it waits for a
