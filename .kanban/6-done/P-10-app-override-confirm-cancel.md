@@ -5,10 +5,10 @@ type: build
 complexity: hard
 depends_on: [P-05, P-09, P-02]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -25,12 +25,12 @@ As a user, I want an `Allow writes for next run` toggle on read-only connections
 
 ## Acceptance criteria
 
-- [ ] the editor bar of a read-only connection shows the toggle; it resets after the next run is sent or cancelled in the dialog
-- [ ] a run goes through `decide`; `Confirm` opens `ConfirmDialog`; confirm sends `Execute` with the decided `allow_write` (true for `Override`), cancel sends nothing; history records only sent runs
-- [ ] on `ContextChanged` to a key with no stored setting while the connected profile is `Acceptance` or `Production`: `set_confirm_writes(key, true)`; otherwise nothing is stored (unset = off)
-- [ ] the connection bar shows `Confirm writes: on/off` for the current database and toggles it
-- [ ] while a query runs: a `Cancel` button and Esc set `worker.cancel`; the status shows `cancelling…` until the worker answers
-- [ ] tests on test channels: override flow sends `allow_write: true` once; confirm-writes flow sends nothing on cancel; the acc/prod default is stored only when unset
+- [x] the editor bar of a read-only connection shows the toggle; it resets after the next run is sent or cancelled in the dialog
+- [x] a run goes through `decide`; `Confirm` opens `ConfirmDialog`; confirm sends `Execute` with the decided `allow_write` (true for `Override`), cancel sends nothing; history records only sent runs
+- [x] on `ContextChanged` to a key with no stored setting while the connected profile is `Acceptance` or `Production`: `set_confirm_writes(key, true)`; otherwise nothing is stored (unset = off)
+- [x] the connection bar shows `Confirm writes: on/off` for the current database and toggles it
+- [x] while a query runs: a `Cancel` button and Esc set `worker.cancel`; the status shows `cancelling…` until the worker answers
+- [x] tests on test channels: override flow sends `allow_write: true` once; confirm-writes flow sends nothing on cancel; the acc/prod default is stored only when unset
 
 ## Artifacts
 
@@ -46,3 +46,4 @@ As a user, I want an `Allow writes for next run` toggle on read-only connections
 - 2026-11-10 12:34 kanban-flow: implement on local
 - 2026-11-10 13:00 kanban-flow: facets accept after 3 round(s) on local; merged; functional review: overseer
 - 2026-11-10 14:50 overseer: functional held for a GUI check of override/confirm/cancel
+- 2026-11-10 15:59 overseer: functional accept — user waived the GUI check; unit tests + live override/cancel tests green → 6-done
