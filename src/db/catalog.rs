@@ -122,6 +122,11 @@ pub fn quote_ident(name: &str) -> String {
     format!("[{}]", name.replace(']', "]]"))
 }
 
+/// `[schema].[object]`, the way this app names an object in a parameter and in a message.
+fn qualified(schema: &str, object: &str) -> String {
+    format!("{}.{}", quote_ident(schema), quote_ident(object))
+}
+
 /// The query listing the children of `node`, and its parameters (`@P1`, `@P2`, … in order).
 pub fn children_query(node: &Node) -> (String, Vec<String>) {
     match node {
@@ -180,11 +185,7 @@ pub fn children_query(node: &Node) -> (String, Vec<String>) {
                      WHERE c.object_id = OBJECT_ID(@P1) \
                      ORDER BY c.column_id"
                 ),
-                vec![format!(
-                    "{db}.{}.{}",
-                    quote_ident(schema),
-                    quote_ident(object)
-                )],
+                vec![format!("{db}.{}", qualified(schema, object))],
             )
         }
     }
@@ -222,11 +223,7 @@ pub fn definition_query(database: &str, schema: &str, object: &str) -> (String, 
                           WHERE i.object_id = o.object_id AND i.is_primary_key = 1) pk \
              WHERE o.object_id = OBJECT_ID(@P1) AND o.type IN ({codes})"
         ),
-        vec![format!(
-            "{db}.{}.{}",
-            quote_ident(schema),
-            quote_ident(object)
-        )],
+        vec![format!("{db}.{}", qualified(schema, object))],
     )
 }
 
@@ -237,7 +234,7 @@ pub fn catalog_query(database: &str) -> String {
     let db = quote_ident(database);
     let codes = type_codes_in(&KINDS);
     format!(
-        "SELECT s.name, o.name, o.type, c.name, \
+        "SELECT s.name, o.name, RTRIM(o.type), c.name, \
          CASE WHEN c.column_id IS NULL THEN CAST(NULL AS nvarchar(max)) ELSE {COLUMN_DETAIL} END \
          FROM {db}.sys.objects o \
          JOIN {db}.sys.schemas s ON s.schema_id = o.schema_id \
@@ -255,7 +252,7 @@ pub async fn children(
     node: &Node,
 ) -> Result<Vec<Item>, String> {
     let (sql, names) = children_query(node);
-    let rows = rows(client, &sql, &names).await?;
+    let rows = first_result(client, &sql, &names).await?;
 
     let mut items = Vec::with_capacity(rows.len());
     for row in &rows {
@@ -267,7 +264,8 @@ pub async fn children(
     Ok(items)
 }
 
-/// The source of one object on `client`; an object the server does not have fails with `not found`.
+/// The source of one object on `client`; an object the server does not have fails with `not found`,
+/// one whose source it withholds with `no definition`.
 pub async fn definition(
     client: &mut Client<Compat<TcpStream>>,
     database: &str,
@@ -275,29 +273,32 @@ pub async fn definition(
     object: &str,
 ) -> Result<String, String> {
     let (sql, names) = definition_query(database, schema, object);
-    let rows = rows(client, &sql, &names).await?;
+    let rows = first_result(client, &sql, &names).await?;
+    let name = qualified(schema, object);
 
-    let row = rows
-        .first()
-        .ok_or_else(|| format!("not found: {}.{}", quote_ident(schema), quote_ident(object)))?;
-    text(row, 0)
+    let row = rows.first().ok_or_else(|| format!("not found: {name}"))?;
+    text_opt(row, 0)?.ok_or_else(|| format!("no definition: {name}"))
 }
 
-/// Every object of `database` on `client` with its columns, folding the rows of the catalog query into
-/// one [`CatalogObject`] per object, in the order the query returns them.
+/// One row of the catalog query as the fold reads it: schema, object, `sys.objects` type code and,
+/// where the object has one, a column with its detail.
+struct CatalogRow<'a> {
+    schema: &'a str,
+    name: &'a str,
+    code: &'a str,
+    column: Option<Item>,
+}
+
+/// Every object of `database` on `client` with its columns, in the order the catalog query returns
+/// them.
 pub async fn catalog(
     client: &mut Client<Compat<TcpStream>>,
     database: &str,
 ) -> Result<Vec<CatalogObject>, String> {
     let sql = catalog_query(database);
-    let rows = rows(client, &sql, &[]).await?;
+    let rows = first_result(client, &sql, &[]).await?;
 
-    let mut objects: Vec<CatalogObject> = Vec::new();
-    for row in &rows {
-        let schema = text(row, 0)?;
-        let name = text(row, 1)?;
-        let code = text(row, 2)?;
-        let kind = kind_for_code(&code).ok_or_else(|| format!("unknown object type: {code}"))?;
+    fold_catalog(rows.iter().map(|row| {
         let column = match text_opt(row, 3)? {
             Some(name) => Some(Item {
                 name,
@@ -305,6 +306,31 @@ pub async fn catalog(
             }),
             None => None,
         };
+        Ok(CatalogRow {
+            schema: required(row, 0)?,
+            name: required(row, 1)?,
+            code: required(row, 2)?,
+            column,
+        })
+    }))
+}
+
+/// One [`CatalogObject`] per object, folding the rows of one object onto each other and keeping the
+/// order the query returned; a type code this app does not list is a message, not a guessed kind.
+fn fold_catalog<'a>(
+    rows: impl IntoIterator<Item = Result<CatalogRow<'a>, String>>,
+) -> Result<Vec<CatalogObject>, String> {
+    let mut objects: Vec<CatalogObject> = Vec::new();
+
+    for row in rows {
+        let CatalogRow {
+            schema,
+            name,
+            code,
+            column,
+        } = row?;
+        let code = code.trim();
+        let kind = kind_for_code(code).ok_or_else(|| format!("unknown object type: {code}"))?;
 
         match objects.last_mut() {
             Some(last) if last.schema == schema && last.name == name && last.kind == kind => {
@@ -313,8 +339,8 @@ pub async fn catalog(
                 }
             }
             _ => objects.push(CatalogObject {
-                schema,
-                name,
+                schema: schema.to_owned(),
+                name: name.to_owned(),
                 kind,
                 columns: column.into_iter().collect(),
             }),
@@ -331,7 +357,7 @@ fn kind_for_code(code: &str) -> Option<ObjectKind> {
 }
 
 /// Runs `sql` with `names` as its `@P…` parameters and reads every row of its first result set.
-async fn rows(
+async fn first_result(
     client: &mut Client<Compat<TcpStream>>,
     sql: &str,
     names: &[String],
@@ -347,17 +373,27 @@ async fn rows(
         .map_err(|error| error.to_string())
 }
 
-/// Column `column` of `row` as text, SQL NULL as the empty string; a column that is not text is a
+/// Column `column` of `row` borrowed from the row, SQL NULL as `None`; a column that is not text is a
 /// broken catalog query, told as a message instead of a panic on the DB thread.
+fn text_at(row: &Row, column: usize) -> Result<Option<&str>, String> {
+    row.try_get::<&str, _>(column)
+        .map_err(|error| error.to_string())
+}
+
+/// Column `column` of `row` as text, SQL NULL as the empty string.
 fn text(row: &Row, column: usize) -> Result<String, String> {
-    text_opt(row, column).map(|value| value.unwrap_or_default())
+    text_at(row, column).map(|value| value.unwrap_or_default().to_owned())
 }
 
 /// Column `column` of `row` as text, SQL NULL as `None`.
 fn text_opt(row: &Row, column: usize) -> Result<Option<String>, String> {
-    row.try_get::<&str, _>(column)
-        .map(|value| value.map(str::to_owned))
-        .map_err(|error| error.to_string())
+    text_at(row, column).map(|value| value.map(str::to_owned))
+}
+
+/// Column `column` of `row` as text; a NULL where the catalog always has a value is a broken query.
+fn required(row: &Row, column: usize) -> Result<&str, String> {
+    text_at(row, column)?
+        .ok_or_else(|| format!("the catalog query found no value in column {column}"))
 }
 
 #[cfg(test)]
@@ -503,12 +539,14 @@ mod tests {
         assert!(sql.contains("o.type IN ('U', 'V', 'P', 'PC', 'FN', 'IF', 'TF', 'FS', 'FT')"));
     }
 
-    // An inner join on columns drops every procedure from the completion catalog, and an ORDER BY
-    // without column_id interleaves the columns of the objects that share a name prefix.
+    // An inner join on columns drops every procedure from the completion catalog, an ORDER BY without
+    // column_id interleaves the columns of the objects that share a name prefix, `o.type` reaches the
+    // driver space-padded, and `catalog` reads the select list by index.
     #[test]
     fn catalog_query_keeps_objects_without_columns_and_orders_by_object_then_column() {
         let sql = catalog_query("Sales");
 
+        assert!(sql.starts_with("SELECT s.name, o.name, RTRIM(o.type), c.name,"));
         assert_eq!(sql.matches("[Sales].sys").count(), 4);
         assert!(sql.contains("LEFT JOIN [Sales].sys.columns c ON c.object_id = o.object_id"));
         assert!(sql.contains("LEFT JOIN [Sales].sys.types t ON t.user_type_id = c.user_type_id"));
@@ -518,17 +556,131 @@ mod tests {
         assert!(sql.contains("c.is_nullable = 1 THEN ' null' ELSE ' not null'"));
     }
 
+    /// One catalog row as the fold reads it, `code` as the server sends it: `sys.objects.type` is
+    /// nchar(2), so a one-letter code arrives with a trailing space.
+    fn row<'a>(
+        schema: &'a str,
+        name: &'a str,
+        code: &'a str,
+        column: Option<(&'a str, &'a str)>,
+    ) -> Result<CatalogRow<'a>, String> {
+        Ok(CatalogRow {
+            schema,
+            name,
+            code,
+            column: column.map(|(name, detail)| Item {
+                name: name.to_owned(),
+                detail: detail.to_owned(),
+            }),
+        })
+    }
+
+    fn item(name: &str, detail: &str) -> Item {
+        Item {
+            name: name.to_owned(),
+            detail: detail.to_owned(),
+        }
+    }
+
+    // The fold: the rows of one object must not start a new object per column, a procedure's NULL
+    // column must not become a column with an empty name, and `dbo.orders` must not merge with
+    // `sales.orders`.
+    #[test]
+    fn catalog_rows_fold_into_one_object_per_schema_and_name() {
+        let rows = [
+            row("dbo", "orders", "U ", Some(("id", "int not null"))),
+            row("dbo", "orders", "U ", Some(("total", "decimal(9,2) null"))),
+            row("dbo", "new_order", "P ", None),
+            row("sales", "orders", "V ", Some(("id", "int not null"))),
+        ];
+
+        assert_eq!(
+            fold_catalog(rows).unwrap(),
+            [
+                CatalogObject {
+                    schema: "dbo".to_owned(),
+                    name: "orders".to_owned(),
+                    kind: ObjectKind::Table,
+                    columns: vec![
+                        item("id", "int not null"),
+                        item("total", "decimal(9,2) null")
+                    ],
+                },
+                CatalogObject {
+                    schema: "dbo".to_owned(),
+                    name: "new_order".to_owned(),
+                    kind: ObjectKind::Procedure,
+                    columns: Vec::new(),
+                },
+                CatalogObject {
+                    schema: "sales".to_owned(),
+                    name: "orders".to_owned(),
+                    kind: ObjectKind::View,
+                    columns: vec![item("id", "int not null")],
+                },
+            ]
+        );
+    }
+
+    // A code mapped to the wrong kind hands completion the wrong objects; the one-letter codes reach
+    // the driver space-padded.
+    #[test]
+    fn every_type_code_folds_to_an_object_of_its_own_kind() {
+        let objects = [
+            ("t", "U ", ObjectKind::Table),
+            ("v", "V ", ObjectKind::View),
+            ("p", "P ", ObjectKind::Procedure),
+            ("pc", "PC", ObjectKind::Procedure),
+            ("f", "FN", ObjectKind::Function),
+            ("i", "IF", ObjectKind::Function),
+            ("tv", "TF", ObjectKind::Function),
+            ("fs", "FS", ObjectKind::Function),
+            ("ft", "FT", ObjectKind::Function),
+        ];
+
+        let folded =
+            fold_catalog(objects.map(|(name, code, _)| row("dbo", name, code, None))).unwrap();
+
+        assert_eq!(
+            folded
+                .iter()
+                .map(|object| object.kind)
+                .collect::<Vec<ObjectKind>>(),
+            objects.map(|(_, _, kind)| kind)
+        );
+    }
+
+    // A code this app does not list (a sequence, a service) fails the load instead of guessing a kind
+    // and putting a sequence among the tables.
+    #[test]
+    fn an_unknown_type_code_fails_the_catalog() {
+        assert_eq!(
+            fold_catalog([row("dbo", "seq", "S ", None)]).err(),
+            Some("unknown object type: S".to_owned())
+        );
+    }
+
+    // The AC: an object the server does not have fails with `not found: [s].[o]`, its name quoted so a
+    // `]` in it is not read as the end of the name.
+    #[test]
+    fn a_missing_object_is_reported_by_its_quoted_name() {
+        assert_eq!(
+            format!("not found: {}", qualified("dbo", "a]b'c")),
+            "not found: [dbo].[a]]b'c]"
+        );
+    }
+
     // A name reaching the SQL text instead of a parameter or doubled brackets ends a literal and runs
     // whatever follows it; the bracketed name appears exactly where a view is qualified.
     #[test]
     fn odd_names_reach_the_server_bracketed_or_as_parameters_only() {
         let quoted = quote_ident(ODD);
-        let qualified = format!("{quoted}.sys");
+        let db_qualified = format!("{quoted}.sys");
 
         let (sql, params) = children_query(&Node::Schemas {
             database: ODD.to_owned(),
         });
-        assert_eq!(sql.matches(qualified.as_str()).count(), 2);
+        assert_eq!(sql.matches(db_qualified.as_str()).count(), 2);
         assert!(!sql.contains(ODD));
         assert!(params.is_empty());
 
@@ -537,7 +689,7 @@ mod tests {
             schema: ODD.to_owned(),
             kind: ObjectKind::Table,
         });
-        assert_eq!(sql.matches(qualified.as_str()).count(), 2);
+        assert_eq!(sql.matches(db_qualified.as_str()).count(), 2);
         assert!(!sql.contains(ODD));
         assert_eq!(params, [ODD]);
 
@@ -546,17 +698,17 @@ mod tests {
             schema: ODD.to_owned(),
             object: ODD.to_owned(),
         });
-        assert_eq!(sql.matches(qualified.as_str()).count(), 2);
+        assert_eq!(sql.matches(db_qualified.as_str()).count(), 2);
         assert!(!sql.contains(ODD));
         assert_eq!(params, [format!("{quoted}.{quoted}.{quoted}")]);
 
         let (sql, params) = definition_query(ODD, ODD, ODD);
-        assert_eq!(sql.matches(qualified.as_str()).count(), 7);
+        assert_eq!(sql.matches(db_qualified.as_str()).count(), 7);
         assert!(!sql.contains(ODD));
         assert_eq!(params, [format!("{quoted}.{quoted}.{quoted}")]);
 
         let sql = catalog_query(ODD);
-        assert_eq!(sql.matches(qualified.as_str()).count(), 4);
+        assert_eq!(sql.matches(db_qualified.as_str()).count(), 4);
         assert!(!sql.contains(ODD));
     }
 }
