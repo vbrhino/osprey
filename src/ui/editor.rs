@@ -212,7 +212,7 @@ impl Editor {
             &keys,
             buttons.inner,
             &self.text,
-            self.selection.clone(),
+            self.selection.as_ref(),
             cursor,
         )
     }
@@ -225,28 +225,33 @@ impl Default for Editor {
 }
 
 /// The one request a frame makes: a plan question, else a run, else a definition. Blank text asks
-/// for nothing, and a selection narrows the SQL that goes.
+/// for nothing, and a selection narrows the SQL that goes. Only a frame a trigger answers copies
+/// the buffer.
 fn request(
     keys: &Keys,
     buttons: (bool, bool),
     text: &str,
-    selection: Option<Range<usize>>,
+    selection: Option<&Range<usize>>,
     cursor: usize,
 ) -> Option<EditorAction> {
     let (run_clicked, explain_clicked) = buttons;
-    let sql = sql_to_run(text, selection).to_owned();
-    let blank = sql.is_empty();
     if let Some(actual) = keys.explain.or(explain_clicked.then_some(false)) {
-        return (!blank).then_some(EditorAction::Explain { sql, actual });
+        return sql_to_send(text, selection).map(|sql| EditorAction::Explain { sql, actual });
     }
     if keys.run || run_clicked {
-        return (!blank).then_some(EditorAction::Run(sql));
+        return sql_to_send(text, selection).map(EditorAction::Run);
     }
     if keys.definition {
         return identifier_at(text, cursor)
             .map(|(schema, name)| EditorAction::GoToDefinition { schema, name });
     }
     None
+}
+
+/// The SQL a trigger sends, or `None` when there is nothing to send it to.
+fn sql_to_send(text: &str, selection: Option<&Range<usize>>) -> Option<String> {
+    let sql = sql_to_run(text, selection.cloned());
+    (!sql.is_empty()).then(|| sql.to_owned())
 }
 
 /// The keys the editor answers, taken before the `TextEdit` sees them. While the popup is open it
@@ -501,7 +506,7 @@ mod tests {
                 &explain,
                 (false, false),
                 "SELECT 1;\n   \nGO",
-                Some(9..14),
+                Some(&(9..14)),
                 0
             ),
             None
@@ -516,7 +521,13 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            request(&run, (false, false), "SELECT 1\nSELECT 2", Some(9..17), 0),
+            request(
+                &run,
+                (false, false),
+                "SELECT 1\nSELECT 2",
+                Some(&(9..17)),
+                0
+            ),
             Some(EditorAction::Run("SELECT 2".to_owned()))
         );
         let explain = Keys {
@@ -528,7 +539,7 @@ mod tests {
                 &explain,
                 (false, false),
                 "SELECT 1\nSELECT 2",
-                Some(9..17),
+                Some(&(9..17)),
                 0
             ),
             Some(EditorAction::Explain {
