@@ -175,7 +175,7 @@ impl App {
                     self.profiles.set_error(None);
                     self.use_error = None;
                     self.settings_error = None;
-                    self.confirm_writes = false;
+                    self.retire_run_state();
                     self.explorer.reset();
                     self.request_databases();
                 }
@@ -183,11 +183,15 @@ impl App {
                     self.connected = None;
                     self.profiles.set_error(None);
                     self.use_error = None;
-                    self.confirm_writes = false;
+                    self.retire_run_state();
                     self.explorer.reset();
                 }
                 Event::ContextChanged(key) => {
                     self.use_error = None;
+                    // The question names the database its script runs in, so it goes with the
+                    // database it was asked for; answering it after a switch would run the script
+                    // somewhere the user never agreed to.
+                    self.confirm = None;
                     self.load_confirm_writes(key);
                     self.set_history(self.read_history(key));
                     self.reload_favorites(&key.server_name);
@@ -263,6 +267,21 @@ impl App {
         }
     }
 
+    /// The run state a connection leaves behind: its open question, the override that was ticked
+    /// for it, and the setting of the database it ran in belong to that connection, not the next.
+    fn retire_run_state(&mut self) {
+        self.confirm = None;
+        self.override_on = false;
+        self.confirm_writes = false;
+    }
+
+    /// Whether the open connection is one the worker gates: the profile it was made from.
+    fn read_only(&self) -> bool {
+        self.connected
+            .as_ref()
+            .is_some_and(|profile| profile.cfg.read_only)
+    }
+
     /// The confirm-before-write setting of `key` as the app shows and uses it: what the store holds,
     /// or the default it stores for a database reached through an environment where writes are
     /// sensitive. Unset means off, and nothing is stored for an environment that is not sensitive.
@@ -306,13 +325,13 @@ impl App {
     }
 
     /// Turns confirm-before-write for the database queries run in over in the store, and shows what
-    /// the store took; a store that refuses leaves the bar on what it still holds.
+    /// the store took; a store that refuses leaves the bar on what it still holds, and an app with no
+    /// store at all already says in red why nothing is saved.
     fn toggle_confirm_writes(&mut self) {
         let Some(key) = self.session.context.clone() else {
             return;
         };
         let Some(store) = self.store.as_ref() else {
-            self.settings_error = self.store_error.clone();
             return;
         };
         let on = !self.confirm_writes;
@@ -334,11 +353,12 @@ impl App {
         if self.session.server.is_none() || self.session.is_running() || self.confirm.is_some() {
             return;
         }
-        let read_only = self
-            .connected
-            .as_ref()
-            .is_some_and(|profile| profile.cfg.read_only);
-        match decide(&sql, read_only, self.override_on, self.confirm_writes) {
+        match decide(
+            &sql,
+            self.read_only(),
+            self.override_on,
+            self.confirm_writes,
+        ) {
             Gate::Run { allow_write } => self.send_run(sql, allow_write),
             Gate::Confirm { kind, reason } => {
                 self.override_on = false;
@@ -653,10 +673,7 @@ impl App {
         if self.session.server.is_none() {
             return;
         }
-        let read_only = self
-            .connected
-            .as_ref()
-            .is_some_and(|profile| profile.cfg.read_only);
+        let read_only = self.read_only();
         ui.horizontal(|ui| {
             if read_only {
                 ui.checkbox(&mut self.override_on, OVERRIDE);
@@ -1264,6 +1281,23 @@ mod tests {
             server_name: "example.test".to_owned(),
             database: database.to_owned(),
         }
+    }
+
+    /// A `db_settings` that reads empty and takes no insert: the setting of every database is
+    /// unknown and no default can be stored for it.
+    fn store_that_takes_no_settings(store: &Store) {
+        store
+            .conn()
+            .execute("DROP TABLE db_settings", [])
+            .expect("db_settings gone");
+        store
+            .conn()
+            .execute(
+                "CREATE TABLE db_settings (server_name TEXT NOT NULL, \"database\" TEXT NOT NULL, \
+                 confirm_writes INTEGER NOT NULL CHECK (confirm_writes = 42))",
+                [],
+            )
+            .expect("db_settings back, refusing every insert");
     }
 
     /// Connects the test app from a saved profile of `environment` whose `read_only` is as given,
@@ -2817,6 +2851,16 @@ mod tests {
             ConfirmKind::Write
         );
 
+        app.run("DROP TABLE invoices".to_owned());
+        assert_eq!(
+            app.confirm
+                .as_ref()
+                .expect("the open question stays open")
+                .sql(),
+            "DELETE FROM t",
+            "a run asked for while the question is open replaces no script"
+        );
+
         let ctx = egui::Context::default();
         frame_of(|ui| app.show_confirm(ui), &ctx, Vec::new());
         frame_of(|ui| app.show_confirm(ui), &ctx, vec![esc()]);
@@ -2897,39 +2941,40 @@ mod tests {
     // nothing is sensitive.
     #[test]
     fn a_sensitive_database_starts_confirming_writes_only_when_unset() {
+        for environment in [Environment::Acceptance, Environment::Production] {
+            let (mut app, _sent, events) = app_on_test_channels();
+            app.connected = Some(profile(Some(1), "", "acerta", environment, false));
+            let sensitive = test_key("reporting");
+            let chosen = test_key("sandbox");
+            store(&app)
+                .set_confirm_writes(&chosen, false)
+                .expect("a choice was made before");
+
+            events.send(Event::ContextChanged(sensitive)).unwrap();
+            app.drain_events();
+            assert_eq!(
+                store(&app)
+                    .confirm_writes(&test_key("reporting"))
+                    .expect("setting"),
+                Some(true),
+                "{environment:?} starts confirming writes"
+            );
+            assert!(app.confirm_writes, "and the app shows what it stored");
+
+            events.send(Event::ContextChanged(chosen)).unwrap();
+            app.drain_events();
+            assert_eq!(
+                store(&app)
+                    .confirm_writes(&test_key("sandbox"))
+                    .expect("setting"),
+                Some(false),
+                "{environment:?} leaves a stored choice alone"
+            );
+            assert!(!app.confirm_writes, "the app follows the store");
+        }
+
         let (mut app, _sent, events) = app_on_test_channels();
-        app.connected = Some(profile(
-            Some(1),
-            "",
-            "acerta",
-            Environment::Production,
-            false,
-        ));
-        let prod = test_key("reporting");
-        let chosen = test_key("sandbox");
-        store(&app)
-            .set_confirm_writes(&chosen, false)
-            .expect("a choice was made before");
-
-        events.send(Event::ContextChanged(prod.clone())).unwrap();
-        app.drain_events();
-        assert_eq!(
-            store(&app).confirm_writes(&prod).expect("setting"),
-            Some(true),
-            "a prod database nobody set is confirmed by default"
-        );
-        assert!(app.confirm_writes, "and the app shows what it stored");
-
-        events.send(Event::ContextChanged(chosen.clone())).unwrap();
-        app.drain_events();
-        assert_eq!(
-            store(&app).confirm_writes(&chosen).expect("setting"),
-            Some(false),
-            "a stored choice is left alone"
-        );
-        assert!(!app.confirm_writes, "the app follows the store");
-
-        app.connected = Some(profile(Some(2), "", "acerta", Environment::Local, false));
+        app.connected = Some(profile(Some(1), "", "acerta", Environment::Local, false));
         let local = test_key("playground");
         events.send(Event::ContextChanged(local.clone())).unwrap();
         app.drain_events();
@@ -2941,13 +2986,158 @@ mod tests {
         assert!(!app.confirm_writes, "unset means off");
     }
 
+    // a setting the store will not answer is unknown, and an unknown database of a sensitive
+    // environment is asked about rather than trusted: falling back to off drops the safety gate at
+    // the moment the store breaks.
+    #[test]
+    fn an_unreadable_setting_still_confirms_a_sensitive_database() {
+        let (mut app, _sent, events) = app_on_test_channels();
+        store(&app)
+            .conn()
+            .execute("DROP TABLE db_settings", [])
+            .expect("db_settings gone");
+        app.connected = Some(profile(
+            Some(1),
+            "",
+            "acerta",
+            Environment::Production,
+            false,
+        ));
+        events
+            .send(Event::ContextChanged(test_key("reporting")))
+            .unwrap();
+        app.drain_events();
+
+        assert!(
+            app.confirm_writes,
+            "prod is asked about when its setting cannot be read"
+        );
+        let drawn = texts(|ui| app.show_status(ui));
+        assert!(
+            drawn
+                .iter()
+                .any(|text| text.starts_with("confirm writes is not shown: ")),
+            "{drawn:?}"
+        );
+    }
+
+    // the acc/prod default is a promise the app cannot keep without the store: with nothing stored the
+    // database is not confirmed, and only the red line tells the user the gate they expected is not
+    // there.
+    #[test]
+    fn a_default_the_store_refuses_leaves_the_database_unconfirmed_and_says_so() {
+        let (mut app, _sent, events) = app_on_test_channels();
+        store_that_takes_no_settings(store(&app));
+        app.connected = Some(profile(
+            Some(1),
+            "",
+            "acerta",
+            Environment::Production,
+            false,
+        ));
+        events
+            .send(Event::ContextChanged(test_key("reporting")))
+            .unwrap();
+        app.drain_events();
+
+        assert!(
+            !app.confirm_writes,
+            "a default that was not stored confirms nothing"
+        );
+        let drawn = texts(|ui| app.show_status(ui));
+        assert!(
+            drawn
+                .iter()
+                .any(|text| text.starts_with("confirm writes is not saved: ")),
+            "{drawn:?}"
+        );
+    }
+
+    // a toggle the store refuses must not flip the bar: a label reading "on" the store never saved
+    // promises a confirmation that will never come.
+    #[test]
+    fn a_refused_confirm_writes_toggle_leaves_the_bar_where_the_store_is() {
+        let (mut app, _sent, events) = app_on_test_channels();
+        connect_as(&mut app, Environment::Local, false, "reporting");
+        events
+            .send(Event::ContextChanged(test_key("reporting")))
+            .unwrap();
+        app.drain_events();
+        store(&app)
+            .conn()
+            .execute("DROP TABLE db_settings", [])
+            .expect("db_settings gone");
+
+        let ctx = egui::Context::default();
+        let label = text_center(&ctx, |ui| app.show_connection(ui), "Confirm writes: off");
+        frame_of(|ui| app.show_connection(ui), &ctx, press_and_release(label));
+
+        assert!(
+            names(&texts(|ui| app.show_connection(ui)), "Confirm writes: off"),
+            "the bar stays where the store is"
+        );
+        let drawn = texts(|ui| app.show_status(ui));
+        assert!(
+            drawn
+                .iter()
+                .any(|text| text.starts_with("confirm writes is not saved: ")),
+            "{drawn:?}"
+        );
+    }
+
+    // the question names the database its script runs in, and the override was ticked for one
+    // connection: left behind, they would run a script the user agreed to somewhere else, or carry an
+    // earlier yes into the next profile.
+    #[test]
+    fn a_database_switch_or_a_new_connection_retires_the_question_and_the_override() {
+        let (mut app, sent, events) = app_on_test_channels();
+        connect_as(&mut app, Environment::Acceptance, true, "reporting");
+        app.override_on = true;
+        app.run("INSERT INTO t VALUES (1)".to_owned());
+        assert!(app.confirm.is_some(), "the override question is open");
+
+        events
+            .send(Event::ContextChanged(test_key("sandbox")))
+            .unwrap();
+        app.drain_events();
+        assert!(
+            app.confirm.is_none(),
+            "a switch drops the question about another database"
+        );
+        assert!(sent.try_recv().is_err(), "and nothing goes out with it");
+
+        app.override_on = true;
+        events.send(Event::Disconnected).unwrap();
+        app.drain_events();
+        assert!(
+            !app.override_on,
+            "a closed connection retires the override ticked for it"
+        );
+
+        app.override_on = true;
+        events
+            .send(Event::Connected {
+                server: "Microsoft SQL Server 2025".to_owned(),
+            })
+            .unwrap();
+        app.drain_events();
+        assert!(!app.override_on, "so does the connection that replaces it");
+    }
+
     // the bar is where the setting of the database queries run in is visible and reachable: a label
     // that flips without the store, or a store write the label never shows, leaves the user guessing
-    // which of their runs will be asked about.
+    // which of their runs will be asked about; without a named database there is nothing to toggle.
     #[test]
     fn the_bar_shows_and_toggles_confirm_writes_for_the_current_database() {
         let (mut app, _sent, events) = app_on_test_channels();
-        connect_as(&mut app, Environment::Local, false, "reporting");
+        app.connected = Some(profile(Some(1), "", "acerta", Environment::Local, false));
+        app.session.server = Some("Microsoft SQL Server 2022".to_owned());
+        let drawn = texts(|ui| app.show_connection(ui));
+        assert!(
+            !drawn.iter().any(|text| text.starts_with("Confirm writes")),
+            "no database named: no toggle: {drawn:?}"
+        );
+
         let key = test_key("reporting");
         events.send(Event::ContextChanged(key.clone())).unwrap();
         app.drain_events();
@@ -2979,11 +3169,17 @@ mod tests {
 
     // a running query has to be stoppable from the UI: the flag is the only channel to a thread that
     // reads no commands while it is inside a query, and a bar without the button or Esc leaves the
-    // user waiting for a query they gave up on.
+    // user waiting for a query they gave up on. Idle, that way out is not there to click and Esc is
+    // left to the rest of the window.
     #[test]
     fn the_cancel_button_and_esc_ask_the_worker_to_stop() {
         let (mut app, _sent, events) = app_on_test_channels();
         connect_as(&mut app, Environment::Local, false, "reporting");
+        assert!(
+            !names(&texts(|ui| app.show_editor_bar(ui)), CANCEL),
+            "no query running: no way out offered"
+        );
+
         app.run("SELECT 1".to_owned());
 
         let drawn = texts(|ui| app.show_editor_bar(ui));
@@ -3002,10 +3198,24 @@ mod tests {
         );
 
         finish_query(&mut app, &events);
+        // the DB thread clears the flag when it takes the next command; the test does it here.
         app.worker.cancel.store(false, Ordering::Relaxed);
+        assert!(
+            !names(&texts(|ui| app.show_editor_bar(ui)), CANCEL),
+            "an answered query needs no way out"
+        );
+        frame_of(|ui| app.show_editor_bar(ui), &ctx, vec![esc()]);
+        assert!(
+            !app.worker.cancel.load(Ordering::Relaxed),
+            "and Esc is left to the rest of the window"
+        );
+
         app.run("SELECT 2".to_owned());
         frame_of(|ui| app.show_editor_bar(ui), &ctx, vec![esc()]);
-        assert!(app.worker.cancel.load(Ordering::Relaxed), "Esc asks too");
+        assert!(
+            app.worker.cancel.load(Ordering::Relaxed),
+            "while a query runs, Esc asks too"
+        );
     }
 
     // "cancelling…" is a promise the DB thread has to answer: stuck on it the user never reads the
