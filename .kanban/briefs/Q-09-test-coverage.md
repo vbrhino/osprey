@@ -1,16 +1,8 @@
----
-id: Q-09
-title: Grid: sortable headers, filter menus, display order
-type: build
-complexity: standard
-depends_on: [Q-03, Q-07]
-reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
----
+# Review brief Q-09 — facet: test-coverage
 
+You review ONE facet of card Q-09. You do not fix anything; you do not commit.
+
+## The card
 ## Story
 
 As a user, I want to click a column header to sort and right-click to filter, so that I work with results the way other DB tools allow.
@@ -34,15 +26,19 @@ As a user, I want to click a column header to sort and right-click to filter, so
 - [ ] `export(rs, rows, order, …)`: `rows` counts display rows; with an order the output follows it (tested for CSV)
 - [ ] existing grid and export tests pass with `order: None` (same bugs caught)
 
-## Artifacts
 
-- brief (= plan): `.kanban/briefs/Q-09.md`
-- design: `.kanban/architecture.md`
-- reports: `.kanban/reports/Q-09-*.md`
+## What to judge (only this facet)
 
-## Log
+Judge only this card's commits: `git diff build...HEAD`. For every acceptance criterion and its edge
+cases: is there a test that would FAIL if that behaviour broke? Missing = finding. For every test: which
+plausible bug would it catch? A test that catches none (restates the implementation, asserts trivia,
+tests a private helper, duplicates another test's bug) is a finding just like a missing one. UI drawing
+code (`show*`) is exempt; its pure helpers are not.
 
-- 2026-11-10 `1-requirement` — card written from the user's third feedback round (table click opens rows, sort, filter, nicer UI with pills, IntelliJ-style connections tree, Redis as a datasource).
-- 2026-11-10 `2-plan` — brief written by the overseer (plan = brief).
-- 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
-- 2026-11-10 23:31 kanban-flow: implement on local
+## How
+- The change is on this branch: `git log --oneline -5`, `git diff main...HEAD`.
+- You may run `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test -q`.
+
+## Report
+Findings as a short list: file:line — problem — why it matters. Only actionable findings; no praise.
+Then one line exactly: `VERDICT: accept` or `VERDICT: rework` (rework only for real defects in this facet, not taste).
