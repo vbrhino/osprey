@@ -1,0 +1,46 @@
+---
+id: P-15
+title: Completion engine from the catalog
+type: build
+complexity: hard
+depends_on: [P-07]
+reviews:
+  architecture: pending
+  code-guidelines: pending
+  functional: pending
+  test-coverage: pending
+---
+
+## Story
+
+As a user typing SQL, I want table, column and keyword suggestions from the real catalog, so that I write correct names without looking them up.
+
+## Scope
+
+- `src/ui/complete.rs`: `Candidate`, `complete`, `identifier_at`, tests
+
+## Out of scope
+
+- the popup (P-16)
+
+## Acceptance criteria
+
+- [ ] after `FROM`, `JOIN`, `UPDATE`, `INTO` (also after `,` in a FROM list): tables and views, `schema.name` inserted as `[schema].[name]` unless the schema is `dbo` (then `[name]`)
+- [ ] after `x.` where `x` is an alias (`FROM t x`, `FROM t AS x`) or a table name in the statement: the columns of that table, in column order
+- [ ] elsewhere: columns of the tables in the statement's FROM/JOIN, then tables, then T-SQL keywords
+- [ ] the word before the cursor filters: case-insensitive prefix matches first, then substring; the returned range is that word, so accepting replaces it
+- [ ] inside a string or comment: no candidates
+- [ ] `identifier_at` returns `(Some("s"), "t")` for `[s].[t]` and `s.t`, `(None, "t")` for `t`, with the cursor anywhere in it
+- [ ] 1 000 objects × 20 columns: `complete` runs in < 2 ms (release; test with a timing assert behind `#[ignore]`)
+
+## Artifacts
+
+- brief (= plan): `.kanban/briefs/P-15.md`
+- design: `.kanban/architecture.md`
+- reports: `.kanban/reports/P-15-*.md`
+
+## Log
+
+- 2026-11-10 `1-requirement` — card written from the user's second feedback round (single-use read-only override, confirm before write per database, cancel, completion, quick search, cell viewer, export/copy, tabs and pinned results, execution plans, definitions, AI via a configured command).
+- 2026-11-10 `2-plan` — brief written by the overseer (plan = brief).
+- 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.

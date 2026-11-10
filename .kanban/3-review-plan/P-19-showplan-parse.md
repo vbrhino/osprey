@@ -1,0 +1,45 @@
+---
+id: P-19
+title: Parse showplan XML into a plan tree
+type: build
+complexity: standard
+depends_on: [P-01]
+reviews:
+  architecture: pending
+  code-guidelines: pending
+  functional: pending
+  test-coverage: pending
+---
+
+## Story
+
+As a user, I want the server's showplan XML as a tree of operators with rows and costs, so that a plan can be read in the app.
+
+## Scope
+
+- `src/model/plan.rs`: `PlanNode`, `Plan`, `parse_showplan`, tests with real showplan fixtures
+
+## Out of scope
+
+- drawing (P-20)
+
+## Acceptance criteria
+
+- [ ] one `Plan` per `StmtSimple`: `statement` = `StatementText`, `total_cost` = `StatementSubTreeCost`
+- [ ] a `RelOp` becomes a node: `PhysicalOp`, `LogicalOp`, `EstimateRows`, `EstimatedTotalSubtreeCost`; `own_cost` = subtree cost minus the children's subtree costs (never below 0); children = the nearest `RelOp` descendants
+- [ ] `object` from the first `Object` child (`[Database].[Schema].[Table].[Index]`, absent parts left out)
+- [ ] actual plans: `actual_rows` = sum of `ActualRows` over `RunTimeCountersPerThread`
+- [ ] `Warnings` children become strings (element names, e.g. `NoJoinPredicate`, `PlanAffectingConvert`)
+- [ ] the namespace `http://schemas.microsoft.com/sqlserver/2004/07/showplan` is matched by local name; invalid XML → `Err`
+
+## Artifacts
+
+- brief (= plan): `.kanban/briefs/P-19.md`
+- design: `.kanban/architecture.md`
+- reports: `.kanban/reports/P-19-*.md`
+
+## Log
+
+- 2026-11-10 `1-requirement` — card written from the user's second feedback round (single-use read-only override, confirm before write per database, cancel, completion, quick search, cell viewer, export/copy, tabs and pinned results, execution plans, definitions, AI via a configured command).
+- 2026-11-10 `2-plan` — brief written by the overseer (plan = brief).
+- 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.

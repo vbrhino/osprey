@@ -16,6 +16,9 @@ keychain, and a read-only connection is gated by the app itself, never by the lo
 | secrets | `keyring =4.2.0` (default `v1`: macOS Keychain, Linux Secret Service) | OS-encrypted, unlocked by the login session; no secret in any file |
 | local store | `rusqlite =0.41.1` (`bundled`) | profiles, history, favorites in one file; upserts, indexed filters |
 | data dir | `directories =6.0.0` | platform data dir (`~/Library/Application Support`, `$XDG_DATA_HOME`) |
+| JSON | `serde_json =1.0.154` | export as JSON, pretty JSON in the cell viewer, AI provider args |
+| file dialogs | `rfd =0.18.0` | native save dialog for exports |
+| XML | `roxmltree =0.21.2` | showplan XML → plan tree, pretty XML in the cell viewer |
 
 Rejected: `mssql-client` (one org, first release 2025-12, ~7.5k downloads); a JSONL history (no upsert, no
 indexed filter); a master-password vault (user choice: OS keychain); sync between machines (per machine).
@@ -38,7 +41,16 @@ API source of truth is the vendored source, not memory:
                                                 after every send: notify() (= ctx.request_repaint())
 ```
 
-- Channels: `std::sync::mpsc`. No `Arc<Mutex<..>>` shared state between threads.
+- Channels: `std::sync::mpsc`. No `Arc<Mutex<..>>` shared state between threads. One exception, a flag:
+  `WorkerHandle::cancel: Arc<AtomicBool>` (the DB thread is inside a query and reads no commands then).
+- Cancel: the UI sets the flag; the worker polls it while it awaits the next stream item (50 ms
+  `tokio::time::timeout` around `try_next`), then drops the stream and the client (closing the socket
+  aborts the server query), reconnects with the kept config, re-runs `USE` of the database it was in, and
+  reports `QueryFailed { "cancelled" }` (then `ContextChanged` if the key differs).
+  The flag is cleared at the start of every `Execute` and `Explain`.
+- AI thread: `ai::runner` spawns the configured command per request, writes the prompt to its stdin and
+  streams stdout back as `AiEvent::Chunk`; cancel kills the process.
+- Exports run on a short-lived thread with a clone of the result set; the UI shows "exporting…".
 - The UI never awaits a server; it drains `try_recv()` each frame.
 - One client, one command at a time: an `Explore` sent during a long query waits in the channel behind it.
 - Store and keychain calls run on the UI thread, only on discrete user actions (connect, save, run, star,
@@ -69,6 +81,44 @@ T-SQL needs no `;` between statements: statement starts are checked at batch sta
 deny list applies to every token, which is what guards a batch without `;`.
 Catalog queries of the explorer are fixed `SELECT`s from `db::catalog` and bypass the gate.
 
+**Single-use override.** On a read-only connection the editor bar shows `Allow writes for next run`. Running
+with it on opens a dialog naming the database and the gate's reason; Confirm sends
+`Execute { allow_write: true }`, which skips gate and backstop for that one command. The toggle resets after
+that run, whatever its outcome. `allow_write` on a connection that is not read-only changes nothing.
+
+**Confirm before write** is a setting per database (`DbKey`), stored in `db_settings`; unset means off. On a
+`ContextChanged` to a database without a setting, reached through an `Acceptance` or `Production` profile,
+the app stores `on`. The explorer's database menu and the connection bar toggle it. When on, a script that `check_read_only` refuses opens a confirm
+dialog (database, reason, first lines of the script) before it is sent. The classifier is the gate itself.
+
+`ui::run_gate::decide` is the one pure function behind both dialogs.
+
+**Execution plans.** Estimated (`Explain { actual: false }`): `SET SHOWPLAN_XML ON` alone, the batches, then
+`SET SHOWPLAN_XML OFF` on every path; if `ON` fails nothing else is sent. Nothing executes, so it passes no
+gate, but on a read-only connection it still runs inside the backstop transaction. Actual plans execute:
+gate, backstop and confirm dialogs apply as for a run.
+
+## AI
+
+Enabler first: the app turns its own state into context, the user's provider turns context into text, the
+app turns text back into editor actions. No provider is built in; every user configures their own.
+
+```
+ app state ──ai::context::build──▶ AiContext ──render()──▶ prompt text ──ai::tasks::prompt(task)──▶
+ ai::runner (configured command, stdin → stdout, streamed) ──▶ answer text ──ai::tasks::sql_blocks──▶
+ [Insert] [Replace] [Run] (Run goes through the normal run gate and confirm)
+```
+
+- Provider kind (this round): **external command** — program + args (`claude -p`, `qwen`, a script).
+  Settings: `ai_providers` table (name, program, args as a JSON array, `local` flag, default).
+- Data boundary: the context always holds the database key and environment, the editor SQL and selection,
+  the last error, and table/column names and types of the objects the SQL names (from the completion
+  catalog). Result rows only when the user ticks `include results` for that request (max 50 rows, cells cut
+  at 200 chars). A profile with `ai_local_only` can only use providers flagged `local`.
+- Tasks: Ask (free text → SQL), Explain, Optimize, Format/clean up, Fix error. Every task asks for SQL in
+  ```` ```sql ```` fenced blocks; the panel offers Insert/Replace/Run per block.
+- Later rounds (not now): HTTP providers, the AI running read-only queries itself (tool loop), multi-turn.
+
 ## Identity of a database
 
 History and favorite tables belong to a database, not to a profile: `DbKey { server_name, database }` as
@@ -84,6 +134,10 @@ One SQLite file `<data dir>/mssql-ui/store.sqlite3`, WAL, `PRAGMA user_version` 
 | `profiles` | `id`, `folder`, `name`, `environment`, `host`, `port`, `database`, `user`, `trust_cert`, `encrypt`, `read_only` | `id` (no password column) |
 | `history` | `id`, `server_name`, `database`, `sql`, `first_run`, `last_run` (unix ms), `run_count`, `favorite` | unique `(server_name, database, sql)` |
 | `favorite_tables` | `server_name`, `database`, `schema`, `name` | all four |
+| `db_settings` (v2) | `server_name`, `database`, `confirm_writes` | `(server_name, database)` |
+| `ai_providers` (v2) | `id`, `name`, `program`, `args` (JSON array), `local`, `is_default` | `id` |
+| `tabs` (v2) | `position`, `title`, `sql` | `position` |
+| `profiles.ai_local_only` (v2) | `INTEGER NOT NULL DEFAULT 0` | — |
 
 Passwords: keychain service `mssql-ui`, account `profile-<id>`. `ConnConfig`'s `Debug` prints `***` for a
 password, so no panic, log or `{:?}` leaks one.
@@ -92,37 +146,58 @@ password, so no panic, log or `{:?}` leaks one.
 
 ```
 src/
-  lib.rs            pub mod sql; pub mod model; pub mod conn; pub mod db; pub mod store; pub mod ui;
+  lib.rs            pub mod sql; pub mod model; pub mod conn; pub mod db; pub mod store; pub mod ai; pub mod ui;
   main.rs           eframe::run_native → ui::app::App
   sql/mod.rs        pub mod batch; pub mod lex; pub mod readonly;
   sql/batch.rs      M-02
   sql/lex.rs        N-04
   sql/readonly.rs   N-05
-  model/mod.rs      pub mod result; pub mod cell;
+  model/mod.rs      pub mod result; pub mod cell; pub mod export; pub mod plan;
   model/result.rs   M-03
   model/cell.rs     M-04
   conn/mod.rs       pub mod config;
   conn/config.rs    M-05, N-03 (read_only, DbKey, redacted Debug)
   db/mod.rs         pub mod catalog; pub mod protocol; pub mod worker;
-  db/catalog.rs     N-06
-  db/protocol.rs    M-06, N-07
-  db/worker.rs      M-07, M-08, N-08 (gate, context, USE), N-09 (explore)
+  db/catalog.rs     N-06, P-07 (definition, completion catalog)
+  db/protocol.rs    M-06, N-07, P-04
+  db/worker.rs      M-07, M-08, N-08 (gate, context, USE), N-09 (explore), P-05 (allow_write, cancel),
+                    P-06 (explain), P-08 (definition, catalog)
   store/mod.rs      pub mod db; pub mod profiles; pub mod secrets; pub mod history; pub mod favorites;
+                    pub mod settings; pub mod tabs; pub mod ai;
   store/db.rs       N-10
-  store/profiles.rs N-11
+  store/profiles.rs N-11, P-03 (ai_local_only)
   store/secrets.rs  N-12
   store/history.rs  N-13
   store/favorites.rs N-14
+  store/settings.rs P-02 (db_settings; migration 2 in store/db.rs)
+  store/tabs.rs     P-22
+  store/ai.rs       P-28
+  model/export.rs   P-11
+  model/plan.rs     P-19
+  ai/mod.rs         pub mod context; pub mod tasks; pub mod runner;
+  ai/context.rs     P-25
+  ai/tasks.rs       P-26
+  ai/runner.rs      P-27
   ui/mod.rs         pub mod grid; pub mod editor; pub mod connect; pub mod session; pub mod profiles;
-                    pub mod explorer; pub mod history; pub mod app;
-  ui/grid.rs        M-09
-  ui/editor.rs      M-10, N-02 (Ctrl+Enter, Run button, set_text)
-  ui/connect.rs     M-11 (`validate`; `ConnectForm` removed by N-19)
+                    pub mod explorer; pub mod history; pub mod run_gate; pub mod cell_view; pub mod complete;
+                    pub mod palette; pub mod plan_view; pub mod tabs; pub mod ai_panel; pub mod settings;
+                    pub mod app;
+  ui/grid.rs        M-09, P-12 (selection, copy)
+  ui/editor.rs      M-10, N-02 (Ctrl+Enter, Run button, set_text), P-16 (completion popup, F12)
+  ui/connect.rs     M-11 (`validate`)
   ui/session.rs     M-12, N-15 (context)
-  ui/profiles.rs    N-17
-  ui/explorer.rs    N-16
+  ui/profiles.rs    N-17, P-03 (ai_local_only)
+  ui/explorer.rs    N-16, P-18 (Script definition, confirm-writes toggle)
   ui/history.rs     N-18
-  ui/app.rs         M-13, N-19 (profiles, history recording), N-20 (explorer, history panel)
+  ui/run_gate.rs    P-09
+  ui/cell_view.rs   P-13
+  ui/complete.rs    P-15
+  ui/palette.rs     P-17
+  ui/plan_view.rs   P-20
+  ui/tabs.rs        P-23
+  ui/ai_panel.rs    P-30
+  ui/settings.rs    P-29
+  ui/app.rs         M-13, N-19, N-20, P-10, P-14, P-18, P-21, P-24, P-31
 examples/bench_ingest.rs   M-14
 tests/live.rs              M-08, M-15, N-08, N-09 (ignored; MSSQL_TEST_HOST/PORT/PASSWORD, user sa)
 ```
@@ -218,14 +293,28 @@ pub struct Item { pub name: String, pub detail: String }   // detail: column typ
 pub fn quote_ident(name: &str) -> String;
 /// The query listing the children of `node` and its parameters (`@P1`, `@P2`, … in order).
 pub fn children_query(node: &Node) -> (String, Vec<String>);
+/// Every table, view, procedure and function of a database, with the columns of tables and views.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CatalogObject { pub schema: String, pub name: String, pub kind: ObjectKind, pub columns: Vec<Item> }
+/// The source of a view, procedure or function (`OBJECT_DEFINITION`), or a `CREATE TABLE` built from the
+/// columns and primary key of a table; one row, one column.
+pub fn definition_query(database: &str, schema: &str, object: &str) -> (String, Vec<String>);
+/// One row per (object, column) of `database`; objects without columns (procedures) have one row with NULL column.
+pub fn catalog_query(database: &str) -> String;
+pub async fn definition(client: &mut Client<Compat<TcpStream>>, database: &str, schema: &str, object: &str) -> Result<String, String>;
+pub async fn catalog(client: &mut Client<Compat<TcpStream>>, database: &str) -> Result<Vec<CatalogObject>, String>;
 /// Runs `children_query(node)` on `client` and collects one `Item` per row (columns: name, detail).
 pub async fn children(client: &mut tiberius::Client<tokio_util::compat::Compat<tokio::net::TcpStream>>, node: &Node)
     -> Result<Vec<Item>, String>;
 
 // db/protocol.rs
 pub enum Command {
-    Connect(ConnConfig), Execute { query_id: u64, sql: String },
+    Connect(ConnConfig),
+    Execute { query_id: u64, sql: String, allow_write: bool },   // allow_write: single-use read-only override
+    Explain { query_id: u64, sql: String, actual: bool },        // estimated: SHOWPLAN_XML; actual: STATISTICS XML
     Explore { request_id: u64, node: Node }, UseDatabase(String),
+    Definition { request_id: u64, database: String, schema: String, object: String },
+    LoadCatalog { database: String },
     Disconnect, Shutdown,
 }
 #[derive(Debug)]
@@ -241,6 +330,10 @@ pub enum Event {
     Explored { request_id: u64, node: Node, items: Vec<Item> },
     ExploreFailed { request_id: u64, node: Node, message: String },
     UseFailed { database: String, message: String },
+    Plan { query_id: u64, xml: Vec<String> },                     // one showplan per statement
+    Definition { request_id: u64, text: String },
+    DefinitionFailed { request_id: u64, message: String },
+    Catalog { database: String, objects: Vec<CatalogObject> },
 }
 /// Collects rows into chunks; a chunk is ready at `max_rows` rows or `max_age` after its first row.
 pub struct Batcher { /* private */ }
@@ -252,7 +345,10 @@ impl Batcher {
 }
 
 // db/worker.rs
-pub struct WorkerHandle { pub commands: std::sync::mpsc::Sender<Command>, pub events: std::sync::mpsc::Receiver<Event> }
+pub struct WorkerHandle {
+    pub commands: std::sync::mpsc::Sender<Command>, pub events: std::sync::mpsc::Receiver<Event>,
+    pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,   // set by the UI; cancels the running query
+}
 /// Starts the DB thread. `notify` is called after every event sent (UI passes ctx.request_repaint).
 pub fn spawn(notify: impl Fn() + Send + 'static) -> WorkerHandle;
 
@@ -317,7 +413,6 @@ impl Store {
 
 // ui/grid.rs
 pub fn column_widths(rs: &ResultSet, sample_rows: usize, char_width: f32, min: f32, max: f32) -> Vec<f32>;
-pub fn show_grid(ui: &mut egui::Ui, rs: &ResultSet, widths: &[f32]);
 
 // ui/editor.rs
 /// The SQL to run: the selected text if the selection is non-empty, else the whole buffer.
@@ -326,7 +421,7 @@ pub struct Editor { pub text: String, /* private: selection */ }
 impl Editor {
     pub fn new() -> Self;
     pub fn set_text(&mut self, text: String);                     // replaces the buffer, clears the selection
-    pub fn show(&mut self, ui: &mut egui::Ui) -> Option<String>;  // Some(sql) on Ctrl+Enter or the Run button
+    // show(ui, catalog) -> Option<EditorAction>: see the editor additions below
 }
 
 // ui/connect.rs
@@ -336,16 +431,15 @@ pub fn validate(cfg: &ConnConfig) -> Result<(), String>;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Status { Idle, Running { rows: u64 }, Done { rows: u64, elapsed: std::time::Duration }, Failed(String) }
 #[derive(Default)]
-pub struct Session {
+pub struct Session {               // holds no rows: result rows live only in the tab that ran the query
     pub server: Option<String>,   // Some(version line) while connected
     pub context: Option<DbKey>,   // the database queries run in, while connected
     pub query_id: u64,            // id of the latest query; events of older queries are ignored
-    pub sets: Vec<ResultSet>,     // result sets of the latest query, by set_index
-    pub status: Status,           // Default = Idle
+    pub status: Status,           // Default = Idle; Running counts rows of `Rows` events
     pub connect_error: Option<String>,
 }
 impl Session {
-    pub fn start_query(&mut self) -> u64;   // query_id += 1, sets cleared, status Running{0}; returns the new id
+    pub fn start_query(&mut self) -> u64;   // query_id += 1, status Running{0}; returns the new id
     pub fn is_running(&self) -> bool;
     pub fn apply(&mut self, ev: Event);     // Explored/ExploreFailed/UseFailed: no change (the app routes them)
 }
@@ -364,7 +458,9 @@ pub fn grouped(profiles: &[Profile]) -> Vec<(&str, Vec<&Profile>)>;
 pub fn environment_color(env: Environment) -> egui::Color32;
 
 // ui/explorer.rs — the object tree, loaded lazily
-pub enum ExplorerAction { Send(Command), InsertSql(String), ToggleFavorite { database: String, table: TableRef } }
+pub enum ExplorerAction { Send(Command), InsertSql(String), ToggleFavorite { database: String, table: TableRef },
+                          ScriptDefinition { database: String, schema: String, name: String },
+                          SetConfirmWrites { database: String, on: bool } }
 pub struct Explorer { /* private */ }
 impl Explorer {
     pub fn new() -> Self;
@@ -372,7 +468,8 @@ impl Explorer {
     pub fn request(&mut self, node: Node) -> Option<Command>;  // Explore for a node neither loaded nor loading
     pub fn apply(&mut self, ev: &Event) -> bool;               // true when it was an answer this explorer awaited
     pub fn show(&mut self, ui: &mut egui::Ui, current_db: Option<&str>,
-                favorites: &std::collections::BTreeMap<String, Vec<TableRef>>) -> Vec<ExplorerAction>;
+                favorites: &std::collections::BTreeMap<String, Vec<TableRef>>,
+                confirm_writes: &std::collections::BTreeMap<String, bool>) -> Vec<ExplorerAction>;
 }
 /// `SELECT TOP (1000) * FROM [db].[schema].[table];`
 pub fn select_top_sql(database: &str, table: &TableRef) -> String;
@@ -395,6 +492,191 @@ pub fn relative_time(now_ms: i64, then_ms: i64) -> String;
 pub struct App { /* private */ }
 impl App { pub fn new(cc: &eframe::CreationContext<'_>) -> Self; }
 impl eframe::App for App { /* … */ }
+```
+
+### Interfaces: settings, tabs, AI, export, plans, editor tools (fixed)
+
+```rust
+// store/settings.rs (schema v2 in store/db.rs: db_settings, ai_providers, tabs, profiles.ai_local_only)
+impl Store {
+    /// The stored confirm-before-write setting of a database; None = never set.
+    pub fn confirm_writes(&self, key: &DbKey) -> Result<Option<bool>, StoreError>;
+    pub fn set_confirm_writes(&self, key: &DbKey, on: bool) -> Result<(), StoreError>;
+}
+// store/profiles.rs: Profile gains `pub ai_local_only: bool` (stored, default false)
+
+// store/tabs.rs
+#[derive(Clone, Debug, PartialEq)]
+pub struct SavedTab { pub title: String, pub sql: String }
+impl Store {
+    pub fn tabs(&self) -> Result<Vec<SavedTab>, StoreError>;               // by position
+    pub fn save_tabs(&self, tabs: &[SavedTab]) -> Result<(), StoreError>;  // replaces all, one transaction
+}
+
+// store/ai.rs
+#[derive(Clone, Debug, PartialEq)]
+pub struct AiProvider { pub id: Option<i64>, pub name: String, pub program: String, pub args: Vec<String>,
+                        pub local: bool, pub is_default: bool }
+impl Store {
+    pub fn ai_providers(&self) -> Result<Vec<AiProvider>, StoreError>;           // by name
+    pub fn save_ai_provider(&self, p: &AiProvider) -> Result<i64, StoreError>;   // is_default true clears it on the others
+    pub fn delete_ai_provider(&self, id: i64) -> Result<(), StoreError>;
+}
+
+// model/export.rs — streaming writers, no whole-file String
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format { Csv, Tsv, Json, Markdown, Insert }
+impl Format { pub const ALL: [Format; 5]; pub fn extension(self) -> &'static str; pub fn label(self) -> &'static str; }
+/// Writes `rows` (all when None) of `rs` in `format`; `table` names the target of Insert ("[dbo].[t]").
+pub fn export(rs: &ResultSet, rows: Option<std::ops::Range<usize>>, format: Format, table: &str,
+              out: &mut dyn std::io::Write) -> std::io::Result<()>;
+
+// model/plan.rs — one showplan XML as a tree
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlanNode {
+    pub physical_op: String, pub logical_op: String, pub object: Option<String>,   // "[db].[s].[t].[ix]"
+    pub estimated_rows: f64, pub actual_rows: Option<u64>, pub subtree_cost: f64, pub own_cost: f64,
+    pub warnings: Vec<String>, pub children: Vec<PlanNode>,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct Plan { pub statement: String, pub total_cost: f64, pub roots: Vec<PlanNode> }
+pub fn parse_showplan(xml: &str) -> Result<Vec<Plan>, String>;   // one Plan per StmtSimple
+
+// ui/run_gate.rs
+#[derive(Clone, Debug, PartialEq)]
+pub enum Gate { Run { allow_write: bool }, Confirm { kind: ConfirmKind, reason: String } }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfirmKind { Override, Write }
+/// What a run request does: `read_only` and `override_on` of the connection, `confirm_writes` of the database.
+pub fn decide(sql: &str, read_only: bool, override_on: bool, confirm_writes: bool) -> Gate;
+pub struct ConfirmDialog { /* private: sql, database, kind, reason */ }
+impl ConfirmDialog {
+    pub fn new(sql: String, database: String, kind: ConfirmKind, reason: String) -> Self;
+    pub fn show(&mut self, ctx: &egui::Context) -> Option<bool>;   // Some(true) confirm, Some(false) cancel
+    pub fn sql(&self) -> &str;
+    pub fn kind(&self) -> ConfirmKind;
+}
+
+// ui/grid.rs additions
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Selection { pub row: usize, pub col: usize }
+/// Draws the grid; clicking a cell selects it. Returns the selection after this frame.
+pub fn show_grid(ui: &mut egui::Ui, rs: &ResultSet, widths: &[f32], selected: Option<Selection>) -> Option<Selection>;
+/// TSV of one row (no header), for Ctrl+C on a row.
+pub fn row_tsv(rs: &ResultSet, row: usize) -> String;
+
+// ui/cell_view.rs
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pretty { Json, Xml, Text }
+/// Detects JSON (object/array) or XML (starts with '<'), returns the pretty text; Text when neither parses.
+pub fn prettify(text: &str) -> (Pretty, String);
+pub fn show_cell(ui: &mut egui::Ui, column: &str, value: Option<&str>);   // NULL shown as "NULL"
+
+// ui/complete.rs — completion engine (pure)
+#[derive(Clone, Debug, PartialEq)]
+pub struct Candidate { pub label: String, pub insert: String, pub detail: String }
+/// Candidates at `cursor` (char index) of `text`: after FROM/JOIN/UPDATE/INTO tables and views; after `x.`
+/// the columns of the table aliased or named `x`; else keywords, tables, and columns of the tables in FROM.
+/// The word before the cursor filters (case-insensitive prefix, then substring). At most `limit`.
+pub fn complete(text: &str, cursor: usize, catalog: &[CatalogObject], limit: usize) -> (std::ops::Range<usize>, Vec<Candidate>);
+/// The identifier (`[s].[t]`, `s.t`, `t`) under `cursor`, for go-to-definition.
+pub fn identifier_at(text: &str, cursor: usize) -> Option<(Option<String>, String)>;
+
+// ui/editor.rs additions
+pub enum EditorAction { Run(String), Explain { sql: String, actual: bool }, GoToDefinition { schema: Option<String>, name: String } }
+impl Editor {
+    /// Ctrl+Enter / Run → Run; Ctrl+L → Explain{actual:false}; Ctrl+Shift+L → Explain{actual:true};
+    /// F12 → GoToDefinition; Ctrl+Space or typing a word char opens the completion popup over `catalog`.
+    pub fn show(&mut self, ui: &mut egui::Ui, catalog: &[CatalogObject]) -> Option<EditorAction>;
+}
+
+// ui/palette.rs — Ctrl+P quick object search
+pub struct Palette { /* private: open, query, selected */ }
+pub enum PaletteAction { SelectTop { schema: String, name: String }, Definition { schema: String, name: String }, InsertName(String) }
+impl Palette { pub fn new() -> Self; pub fn open(&mut self); pub fn show(&mut self, ctx: &egui::Context, catalog: &[CatalogObject]) -> Option<PaletteAction>; }
+/// Objects matching `query` best first: exact name, prefix, word-start ("ord li" → order_lines), substring.
+pub fn rank<'a>(query: &str, catalog: &'a [CatalogObject], limit: usize) -> Vec<&'a CatalogObject>;
+
+// ui/plan_view.rs
+pub fn show_plan(ui: &mut egui::Ui, plan: &Plan);   // tree; per node op, object, rows (est/actual), cost % bar, warnings
+/// Share of the plan's total cost spent in this node itself, 0..=1.
+pub fn cost_share(node: &PlanNode, total: f64) -> f32;
+
+// ui/tabs.rs — editor tabs; results stay with the tab that ran them
+pub struct Tab { pub title: String, pub editor: Editor, pub sets: Vec<ResultSet>, pub status: Status,
+                 pub plans: Vec<Plan>, pub pinned: Vec<(String, ResultSet)> }
+pub struct Tabs { /* private: tabs, active, running: Option<(usize, u64)> */ }
+impl Tabs {
+    pub fn new(saved: Vec<SavedTab>) -> Self;                 // at least one tab
+    pub fn active(&mut self) -> &mut Tab;
+    pub fn add(&mut self) -> usize; pub fn close(&mut self, index: usize); pub fn select(&mut self, index: usize);
+    /// Marks the active tab as running `query_id`; its sets and plans are cleared.
+    pub fn start(&mut self, query_id: u64);
+    /// The tab running `query_id`, if any (results of a query go there, whichever tab is active).
+    pub fn running(&mut self, query_id: u64) -> Option<&mut Tab>;
+    pub fn finish(&mut self);
+    pub fn pin(&mut self, set_index: usize);                 // copies a set of the active tab into its pinned list
+    pub fn saved(&self) -> Vec<SavedTab>;
+    pub fn show_bar(&mut self, ui: &mut egui::Ui);           // tab strip: select, close (×), add (+), rename (double-click)
+}
+
+// ai/context.rs
+#[derive(Clone, Debug, PartialEq)]
+pub struct AiContext {
+    pub database: Option<DbKey>, pub environment: Option<Environment>, pub read_only: bool,
+    pub sql: String, pub selection: Option<String>, pub last_error: Option<String>,
+    pub tables: Vec<CatalogObject>,                          // the objects the SQL names, with columns
+    pub result: Option<ResultSummary>,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResultSummary { pub columns: Vec<ColumnMeta>, pub row_count: usize, pub rows: Vec<Vec<Option<String>>> }
+pub struct ContextInput<'a> {
+    pub database: Option<&'a DbKey>, pub environment: Option<Environment>, pub read_only: bool,
+    pub sql: &'a str, pub selection: Option<&'a str>, pub last_error: Option<&'a str>,
+    pub catalog: &'a [CatalogObject], pub result: Option<&'a ResultSet>, pub include_rows: bool,
+}
+/// Rows only when include_rows (max 50 rows, cells cut at 200 chars); tables = catalog objects the SQL names.
+pub fn build(input: &ContextInput<'_>) -> AiContext;
+impl AiContext { pub fn render(&self) -> String; }        // stable Markdown sections, schema before volatile parts
+
+// ai/tasks.rs
+#[derive(Clone, Debug, PartialEq)]
+pub enum Task { Ask(String), Explain, Optimize, Format, FixError }
+/// The full prompt: role + rules (T-SQL for SQL Server, answer SQL in ```sql blocks, never invent tables)
+/// + rendered context + the task.
+pub fn prompt(task: &Task, context: &AiContext) -> String;
+/// Every ```sql (or untagged ```) fenced block of `answer`, trimmed, in order.
+pub fn sql_blocks(answer: &str) -> Vec<String>;
+
+// ai/runner.rs — one AI thread, one request at a time
+pub enum AiCommand { Run { request_id: u64, provider: AiProvider, prompt: String }, Cancel, Shutdown }
+#[derive(Debug)]
+pub enum AiEvent { Chunk { request_id: u64, text: String }, Done { request_id: u64 },
+                   Failed { request_id: u64, message: String } }
+pub struct AiHandle { pub commands: std::sync::mpsc::Sender<AiCommand>, pub events: std::sync::mpsc::Receiver<AiEvent> }
+/// Starts the AI thread; `notify` after every event. A request runs `provider.program` with `provider.args`,
+/// the prompt on stdin, stdout streamed in chunks; non-zero exit → Failed with the last stderr lines;
+/// 300 s without output → Failed("timeout"); Cancel kills the process.
+pub fn spawn(notify: impl Fn() + Send + 'static) -> AiHandle;
+
+// ui/settings.rs — AI provider settings window
+pub enum SettingsAction { Save(AiProvider), Delete(i64) }
+pub struct Settings { /* private */ }
+impl Settings { pub fn new(providers: Vec<AiProvider>) -> Self; pub fn set_providers(&mut self, p: Vec<AiProvider>);
+                pub fn show(&mut self, ctx: &egui::Context, open: &mut bool) -> Option<SettingsAction>; }
+/// `program` + args split shell-like (quotes respected), for the single "command" text field.
+pub fn split_command(line: &str) -> Result<(String, Vec<String>), String>;
+
+// ui/ai_panel.rs
+pub enum AiAction { Request { task: Task, include_rows: bool, provider_id: i64 }, Cancel,
+                    Insert(String), Replace(String), Run(String) }
+pub struct AiPanel { /* private: input, answer, request_id, running, include_rows, provider */ }
+impl AiPanel {
+    pub fn new() -> Self;
+    pub fn apply(&mut self, ev: &AiEvent);                 // chunks of the current request append; others ignored
+    pub fn started(&mut self, request_id: u64);
+    pub fn show(&mut self, ui: &mut egui::Ui, providers: &[&AiProvider], has_error: bool) -> Option<AiAction>;
+}
 ```
 
 ## Window layout
@@ -426,6 +708,6 @@ impl eframe::App for App { /* … */ }
 
 ## Deferred scope (no card touches this)
 
-Query cancel, timeouts, Windows/Kerberos auth, syntax highlighting, autocomplete, CSV/clipboard export, cell
-viewer, multiple editor tabs, confirm-before-write on prod, execution plans, quick object search, sync
-between machines, multiple connections, editing data, result sorting/filtering.
+Query timeouts, Windows/Kerberos auth, syntax highlighting, SQL formatter (the AI formats), snippets,
+parameters, comparing results or plans, HTTP AI providers, AI tool loop, sync between machines, multiple
+connections, editing data, result sorting/filtering.

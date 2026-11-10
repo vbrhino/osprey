@@ -1,0 +1,44 @@
+---
+id: P-14
+title: App: export menu, cell viewer, copy
+type: build
+complexity: standard
+depends_on: [P-10, P-12, P-13]
+reviews:
+  architecture: pending
+  code-guidelines: pending
+  functional: pending
+  test-coverage: pending
+---
+
+## Story
+
+As a user, I want to export a result set to a file, copy it, and see a selected cell in a viewer, so that results leave the app in the shape I need.
+
+## Scope
+
+- `src/ui/app.rs`: results toolbar, export thread, cell viewer panel, tests
+
+## Out of scope
+
+- pinning (P-24)
+
+## Acceptance criteria
+
+- [ ] the results toolbar has `Export ▾` (one entry per `Format`) and `Copy ▾` (one per format, whole set)
+- [ ] export: `rfd::FileDialog` save dialog with the format's extension and a name `result-<n>.<ext>`; the write runs on a thread with a clone of the set; the status shows `exporting…` then `exported N rows to <file>` or the error
+- [ ] copy: writes the whole set in the chosen format to the clipboard; above 100 000 rows it asks to export instead
+- [ ] a selected cell shows in a bottom panel via `show_cell` (resizable, closable)
+- [ ] INSERT exports name the table `[dbo].[export]` unless the SQL is a single `SELECT … FROM x`, then `x` (best effort, tested)
+
+## Artifacts
+
+- brief (= plan): `.kanban/briefs/P-14.md`
+- design: `.kanban/architecture.md`
+- reports: `.kanban/reports/P-14-*.md`
+
+## Log
+
+- 2026-11-10 `1-requirement` — card written from the user's second feedback round (single-use read-only override, confirm before write per database, cancel, completion, quick search, cell viewer, export/copy, tabs and pinned results, execution plans, definitions, AI via a configured command).
+- 2026-11-10 `2-plan` — brief written by the overseer (plan = brief).
+- 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.

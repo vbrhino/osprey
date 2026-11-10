@@ -1,0 +1,45 @@
+---
+id: P-11
+title: Export: CSV, TSV, JSON, Markdown, INSERT
+type: build
+complexity: standard
+depends_on: [P-01]
+reviews:
+  architecture: pending
+  code-guidelines: pending
+  functional: pending
+  test-coverage: pending
+---
+
+## Story
+
+As a user, I want to export or copy results as CSV, TSV, JSON, Markdown or INSERT statements, so that data goes into tickets, spreadsheets and scripts.
+
+## Scope
+
+- `src/model/export.rs`: `Format`, `export`, tests
+
+## Out of scope
+
+- dialogs and clipboard (P-12, P-14)
+
+## Acceptance criteria
+
+- [ ] CSV: RFC 4180 — header row; a field with `,`, `"`, CR or LF is quoted and `"` doubled; NULL is an empty field; lines end in `\r\n`
+- [ ] TSV: header row; tab, CR, LF in a value become a space; NULL is empty; lines end in `\n`
+- [ ] JSON: an array of objects keyed by column name, NULL as `null`, all values as strings (cell text is already formatted); duplicate column names get `_2`, `_3`
+- [ ] Markdown: header, `---` row, `|` in values escaped as `\|`, newlines as `<br>`; NULL as `NULL`
+- [ ] INSERT: one `INSERT INTO <table> ([c1], [c2]) VALUES (N'…', NULL);` per row, `'` doubled, column names through `quote_ident`
+- [ ] `rows: Some(range)` writes only that range; the writer streams row by row (no whole-output `String`)
+
+## Artifacts
+
+- brief (= plan): `.kanban/briefs/P-11.md`
+- design: `.kanban/architecture.md`
+- reports: `.kanban/reports/P-11-*.md`
+
+## Log
+
+- 2026-11-10 `1-requirement` — card written from the user's second feedback round (single-use read-only override, confirm before write per database, cancel, completion, quick search, cell viewer, export/copy, tabs and pinned results, execution plans, definitions, AI via a configured command).
+- 2026-11-10 `2-plan` — brief written by the overseer (plan = brief).
+- 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.

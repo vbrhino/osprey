@@ -1,0 +1,42 @@
+---
+id: P-28
+title: Store: AI providers
+type: build
+complexity: mechanical
+depends_on: [P-02]
+reviews:
+  architecture: pending
+  code-guidelines: pending
+  functional: pending
+  test-coverage: pending
+---
+
+## Story
+
+As a user, I want my AI provider commands saved, one of them the default, so that the AI panel knows what to run.
+
+## Scope
+
+- `src/store/ai.rs`: `AiProvider`, the three methods, tests
+
+## Out of scope
+
+- UI (P-29)
+
+## Acceptance criteria
+
+- [ ] `args` round-trip as a JSON array (spaces, quotes, unicode kept)
+- [ ] saving one with `is_default: true` clears `is_default` on all others in the same transaction
+- [ ] `ai_providers()` by name; delete removes one; a malformed `args` value loads as an error, not a panic
+
+## Artifacts
+
+- brief (= plan): `.kanban/briefs/P-28.md`
+- design: `.kanban/architecture.md`
+- reports: `.kanban/reports/P-28-*.md`
+
+## Log
+
+- 2026-11-10 `1-requirement` — card written from the user's second feedback round (single-use read-only override, confirm before write per database, cancel, completion, quick search, cell viewer, export/copy, tabs and pinned results, execution plans, definitions, AI via a configured command).
+- 2026-11-10 `2-plan` — brief written by the overseer (plan = brief).
+- 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
