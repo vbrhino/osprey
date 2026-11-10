@@ -5,10 +5,10 @@ type: build
 complexity: hard
 depends_on: [P-07]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -25,13 +25,13 @@ As a user typing SQL, I want table, column and keyword suggestions from the real
 
 ## Acceptance criteria
 
-- [ ] after `FROM`, `JOIN`, `UPDATE`, `INTO` (also after `,` in a FROM list): tables and views, `schema.name` inserted as `[schema].[name]` unless the schema is `dbo` (then `[name]`)
-- [ ] after `x.` where `x` is an alias (`FROM t x`, `FROM t AS x`) or a table name in the statement: the columns of that table, in column order
-- [ ] elsewhere: columns of the tables in the statement's FROM/JOIN, then tables, then T-SQL keywords
-- [ ] the word before the cursor filters: case-insensitive prefix matches first, then substring; the returned range is that word, so accepting replaces it
-- [ ] inside a string or comment: no candidates
-- [ ] `identifier_at` returns `(Some("s"), "t")` for `[s].[t]` and `s.t`, `(None, "t")` for `t`, with the cursor anywhere in it
-- [ ] 1 000 objects × 20 columns: `complete` runs in < 2 ms (release; test with a timing assert behind `#[ignore]`)
+- [x] after `FROM`, `JOIN`, `UPDATE`, `INTO` (also after `,` in a FROM list): tables and views, `schema.name` inserted as `[schema].[name]` unless the schema is `dbo` (then `[name]`)
+- [x] after `x.` where `x` is an alias (`FROM t x`, `FROM t AS x`) or a table name in the statement: the columns of that table, in column order
+- [x] elsewhere: columns of the tables in the statement's FROM/JOIN, then tables, then T-SQL keywords
+- [x] the word before the cursor filters: case-insensitive prefix matches first, then substring; the returned range is that word, so accepting replaces it
+- [x] inside a string or comment: no candidates
+- [x] `identifier_at` returns `(Some("s"), "t")` for `[s].[t]` and `s.t`, `(None, "t")` for `t`, with the cursor anywhere in it
+- [x] 1 000 objects × 20 columns: `complete` runs in < 2 ms (release; test with a timing assert behind `#[ignore]`)
 
 ## Artifacts
 
@@ -52,3 +52,4 @@ As a user typing SQL, I want table, column and keyword suggestions from the real
 - 2026-11-10 14:48 overseer: back to 4-implement; timed-out partial rewrite (deleted the tests) discarded, saved outside the repo; code-guidelines r1 nits overruled (style/alloc, perf test is the bar)
 - 2026-11-10 14:48 kanban-flow: implement on local
 - 2026-11-10 15:24 kanban-flow: facets accept after 2 round(s) on local; merged; functional review: overseer
+- 2026-11-10 15:59 overseer: functional accept — 17 tests incl. FROM-list comma, [bracket word, comma outside FROM; code-guidelines nits overruled (perf test is the bar) → 6-done
