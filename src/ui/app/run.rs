@@ -18,7 +18,7 @@ impl App {
     pub(super) fn retire_run_state(&mut self) {
         self.confirm = None;
         self.override_on = false;
-        self.confirm_writes = false;
+        self.confirm_writes.clear();
     }
     /// Whether the open connection is one the worker gates: the profile it was made from.
     pub(super) fn read_only(&self) -> bool {
@@ -36,57 +36,61 @@ impl App {
                 Environment::Acceptance | Environment::Production
             )
         });
-        let Some(store) = self.store.as_ref() else {
-            self.confirm_writes = false;
-            return;
-        };
-        match store.confirm_writes(key) {
-            Ok(Some(on)) => {
-                self.confirm_writes = on;
+        let stored = self.store.as_ref().map(|store| store.confirm_writes(key));
+        let on = match stored {
+            Some(Ok(Some(on))) => {
                 self.settings_error = None;
+                on
             }
-            Ok(None) if sensitive => match store.set_confirm_writes(key, true) {
-                Ok(()) => {
-                    self.confirm_writes = true;
-                    self.settings_error = None;
+            // A database reached through a sensitive environment is asked about before it writes;
+            // the default is stored so the tree shows the check that goes with it.
+            Some(Ok(None)) if sensitive => {
+                match self
+                    .store
+                    .as_ref()
+                    .map(|store| store.set_confirm_writes(key, true))
+                {
+                    Some(Ok(())) => {
+                        self.settings_error = None;
+                        true
+                    }
+                    Some(Err(error)) => {
+                        self.settings_error = Some(format!("confirm writes is not saved: {error}"));
+                        false
+                    }
+                    None => false,
                 }
-                Err(error) => {
-                    self.confirm_writes = false;
-                    self.settings_error = Some(format!("confirm writes is not saved: {error}"));
-                }
-            },
-            Ok(None) => {
-                self.confirm_writes = false;
+            }
+            Some(Ok(None)) => {
                 self.settings_error = None;
+                false
             }
             // A setting that cannot be read is unknown, and an unknown database of a sensitive
             // environment is asked about rather than trusted.
-            Err(error) => {
-                self.confirm_writes = sensitive;
+            Some(Err(error)) => {
                 self.settings_error = Some(format!("confirm writes is not shown: {error}"));
+                sensitive
             }
-        }
+            // Without a store there is nothing to keep, and the gate itself still refuses what it
+            // refuses.
+            None => false,
+        };
+        self.confirm_writes.insert(key.database.clone(), on);
     }
     /// Turns confirm-before-write for the database queries run in over in the store, and shows what
     /// the store took; a store that refuses leaves the bar on what it still holds, and an app with no
     /// store at all already says in red why nothing is saved.
     pub(super) fn toggle_confirm_writes(&mut self) {
-        let Some(key) = self.session.context.clone() else {
+        let Some(database) = self
+            .session
+            .context
+            .as_ref()
+            .map(|context| context.database.clone())
+        else {
             return;
         };
-        let Some(store) = self.store.as_ref() else {
-            return;
-        };
-        let on = !self.confirm_writes;
-        match store.set_confirm_writes(&key, on) {
-            Ok(()) => {
-                self.confirm_writes = on;
-                self.settings_error = None;
-            }
-            Err(error) => {
-                self.settings_error = Some(format!("confirm writes is not saved: {error}"));
-            }
-        }
+        let on = !self.confirm_writes_on();
+        self.set_confirm_writes(&database, on);
     }
     /// Starts `sql` as a query, through the run gate: what the gate wants asked about opens a dialog
     /// instead of running. A query already running, a question already open, or no connection to run
@@ -99,7 +103,7 @@ impl App {
             &sql,
             self.read_only(),
             self.override_on,
-            self.confirm_writes,
+            self.confirm_writes_on(),
         ) {
             Gate::Run { allow_write } => self.send_run(sql, allow_write),
             Gate::Confirm { kind, reason } => {

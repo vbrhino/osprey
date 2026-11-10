@@ -69,7 +69,7 @@ impl App {
         let mut disconnect = false;
         let mut toggle_writes = false;
         let has_database = self.session.context.is_some();
-        let writes_confirmed = self.confirm_writes;
+        let writes_confirmed = self.confirm_writes_on();
 
         egui::Frame::new()
             .fill(color)
@@ -163,7 +163,10 @@ impl App {
         let actions = egui::Panel::left("explorer")
             .resizable(true)
             .default_size(EXPLORER_WIDTH)
-            .show(ui, |ui| self.explorer.show(ui, current_db, &self.favorites))
+            .show(ui, |ui| {
+                self.explorer
+                    .show(ui, current_db, &self.favorites, &self.confirm_writes)
+            })
             .inner;
         for action in actions {
             self.apply_explorer_action(action);
@@ -230,6 +233,7 @@ impl App {
             .chain(self.favorites_error.iter())
             .chain(self.use_error.iter())
             .chain(self.settings_error.iter())
+            .chain(self.definition_error.iter())
         {
             ui.colored_label(color, error);
         }

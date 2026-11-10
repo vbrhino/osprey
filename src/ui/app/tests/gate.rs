@@ -53,7 +53,7 @@ fn cancelling_the_dialog_sends_and_records_nothing() {
     let key = test_key("reporting");
     events.send(Event::ContextChanged(key.clone())).unwrap();
     app.drain_events();
-    assert!(app.confirm_writes, "prod asks before it writes");
+    assert!(app.confirm_writes_on(), "prod asks before it writes");
 
     app.run("DELETE FROM t".to_owned());
     assert_eq!(
@@ -79,10 +79,7 @@ fn cancelling_the_dialog_sends_and_records_nothing() {
     frame_of(|ui| app.show_confirm(ui), &ctx, vec![esc()]);
 
     assert!(app.confirm.is_none(), "the answered dialog is gone");
-    assert!(
-        sent.try_recv().is_err(),
-        "a cancelled question sends no command"
-    );
+    assert!(no_run_sent(&sent), "a cancelled question sends no run");
     assert!(
         store(&app)
             .history(&key, "", 10)
@@ -172,7 +169,7 @@ fn a_sensitive_database_starts_confirming_writes_only_when_unset() {
             Some(true),
             "{environment:?} starts confirming writes"
         );
-        assert!(app.confirm_writes, "and the app shows what it stored");
+        assert!(app.confirm_writes_on(), "and the app shows what it stored");
 
         events.send(Event::ContextChanged(chosen)).unwrap();
         app.drain_events();
@@ -183,7 +180,7 @@ fn a_sensitive_database_starts_confirming_writes_only_when_unset() {
             Some(false),
             "{environment:?} leaves a stored choice alone"
         );
-        assert!(!app.confirm_writes, "the app follows the store");
+        assert!(!app.confirm_writes_on(), "the app follows the store");
     }
 
     let (mut app, _sent, events) = app_on_test_channels();
@@ -196,7 +193,7 @@ fn a_sensitive_database_starts_confirming_writes_only_when_unset() {
         None,
         "a local database gets no setting at all"
     );
-    assert!(!app.confirm_writes, "unset means off");
+    assert!(!app.confirm_writes_on(), "unset means off");
 }
 
 // a setting the store will not answer is unknown, and an unknown database of a sensitive
@@ -222,7 +219,7 @@ fn an_unreadable_setting_still_confirms_a_sensitive_database() {
     app.drain_events();
 
     assert!(
-        app.confirm_writes,
+        app.confirm_writes_on(),
         "prod is asked about when its setting cannot be read"
     );
     let drawn = texts(|ui| app.show_status(ui));
@@ -254,7 +251,7 @@ fn a_default_the_store_refuses_leaves_the_database_unconfirmed_and_says_so() {
     app.drain_events();
 
     assert!(
-        !app.confirm_writes,
+        !app.confirm_writes_on(),
         "a default that was not stored confirms nothing"
     );
     let drawn = texts(|ui| app.show_status(ui));
@@ -322,7 +319,7 @@ fn a_database_switch_or_a_new_connection_retires_the_question_and_the_override()
     );
     assert!(no_run_sent(&sent), "and nothing runs with it");
     assert!(
-        app.confirm_writes,
+        app.confirm_writes_on(),
         "the switch takes the setting of the database it landed in"
     );
 
@@ -343,7 +340,7 @@ fn a_database_switch_or_a_new_connection_retires_the_question_and_the_override()
         "and it retires the override ticked for it"
     );
     assert!(
-        !app.confirm_writes,
+        !app.confirm_writes_on(),
         "and the setting of the database it ran in"
     );
 
