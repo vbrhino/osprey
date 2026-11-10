@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [N-01]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -26,13 +26,13 @@ As the explorer, I want one query per tree level (databases, schemas, objects, c
 
 ## Acceptance criteria
 
-- [ ] `quote_ident("a]b")` is `[a]]b]`
-- [ ] `Databases` lists `sys.databases` the login can access (`HAS_DBACCESS(name) = 1`), detail = `state_desc`, by name
-- [ ] `Schemas { database }` lists schemas of that database holding at least one table, view, procedure or function, by name; the database name appears only via `quote_ident`
-- [ ] `Objects` lists one kind (`U`; `V`; `P`,`PC`; `FN`,`IF`,`TF`,`FS`,`FT`) of one schema, by name; the schema name is parameter `@P1`
-- [ ] `Columns` lists columns in `column_id` order; detail like `nvarchar(50) null`, `varchar(max) not null`, `decimal(18,2) null`, `int not null`; the object is located by `OBJECT_ID(@P1)` with `@P1` = `[db].[schema].[object]` built with `quote_ident`
-- [ ] no name ever appears in the SQL text except through `quote_ident` (test with a name containing `]`, `'` and `;`)
-- [ ] `children` runs the query with its parameters via `Client::query` and maps NULL detail to `""`; an error becomes its message
+- [x] `quote_ident("a]b")` is `[a]]b]`
+- [x] `Databases` lists `sys.databases` the login can access (`HAS_DBACCESS(name) = 1`), detail = `state_desc`, by name
+- [x] `Schemas { database }` lists schemas of that database holding at least one table, view, procedure or function, by name; the database name appears only via `quote_ident`
+- [x] `Objects` lists one kind (`U`; `V`; `P`,`PC`; `FN`,`IF`,`TF`,`FS`,`FT`) of one schema, by name; the schema name is parameter `@P1`
+- [x] `Columns` lists columns in `column_id` order; detail like `nvarchar(50) null`, `varchar(max) not null`, `decimal(18,2) null`, `int not null`; the object is located by `OBJECT_ID(@P1)` with `@P1` = `[db].[schema].[object]` built with `quote_ident`
+- [x] no name ever appears in the SQL text except through `quote_ident` (test with a name containing `]`, `'` and `;`)
+- [x] `children` runs the query with its parameters via `Client::query` and maps NULL detail to `""`; an error becomes its message
 
 ## Artifacts
 
@@ -47,3 +47,4 @@ As the explorer, I want one query per tree level (databases, schemas, objects, c
 - 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-10 08:09 kanban-flow: implement on local
 - 2026-11-10 08:22 kanban-flow: facets accept after 2 round(s) on local; merged; functional review: overseer
+- 2026-11-10 09:18 overseer: functional accept — gating reviews accepted; verify green; live suite 22/22 on 127.0.0.1:14330 → 6-done
