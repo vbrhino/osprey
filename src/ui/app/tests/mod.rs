@@ -420,15 +420,17 @@ fn finish_query(app: &mut App, events: &Sender<Event>) {
     app.drain_events();
 }
 
-/// The `Execute` the app sent: its script and whether it was allowed to write.
+/// The `Execute` the app sent: its script and whether it was allowed to write. A context change
+/// asks for the catalog of the database it moved to, which is not a run and is stepped over.
 fn sent_execute(sent: &Receiver<Command>) -> (String, bool) {
-    match sent.try_recv() {
-        Ok(Command::Execute {
-            sql, allow_write, ..
-        }) => (sql, allow_write),
-        Ok(_) => panic!("a run sends Command::Execute"),
-        Err(_) => panic!("the app sent nothing"),
-    }
+    sent.try_iter()
+        .find_map(|command| match command {
+            Command::Execute {
+                sql, allow_write, ..
+            } => Some((sql, allow_write)),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("the app sent no run"))
 }
 
 /// Whether nothing that runs a script is waiting on the channel; the tree's catalog asks are not
@@ -470,6 +472,7 @@ fn shows(app: &mut App, text: &str) -> bool {
         .any(|shown| shown == text)
 }
 
+mod catalog;
 mod connection;
 mod export;
 mod gate;

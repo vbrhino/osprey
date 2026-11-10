@@ -79,10 +79,7 @@ fn cancelling_the_dialog_sends_and_records_nothing() {
     frame_of(|ui| app.show_confirm(ui), &ctx, vec![esc()]);
 
     assert!(app.confirm.is_none(), "the answered dialog is gone");
-    assert!(
-        sent.try_recv().is_err(),
-        "a cancelled question sends no command"
-    );
+    assert!(no_run_sent(&sent), "a cancelled question sends no run");
     assert!(
         store(&app)
             .history(&key, "", 10)

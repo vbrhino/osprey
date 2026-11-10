@@ -37,7 +37,7 @@ impl App {
             )
         });
         let Some(store) = self.store.as_ref() else {
-            self.confirm_writes = false;
+            self.remember_confirm_writes(&key.database, false);
             return;
         };
         match store.confirm_writes(key) {
@@ -66,6 +66,7 @@ impl App {
                 self.settings_error = Some(format!("confirm writes is not shown: {error}"));
             }
         }
+        self.remember_confirm_writes(&key.database, self.confirm_writes);
     }
     /// Turns confirm-before-write for the database queries run in over in the store, and shows what
     /// the store took; a store that refuses leaves the bar on what it still holds, and an app with no
@@ -80,7 +81,7 @@ impl App {
         let on = !self.confirm_writes;
         match store.set_confirm_writes(&key, on) {
             Ok(()) => {
-                self.confirm_writes = on;
+                self.remember_confirm_writes(&key.database, on);
                 self.settings_error = None;
             }
             Err(error) => {

@@ -70,6 +70,14 @@ impl App {
             ExplorerAction::ToggleFavorite { database, table } => {
                 self.toggle_favorite(&database, &table);
             }
+            ExplorerAction::ScriptDefinition {
+                database,
+                schema,
+                name,
+            } => self.request_definition(&database, &schema, &name),
+            ExplorerAction::SetConfirmWrites { database, on } => {
+                self.set_confirm_writes(&database, on);
+            }
         }
     }
     /// Stars or un-stars `table` in `database` of the connected server, then reads the stars back

@@ -1,11 +1,13 @@
 //! The application window: the panes, the session state, and the DB thread behind them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use eframe::CreationContext;
 
+use crate::conn::config::DbKey;
+use crate::db::catalog::{CatalogObject, Item, Node};
 use crate::db::protocol::{Command, Event};
 use crate::db::worker::{self, WorkerHandle};
 use crate::store::db::{Store, StoreError};
@@ -13,9 +15,10 @@ use crate::store::favorites::TableRef;
 use crate::store::profiles::Profile;
 use crate::store::secrets::{self, SecretError};
 use crate::ui::editor::{Editor, EditorAction};
-use crate::ui::explorer::Explorer;
+use crate::ui::explorer::{Explorer, select_top_sql};
 use crate::ui::grid::Selection;
 use crate::ui::history::HistoryPanel;
+use crate::ui::palette::{Palette, PaletteAction};
 use crate::ui::profiles::ProfileManager;
 use crate::ui::run_gate::ConfirmDialog;
 use crate::ui::session::Session;
@@ -72,6 +75,20 @@ pub struct App {
     confirm: Option<ConfirmDialog>,
     /// Whether writes to the database queries run in are confirmed first; unset means off.
     confirm_writes: bool,
+    /// Confirm-before-write of every other database of the connected server, for the check marks
+    /// in its menu; the database queries run in is the one above.
+    confirm_writes_by_database: BTreeMap<String, bool>,
+    /// The objects of a database, as the server listed them, filled only by `Catalog` events.
+    catalog: HashMap<DbKey, Vec<CatalogObject>>,
+    /// The quick object search of Ctrl+P.
+    palette: Palette,
+    /// Char index in the buffer where a name from the search goes: the cursor when it opened.
+    insert_at: usize,
+    /// Id of the definition the app last asked for; an answer under another id is stale.
+    definition_id: u64,
+    /// Why the last definition was not shown: an object the catalog does not know, or the server
+    /// refusing to read it.
+    definition_error: Option<String>,
     /// A cancel the DB thread has not answered yet.
     cancelling: bool,
     selected_set: usize,
@@ -129,6 +146,12 @@ impl App {
             override_on: false,
             confirm: None,
             confirm_writes: false,
+            confirm_writes_by_database: BTreeMap::new(),
+            catalog: HashMap::new(),
+            palette: Palette::new(),
+            insert_at: 0,
+            definition_id: 0,
+            definition_error: None,
             cancelling: false,
             selected_set: 0,
             widths: Vec::new(),
@@ -149,6 +172,14 @@ impl App {
     fn drain_events(&mut self) {
         while let Ok(event) = self.worker.events.try_recv() {
             if self.explorer.apply(&event) {
+                if let Event::Explored {
+                    node: Node::Databases,
+                    items,
+                    ..
+                } = &event
+                {
+                    self.show_confirm_writes_of(items);
+                }
                 continue;
             }
             match &event {
@@ -160,6 +191,7 @@ impl App {
                     self.profiles.set_error(None);
                     self.use_error = None;
                     self.settings_error = None;
+                    self.definition_error = None;
                     self.retire_run_state();
                     self.explorer.reset();
                     self.request_databases();
@@ -168,6 +200,7 @@ impl App {
                     self.connected = None;
                     self.profiles.set_error(None);
                     self.use_error = None;
+                    self.definition_error = None;
                     self.retire_run_state();
                     self.explorer.reset();
                 }
@@ -180,9 +213,37 @@ impl App {
                     self.load_confirm_writes(key);
                     self.set_history(self.read_history(key));
                     self.reload_favorites(&key.server_name);
+                    self.request_catalog(key);
                 }
                 Event::UseFailed { database, message } => {
                     self.use_error = Some(format!("cannot use {database}: {message}"));
+                }
+                // The answer names the database it was read from, which need not be the one
+                // queries run in now: a switch that came between the ask and the answer would
+                // otherwise file these objects under the database the user switched to.
+                Event::Catalog { database, objects } => {
+                    if let Some(server_name) = self
+                        .session
+                        .context
+                        .as_ref()
+                        .map(|context| context.server_name.clone())
+                    {
+                        let key = DbKey {
+                            server_name,
+                            database: database.clone(),
+                        };
+                        self.catalog.insert(key, objects.clone());
+                    }
+                }
+                Event::Definition { request_id, text } if *request_id == self.definition_id => {
+                    self.editor.set_text(text.clone());
+                    self.definition_error = None;
+                }
+                Event::DefinitionFailed {
+                    request_id,
+                    message,
+                } if *request_id == self.definition_id => {
+                    self.definition_error = Some(message.clone());
                 }
                 _ => {}
             }
@@ -192,6 +253,236 @@ impl App {
             }
         }
     }
+
+    /// Asks the DB thread for the objects of `key` unless they are already cached for it;
+    /// completion, quick search and go-to-definition have nothing to offer without them.
+    fn request_catalog(&mut self, key: &DbKey) {
+        if self.catalog.contains_key(key) {
+            return;
+        }
+        self.send(Command::LoadCatalog {
+            database: key.database.clone(),
+        });
+    }
+
+    /// The objects of the database queries run in: what completion, quick search and
+    /// go-to-definition work from, empty while the server has not answered for it.
+    pub(super) fn catalog_objects(&self) -> &[CatalogObject] {
+        objects_of(&self.catalog, self.session.context.as_ref())
+    }
+
+    /// The editor bar and the buffer of this frame, over the objects of the database queries run
+    /// in: what the buffer asks for comes back to the frame that drew it.
+    pub(super) fn show_editor(&mut self, ui: &mut egui::Ui) -> Option<EditorAction> {
+        self.show_editor_bar(ui);
+        let objects = objects_of(&self.catalog, self.session.context.as_ref());
+        self.editor.show(ui, objects)
+    }
+
+    /// The tree and the search of the current frame: Ctrl+P opens the search over the objects of
+    /// the database queries run in, and what it chose is carried out.
+    pub(super) fn show_search(&mut self, ui: &egui::Ui) {
+        let ctx = ui.ctx();
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::P)) {
+            self.insert_at = cursor_of_focus(ctx);
+            self.palette.open();
+        }
+        let objects = objects_of(&self.catalog, self.session.context.as_ref());
+        let chosen = self.palette.show(ctx, objects);
+        if let Some(action) = chosen {
+            self.apply_palette_action(action);
+        }
+    }
+
+    /// Carries out what the quick search asked for against the buffer, the run and the DB thread.
+    pub(super) fn apply_palette_action(&mut self, action: PaletteAction) {
+        match action {
+            PaletteAction::SelectTop { schema, name } => {
+                let Some(database) = self.current_database() else {
+                    return;
+                };
+                let table = TableRef { schema, name };
+                let sql = select_top_sql(&database, &table);
+                self.editor.set_text(sql.clone());
+                self.run(sql);
+            }
+            PaletteAction::Definition { schema, name } => {
+                if let Some(database) = self.current_database() {
+                    self.request_definition(&database, &schema, &name);
+                }
+            }
+            PaletteAction::InsertName(name) => self.insert_at_cursor(&name),
+        }
+    }
+
+    /// The database queries run in, which is the one the search's objects came from.
+    fn current_database(&self) -> Option<String> {
+        self.session
+            .context
+            .as_ref()
+            .map(|context| context.database.clone())
+    }
+
+    /// Puts `name` in the buffer where the cursor stood when the search opened, leaving the rest
+    /// of the buffer where it is.
+    fn insert_at_cursor(&mut self, name: &str) {
+        let at = self.insert_at.min(self.editor.text.chars().count());
+        let byte = self
+            .editor
+            .text
+            .char_indices()
+            .nth(at)
+            .map_or(self.editor.text.len(), |(byte, _)| byte);
+        self.editor.text.insert_str(byte, name);
+        self.insert_at = at + name.chars().count();
+    }
+
+    /// Asks the DB thread for the source of the object the editor names. The catalog decides
+    /// which object that is: an identifier without a schema is the one it holds under that name,
+    /// `dbo` first. A name the catalog does not know is said so instead of asking the server for
+    /// an object that cannot be there.
+    pub(super) fn go_to_definition(&mut self, schema: Option<&str>, name: &str) {
+        let found = {
+            let objects = self.catalog_objects();
+            match schema {
+                Some(schema) => objects
+                    .iter()
+                    .find(|object| named(object, name, Some(schema))),
+                None => objects
+                    .iter()
+                    .find(|object| named(object, name, Some("dbo")))
+                    .or_else(|| objects.iter().find(|object| named(object, name, None))),
+            }
+            .map(|object| (object.schema.clone(), object.name.clone()))
+        };
+        match (found, self.current_database()) {
+            (Some((schema, object)), Some(database)) => {
+                self.request_definition(&database, &schema, &object);
+            }
+            _ => self.definition_error = Some(format!("not found: {name}")),
+        }
+    }
+
+    /// Asks the DB thread for the source of one object, under an id that retires the answer of
+    /// every earlier question.
+    pub(super) fn request_definition(&mut self, database: &str, schema: &str, object: &str) {
+        self.definition_id += 1;
+        self.definition_error = None;
+        self.send(Command::Definition {
+            request_id: self.definition_id,
+            database: database.to_owned(),
+            schema: schema.to_owned(),
+            object: object.to_owned(),
+        });
+    }
+
+    /// Turns confirm-before-write for `database` over in the store and shows the tree what it
+    /// took; the database queries run in is the one the bar above shows too.
+    pub(super) fn set_confirm_writes(&mut self, database: &str, on: bool) {
+        let Some(server_name) = self
+            .session
+            .context
+            .as_ref()
+            .map(|context| context.server_name.clone())
+        else {
+            return;
+        };
+        let key = DbKey {
+            server_name,
+            database: database.to_owned(),
+        };
+        let written = self
+            .store
+            .as_ref()
+            .map(|store| store.set_confirm_writes(&key, on));
+        match written {
+            Some(Ok(())) => {
+                self.remember_confirm_writes(&key.database, on);
+                self.settings_error = None;
+            }
+            Some(Err(error)) => {
+                self.settings_error = Some(format!("confirm writes is not saved: {error}"));
+            }
+            None => {}
+        }
+    }
+
+    /// Records the confirm-before-write setting of `database` where it is shown: the check in the
+    /// menu of that database in the tree, and the bar above the connection when it is the database
+    /// queries run in.
+    fn remember_confirm_writes(&mut self, database: &str, on: bool) {
+        self.confirm_writes_by_database
+            .insert(database.to_owned(), on);
+        if self
+            .session
+            .context
+            .as_ref()
+            .is_some_and(|context| context.database == database)
+        {
+            self.confirm_writes = on;
+        }
+    }
+
+    /// The stored setting of every database the tree just listed, so its menu shows the check
+    /// where the store has one; the database queries run in keeps what the bar shows, which can
+    /// be a default the app has not been asked to store yet.
+    pub(super) fn show_confirm_writes_of(&mut self, databases: &[Item]) {
+        let Some(context) = self.session.context.clone() else {
+            return;
+        };
+        let read: Vec<(String, Result<Option<bool>, StoreError>)> = match self.store.as_ref() {
+            Some(store) => databases
+                .iter()
+                .map(|database| {
+                    let key = DbKey {
+                        server_name: context.server_name.clone(),
+                        database: database.name.clone(),
+                    };
+                    (database.name.clone(), store.confirm_writes(&key))
+                })
+                .collect(),
+            None => return,
+        };
+        for (database, setting) in read {
+            match setting {
+                Ok(on) => {
+                    self.confirm_writes_by_database
+                        .insert(database, on.unwrap_or(false));
+                }
+                Err(error) => {
+                    self.settings_error = Some(format!("confirm writes is not shown: {error}"));
+                }
+            }
+        }
+        let on = self.confirm_writes;
+        self.confirm_writes_by_database.insert(context.database, on);
+    }
+}
+
+/// The objects cached for `context`, empty while the server has not answered for it.
+fn objects_of<'a>(
+    catalog: &'a HashMap<DbKey, Vec<CatalogObject>>,
+    context: Option<&'a DbKey>,
+) -> &'a [CatalogObject] {
+    context
+        .and_then(|key| catalog.get(key))
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+}
+
+/// Whether `object` is the one the editor names: it carries `name`, and when the identifier names
+/// a schema, that schema too.
+fn named(object: &CatalogObject, name: &str, schema: Option<&str>) -> bool {
+    object.name.eq_ignore_ascii_case(name)
+        && schema.is_none_or(|schema| object.schema.eq_ignore_ascii_case(schema))
+}
+
+/// Char index of the cursor of the `TextEdit` that has the focus, 0 when none has one.
+fn cursor_of_focus(ctx: &egui::Context) -> usize {
+    ctx.memory(|memory| memory.focused())
+        .and_then(|id| ctx.data(|data| data.get_temp::<egui::text_edit::TextEditState>(id)))
+        .and_then(|state| state.cursor.char_range())
+        .map_or(0, |range| range.secondary.index.0)
 }
 
 /// The store profiles and history are kept in, and why it is not the file on disk.
@@ -224,16 +515,22 @@ impl eframe::App for App {
         egui::Panel::bottom("status").show(ui, |ui| self.show_status(ui));
         self.show_cell_viewer(ui);
         self.show_panels(ui);
-        let asked = egui::Panel::top("editor").resizable(true).show(ui, |ui| {
-            self.show_editor_bar(ui);
-            self.editor.show(ui, &[])
-        });
+        let asked = egui::Panel::top("editor")
+            .resizable(true)
+            .show(ui, |ui| self.show_editor(ui))
+            .inner;
         egui::CentralPanel::default().show(ui, |ui| self.show_results(ui));
 
-        // only the run is carried out here; the plan question and the definition are not wired up
-        // in the app yet.
-        if let Some(EditorAction::Run(sql)) = asked.inner {
-            self.run(sql);
+        self.show_search(ui);
+
+        // the plan question is not wired into the app yet.
+        match asked {
+            Some(EditorAction::Run(sql)) => self.run(sql),
+            Some(EditorAction::GoToDefinition { schema, name }) => {
+                self.go_to_definition(schema.as_deref(), &name);
+            }
+            Some(EditorAction::Explain { .. }) => {}
+            None => {}
         }
         self.show_confirm(ui);
         if self.session.server.is_none() {

@@ -163,7 +163,14 @@ impl App {
         let actions = egui::Panel::left("explorer")
             .resizable(true)
             .default_size(EXPLORER_WIDTH)
-            .show(ui, |ui| self.explorer.show(ui, current_db, &self.favorites))
+            .show(ui, |ui| {
+                self.explorer.show(
+                    ui,
+                    current_db,
+                    &self.favorites,
+                    &self.confirm_writes_by_database,
+                )
+            })
             .inner;
         for action in actions {
             self.apply_explorer_action(action);
@@ -230,6 +237,7 @@ impl App {
             .chain(self.favorites_error.iter())
             .chain(self.use_error.iter())
             .chain(self.settings_error.iter())
+            .chain(self.definition_error.iter())
         {
             ui.colored_label(color, error);
         }

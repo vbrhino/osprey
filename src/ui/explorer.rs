@@ -23,6 +23,12 @@ const STAR: &str = "★ Favorite";
 /// Context menu entry that un-stars a table.
 const UNSTAR: &str = "Remove favorite";
 
+/// Context menu entry that asks for the source of an object.
+const SCRIPT_DEFINITION: &str = "Script definition";
+
+/// Context menu entry that turns confirm-before-write of a database on or off.
+const CONFIRM_WRITES: &str = "Confirm writes";
+
 /// What the app should do because of what the user did in the tree.
 pub enum ExplorerAction {
     /// Send this command to the DB thread.
@@ -35,6 +41,22 @@ pub enum ExplorerAction {
         database: String,
         /// The table whose star changes.
         table: TableRef,
+    },
+    /// Ask for the source of an object, to put in the editor.
+    ScriptDefinition {
+        /// Database the object lives in, as the tree names it.
+        database: String,
+        /// Schema the object lives in.
+        schema: String,
+        /// The object whose source to show.
+        name: String,
+    },
+    /// Confirm writes to `database` before they run, or stop confirming them.
+    SetConfirmWrites {
+        /// Database the setting belongs to, as the tree names it.
+        database: String,
+        /// Whether writes to it are confirmed first.
+        on: bool,
     },
 }
 
@@ -62,6 +84,8 @@ struct Frame<'a> {
     current_db: Option<&'a str>,
     /// Starred tables by database, cached by the app.
     favorites: &'a BTreeMap<String, Vec<TableRef>>,
+    /// Confirm-before-write by database, cached by the app; an absent database is off.
+    confirm_writes: &'a BTreeMap<String, bool>,
     /// What the app should do, filled in while the tree is drawn.
     actions: &'a mut Vec<ExplorerAction>,
 }
@@ -119,11 +143,13 @@ impl Explorer {
         ui: &mut egui::Ui,
         current_db: Option<&str>,
         favorites: &BTreeMap<String, Vec<TableRef>>,
+        confirm_writes: &BTreeMap<String, bool>,
     ) -> Vec<ExplorerAction> {
         let mut actions = Vec::new();
         let mut frame = Frame {
             current_db,
             favorites,
+            confirm_writes,
             actions: &mut actions,
         };
 
@@ -261,6 +287,15 @@ impl Explorer {
                 frame.actions.push(ExplorerAction::Send(use_database));
                 ui.close();
             }
+            let mut on = *frame.confirm_writes.get(name).unwrap_or(&false);
+            if ui.checkbox(&mut on, CONFIRM_WRITES).clicked() {
+                let setting = ExplorerAction::SetConfirmWrites {
+                    database: database.name.clone(),
+                    on,
+                };
+                frame.actions.push(setting);
+                ui.close();
+            }
         });
         self.retry_toggled(
             &response,
@@ -371,7 +406,15 @@ impl Explorer {
                 );
             }
             ObjectKind::Procedure | ObjectKind::Function => {
-                ui.label(name);
+                let response = ui.add(egui::Label::new(name).sense(egui::Sense::click()));
+                response.context_menu(|ui| {
+                    if ui.button(SCRIPT_DEFINITION).clicked() {
+                        frame
+                            .actions
+                            .push(script_definition(database, schema, name));
+                        ui.close();
+                    }
+                });
             }
         }
     }
@@ -457,7 +500,22 @@ fn object_menu(
             });
             ui.close();
         }
+        if ui.button(SCRIPT_DEFINITION).clicked() {
+            frame
+                .actions
+                .push(script_definition(database, schema, name));
+            ui.close();
+        }
     });
+}
+
+/// What the tree asks for the `Script definition` entry of `schema`.`name` in `database`.
+fn script_definition(database: &str, schema: &str, name: &str) -> ExplorerAction {
+    ExplorerAction::ScriptDefinition {
+        database: database.to_owned(),
+        schema: schema.to_owned(),
+        name: name.to_owned(),
+    }
 }
 
 /// The row label of an object, starred ones carrying a `★` in front.
