@@ -5,10 +5,10 @@ type: build
 complexity: hard
 depends_on: [P-24, P-25, P-26, P-27, P-29, P-30, P-03]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -25,12 +25,12 @@ As a user, I want the AI panel next to my editor, fed with the current tab's con
 
 ## Acceptance criteria
 
-- [ ] the right side panel has two tabs: `History`, `AI`; a `Settings` button in the connection bar opens the settings window
-- [ ] a request builds `ContextInput` from the active tab (SQL, selection, last error, its first result set, the catalog of the current database), `build`s, `prompt`s and sends `AiCommand::Run`
-- [ ] a profile with `ai_local_only` lists only `local` providers; a request with a non-local provider on such a profile is refused before anything runs (tested)
-- [ ] `include results` is passed through; without it the context holds no rows (tested by inspecting the prompt sent on the test channel)
-- [ ] `Insert` inserts at the cursor, `Replace` replaces the editor text, `Run` replaces and runs through the normal gate
-- [ ] the AI thread is shut down on exit
+- [x] the right side panel has two tabs: `History`, `AI`; a `Settings` button in the connection bar opens the settings window
+- [x] a request builds `ContextInput` from the active tab (SQL, selection, last error, its first result set, the catalog of the current database), `build`s, `prompt`s and sends `AiCommand::Run`
+- [x] a profile with `ai_local_only` lists only `local` providers; a request with a non-local provider on such a profile is refused before anything runs (tested)
+- [x] `include results` is passed through; without it the context holds no rows (tested by inspecting the prompt sent on the test channel)
+- [x] `Insert` inserts at the cursor, `Replace` replaces the editor text, `Run` replaces and runs through the normal gate
+- [x] the AI thread is shut down on exit
 
 ## Artifacts
 
@@ -45,3 +45,4 @@ As a user, I want the AI panel next to my editor, fed with the current tab's con
 - 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-10 19:43 kanban-flow: implement on local
 - 2026-11-10 20:22 kanban-flow: facets accept after 2 round(s) on local; merged; functional review: overseer
+- 2026-11-10 20:24 overseer: functional accept — local-only: 4/4 mutants killed (run-time check, panel list, flag, row opt-in); 611 unit + 43/43 live green → 6-done
