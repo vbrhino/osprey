@@ -42,3 +42,4 @@ As a user, I want my table filters as chips above the grid that I can edit, remo
 - 2026-11-10 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-11 00:30 kanban-flow: implement on local
+- 2026-11-11 00:54 kanban-flow: facets accept after 1 round(s) on local; merged; functional review: overseer
