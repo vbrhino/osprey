@@ -45,3 +45,4 @@ As a user, I want to pick the kind (SQL Server, Redis) and the pill colour of a 
 - 2026-11-10 `1-requirement` — card written from the user's third feedback round (table click opens rows, sort, filter, nicer UI with pills, IntelliJ-style connections tree, Redis as a datasource).
 - 2026-11-10 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
+- 2026-11-10 23:25 kanban-flow: implement on local
