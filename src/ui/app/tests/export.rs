@@ -1,4 +1,35 @@
+use std::cell::RefCell;
+use std::path::PathBuf;
+
+use super::super::export::{CLOSE, COPY_MAX_ROWS, Dialog, EXPORT, Export, export_name};
 use super::*;
+use crate::model::export::Format;
+
+thread_local! {
+    // what the fake save dialog was asked for: the format and the name suggested for it
+    static DIALOG_ASKS: RefCell<Vec<(Format, String)>> = const { RefCell::new(Vec::new()) };
+
+    // the path the fake save dialog hands back; none of it is a dialog the user closed
+    static DIALOG_PATH: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
+
+fn fake_dialog(format: Format, name: &str) -> Option<PathBuf> {
+    DIALOG_ASKS.with(|asks| asks.borrow_mut().push((format, name.to_owned())));
+    DIALOG_PATH.with(|path| path.borrow().clone())
+}
+
+/// The app's save dialog replaced by the fake one, which hands back `path`.
+fn save_to(app: &mut App, path: PathBuf) {
+    DIALOG_PATH.with(|held| *held.borrow_mut() = Some(path));
+    app.dialog = Dialog {
+        save_file: fake_dialog,
+    };
+}
+
+/// What the fake save dialog was asked for by this test.
+fn dialog_asks() -> Vec<(Format, String)> {
+    DIALOG_ASKS.with(|asks| asks.borrow().clone())
+}
 
 /// A two-column, two-row set whose cells all hold different text.
 fn sample_set() -> ResultSet {
@@ -13,14 +44,356 @@ fn sample_set() -> ResultSet {
     set
 }
 
-// probe: does a click on a grid cell reach the selection the app keeps?
+/// The CSV `sample_set` writes: its header and both rows.
+const SAMPLE_CSV: &str = "c0,c1\r\none,two\r\nthree,four\r\n";
+
+/// The text a frame asked the platform to copy.
+fn copied(mut output: egui::FullOutput) -> String {
+    output.textures_delta.clear();
+    output
+        .platform_output
+        .commands
+        .iter()
+        .find_map(|command| match command {
+            egui::OutputCommand::CopyText(text) => Some(text.clone()),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+/// The text the copy menu of `app` puts on the clipboard for set 0 in `format`.
+fn copy_of(app: &mut App, format: Format) -> String {
+    let ctx = egui::Context::default();
+    copied(ctx.run_ui(window_input(Vec::new()), |ui| {
+        app.copy_set(ui.ctx(), 0, format);
+    }))
+}
+
+/// A file in the temporary directory, named so no other test writes to it.
+fn temp_file(name: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("mssql-ui-{}-{name}", std::process::id()))
+}
+
+/// Waits for the export thread to answer, and fails the test if it never does.
+fn await_export(app: &mut App, wanted: impl Fn(&Export) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !app.export.as_ref().is_some_and(&wanted) {
+        app.drain_exports();
+        if Instant::now() >= deadline {
+            panic!("the export thread never answered");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The text the cell viewer draws.
+fn viewer(app: &mut App) -> Vec<String> {
+    texts(|ui| app.show_cell_viewer(ui))
+}
+
+/// One frame of the results of `app` in `ctx`, then the centre of `wanted` in that same context.
+fn results_at(app: &mut App, ctx: &egui::Context, wanted: &str) -> egui::Pos2 {
+    frame_of(|ui| app.show_results(ui), ctx, Vec::new());
+    text_center(ctx, |ui| app.show_results(ui), wanted)
+}
+
+// a dialog that suggests result-1.csv for the second set, or an extension the format never writes,
+// leaves the user with a file they did not ask for.
 #[test]
-fn probe_click_selects_a_cell() {
+fn the_export_dialog_is_offered_the_set_number_and_the_format_extension() {
+    for format in Format::ALL {
+        assert_eq!(
+            export_name(1, format),
+            format!("result-2.{}", format.extension()),
+            "the second set in {}",
+            format.label()
+        );
+    }
+}
+
+// a menu entry that never reaches the app is decoration: the user picks Export → CSV and no file
+// is written, and a test that reached the native dialog would block on a window nobody clicks.
+#[test]
+fn the_export_menu_lists_every_format_and_a_click_exports_through_the_dialog() {
     let (mut app, _sent, _events) = app_on_test_channels();
     app.session.sets = vec![sample_set()];
+    let path = temp_file("P-14-menu.csv");
+    save_to(&mut app, path.clone());
+
     let ctx = egui::Context::default();
-    frame_of(|ui| app.show_results(ui), &ctx, Vec::new());
-    let at = text_center(&ctx, |ui| app.show_results(ui), "three");
+    let menu = results_at(&mut app, &ctx, EXPORT);
+    frame_of(|ui| app.show_results(ui), &ctx, press_and_release(menu));
+    let drawn = frame_of(|ui| app.show_results(ui), &ctx, Vec::new());
+    for format in Format::ALL {
+        assert!(
+            names(&drawn, format.label()),
+            "{} is an entry of the export menu: {drawn:?}",
+            format.label()
+        );
+    }
+
+    let csv = text_center(&ctx, |ui| app.show_results(ui), Format::Csv.label());
+    frame_of(|ui| app.show_results(ui), &ctx, press_and_release(csv));
+    assert!(
+        dialog_asks()
+            .iter()
+            .any(|(asked, name)| *asked == Format::Csv && name == "result-1.csv"),
+        "the click asked the seam for result-1.csv"
+    );
+    await_export(&mut app, |export| {
+        matches!(export, Export::Done { .. } | Export::Failed(_))
+    });
+    let written = std::fs::read_to_string(&path).unwrap_or_default();
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(written, SAMPLE_CSV, "the clicked format wrote the set");
+}
+
+// a frame that answered both menus would otherwise copy the set and never write the file the user
+// picked last.
+#[test]
+fn an_export_asked_for_in_the_same_frame_as_a_copy_wins() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    app.session.sets = vec![sample_set()];
+    save_to(&mut app, temp_file("P-14-both.csv"));
+
+    let ctx = egui::Context::default();
+    let output = ctx.run_ui(window_input(Vec::new()), |ui| {
+        app.apply_asks(ui.ctx(), 0, Some(Format::Csv), Some(Format::Markdown));
+    });
+    assert_eq!(copied(output), "", "the copy was not carried out");
+    assert!(
+        matches!(app.export, Some(Export::Running)),
+        "the export was"
+    );
+    await_export(&mut app, |export| matches!(export, Export::Done { .. }));
+    let _ = std::fs::remove_file(temp_file("P-14-both.csv"));
+}
+
+// an INSERT export of a query that reads one table, naming [dbo].[export] instead, writes the rows
+// back to a table the user never queried.
+#[test]
+fn an_insert_names_the_table_the_query_reads() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    app.session.sets = vec![sample_set()];
+    for (sql, table) in [
+        ("SELECT * FROM orders", "orders"),
+        ("SELECT TOP (1000) * FROM [dbo].[orders];", "[dbo].[orders]"),
+        ("select * from Person.Person", "Person.Person"),
+        (
+            "SELECT * FROM orders JOIN lines ON lines.id = orders.id",
+            "orders",
+        ),
+    ] {
+        app.query_sql = Some(sql.to_owned());
+        let copied = copy_of(&mut app, Format::Insert);
+        assert!(
+            copied.contains(&format!("INSERT INTO {table} (")),
+            "{sql} inserts into {table}: {copied}"
+        );
+    }
+}
+
+// an INSERT that guesses a table from anything but a single SELECT with one FROM names a table the
+// rows never came from.
+#[test]
+fn an_insert_names_the_fallback_for_any_other_query() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    app.session.sets = vec![sample_set()];
+    for sql in [
+        None,
+        Some("SELECT 1"),
+        Some("SELECT * FROM (SELECT 1) x"),
+        Some("SELECT a FROM x WHERE b IN (SELECT c FROM y)"),
+        Some("INSERT INTO t SELECT * FROM x"),
+        Some("SELECT * FROM x\nGO\nSELECT * FROM y"),
+    ] {
+        app.query_sql = sql.map(str::to_owned);
+        let copied = copy_of(&mut app, Format::Insert);
+        assert!(
+            copied.contains("INSERT INTO [dbo].[export] ("),
+            "{sql:?} names no table: {copied}"
+        );
+    }
+}
+
+// an export that never reports back leaves the status line on "exporting…" forever: the user cannot
+// tell a written file from a thread that died.
+#[test]
+fn an_export_writes_the_set_on_its_thread_and_names_the_file_in_the_status_line() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    app.session.sets = vec![sample_set()];
+    app.query_sql = Some("SELECT * FROM orders".to_owned());
+    let path = temp_file("P-14-export.csv");
+
+    app.write_export(&egui::Context::default(), 0, Format::Csv, path.clone());
+    let while_running = texts(|ui| app.show_status(ui));
+    assert!(
+        names(&while_running, "exporting…"),
+        "the status line waits on the thread: {while_running:?}"
+    );
+
+    await_export(&mut app, |export| matches!(export, Export::Done { .. }));
+    let Some(Export::Done { rows, path: to }) = app.export.as_ref() else {
+        panic!("the export reports the file it wrote");
+    };
+    assert_eq!(to, &path);
+    assert_eq!(*rows, 2, "every row of the set");
+    let done = texts(|ui| app.show_status(ui));
+    assert!(
+        done.iter()
+            .any(|text| text == &format!("exported 2 rows to {}", path.display())),
+        "the status line names the file: {done:?}"
+    );
+    let written = std::fs::read_to_string(&path).unwrap_or_default();
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(written, SAMPLE_CSV, "the file holds the whole set");
+}
+
+// an export of the set the user is looking at, while the query returned several, has to take the
+// rows of that set and not the first ones.
+#[test]
+fn exporting_the_second_of_two_sets_writes_the_second_set() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    app.session.sets = vec![chunk(1, 2, "first"), chunk(1, 3, "second")];
+    let path = temp_file("P-14-second.csv");
+
+    app.write_export(&egui::Context::default(), 1, Format::Csv, path.clone());
+    await_export(&mut app, |export| matches!(export, Export::Done { .. }));
+    let Some(Export::Done { rows, .. }) = app.export else {
+        panic!("the export reports the rows it wrote");
+    };
+    assert_eq!(rows, 3, "the rows of the second set");
+    let written = std::fs::read_to_string(&path).unwrap_or_default();
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(written, "c0\r\nsecond\r\nsecond\r\nsecond\r\n");
+}
+
+// an export whose file cannot be created has to say why: a status line stuck on "exporting…"
+// promises a file that will never be there.
+#[test]
+fn an_export_that_cannot_write_says_why() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    app.session.sets = vec![sample_set()];
+    let path = std::env::temp_dir()
+        .join("mssql-ui-no-such-directory")
+        .join("result-1.csv");
+
+    app.write_export(&egui::Context::default(), 0, Format::Csv, path);
+    await_export(&mut app, |export| matches!(export, Export::Failed(_)));
+    let drawn = texts(|ui| app.show_status(ui));
+    assert!(
+        drawn
+            .iter()
+            .any(|text| text.contains("export failed") && text.contains("no-such-directory")),
+        "the reason reaches the status line: {drawn:?}"
+    );
+}
+
+// a copy that takes only the first row, or nothing at all, is how a user ends up pasting a result
+// that is not the one on screen; a failure that outlives the copy that fixed it keeps saying so.
+#[test]
+fn a_copy_puts_the_whole_set_on_the_clipboard_and_forgets_an_earlier_failure() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    app.session.sets = vec![sample_set()];
+    app.copy_error = Some("the set is not on the clipboard".to_owned());
+    assert_eq!(copy_of(&mut app, Format::Csv), SAMPLE_CSV);
+    assert_eq!(app.copy_error, None, "a copy that worked says nothing");
+}
+
+// pasting a hundred thousand rows hangs the clipboard: above the guard the app points at Export
+// instead of trying.
+#[test]
+fn a_copy_above_the_guard_asks_for_an_export_instead() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    app.session.sets = vec![chunk(1, COPY_MAX_ROWS + 1, "x")];
+    assert_eq!(
+        copy_of(&mut app, Format::Csv),
+        "",
+        "nothing reaches the clipboard"
+    );
+    let drawn = texts(|ui| app.show_status(ui));
+    assert!(
+        drawn
+            .iter()
+            .any(|text| text.contains("export the set instead")),
+        "{drawn:?}"
+    );
+}
+
+// a guard that counts the boundary row as too many refuses a set the clipboard would take.
+#[test]
+fn a_copy_of_exactly_the_guarded_number_of_rows_still_copies() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    app.session.sets = vec![chunk(1, COPY_MAX_ROWS, "x")];
+    let copied = copy_of(&mut app, Format::Csv);
+    assert_eq!(
+        copied.lines().count(),
+        COPY_MAX_ROWS + 1,
+        "header and every row"
+    );
+    assert_eq!(app.copy_error, None);
+}
+
+// one selection shared by every set shows a cell of "Result 1" while the grid draws "Result 2".
+#[test]
+fn a_click_selects_the_cell_of_the_set_on_screen() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    app.session.sets = vec![chunk(2, 1, "left"), chunk(2, 1, "right")];
+    app.cell = vec![Some(Selection { row: 0, col: 1 }), None];
+    app.selected_set = 1;
+
+    let ctx = egui::Context::default();
+    let at = results_at(&mut app, &ctx, "right");
     frame_of(|ui| app.show_results(ui), &ctx, press_and_release(at));
-    assert_eq!(app.cell[0], Some(Selection { row: 1, col: 0 }));
+    assert_eq!(
+        app.cell[1],
+        Some(Selection { row: 0, col: 0 }),
+        "the clicked cell is the second set's"
+    );
+    assert_eq!(
+        app.cell[0],
+        Some(Selection { row: 0, col: 1 }),
+        "the other set keeps its own cell"
+    );
+}
+
+// the viewer shows what the grid hands back: a selection pointing at a row the set does not have
+// would show a cell that is not there, and a panel with no way out covers the results.
+#[test]
+fn the_viewer_shows_the_cell_the_grid_handed_back_and_close_forgets_it() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    app.session.sets = vec![sample_set()];
+    app.cell = vec![Some(Selection { row: 1, col: 0 })];
+
+    let drawn = viewer(&mut app);
+    assert!(names(&drawn, "c0"), "the column is named: {drawn:?}");
+    assert!(names(&drawn, "three"), "the value is shown: {drawn:?}");
+
+    let ctx = egui::Context::default();
+    let close = text_center(&ctx, |ui| app.show_cell_viewer(ui), CLOSE);
+    frame_of(
+        |ui| app.show_cell_viewer(ui),
+        &ctx,
+        press_and_release(close),
+    );
+    assert_eq!(app.cell[0], None, "close takes the cell away");
+    assert!(viewer(&mut app).is_empty(), "and the panel with it");
+
+    app.cell[0] = Some(Selection { row: 9, col: 0 });
+    frame_of(|ui| app.show_results(ui), &ctx, Vec::new());
+    assert_eq!(app.cell[0], None, "a cell the set does not have is dropped");
+}
+
+// a cell of the query before is a row of a set that is gone, and a copy failure of that query keeps
+// saying so over a result that copied fine.
+#[test]
+fn a_new_query_forgets_the_cells_and_the_copy_failure() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    app.session.sets = vec![sample_set()];
+    app.cell = vec![Some(Selection { row: 1, col: 1 })];
+    app.copy_error = Some("the set is not on the clipboard".to_owned());
+
+    connected_query(&mut app, "SELECT * FROM orders");
+    assert!(app.cell.is_empty(), "a new query starts without cells");
+    assert_eq!(app.copy_error, None, "and without a copy failure");
 }

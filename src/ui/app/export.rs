@@ -85,9 +85,20 @@ impl App {
         });
 
         let index = self.selected_set;
+        self.apply_asks(ui.ctx(), index, asked_export, asked_copy);
+    }
+    /// What this frame's menus asked for, carried out once the toolbar is done: an export beats a
+    /// copy, so a frame that asked for both writes the file.
+    pub(super) fn apply_asks(
+        &mut self,
+        ctx: &egui::Context,
+        index: usize,
+        asked_export: Option<Format>,
+        asked_copy: Option<Format>,
+    ) {
         match (asked_export, asked_copy) {
-            (Some(format), _) => self.start_export(ui.ctx(), index, format),
-            (_, Some(format)) => self.copy_set(ui.ctx(), index, format),
+            (Some(format), _) => self.start_export(ctx, index, format),
+            (_, Some(format)) => self.copy_set(ctx, index, format),
             (None, None) => {}
         }
     }
@@ -100,7 +111,13 @@ impl App {
     }
     /// Writes set `index` to `path` on a thread of its own, with a clone of the set: the status
     /// line stays on `exporting…` until that thread reports back on the channel.
-    fn write_export(&mut self, ctx: &egui::Context, index: usize, format: Format, path: PathBuf) {
+    pub(super) fn write_export(
+        &mut self,
+        ctx: &egui::Context,
+        index: usize,
+        format: Format,
+        path: PathBuf,
+    ) {
         // One export at a time: two threads answering on one channel would let the one that
         // started first overwrite the status of the one that is still running.
         if matches!(self.export, Some(Export::Running)) {
@@ -120,7 +137,7 @@ impl App {
     }
     /// Puts the whole set on the clipboard in `format`; a set too big for a clipboard is sent to
     /// Export instead of being attempted.
-    fn copy_set(&mut self, ctx: &egui::Context, index: usize, format: Format) {
+    pub(super) fn copy_set(&mut self, ctx: &egui::Context, index: usize, format: Format) {
         let Some(set) = self.session.sets.get(index) else {
             return;
         };
@@ -281,7 +298,8 @@ fn insert_table(sql: &str) -> String {
 
 /// Whether `token` is `word`, whatever its case.
 fn is_word(token: Option<&Token<'_>>, word: &str) -> bool {
-    token.is_some_and(|token| token.kind == TokenKind::Word && token.text.eq_ignore_ascii_case(word))
+    token
+        .is_some_and(|token| token.kind == TokenKind::Word && token.text.eq_ignore_ascii_case(word))
 }
 
 /// The qualified name the tokens from `at` spell — `x`, `s.t`, `[s].[t]` — and the index of the
@@ -290,21 +308,21 @@ fn is_word(token: Option<&Token<'_>>, word: &str) -> bool {
 fn table_name(tokens: &[Token<'_>], at: usize) -> Option<(String, usize)> {
     let mut parts: Vec<&str> = Vec::new();
     let mut at = at;
-    loop {
-        let wants_name = parts.len() % 2 == 0;
-        let takes = tokens.get(at).is_some_and(|token| {
-            if wants_name {
-                matches!(token.kind, TokenKind::Word | TokenKind::QuotedIdent)
-            } else {
-                token.kind == TokenKind::Punct && token.text == "."
-            }
-        });
+    let mut wants_name = true;
+    while let Some(token) = tokens.get(at) {
+        let takes = if wants_name {
+            matches!(token.kind, TokenKind::Word | TokenKind::QuotedIdent)
+        } else {
+            token.kind == TokenKind::Punct && token.text == "."
+        };
         if !takes {
             break;
         }
-        parts.push(tokens[at].text);
+        parts.push(token.text);
+        wants_name = !wants_name;
         at += 1;
     }
-    // An even number of parts ends on the dot of a name that is not there.
-    (!parts.is_empty() && parts.len() % 2 == 1).then(|| (parts.concat(), at))
+    // The scan stopped where a dot was expected, so the last token was a name; wanting a name
+    // again means it stopped on a dot with no name after it.
+    (!parts.is_empty() && !wants_name).then(|| (parts.concat(), at))
 }
