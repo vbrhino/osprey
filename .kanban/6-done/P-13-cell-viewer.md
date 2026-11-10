@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [P-01]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -25,10 +25,10 @@ As a user, I want to read a long, JSON or XML value in full and pretty-printed, 
 
 ## Acceptance criteria
 
-- [ ] a JSON object or array (after trimming) prettifies with 2-space indent; invalid JSON falls back to `Text`
-- [ ] XML starting with `<` prettifies with 2-space indent per element depth, text and attributes kept, via `roxmltree`; invalid XML falls back to `Text`
-- [ ] plain text returns unchanged as `Text`
-- [ ] `show_cell`: column name, `JSON`/`XML`/`Text` label, a read-only scrollable monospace view, a `Copy` button; NULL shows `NULL` in weak text
+- [x] a JSON object or array (after trimming) prettifies with 2-space indent; invalid JSON falls back to `Text`
+- [x] XML starting with `<` prettifies with 2-space indent per element depth, text and attributes kept, via `roxmltree`; invalid XML falls back to `Text`
+- [x] plain text returns unchanged as `Text`
+- [x] `show_cell`: column name, `JSON`/`XML`/`Text` label, a read-only scrollable monospace view, a `Copy` button; NULL shows `NULL` in weak text
 
 ## Artifacts
 
@@ -43,3 +43,4 @@ As a user, I want to read a long, JSON or XML value in full and pretty-printed, 
 - 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-10 11:08 kanban-flow: implement on local
 - 2026-11-10 11:34 kanban-flow: facets accept after 2 round(s) on local; merged; functional review: overseer
+- 2026-11-10 14:50 overseer: functional accept — leaf module; ACs covered by its unit tests (431 green on build); visible behaviour re-checked with the app wiring cards → 6-done
