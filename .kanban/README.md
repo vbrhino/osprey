@@ -35,6 +35,9 @@ A card is pullable when every `depends_on` id is merged (kanban-flow) / in `6-do
 All cards are `build` (1 → 2 → 3 → 4 → 5 → 6). No evidence/decision cards: the library choice is in
 `architecture.md`.
 
+`backlog`: a parked nice-to-have in `1-requirement`. kanban-flow skips it; it becomes `build` once refined
+and briefed.
+
 ## Standards
 
 - Rust 2024, stable. `cargo fmt`, `cargo clippy --all-targets -- -D warnings` clean.
