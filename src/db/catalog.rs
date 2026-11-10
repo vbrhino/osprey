@@ -1,4 +1,5 @@
-//! The explorer's catalog queries: the children of a node in the object tree.
+//! The catalog queries: the children of a node in the object tree, the source of one object, and the
+//! completion catalog of a whole database.
 
 use tiberius::{Client, Row, ToSql};
 use tokio::net::TcpStream;
@@ -45,6 +46,19 @@ pub enum Node {
         /// Object whose columns are listed.
         object: String,
     },
+}
+
+/// One object of a database with its columns: what completion, quick search and go-to-definition read.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CatalogObject {
+    /// Schema the object belongs to.
+    pub schema: String,
+    /// Name of the object as the server names it.
+    pub name: String,
+    /// Which kind of object this is.
+    pub kind: ObjectKind,
+    /// Columns in declared order; empty for an object that has none.
+    pub columns: Vec<Item>,
 }
 
 /// One child of a node: its name and what the server says about it.
@@ -176,6 +190,64 @@ pub fn children_query(node: &Node) -> (String, Vec<String>) {
     }
 }
 
+/// The source of one object: `OBJECT_DEFINITION` for a view, procedure or function, and a
+/// `CREATE TABLE` of its columns and primary key for a table; one row, no row for an unknown name.
+pub fn definition_query(database: &str, schema: &str, object: &str) -> (String, Vec<String>) {
+    let db = quote_ident(database);
+    let codes = type_codes_in(&KINDS);
+    (
+        format!(
+            "SELECT CASE WHEN o.type = 'U' THEN \
+                N'CREATE TABLE ' + QUOTENAME(s.name) + N'.' + QUOTENAME(o.name) + N' (' \
+                + cols.lines \
+                + CASE WHEN pk.line IS NULL THEN N'' ELSE CHAR(10) + pk.line END \
+                + CHAR(10) + N');' \
+                ELSE OBJECT_DEFINITION(OBJECT_ID(@P1)) END AS definition \
+             FROM {db}.sys.objects o \
+             JOIN {db}.sys.schemas s ON s.schema_id = o.schema_id \
+             CROSS APPLY (SELECT STRING_AGG(CHAR(10) + QUOTENAME(c.name) + N' ' \
+                          + UPPER({COLUMN_DETAIL}), N'') \
+                          WITHIN GROUP (ORDER BY c.column_id) AS lines \
+                          FROM {db}.sys.columns c \
+                          JOIN {db}.sys.types t ON t.user_type_id = c.user_type_id \
+                          WHERE c.object_id = o.object_id) cols \
+             OUTER APPLY (SELECT N'CONSTRAINT ' + QUOTENAME(i.name) + N' PRIMARY KEY (' \
+                          + STRING_AGG(CAST(QUOTENAME(c.name) AS nvarchar(max)), N', ') \
+                            WITHIN GROUP (ORDER BY ic.key_ordinal) + N')' AS line \
+                          FROM {db}.sys.indexes i \
+                          JOIN {db}.sys.index_columns ic ON ic.object_id = i.object_id \
+                               AND ic.index_id = i.index_id \
+                          JOIN {db}.sys.columns c ON c.object_id = ic.object_id \
+                               AND c.column_id = ic.column_id \
+                          WHERE i.object_id = o.object_id AND i.is_primary_key = 1) pk \
+             WHERE o.object_id = OBJECT_ID(@P1) AND o.type IN ({codes})"
+        ),
+        vec![format!(
+            "{db}.{}.{}",
+            quote_ident(schema),
+            quote_ident(object)
+        )],
+    )
+}
+
+/// One row per (object, column) of `database` (schema, object, `sys.objects` type code, column and
+/// column detail) for every kind the explorer lists; an object without columns has one row with a
+/// NULL column.
+pub fn catalog_query(database: &str) -> String {
+    let db = quote_ident(database);
+    let codes = type_codes_in(&KINDS);
+    format!(
+        "SELECT s.name, o.name, o.type, c.name, \
+         CASE WHEN c.column_id IS NULL THEN CAST(NULL AS nvarchar(max)) ELSE {COLUMN_DETAIL} END \
+         FROM {db}.sys.objects o \
+         JOIN {db}.sys.schemas s ON s.schema_id = o.schema_id \
+         LEFT JOIN {db}.sys.columns c ON c.object_id = o.object_id \
+         LEFT JOIN {db}.sys.types t ON t.user_type_id = c.user_type_id \
+         WHERE o.type IN ({codes}) \
+         ORDER BY s.name, o.name, c.column_id"
+    )
+}
+
 /// Runs the query of `node` on `client` and collects one [`Item`] per row (columns: name, detail);
 /// a failure of the driver or the server becomes its message.
 pub async fn children(
@@ -183,15 +255,7 @@ pub async fn children(
     node: &Node,
 ) -> Result<Vec<Item>, String> {
     let (sql, names) = children_query(node);
-    let params: Vec<&dyn ToSql> = names.iter().map(|name| name as &dyn ToSql).collect();
-
-    let rows = client
-        .query(sql.as_str(), params.as_slice())
-        .await
-        .map_err(|error| error.to_string())?
-        .into_first_result()
-        .await
-        .map_err(|error| error.to_string())?;
+    let rows = rows(client, &sql, &names).await?;
 
     let mut items = Vec::with_capacity(rows.len());
     for row in &rows {
@@ -203,11 +267,96 @@ pub async fn children(
     Ok(items)
 }
 
+/// The source of one object on `client`; an object the server does not have fails with `not found`.
+pub async fn definition(
+    client: &mut Client<Compat<TcpStream>>,
+    database: &str,
+    schema: &str,
+    object: &str,
+) -> Result<String, String> {
+    let (sql, names) = definition_query(database, schema, object);
+    let rows = rows(client, &sql, &names).await?;
+
+    let row = rows
+        .first()
+        .ok_or_else(|| format!("not found: {}.{}", quote_ident(schema), quote_ident(object)))?;
+    text(row, 0)
+}
+
+/// Every object of `database` on `client` with its columns, folding the rows of the catalog query into
+/// one [`CatalogObject`] per object, in the order the query returns them.
+pub async fn catalog(
+    client: &mut Client<Compat<TcpStream>>,
+    database: &str,
+) -> Result<Vec<CatalogObject>, String> {
+    let sql = catalog_query(database);
+    let rows = rows(client, &sql, &[]).await?;
+
+    let mut objects: Vec<CatalogObject> = Vec::new();
+    for row in &rows {
+        let schema = text(row, 0)?;
+        let name = text(row, 1)?;
+        let code = text(row, 2)?;
+        let kind = kind_for_code(&code).ok_or_else(|| format!("unknown object type: {code}"))?;
+        let column = match text_opt(row, 3)? {
+            Some(name) => Some(Item {
+                name,
+                detail: text(row, 4)?,
+            }),
+            None => None,
+        };
+
+        match objects.last_mut() {
+            Some(last) if last.schema == schema && last.name == name && last.kind == kind => {
+                if let Some(column) = column {
+                    last.columns.push(column);
+                }
+            }
+            _ => objects.push(CatalogObject {
+                schema,
+                name,
+                kind,
+                columns: column.into_iter().collect(),
+            }),
+        }
+    }
+    Ok(objects)
+}
+
+/// The kind a `sys.objects` type code names; `None` for a code this app does not list.
+fn kind_for_code(code: &str) -> Option<ObjectKind> {
+    KINDS
+        .into_iter()
+        .find(|kind| kind.type_codes().contains(&code))
+}
+
+/// Runs `sql` with `names` as its `@P…` parameters and reads every row of its first result set.
+async fn rows(
+    client: &mut Client<Compat<TcpStream>>,
+    sql: &str,
+    names: &[String],
+) -> Result<Vec<Row>, String> {
+    let params: Vec<&dyn ToSql> = names.iter().map(|name| name as &dyn ToSql).collect();
+
+    client
+        .query(sql, params.as_slice())
+        .await
+        .map_err(|error| error.to_string())?
+        .into_first_result()
+        .await
+        .map_err(|error| error.to_string())
+}
+
 /// Column `column` of `row` as text, SQL NULL as the empty string; a column that is not text is a
 /// broken catalog query, told as a message instead of a panic on the DB thread.
 fn text(row: &Row, column: usize) -> Result<String, String> {
+    text_opt(row, column).map(|value| value.unwrap_or_default())
+}
+
+/// Column `column` of `row` as text, SQL NULL as `None`.
+fn text_opt(row: &Row, column: usize) -> Result<Option<String>, String> {
     row.try_get::<&str, _>(column)
-        .map(|value| value.unwrap_or_default().to_owned())
+        .map(|value| value.map(str::to_owned))
         .map_err(|error| error.to_string())
 }
 
@@ -322,6 +471,53 @@ mod tests {
         assert!(sql.contains("AS nvarchar(max)) AS detail"));
     }
 
+    // A table has no OBJECT_DEFINITION: its script has to be built from its columns in declared order,
+    // with the primary key as a line of its own and the type text the explorer shows for that column.
+    #[test]
+    fn definition_query_scripts_a_table_from_its_columns_and_primary_key() {
+        let (sql, _) = definition_query("Sales", "sales", "Orders");
+
+        assert!(sql.contains("WHEN o.type = 'U'"));
+        assert!(
+            sql.contains("N'CREATE TABLE ' + QUOTENAME(s.name) + N'.' + QUOTENAME(o.name) + N' ('")
+        );
+        assert!(sql.contains("STRING_AGG(CHAR(10) + QUOTENAME(c.name) + N' ' + UPPER("));
+        assert!(sql.contains("WITHIN GROUP (ORDER BY c.column_id)"));
+        assert!(sql.contains("c.is_nullable = 1 THEN ' null' ELSE ' not null'"));
+        assert!(sql.contains("N'CONSTRAINT ' + QUOTENAME(i.name) + N' PRIMARY KEY ('"));
+        assert!(sql.contains("WITHIN GROUP (ORDER BY ic.key_ordinal)"));
+        assert!(sql.contains("i.is_primary_key = 1"));
+        assert!(sql.contains("CASE WHEN pk.line IS NULL THEN N''"));
+        assert!(sql.contains("CHAR(10) + N');'"));
+    }
+
+    // OBJECT_ID without the database part resolves in the session's database, and a kind decided in
+    // Rust rather than in the CASE sends OBJECT_DEFINITION for a table, which answers nothing.
+    #[test]
+    fn definition_query_locates_one_object_by_a_three_part_parameter() {
+        let (sql, params) = definition_query("Sales", "dbo", "v_orders");
+
+        assert_eq!(params, ["[Sales].[dbo].[v_orders]"]);
+        assert!(sql.contains("o.object_id = OBJECT_ID(@P1)"));
+        assert!(sql.contains("ELSE OBJECT_DEFINITION(OBJECT_ID(@P1)) END"));
+        assert!(sql.contains("o.type IN ('U', 'V', 'P', 'PC', 'FN', 'IF', 'TF', 'FS', 'FT')"));
+    }
+
+    // An inner join on columns drops every procedure from the completion catalog, and an ORDER BY
+    // without column_id interleaves the columns of the objects that share a name prefix.
+    #[test]
+    fn catalog_query_keeps_objects_without_columns_and_orders_by_object_then_column() {
+        let sql = catalog_query("Sales");
+
+        assert_eq!(sql.matches("[Sales].sys").count(), 4);
+        assert!(sql.contains("LEFT JOIN [Sales].sys.columns c ON c.object_id = o.object_id"));
+        assert!(sql.contains("LEFT JOIN [Sales].sys.types t ON t.user_type_id = c.user_type_id"));
+        assert!(sql.contains("o.type IN ('U', 'V', 'P', 'PC', 'FN', 'IF', 'TF', 'FS', 'FT')"));
+        assert!(sql.contains("ORDER BY s.name, o.name, c.column_id"));
+        assert!(sql.contains("WHEN c.column_id IS NULL THEN CAST(NULL AS nvarchar(max))"));
+        assert!(sql.contains("c.is_nullable = 1 THEN ' null' ELSE ' not null'"));
+    }
+
     // A name reaching the SQL text instead of a parameter or doubled brackets ends a literal and runs
     // whatever follows it; the bracketed name appears exactly where a view is qualified.
     #[test]
@@ -353,5 +549,14 @@ mod tests {
         assert_eq!(sql.matches(qualified.as_str()).count(), 2);
         assert!(!sql.contains(ODD));
         assert_eq!(params, [format!("{quoted}.{quoted}.{quoted}")]);
+
+        let (sql, params) = definition_query(ODD, ODD, ODD);
+        assert_eq!(sql.matches(qualified.as_str()).count(), 7);
+        assert!(!sql.contains(ODD));
+        assert_eq!(params, [format!("{quoted}.{quoted}.{quoted}")]);
+
+        let sql = catalog_query(ODD);
+        assert_eq!(sql.matches(qualified.as_str()).count(), 4);
+        assert!(!sql.contains(ODD));
     }
 }
