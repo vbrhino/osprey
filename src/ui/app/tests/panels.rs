@@ -332,7 +332,7 @@ fn the_panels_belong_to_the_connection_and_take_their_widths() {
     assert!(names(&drawn, "filter queries"), "{drawn:?}");
     let middle = middle_width(|ui| app.show_panels(ui));
     assert!(
-        (middle - (1200.0 - EXPLORER_WIDTH - HISTORY_WIDTH)).abs() <= 2.0,
+        (middle - (1200.0 - EXPLORER_WIDTH - SIDE_WIDTH)).abs() <= 2.0,
         "the two panels leave {middle} px of the 1200 px window to the editor"
     );
 }
