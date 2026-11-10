@@ -45,3 +45,4 @@ As a user with credentials for several clients and environments, I want my conne
 - 2026-11-10 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-10 08:40 kanban-flow: implement on local
+- 2026-11-10 08:51 kanban-flow: facets accept after 2 round(s) on local; merged; functional review: overseer
