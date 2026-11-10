@@ -45,3 +45,4 @@ As the explorer, I want one query per tree level (databases, schemas, objects, c
 - 2026-11-10 `1-requirement` — card written from the user's feedback on the first build (Ctrl+Enter, saved connections with keychain secrets and app-enforced read-only, object explorer with favorite tables, per-database query history with favorites).
 - 2026-11-10 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
+- 2026-11-10 08:09 kanban-flow: implement on local
