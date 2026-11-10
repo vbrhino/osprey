@@ -1,18 +1,5 @@
 use super::*;
-use crate::db::catalog::{CatalogObject, ObjectKind};
-
-/// A table of the catalog, with the column completion would offer.
-fn table(schema: &str, name: &str) -> CatalogObject {
-    CatalogObject {
-        schema: schema.to_owned(),
-        name: name.to_owned(),
-        kind: ObjectKind::Table,
-        columns: vec![Item {
-            name: "id".to_owned(),
-            detail: "int".to_owned(),
-        }],
-    }
-}
+use crate::db::catalog::ObjectKind;
 
 /// A stored procedure of the catalog, which has no columns.
 fn procedure(schema: &str, name: &str) -> CatalogObject {
@@ -22,17 +9,6 @@ fn procedure(schema: &str, name: &str) -> CatalogObject {
         kind: ObjectKind::Procedure,
         columns: Vec::new(),
     }
-}
-
-/// Hands the app the objects the DB thread read for `database`.
-fn seed(app: &mut App, events: &Sender<Event>, database: &str, objects: Vec<CatalogObject>) {
-    events
-        .send(Event::Catalog {
-            database: database.to_owned(),
-            objects,
-        })
-        .unwrap();
-    app.drain_events();
 }
 
 /// A key press.
@@ -56,25 +32,6 @@ fn typed(text: &str) -> Vec<egui::Event> {
     text.chars()
         .map(|letter| egui::Event::Text(letter.to_string()))
         .collect()
-}
-
-/// A move and a press and release at `pos`: one click on whatever is drawn there.
-fn click_in(pos: egui::Pos2) -> Vec<egui::Event> {
-    vec![
-        egui::Event::PointerMoved(pos),
-        egui::Event::PointerButton {
-            pos,
-            pressed: true,
-            button: egui::PointerButton::Primary,
-            modifiers: egui::Modifiers::NONE,
-        },
-        egui::Event::PointerButton {
-            pos,
-            pressed: false,
-            button: egui::PointerButton::Primary,
-            modifiers: egui::Modifiers::NONE,
-        },
-    ]
 }
 
 /// A press of the secondary button at `pos`: the way a context menu opens.

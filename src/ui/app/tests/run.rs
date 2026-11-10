@@ -221,6 +221,7 @@ fn on_exit_ends_the_db_thread() {
     });
     let mut app = App::with_worker(
         worker,
+        ai_without_a_thread(),
         Some(Store::open_in_memory().expect("in memory store")),
         None,
     );

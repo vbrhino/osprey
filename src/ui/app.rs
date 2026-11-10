@@ -6,17 +6,20 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::CreationContext;
 
+use crate::ai::runner::{self, AiCommand, AiHandle};
 use crate::conn::config::DbKey;
 use crate::db::catalog::{CatalogObject, Item, Node};
 use crate::db::protocol::{Command, Event};
 use crate::db::worker::{self, WorkerHandle};
 use crate::model::plan::parse_showplan;
 use crate::model::result::{CapacityError, ColumnMeta, ResultSet};
+use crate::store::ai::AiProvider;
 use crate::store::db::{Store, StoreError};
 use crate::store::favorites::TableRef;
 use crate::store::profiles::Profile;
 use crate::store::secrets::{self, SecretError};
 use crate::store::tabs::SavedTab;
+use crate::ui::ai_panel::AiPanel;
 use crate::ui::editor::EditorAction;
 use crate::ui::explorer::{Explorer, select_top_sql};
 use crate::ui::grid::Selection;
@@ -25,6 +28,7 @@ use crate::ui::palette::{Palette, PaletteAction};
 use crate::ui::profiles::ProfileManager;
 use crate::ui::run_gate::ConfirmDialog;
 use crate::ui::session::{Session, Status};
+use crate::ui::settings::Settings;
 use crate::ui::tabs::{Tab, Tabs};
 
 /// How long the app waits between two looks at the open tabs.
@@ -73,9 +77,21 @@ struct Question {
     asked: Asked,
 }
 
+/// Which half of the side panel is on screen.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Side {
+    /// The query log of the database queries run in.
+    #[default]
+    History,
+    /// The AI panel.
+    Ai,
+}
+
 /// The window: connection bar, SQL editor tabs, result sets and status line, fed by the DB thread.
 pub struct App {
     worker: WorkerHandle,
+    /// The AI thread: the commands it takes and the answers streaming back.
+    ai: AiHandle,
     session: Session,
     /// The editor tabs: each holds its own buffer, result sets, plans and pinned sets.
     tabs: Tabs,
@@ -118,11 +134,28 @@ pub struct App {
     /// The database whose objects are on their way: switching to it again before the answer comes
     /// back should not ask for them a second time.
     catalog_pending: Option<DbKey>,
+    /// The AI panel of the side panel.
+    ai_panel: AiPanel,
+    /// The configured AI providers, as the store holds them.
+    ai_providers: Vec<AiProvider>,
+    /// Why an AI request was refused, or a provider could not be read or written.
+    ai_error: Option<String>,
+    /// Id of the AI request the panel follows; a new request retires the answer of the old one.
+    ai_request_id: u64,
+    /// The AI provider settings window.
+    settings: Settings,
+    /// Whether the settings window is open.
+    settings_open: bool,
+    /// Which half of the side panel is on screen.
+    side: Side,
     /// The quick object search of Ctrl+P.
     palette: Palette,
-    /// Char index in the buffer where a name from the search goes: the editor's cursor, as egui
-    /// holds it for the buffer.
+    /// Char index in the buffer where a name from the search or an inserted AI block goes: the
+    /// editor's cursor, as egui holds it for the buffer.
     insert_at: usize,
+    /// The part of the buffer of the tab on screen its cursor selects, as egui held it for the
+    /// last frame the editor was drawn.
+    editor_selection: Option<String>,
     /// Id of the definition the app last asked for; an answer under another id is stale.
     definition_id: u64,
     /// What the tab the last definition asked for is titled after.
@@ -166,27 +199,32 @@ impl App {
     /// opens the store the profiles and history live in.
     pub fn new(cc: &CreationContext<'_>) -> Self {
         let ctx = cc.egui_ctx.clone();
+        let ai_ctx = cc.egui_ctx.clone();
         let (store, store_error) = open_store(Store::open_default);
         Self::with_worker(
             worker::spawn(move || ctx.request_repaint()),
+            runner::spawn(move || ai_ctx.request_repaint()),
             store,
             store_error,
         )
     }
 
-    /// The app around an already running `worker`, on `store` and the reason it is not the file.
-    /// Its tabs are the ones the store saved.
+    /// The app around an already running `worker` and `ai`, on `store` and the reason it is not
+    /// the file. Its tabs and providers are the ones the store saved.
     fn with_worker(
         worker: WorkerHandle,
+        ai: AiHandle,
         store: Option<Store>,
         store_error: Option<String>,
     ) -> Self {
         let (export_tx, export_rx) = std::sync::mpsc::channel();
         let (mut tabs, tabs_error) = open_tabs(store.as_ref());
+        let (ai_providers, ai_error) = open_ai_providers(store.as_ref());
         let saved_tabs = tabs.saved();
         let results_of = tabs.active().id;
         let mut app = Self {
             worker,
+            ai,
             session: Session::default(),
             tabs,
             store,
@@ -208,8 +246,16 @@ impl App {
             confirm_writes: BTreeMap::new(),
             catalog: HashMap::new(),
             catalog_pending: None,
+            ai_panel: AiPanel::new(),
+            ai_providers: ai_providers.clone(),
+            ai_error,
+            ai_request_id: 0,
+            settings: Settings::new(ai_providers),
+            settings_open: false,
+            side: Side::default(),
             palette: Palette::new(),
             insert_at: 0,
+            editor_selection: None,
             definition_id: 0,
             definition_title: None,
             definition_error: None,
@@ -231,6 +277,14 @@ impl App {
         };
         app.reload_profiles();
         app
+    }
+
+    /// Hands every AI answer that arrived since the last frame to the panel, which keeps following
+    /// only the request it started.
+    fn drain_ai_events(&mut self) {
+        while let Ok(event) = self.ai.events.try_recv() {
+            self.ai_panel.apply(&event);
+        }
     }
 
     /// Hands every event that arrived since the last frame to the tree first, then to the tab that
@@ -534,7 +588,9 @@ impl App {
         let objects = objects_of(&self.catalog, self.session.context.as_ref());
         let asked = self.tabs.active().editor.show(ui, objects);
         let text = &self.tabs.active().editor.text;
-        self.insert_at = editor_cursor(ui, text);
+        let (caret, selection) = editor_caret(ui, text);
+        self.insert_at = caret;
+        self.editor_selection = selection.map(|(from, to)| chars_between(text, from, to));
         asked
     }
 
@@ -586,12 +642,7 @@ impl App {
     fn insert_at_cursor(&mut self, name: &str) {
         let tab = self.tabs.active();
         let at = self.insert_at.min(tab.editor.text.chars().count());
-        let byte = tab
-            .editor
-            .text
-            .char_indices()
-            .nth(at)
-            .map_or(tab.editor.text.len(), |(byte, _)| byte);
+        let byte = byte_at(&tab.editor.text, at);
         tab.editor.text.insert_str(byte, name);
         self.insert_at = at + name.chars().count();
     }
@@ -729,6 +780,18 @@ fn open_tabs(store: Option<&Store>) -> (Tabs, Option<String>) {
     }
 }
 
+/// The AI providers the store holds, and why it could not read them.
+fn open_ai_providers(store: Option<&Store>) -> (Vec<AiProvider>, Option<String>) {
+    match store.map(Store::ai_providers) {
+        Some(Ok(providers)) => (providers, None),
+        Some(Err(error)) => (
+            Vec::new(),
+            Some(format!("AI providers are not shown: {error}")),
+        ),
+        None => (Vec::new(), None),
+    }
+}
+
 /// The largest arena a result set can hold: its cells are indexed by `u32` byte offsets, so past
 /// this many bytes of cell text the grid reads cells that are not there.
 const ARENA_LIMIT: usize = u32::MAX as usize;
@@ -787,12 +850,33 @@ fn named(object: &CatalogObject, name: &str, schema: Option<&str>) -> bool {
 /// panel draws it, so egui's cursor for the buffer can be read back.
 const EDITOR_ID: &str = "sql-editor";
 
-/// Char index of the editor's cursor: the end of `buffer` while egui holds no cursor for it, which
-/// is the case right after the buffer was replaced.
-fn editor_cursor(ui: &egui::Ui, buffer: &str) -> usize {
-    egui::text_edit::TextEditState::load(ui.ctx(), ui.make_persistent_id(EDITOR_ID))
-        .and_then(|state| state.cursor.char_range())
-        .map_or(buffer.chars().count(), |range| range.secondary.index.0)
+/// The editor's cursor in characters: where a name goes, and the range the cursor selects. The
+/// caret is the end of `buffer` while egui holds no cursor for it, which is the case right after
+/// the buffer was replaced; no range while the cursor selects nothing.
+fn editor_caret(ui: &egui::Ui, buffer: &str) -> (usize, Option<(usize, usize)>) {
+    let range = egui::text_edit::TextEditState::load(ui.ctx(), ui.make_persistent_id(EDITOR_ID))
+        .and_then(|state| state.cursor.char_range());
+    let Some(range) = range else {
+        return (buffer.chars().count(), None);
+    };
+    let (primary, secondary) = (range.primary.index.0, range.secondary.index.0);
+    (
+        secondary,
+        (primary != secondary).then(|| (primary.min(secondary), primary.max(secondary))),
+    )
+}
+
+/// The byte of `buffer` where character `char` starts, its end past the last character.
+fn byte_at(buffer: &str, char: usize) -> usize {
+    buffer
+        .char_indices()
+        .nth(char)
+        .map_or(buffer.len(), |(byte, _)| byte)
+}
+
+/// The text of `buffer` between the character indices `from` and `to`, which are in order.
+fn chars_between(buffer: &str, from: usize, to: usize) -> String {
+    buffer[byte_at(buffer, from)..byte_at(buffer, to)].to_owned()
 }
 
 /// The store profiles and history are kept in, and why it is not the file on disk.
@@ -819,6 +903,7 @@ fn now_ms() -> i64 {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain_events();
+        self.drain_ai_events();
         self.drain_exports();
         self.save_tabs_when_due();
 
@@ -843,6 +928,7 @@ impl eframe::App for App {
             None => {}
         }
         self.show_confirm(ui);
+        self.show_settings(ui);
         if self.session.server.is_none() {
             self.show_connections(ui);
         }
@@ -850,10 +936,12 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_tabs();
+        let _ = self.ai.commands.send(AiCommand::Shutdown);
         let _ = self.worker.commands.send(Command::Shutdown);
     }
 }
 
+mod ai;
 mod connection;
 mod export;
 mod panels;

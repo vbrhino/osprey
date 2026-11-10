@@ -5,21 +5,28 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use super::ai::LOCAL_ONLY;
 use super::connection::PASSWORD_NOT_TOUCHED;
 use super::panels::HISTORY_LIMIT;
 use super::view::{
-    CANCEL, CANCELLING, EXPLORER_WIDTH, HISTORY_WIDTH, OVERRIDE, PLAN_TAB, bar_text, status_text,
+    AI_TAB, CANCEL, CANCELLING, EXPLORER_WIDTH, HISTORY_TAB, OVERRIDE, PLAN_TAB, SETTINGS,
+    SIDE_WIDTH, bar_text, status_text,
 };
 use super::*;
+use crate::ai::runner::{AiCommand, AiEvent, AiHandle};
+use crate::ai::tasks::Task;
 use crate::conn::config::{ConnConfig, DbKey};
-use crate::db::catalog::{Item, Node};
+use crate::db::catalog::{Item, Node, ObjectKind};
 use crate::model::result::{ColumnMeta, ResultSet};
+use crate::store::ai::AiProvider;
 use crate::store::profiles::Environment;
+use crate::ui::ai_panel::AiAction;
 use crate::ui::explorer::ExplorerAction;
 use crate::ui::history::HistoryAction;
 use crate::ui::profiles::{ProfileAction, environment_color};
 use crate::ui::run_gate::ConfirmKind;
 use crate::ui::session::Status;
+use crate::ui::settings::SettingsAction;
 
 /// How wide a character is taken to be while sampling; the grid only has to agree with itself.
 const CHAR_WIDTH: f32 = 8.0;
@@ -102,7 +109,8 @@ fn seed_password(id: i64, password: &str) {
 }
 
 /// An app on channels the test holds instead of a DB thread: its sent commands and its event
-/// sender, on a fake keychain so no test reaches this machine's.
+/// sender, on a fake keychain so no test reaches this machine's. Its AI thread is not there: an
+/// app that is never asked to send anything to it does not notice.
 fn app_on_channels(
     store: Option<Store>,
     store_error: Option<String>,
@@ -115,11 +123,33 @@ fn app_on_channels(
             events: received,
             cancel: Arc::new(AtomicBool::new(false)),
         },
+        ai_without_a_thread(),
         store,
         store_error,
     );
     app.keychain = fake_keychain();
     (app, sent, events)
+}
+
+/// An AI thread that is not there: its commands go nowhere and it answers nothing, which is what
+/// a test that never asks the AI needs.
+fn ai_without_a_thread() -> AiHandle {
+    let (commands, sent) = mpsc::channel();
+    let (answered, events) = mpsc::channel();
+    drop((sent, answered));
+    AiHandle { commands, events }
+}
+
+/// Gives `app` an AI thread whose channels the test holds: `sent` collects the commands it sends,
+/// `events` answers it.
+fn hold_ai(app: &mut App) -> (Receiver<AiCommand>, Sender<AiEvent>) {
+    let (commands, sent) = mpsc::channel();
+    let (events, received) = mpsc::channel();
+    app.ai = AiHandle {
+        commands,
+        events: received,
+    };
+    (sent, events)
 }
 
 /// An app on a store of its own.
@@ -133,6 +163,30 @@ fn app_on_test_channels() -> (App, Receiver<Command>, Sender<Event>) {
 /// The store the test app writes to.
 fn store(app: &App) -> &Store {
     app.store.as_ref().expect("the test store")
+}
+
+/// A table of the catalog, with the column completion would offer.
+fn table(schema: &str, name: &str) -> CatalogObject {
+    CatalogObject {
+        schema: schema.to_owned(),
+        name: name.to_owned(),
+        kind: ObjectKind::Table,
+        columns: vec![Item {
+            name: "id".to_owned(),
+            detail: "int".to_owned(),
+        }],
+    }
+}
+
+/// Hands the app the objects the DB thread read for `database`.
+fn seed(app: &mut App, events: &Sender<Event>, database: &str, objects: Vec<CatalogObject>) {
+    events
+        .send(Event::Catalog {
+            database: database.to_owned(),
+            objects,
+        })
+        .unwrap();
+    app.drain_events();
 }
 
 /// A saved profile as the store hands it back: no password, `read_only` as given.
@@ -291,6 +345,25 @@ fn window_input(events: Vec<egui::Event>) -> egui::RawInput {
         events,
         ..Default::default()
     }
+}
+
+/// A press of the primary button at `pos`, with the move that puts the pointer on the widget.
+fn click_in(pos: egui::Pos2) -> Vec<egui::Event> {
+    vec![
+        egui::Event::PointerMoved(pos),
+        egui::Event::PointerButton {
+            pos,
+            pressed: true,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        },
+        egui::Event::PointerButton {
+            pos,
+            pressed: false,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]
 }
 
 /// A press of the primary button at `pos`.
@@ -472,6 +545,7 @@ fn shows(app: &mut App, text: &str) -> bool {
         .any(|shown| shown == text)
 }
 
+mod ai;
 mod catalog;
 mod connection;
 mod export;

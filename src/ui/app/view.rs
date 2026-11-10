@@ -11,7 +11,7 @@ use crate::ui::run_gate::ConfirmKind;
 use crate::ui::session::Status;
 
 use super::now_ms;
-use super::{App, Asked, ResultsTab, set_of, slot_count, slot_index};
+use super::{App, Asked, ResultsTab, Side, set_of, slot_count, slot_index};
 
 /// Button that forgets a pinned result set.
 pub(super) const UNPIN: &str = "×";
@@ -28,8 +28,17 @@ const MAX_SAMPLED_WIDTH: f32 = 400.0;
 /// Width of the object tree's panel before the user drags it.
 pub(super) const EXPLORER_WIDTH: f32 = 260.0;
 
-/// Width of the query log's panel before the user drags it.
-pub(super) const HISTORY_WIDTH: f32 = 320.0;
+/// Width of the side panel before the user drags it.
+pub(super) const SIDE_WIDTH: f32 = 320.0;
+
+/// Button in the connection bar that opens the AI provider settings window.
+pub(super) const SETTINGS: &str = "Settings";
+
+/// Tab of the side panel that shows the query log of the database queries run in.
+pub(super) const HISTORY_TAB: &str = "History";
+
+/// Tab of the side panel that shows the AI panel.
+pub(super) const AI_TAB: &str = "AI";
 
 /// Toggle in the editor bar that lets the next run write on a read-only connection.
 pub(super) const OVERRIDE: &str = "Allow writes for next run";
@@ -115,7 +124,12 @@ impl App {
     /// the server line, and the way to close it.
     pub(super) fn show_connection(&mut self, ui: &mut egui::Ui) {
         let Some(server) = self.session.server.as_deref() else {
-            ui.label("Not connected");
+            ui.horizontal(|ui| {
+                ui.label("Not connected");
+                if ui.button(SETTINGS).clicked() {
+                    self.settings_open = true;
+                }
+            });
             return;
         };
         let color = self
@@ -127,6 +141,7 @@ impl App {
         let text = bar_text(color);
         let mut disconnect = false;
         let mut toggle_writes = false;
+        let mut settings = false;
         let has_database = self.session.context.is_some();
         let writes_confirmed = self.confirm_writes_on();
 
@@ -153,11 +168,15 @@ impl App {
                         toggle_writes = true;
                     }
                     disconnect = ui.button("Disconnect").clicked();
+                    settings = ui.button(SETTINGS).clicked();
                 });
             });
 
         if toggle_writes {
             self.toggle_confirm_writes();
+        }
+        if settings {
+            self.settings_open = true;
         }
         if disconnect {
             self.send(Command::Disconnect);
@@ -210,7 +229,7 @@ impl App {
             self.apply_action(action);
         }
     }
-    /// The tree on the left and the query log on the right: both belong to an open connection,
+    /// The tree on the left and the side panel on the right: both belong to an open connection,
     /// and what either one asked for is carried out before the next panel is laid out.
     pub(super) fn show_panels(&mut self, ui: &mut egui::Ui) {
         if self.session.server.is_none() {
@@ -234,13 +253,27 @@ impl App {
             self.apply_explorer_action(action);
         }
 
-        let action = egui::Panel::right("history")
+        egui::Panel::right("side")
             .resizable(true)
-            .default_size(HISTORY_WIDTH)
-            .show(ui, |ui| self.history.show(ui, now_ms()))
-            .inner;
-        if let Some(action) = action {
-            self.apply_history_action(action);
+            .default_size(SIDE_WIDTH)
+            .show(ui, |ui| self.show_side_panel(ui));
+    }
+    /// The side panel: its two tabs and, under the one on screen, the query log or the AI panel.
+    pub(super) fn show_side_panel(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            for (tab, label) in [(Side::History, HISTORY_TAB), (Side::Ai, AI_TAB)] {
+                if ui.selectable_label(self.side == tab, label).clicked() {
+                    self.side = tab;
+                }
+            }
+        });
+        match self.side {
+            Side::History => {
+                if let Some(action) = self.history.show(ui, now_ms()) {
+                    self.apply_history_action(action);
+                }
+            }
+            Side::Ai => self.show_ai_panel(ui),
         }
     }
     /// What the tab on screen gave: a tab per result set, a tab per set it pinned, and, when its
@@ -358,6 +391,7 @@ impl App {
             .chain(self.definition_error.iter())
             .chain(self.plan_error.iter())
             .chain(self.run_error.iter())
+            .chain(self.ai_error.iter())
         {
             ui.colored_label(color, error);
         }
