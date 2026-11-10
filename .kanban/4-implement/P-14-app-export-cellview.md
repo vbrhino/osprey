@@ -48,3 +48,4 @@ As a user, I want to export a result set to a file, copy it, and see a selected 
 - 2026-11-10 14:48 kanban-flow: implement on local
 - 2026-11-10 15:20 kanban-flow: STOPPED for the overseer: implement ended rc=3 (no report)
 - 2026-11-10 16:01 overseer: back to 3-review-plan; restarts fresh on the split app (depends on P-35); earlier attempt saved outside the repo
+- 2026-11-10 17:53 kanban-flow: implement on local
