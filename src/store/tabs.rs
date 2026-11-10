@@ -147,4 +147,29 @@ mod tests {
         assert!(store.tabs().expect("tabs").is_empty());
         assert!(rows(&store).is_empty());
     }
+
+    // A save that already deleted the old tabs and then fails on one of its own rows leaves the
+    // user with neither the tabs they had saved nor the ones they were closing.
+    #[test]
+    fn a_save_that_fails_halfway_leaves_the_tabs_saved_before_it() {
+        let store = Store::open_in_memory().expect("in memory");
+        store
+            .save_tabs(&[tab("kept", "SELECT 0")])
+            .expect("save a tab");
+        store
+            .conn()
+            .execute_batch(
+                "CREATE TRIGGER refuse_bad_tab BEFORE INSERT ON tabs WHEN NEW.title = 'bad' \
+                 BEGIN SELECT RAISE(ABORT, 'no tab called bad'); END;",
+            )
+            .expect("trigger");
+
+        let error = store
+            .save_tabs(&[tab("ok", "SELECT 1"), tab("bad", "SELECT 2")])
+            .expect_err("the trigger refuses the second tab");
+
+        assert!(error.to_string().contains("no tab called bad"), "{error}");
+        assert_eq!(rows(&store), ["0:kept/SELECT 0"]);
+        assert_eq!(store.tabs().expect("tabs"), [tab("kept", "SELECT 0")]);
+    }
 }
