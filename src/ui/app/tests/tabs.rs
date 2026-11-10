@@ -8,6 +8,7 @@ fn saved(title: &str, sql: &str) -> SavedTab {
     SavedTab {
         title: title.to_owned(),
         sql: sql.to_owned(),
+        profile_id: None,
     }
 }
 

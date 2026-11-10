@@ -1,5 +1,8 @@
 //! Saved connection profiles; their passwords live in the keychain.
 
+use std::io;
+
+use rusqlite::types::Type;
 use rusqlite::{Row, params};
 
 use crate::conn::config::ConnConfig;
@@ -50,6 +53,35 @@ impl Environment {
     }
 }
 
+/// The kind of datasource a profile points at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
+pub enum Kind {
+    /// A SQL Server database.
+    #[default]
+    Mssql,
+    /// A Redis server.
+    Redis,
+}
+
+impl Kind {
+    /// The label the kind is stored and shown under.
+    pub fn label(self) -> &'static str {
+        match self {
+            Kind::Mssql => "mssql",
+            Kind::Redis => "redis",
+        }
+    }
+
+    /// The kind a label names, None when this build does not know it.
+    pub fn parse(label: &str) -> Option<Self> {
+        match label {
+            "mssql" => Some(Kind::Mssql),
+            "redis" => Some(Kind::Redis),
+            _ => None,
+        }
+    }
+}
+
 /// A saved connection: where it sits in the folder tree and how to reach its server.
 /// `cfg.password` is never stored; the password belongs to the keychain entry of the profile's id.
 #[derive(Clone, Debug, PartialEq)]
@@ -66,6 +98,10 @@ pub struct Profile {
     pub ai_local_only: bool,
     /// How to reach the server, without its password.
     pub cfg: ConnConfig,
+    /// Which kind of datasource this profile points at.
+    pub kind: Kind,
+    /// Pill colour of the profile, None for the colour of its environment.
+    pub color: Option<[u8; 3]>,
 }
 
 impl Store {
@@ -73,7 +109,7 @@ impl Store {
     pub fn profiles(&self) -> Result<Vec<Profile>, StoreError> {
         let mut statement = self.conn().prepare(
             "SELECT id, folder, name, environment, host, port, \"database\", \"user\", \
-             trust_cert, encrypt, read_only, ai_local_only FROM profiles",
+             trust_cert, encrypt, read_only, ai_local_only, kind, color FROM profiles",
         )?;
         let mut profiles = statement
             .query_map([], row_to_profile)?
@@ -92,14 +128,15 @@ impl Store {
         self.conn().execute(
             "INSERT INTO profiles \
                  (id, folder, name, environment, host, port, \"database\", \"user\", \
-                  trust_cert, encrypt, read_only, ai_local_only) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                  trust_cert, encrypt, read_only, ai_local_only, kind, color) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
                  ON CONFLICT (id) DO UPDATE SET \
                  folder = excluded.folder, name = excluded.name, \
                  environment = excluded.environment, host = excluded.host, port = excluded.port, \
                  \"database\" = excluded.\"database\", \"user\" = excluded.\"user\", \
                  trust_cert = excluded.trust_cert, encrypt = excluded.encrypt, \
-                 read_only = excluded.read_only, ai_local_only = excluded.ai_local_only",
+                 read_only = excluded.read_only, ai_local_only = excluded.ai_local_only, \
+                 kind = excluded.kind, color = excluded.color",
             params![
                 profile.id,
                 profile.folder,
@@ -113,6 +150,8 @@ impl Store {
                 profile.cfg.encrypt,
                 profile.cfg.read_only,
                 profile.ai_local_only,
+                profile.kind.label(),
+                color_text(profile.color),
             ],
         )?;
         Ok(profile
@@ -132,6 +171,8 @@ impl Store {
 fn row_to_profile(row: &Row<'_>) -> rusqlite::Result<Profile> {
     let environment = row.get_ref(3)?.as_str()?;
     let port = row.get::<_, i64>(5)?;
+    let kind = row.get_ref(12)?.as_str()?;
+    let kind = Kind::parse(kind).ok_or_else(|| unknown_kind(12, kind))?;
     Ok(Profile {
         id: Some(row.get(0)?),
         folder: row.get(1)?,
@@ -148,7 +189,45 @@ fn row_to_profile(row: &Row<'_>) -> rusqlite::Result<Profile> {
             encrypt: row.get(9)?,
             read_only: row.get(10)?,
         },
+        kind,
+        color: row
+            .get::<_, Option<String>>(13)?
+            .as_deref()
+            .and_then(parse_color),
     })
+}
+
+/// The colour of a profile as its column holds it; a profile without one follows its environment.
+fn color_text(color: Option<[u8; 3]>) -> Option<String> {
+    color.map(|[red, green, blue]| format!("#{red:02x}{green:02x}{blue:02x}"))
+}
+
+/// The colour a colour column spells out as `#rrggbb`; anything else is no colour.
+fn parse_color(text: &str) -> Option<[u8; 3]> {
+    let digits = text.strip_prefix('#')?.as_bytes();
+    if digits.len() != 6 {
+        return None;
+    }
+    let channel = |offset: usize| Some(nibble(digits[offset])? << 4 | nibble(digits[offset + 1])?);
+    Some([channel(0)?, channel(2)?, channel(4)?])
+}
+
+/// The value of one lower-case hexadecimal digit.
+fn nibble(digit: u8) -> Option<u8> {
+    match digit {
+        b'0'..=b'9' => Some(digit - b'0'),
+        b'a'..=b'f' => Some(digit - b'a' + 10),
+        _ => None,
+    }
+}
+
+/// A kind this build does not know: the row is not a profile, so the whole list fails.
+fn unknown_kind(column: usize, label: &str) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(
+        column,
+        Type::Text,
+        Box::new(io::Error::other(format!("unknown profile kind {label:?}"))),
+    )
 }
 
 #[cfg(test)]
@@ -172,21 +251,33 @@ mod tests {
                 encrypt: true,
                 read_only: true,
             },
+            kind: Kind::Mssql,
+            color: None,
         }
     }
 
     /// A row written past `save_profile`, to reach values the form cannot produce.
-    fn insert_raw(store: &Store, name: &str, environment: &str, port: i64) {
+    fn insert_raw(store: &Store, name: &str, environment: &str, port: i64, kind: &str) {
         store
             .conn()
             .execute(
                 "INSERT INTO profiles \
                  (folder, name, environment, host, port, \"database\", \"user\", \
-                  trust_cert, encrypt, read_only) \
-                 VALUES ('', ?, ?, 'example.test', ?, NULL, 'sa', 0, 1, 1)",
-                params![name, environment, port],
+                  trust_cert, encrypt, read_only, kind) \
+                 VALUES ('', ?, ?, 'example.test', ?, NULL, 'sa', 0, 1, 1, ?)",
+                params![name, environment, port, kind],
             )
             .expect("raw insert");
+    }
+
+    /// The `color` column of one profile, exactly as the file holds it.
+    fn stored_color(store: &Store, id: i64) -> Option<String> {
+        store
+            .conn()
+            .query_row("SELECT color FROM profiles WHERE id = ?", [id], |row| {
+                row.get(0)
+            })
+            .expect("row")
     }
 
     /// Every column of one row as text, whatever columns the table happens to have.
@@ -241,6 +332,8 @@ mod tests {
                 encrypt: false,
                 read_only: false,
             },
+            kind: Kind::Redis,
+            color: Some([0x12, 0x34, 0x56]),
         };
         assert_eq!(store.save_profile(&edited).expect("update"), first);
 
@@ -287,6 +380,8 @@ mod tests {
                 encrypt: false,
                 read_only: false,
             },
+            kind: Kind::Redis,
+            color: Some([0xff, 0x08, 0x00]),
         };
         let without_database = Profile {
             id: None,
@@ -304,6 +399,8 @@ mod tests {
                 encrypt: true,
                 read_only: true,
             },
+            kind: Kind::Mssql,
+            color: None,
         };
 
         let first = store.save_profile(&with_database).expect("save");
@@ -372,11 +469,85 @@ mod tests {
     #[test]
     fn an_unknown_environment_label_loads_as_production() {
         let store = Store::open_in_memory().expect("in memory");
-        insert_raw(&store, "client", "staging", 1433);
+        insert_raw(&store, "client", "staging", 1433, "mssql");
 
         let profiles = store.profiles().expect("profiles");
         assert_eq!(profiles.len(), 1);
         assert_eq!(profiles[0].environment, Environment::Production);
+    }
+
+    // A kind written by a newer build, or a typo in the label, would otherwise open a Redis profile
+    // as SQL Server and send its commands to a database.
+    #[test]
+    fn an_unknown_profile_kind_fails_to_load_any_profile() {
+        let store = Store::open_in_memory().expect("in memory");
+        insert_raw(&store, "oracle", "dev", 1433, "oracle");
+
+        let error = store
+            .profiles()
+            .expect_err("a kind this build does not know");
+
+        assert!(
+            matches!(
+                error,
+                StoreError::Sql(rusqlite::Error::FromSqlConversionFailure(_, Type::Text, _))
+            ),
+            "{error}"
+        );
+    }
+
+    // A colour written in another shape than #rrggbb (upper case, no `#`, the bytes as decimals)
+    // is a colour the next open does not recognise: the pill loses the colour the user picked.
+    #[test]
+    fn a_colour_is_written_as_lowercase_rrggbb() {
+        let store = Store::open_in_memory().expect("in memory");
+        let tinted = Profile {
+            color: Some([0x0f, 0x10, 0xff]),
+            ..profile(None, "", "tinted", Environment::Test)
+        };
+
+        let id = store.save_profile(&tinted).expect("save");
+
+        assert_eq!(stored_color(&store, id).as_deref(), Some("#0f10ff"));
+        assert_eq!(
+            store.profiles().expect("profiles")[0].color,
+            Some([0x0f, 0x10, 0xff])
+        );
+    }
+
+    // Reading a colour leniently (ignoring the `#`, taking the first six characters) turns garbage
+    // in the column into a colour nobody chose.
+    #[test]
+    fn a_colour_the_store_cannot_read_loads_as_no_colour() {
+        let store = Store::open_in_memory().expect("in memory");
+        for color in [
+            "red",
+            "ff0000",
+            "#ff00",
+            "#ff0000ff",
+            "#FF0000",
+            "#gg0000",
+            "",
+        ] {
+            store
+                .conn()
+                .execute(
+                    "INSERT INTO profiles \
+                     (folder, name, environment, host, port, \"database\", \"user\", \
+                      trust_cert, encrypt, read_only, color) \
+                     VALUES ('', ?, 'local', 'example.test', 1433, NULL, 'sa', 0, 1, 1, ?)",
+                    params![color, color],
+                )
+                .expect("raw colour");
+        }
+
+        let colors = store
+            .profiles()
+            .expect("profiles")
+            .iter()
+            .map(|p| p.color)
+            .collect::<Vec<_>>();
+        assert_eq!(colors, vec![None; 7]);
     }
 
     // A port the form cannot produce: `as u16` wraps 70000 and -1 into a port nobody listens on, and
@@ -384,8 +555,8 @@ mod tests {
     #[test]
     fn a_port_outside_the_u16_range_loads_as_zero() {
         let store = Store::open_in_memory().expect("in memory");
-        insert_raw(&store, "high", "dev", 70_000);
-        insert_raw(&store, "negative", "dev", -1);
+        insert_raw(&store, "high", "dev", 70_000, "mssql");
+        insert_raw(&store, "negative", "dev", -1, "mssql");
 
         let ports = store
             .profiles()
