@@ -3,7 +3,8 @@
 use tiberius::{AuthMethod, Config, EncryptionLevel};
 
 /// Everything needed to reach one SQL Server with a SQL login.
-#[derive(Clone, Debug, PartialEq, Default)]
+/// `Debug` is hand-written: a derived one would print the password.
+#[derive(Clone, PartialEq, Default)]
 pub struct ConnConfig {
     /// Host name or address of the server.
     pub host: String,
@@ -19,6 +20,35 @@ pub struct ConnConfig {
     pub trust_cert: bool,
     /// Encrypt the whole connection with TLS.
     pub encrypt: bool,
+    /// Refuse anything that would change data; enforced on the DB thread.
+    pub read_only: bool,
+}
+
+impl std::fmt::Debug for ConnConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("database", &self.database)
+            .field("user", &self.user)
+            .field(
+                "password",
+                &if self.password.is_empty() { "" } else { "***" },
+            )
+            .field("trust_cert", &self.trust_cert)
+            .field("encrypt", &self.encrypt)
+            .field("read_only", &self.read_only)
+            .finish()
+    }
+}
+
+/// A database as the server names it: the key of history and favorite tables.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct DbKey {
+    /// The server the database belongs to, as the profile names it.
+    pub server_name: String,
+    /// Database name as the server names it.
+    pub database: String,
 }
 
 impl ConnConfig {
@@ -64,6 +94,7 @@ mod tests {
             password: "pw".into(),
             trust_cert: true,
             encrypt: true,
+            read_only: false,
         }
     }
 
@@ -130,5 +161,30 @@ mod tests {
         assert!(debug.contains("database: None"), "{debug}");
         assert!(debug.contains("bypass: false"), "{debug}");
         assert!(debug.contains("encryption: Off"), "{debug}");
+    }
+
+    // A hand-written Debug can drop a field, print the password, or list fields in the wrong
+    // order; the exact string pins the whole shape at once.
+    #[test]
+    fn debug_lists_every_field_in_declaration_order_with_the_password_redacted() {
+        let cfg = ConnConfig {
+            read_only: true,
+            ..fixture()
+        };
+        assert_eq!(
+            format!("{cfg:?}"),
+            r#"ConnConfig { host: "db.internal", port: 14330, database: Some("WideWorldImporters"), user: "app", password: "***", trust_cert: true, encrypt: true, read_only: true }"#
+        );
+    }
+
+    // Redacting an empty password to "***" would hide that no password was given at all.
+    #[test]
+    fn debug_prints_an_empty_password_as_empty() {
+        let cfg = ConnConfig {
+            password: String::new(),
+            ..fixture()
+        };
+        let debug = format!("{cfg:?}");
+        assert!(debug.contains(r#"password: """#), "{debug}");
     }
 }
