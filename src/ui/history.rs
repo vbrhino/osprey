@@ -11,16 +11,19 @@ const FILTER_HINT: &str = "filter queries";
 /// Shown where the rows would be while this database has no queries yet.
 const EMPTY: &str = "No queries yet on this database";
 
-/// Row button of an entry that is not starred yet.
-const STAR: &str = "★";
-
 /// Row button of a starred entry.
-const UNSTAR: &str = "☆";
+const STARRED: &str = "★";
+
+/// Row button of an entry that is not starred.
+const UNSTARRED: &str = "☆";
 
 /// Context menu entry that removes one entry from the history.
 const DELETE: &str = "Delete";
 
-/// A minute, an hour, a day and a week in milliseconds.
+/// Widest the hover card of a row gets before its SQL wraps.
+const HOVER_WIDTH: f32 = 400.0;
+
+// A minute, an hour, a day and a week in milliseconds.
 const MINUTE_MS: i64 = 60_000;
 const HOUR_MS: i64 = 60 * MINUTE_MS;
 const DAY_MS: i64 = 24 * HOUR_MS;
@@ -52,6 +55,7 @@ struct Row {
 }
 
 /// The history of one database: a filter box and one row per entry, favorites above the rest.
+#[derive(Default)]
 pub struct HistoryPanel {
     filter: String,
     rows: Vec<Row>,
@@ -60,10 +64,7 @@ pub struct HistoryPanel {
 impl HistoryPanel {
     /// A panel with an empty filter and no entries.
     pub fn new() -> Self {
-        Self {
-            filter: String::new(),
-            rows: Vec::new(),
-        }
+        Self::default()
     }
 
     /// The text in the filter box, for the app to reload the list with.
@@ -110,12 +111,6 @@ impl HistoryPanel {
     }
 }
 
-impl Default for HistoryPanel {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 /// One row: its star, its preview with the full SQL on hover, how often it ran and when.
 ///
 /// A double click also counts as a click, so `Run` is asked for before `Load`; the click that
@@ -125,7 +120,10 @@ fn show_row(ui: &mut egui::Ui, row: &Row, now_ms: i64) -> Option<HistoryAction> 
     let mut action = None;
 
     ui.horizontal(|ui| {
-        if ui.button(if favorite { UNSTAR } else { STAR }).clicked() {
+        if ui
+            .button(if favorite { STARRED } else { UNSTARRED })
+            .clicked()
+        {
             action = Some(HistoryAction::SetFavorite {
                 id: row.entry.id,
                 favorite: !favorite,
@@ -134,7 +132,10 @@ fn show_row(ui: &mut egui::Ui, row: &Row, now_ms: i64) -> Option<HistoryAction> 
 
         let response = ui
             .add(egui::Label::new(&row.preview).sense(egui::Sense::click()))
-            .on_hover_text(&row.entry.sql);
+            .on_hover_ui(|ui| {
+                ui.set_max_width(HOVER_WIDTH);
+                ui.label(&row.entry.sql);
+            });
         if response.double_clicked() {
             action = Some(HistoryAction::Run(row.entry.sql.clone()));
         } else if response.clicked() {
@@ -158,7 +159,13 @@ fn show_row(ui: &mut egui::Ui, row: &Row, now_ms: i64) -> Option<HistoryAction> 
 
 /// One line of at most `max_chars` characters: whitespace runs collapsed, `…` when cut.
 pub fn preview(sql: &str, max_chars: usize) -> String {
-    let line = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut line = String::new();
+    for word in sql.split_whitespace() {
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
     let mut characters = line.chars();
     let text: String = characters.by_ref().take(max_chars).collect();
     if characters.next().is_some() {
@@ -249,5 +256,12 @@ mod tests {
 
         assert_eq!(relative_time(then + WEEK_MS, then), "2024-03-05");
         assert_eq!(relative_time(then + 400 * DAY_MS, then), "2024-03-05");
+    }
+
+    // a timestamp chrono cannot hold, from a corrupt row or a hand-edited store, must not take the
+    // panel down every frame: the date branch has no unwrap on its fallback.
+    #[test]
+    fn relative_time_dates_a_timestamp_chrono_cannot_hold() {
+        assert_eq!(relative_time(0, i64::MIN), "long ago");
     }
 }
