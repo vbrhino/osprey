@@ -41,9 +41,9 @@ pub fn complete(
         Err(LexError::UnterminatedIdent) => Vec::new(),
     };
     let needle: Vec<char> = text[word].chars().map(fold).collect();
-    let references = references(&tokens);
+    let (references, table_list) = scan_tables(&tokens);
     let mut matches: Vec<(u8, Match<'_>)> = Vec::new();
-    match trigger(&tokens, &references, catalog) {
+    match trigger(&tokens, &references, table_list, catalog) {
         Some(Trigger::Columns(qualifier)) => {
             for object in named(&qualifier, &references, catalog) {
                 columns_of(object, &needle, &mut matches);
@@ -192,6 +192,7 @@ fn statement(tokens: Vec<Token<'_>>) -> Vec<Token<'_>> {
 fn trigger(
     tokens: &[Token<'_>],
     references: &[Reference],
+    table_list: bool,
     catalog: &[CatalogObject],
 ) -> Option<Trigger> {
     let last = *tokens.last()?;
@@ -214,7 +215,7 @@ fn trigger(
     if last.kind == TokenKind::Word && is_table_word(&last) {
         return Some(Trigger::Objects(None));
     }
-    if last.kind == TokenKind::Punct && last.text == "," && in_table_list(tokens) {
+    if last.kind == TokenKind::Punct && last.text == "," && table_list {
         return Some(Trigger::Objects(None));
     }
     None
@@ -251,21 +252,43 @@ fn statement_objects<'a>(
         .collect()
 }
 
-/// Every table reference of the statement, in the order they appear.
-fn references(tokens: &[Token<'_>]) -> Vec<Reference> {
+/// The table references of the statement in the order they appear, and whether it ends in an open FROM
+/// list: a table after a `,` of such a list is a reference like one after FROM or JOIN.
+fn scan_tables(tokens: &[Token<'_>]) -> (Vec<Reference>, bool) {
     let mut references = Vec::new();
+    let mut list = false;
+    let mut depth = 0usize;
+    let mut open = false;
     let mut index = 0;
     while index < tokens.len() {
-        if is_table_word(&tokens[index])
-            && let Some((reference, next)) = reference_at(tokens, index + 1)
-        {
-            references.push(reference);
-            index = next;
-            continue;
+        let token = tokens[index];
+        open = false;
+        if token.kind == TokenKind::Punct && token.text == "(" {
+            depth += 1;
+        } else if token.kind == TokenKind::Punct && token.text == ")" {
+            depth = depth.saturating_sub(1);
+        } else if is_table_word(&token) {
+            list = true;
+            if let Some((reference, next)) = reference_at(tokens, index + 1) {
+                references.push(reference);
+                index = next;
+                continue;
+            }
+        } else if is_clause_word(&token) {
+            list = false;
+        } else if token.kind == TokenKind::Punct && token.text == "," {
+            open = list && depth == 0;
+            if open
+                && let Some((reference, next)) = reference_at(tokens, index + 1)
+            {
+                references.push(reference);
+                index = next;
+                continue;
+            }
         }
         index += 1;
     }
-    references
+    (references, open)
 }
 
 /// The table reference starting at `index`, and the index of the first token after it.
@@ -306,31 +329,6 @@ fn reference_at(tokens: &[Token<'_>], index: usize) -> Option<(Reference, usize)
         },
         end,
     ))
-}
-
-/// Whether the last token of the statement is a `,` of a FROM list, at the depth of that FROM.
-fn in_table_list(tokens: &[Token<'_>]) -> bool {
-    let mut list = false;
-    let mut depth = 0usize;
-    let mut index = 0;
-    while index < tokens.len() {
-        let token = tokens[index];
-        if token.kind == TokenKind::Punct && token.text == "(" {
-            depth += 1;
-        } else if token.kind == TokenKind::Punct && token.text == ")" {
-            depth = depth.saturating_sub(1);
-        } else if is_table_word(&token) {
-            list = true;
-            if let Some((_, next)) = reference_at(tokens, index + 1) {
-                index = next;
-                continue;
-            }
-        } else if is_clause_word(&token) {
-            list = false;
-        }
-        index += 1;
-    }
-    list && depth == 0
 }
 
 /// Columns of `object`, in column order.
@@ -842,6 +840,23 @@ mod tests {
         let sql = "SELECT * FROM orders o WHERE o.";
         let (_, got) = complete(sql, sql.chars().count(), &catalog, 50);
         assert_eq!(got[0].detail, "datetime2");
+    }
+
+    // A table after a `,` of a FROM list is as much a reference as one after FROM or JOIN: its alias
+    // resolves to its own columns, and its columns join the "elsewhere" list.
+    #[test]
+    fn a_comma_joined_table_is_a_reference_too() {
+        let catalog = catalog();
+        for sql in [
+            "SELECT * FROM orders o JOIN sales.lines l WHERE l.",
+            "SELECT * FROM orders o, sales.lines l WHERE l.",
+        ] {
+            assert_eq!(inserts(sql, &catalog), ["line_id"], "{sql}");
+        }
+        assert_eq!(
+            inserts("SELECT * FROM orders o, sales.lines l WHERE ", &catalog)[..5],
+            ["recorded", "order_id", "customer_id", "note", "line_id"]
+        );
     }
 
     // A schema before the dot lists the objects of that schema, without repeating the schema in the insert.
