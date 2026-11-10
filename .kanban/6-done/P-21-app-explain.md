@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [P-18, P-06, P-20]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -25,9 +25,9 @@ As a user, I want Ctrl+L to show the estimated plan and Ctrl+Shift+L to run with
 
 ## Acceptance criteria
 
-- [ ] `Explain` actions go through the same run gate as runs (actual plans can write); estimated plans skip the confirm dialogs
-- [ ] `Plan` events parse with `parse_showplan`; the results area gets a `Plan` tab next to the result tabs (selected when a plan arrives); a parse error shows in the status
-- [ ] the plan shows with `show_plan`, one per statement
+- [x] `Explain` actions go through the same run gate as runs (actual plans can write); estimated plans skip the confirm dialogs
+- [x] `Plan` events parse with `parse_showplan`; the results area gets a `Plan` tab next to the result tabs (selected when a plan arrives); a parse error shows in the status
+- [x] the plan shows with `show_plan`, one per statement
 
 ## Artifacts
 
@@ -42,3 +42,4 @@ As a user, I want Ctrl+L to show the estimated plan and Ctrl+Shift+L to run with
 - 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-10 18:26 kanban-flow: implement on local
 - 2026-11-10 18:37 kanban-flow: facets accept after 2 round(s) on local; merged; functional review: overseer
+- 2026-11-10 19:29 overseer: functional accept — explain wiring; live plan tests green → 6-done
