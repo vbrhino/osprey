@@ -181,6 +181,8 @@ impl Tabs {
             return index;
         }
         let index = self.tabs.len();
+        // The query reaching here comes from the tree, unfiltered, so its SQL builds; one with a
+        // filter that is not finished typing opens an empty editor and keeps its filters on the tab.
         let mut tab = self.fresh_tab(
             format!("{}.{}", query.schema, query.table),
             query.sql().unwrap_or_default(),
@@ -724,12 +726,49 @@ mod tests {
         assert_eq!(tabs.tabs[2].title, "sales.customers");
     }
 
+    // Reading a table by its name alone reuses the tab of another schema's or another database's
+    // table of the same name, showing the user rows they did not click on.
+    #[test]
+    fn a_table_of_another_schema_or_database_opens_its_own_tab() {
+        let mut tabs = Tabs::new(Vec::new());
+        let orders = tabs.open_table(table("sales", "orders"));
+
+        let hr = tabs.open_table(table("hr", "orders"));
+        let other = tabs.open_table(TableQuery::new("other", "sales", "orders"));
+        let again = tabs.open_table(table("sales", "orders"));
+
+        assert_eq!((hr, other, again), (orders + 1, orders + 2, orders));
+        assert_eq!(tabs.tabs.len(), 4);
+        let titles: Vec<&str> = tabs.tabs.iter().map(|tab| tab.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            ["Query 1", "sales.orders", "hr.orders", "sales.orders"]
+        );
+    }
+
+    // Reusing a free tab that happens to be titled like the table, or already holds exactly that
+    // table's SQL, hands the user's own query over to a table click.
+    #[test]
+    fn a_free_tab_titled_and_filled_like_a_table_is_not_reused_for_it() {
+        let query = table("sales", "orders");
+        let sql = query.sql().expect("an unfiltered query builds");
+        let mut tabs = Tabs::new(vec![saved("sales.orders", &sql)]);
+
+        let index = tabs.open_table(query);
+
+        assert_eq!(index, 1);
+        assert_eq!(tabs.tabs.len(), 2, "the free tab is left alone");
+        assert_eq!(tabs.tabs[0].table, None);
+        assert_eq!(tabs.tabs[1].table, Some(table("sales", "orders")));
+    }
+
     // A table tab that survived its SQL being edited by hand re-runs the generated query over what
     // the user typed, and its filters overwrite their edit on the next Apply.
     #[test]
     fn editing_the_sql_of_a_table_tab_makes_it_a_free_query_tab() {
         let mut tabs = Tabs::new(Vec::new());
         tabs.open_table(table("sales", "orders"));
+        let sql = tabs.active().editor.text.clone();
 
         tabs.active().sync_table();
         assert!(
@@ -737,7 +776,16 @@ mod tests {
             "untouched SQL stays a table tab"
         );
 
-        tabs.active().editor.set_text("SELECT * FROM orders".into());
+        tabs.active().editor.set_text("SELECT 1".into());
+        tabs.active().editor.set_text(sql.clone());
+        tabs.active().sync_table();
+        assert!(
+            tabs.active().table.is_some(),
+            "SQL back as generated stays a table tab"
+        );
+
+        // one character off the generated SQL, a space at the end, is still a hand edit
+        tabs.active().editor.set_text(format!("{sql} "));
         tabs.active().sync_table();
         assert_eq!(tabs.active().table, None);
     }
@@ -757,15 +805,20 @@ mod tests {
         assert!(tabs.active().table.is_some());
     }
 
-    // Rows of a new run shown in the order the user had sorted the previous run's rows by.
+    // Rows of a new run shown in the order the user had sorted the previous run's rows by, and a
+    // run in one tab clearing the sort of the tabs it did not run in.
     #[test]
     fn start_clears_the_local_sort_of_the_tab_it_runs() {
-        let mut tabs = Tabs::new(Vec::new());
+        let mut tabs = Tabs::new(vec![saved("Query 1", ""), saved("Query 2", "")]);
         tabs.active().order = Some((0, false, vec![0, 1]));
+        tabs.select(1);
+        tabs.active().order = Some((2, true, vec![9]));
+        tabs.select(0);
 
         tabs.start(4);
 
         assert_eq!(tabs.active().order, None);
+        assert_eq!(tabs.tabs[1].order, Some((2, true, vec![9])));
     }
 
     // A sort kept for the tab on screen alone, or cleared whenever another tab is shown, loses the
