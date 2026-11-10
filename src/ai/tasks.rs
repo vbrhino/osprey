@@ -77,28 +77,25 @@ pub fn sql_blocks(answer: &str) -> Vec<String> {
     let mut open: Option<Fence> = None;
     for line in answer.lines() {
         let tag = tag(line);
-        if open.is_some() && tag == Some("") {
-            if let Some(fence) = open.take() {
-                close(&mut blocks, fence);
-            }
-            continue;
-        }
-        match open.as_mut() {
-            Some(fence) => {
+        // A fence carrying no tag ends the block it meets, and opens an untagged one where none is
+        // open, so the state decides what an empty tag means.
+        match (open.take(), tag) {
+            (Some(fence), Some("")) => close(&mut blocks, fence),
+            (Some(mut fence), _) => {
                 fence.body.push_str(line);
                 fence.body.push('\n');
+                open = Some(fence);
             }
-            None => {
-                if let Some(tag) = tag {
-                    open = Some(Fence {
-                        sql: asks_for_sql(tag),
-                        body: String::new(),
-                    });
-                }
+            (None, Some(tag)) => {
+                open = Some(Fence {
+                    sql: asks_for_sql(tag),
+                    body: String::new(),
+                });
             }
+            (None, None) => {}
         }
     }
-    if let Some(fence) = open.take() {
+    if let Some(fence) = open {
         close(&mut blocks, fence);
     }
     blocks
@@ -244,15 +241,58 @@ which orders are late?
         );
     }
 
-    // Two tasks sharing one text, or a match arm swapped, sends every request down another path
-    // than the button the user pressed.
+    // A loose substring per task lets a weakened instruction through: each text is pinned whole,
+    // because the AC names the clauses the provider has to be given.
     #[test]
     fn every_task_carries_its_own_instruction() {
         let context = context("SELECT 1");
-        assert!(task_of(&Task::Explain, &context).starts_with("Explain the SQL"));
-        assert!(task_of(&Task::Optimize, &context).contains("faster"));
-        assert!(task_of(&Task::Format, &context).contains("one clause per line"));
-        assert!(task_of(&Task::FixError, &context).contains("Last error"));
+        assert_eq!(
+            task_of(&Task::Explain, &context),
+            "Explain the SQL of the SQL section, or the Selection section when there is one, step \
+             by step in the order it runs. No SQL block is needed."
+        );
+        assert_eq!(
+            task_of(&Task::Optimize, &context),
+            "Give a faster equivalent of the SQL and say why it is faster. Its results must stay \
+             identical."
+        );
+        assert_eq!(
+            task_of(&Task::Format, &context),
+            "Format the SQL: uppercase keywords, one clause per line. Change nothing else."
+        );
+        assert_eq!(
+            task_of(&Task::FixError, &context),
+            "Fix the SQL so it no longer causes the error of the Last error section."
+        );
+    }
+
+    // An unconnected session with an empty editor renders no context: the task still follows the
+    // rules, with one blank line between them and no empty section left behind.
+    #[test]
+    fn prompt_of_an_empty_context_holds_rules_and_task_only() {
+        let empty = AiContext {
+            database: None,
+            environment: None,
+            read_only: false,
+            sql: String::new(),
+            selection: None,
+            last_error: None,
+            tables: Vec::new(),
+            result: None,
+        };
+        assert_eq!(
+            prompt(&Task::Format, &empty),
+            r#"You are a SQL Server assistant inside a database client.
+
+## Rules
+- Answer in T-SQL for Microsoft SQL Server.
+- Put every SQL the user should run in a ```sql fenced block.
+- Use only the tables and columns of the Schema section; when something you need is missing there, say so instead of inventing it.
+
+## Task
+Format the SQL: uppercase keywords, one clause per line. Change nothing else.
+"#
+        );
     }
 
     // The panel offers Insert, Replace and Run per block: an untagged block dropped, blocks out of
@@ -299,6 +339,13 @@ SELECT 3
             sql_blocks("```sql\nSELECT id\nFROM orders"),
             ["SELECT id\nFROM orders"]
         );
+    }
+
+    // A streamed ```json block has no closing fence yet either: still not SQL, so it yields nothing
+    // rather than a block the panel offers to run.
+    #[test]
+    fn an_unclosed_block_of_another_language_yields_nothing() {
+        assert_eq!(sql_blocks("```json\n{\"a\": 1}"), Vec::<String>::new());
     }
 
     // A model that numbers its steps indents the fence: reading only fences at column 0 leaves the
