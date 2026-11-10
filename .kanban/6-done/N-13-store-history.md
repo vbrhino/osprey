@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [N-10, N-03]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -26,12 +26,12 @@ As a user, I want every query I run kept per database (not per connection), re-r
 
 ## Acceptance criteria
 
-- [ ] `record_query` stores the trimmed SQL; running the same text again on the same `DbKey` bumps `run_count` and `last_run`, keeps `first_run` and `favorite`
-- [ ] the same SQL on another database or server is a separate entry
-- [ ] blank SQL is not recorded
-- [ ] `history` returns only that `DbKey`'s entries: favorites first, then newest `last_run`, at most `limit`
-- [ ] `filter` is a case-insensitive substring; `%`, `_` and `\` in the filter match literally
-- [ ] `set_history_favorite` and `delete_history` change only that entry
+- [x] `record_query` stores the trimmed SQL; running the same text again on the same `DbKey` bumps `run_count` and `last_run`, keeps `first_run` and `favorite`
+- [x] the same SQL on another database or server is a separate entry
+- [x] blank SQL is not recorded
+- [x] `history` returns only that `DbKey`'s entries: favorites first, then newest `last_run`, at most `limit`
+- [x] `filter` is a case-insensitive substring; `%`, `_` and `\` in the filter match literally
+- [x] `set_history_favorite` and `delete_history` change only that entry
 
 ## Artifacts
 
@@ -46,3 +46,4 @@ As a user, I want every query I run kept per database (not per connection), re-r
 - 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-10 08:57 kanban-flow: implement on local
 - 2026-11-10 09:01 kanban-flow: facets accept after 1 round(s) on local; merged; functional review: overseer
+- 2026-11-10 09:18 overseer: functional accept — gating reviews accepted; verify green; live suite 22/22 on 127.0.0.1:14330 → 6-done
