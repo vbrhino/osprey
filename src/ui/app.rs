@@ -1,12 +1,18 @@
 //! The application window: the panes, the session state, and the DB thread behind them.
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use eframe::CreationContext;
+use egui::RichText;
 
 use crate::db::protocol::{Command, Event};
 use crate::db::worker::{self, WorkerHandle};
-use crate::ui::connect::ConnectForm;
+use crate::store::db::Store;
+use crate::store::profiles::Profile;
+use crate::store::secrets;
 use crate::ui::editor::Editor;
 use crate::ui::grid::{column_widths, show_grid};
+use crate::ui::profiles::{ProfileAction, ProfileManager, environment_color};
 use crate::ui::session::{Session, Status};
 
 /// Rows of a result set sampled once for its column widths.
@@ -22,38 +28,67 @@ const MAX_SAMPLED_WIDTH: f32 = 400.0;
 pub struct App {
     worker: WorkerHandle,
     session: Session,
-    form: ConnectForm,
+    /// Profiles, history and favorite tables; None when not even an in-memory store opened.
+    store: Option<Store>,
+    /// Why the store is not the file on disk, shown in red in the status line.
+    store_error: Option<String>,
+    /// The saved connections, listed while no connection is open.
+    profiles: ProfileManager,
+    /// The profile the open connection was made from, kept without its password.
+    connected: Option<Profile>,
     editor: Editor,
     selected_set: usize,
     widths: Vec<Vec<f32>>,
 }
 
 impl App {
-    /// Starts the DB thread, which asks the window for a repaint whenever it sends an event.
+    /// Starts the DB thread, which asks the window for a repaint whenever it sends an event, and
+    /// opens the store the profiles and history live in.
     pub fn new(cc: &CreationContext<'_>) -> Self {
         let ctx = cc.egui_ctx.clone();
-        Self::with_worker(worker::spawn(move || ctx.request_repaint()))
+        let (store, store_error) = open_store();
+        Self::with_worker(
+            worker::spawn(move || ctx.request_repaint()),
+            store,
+            store_error,
+        )
     }
 
-    /// The app around an already running `worker`.
-    fn with_worker(worker: WorkerHandle) -> Self {
-        Self {
+    /// The app around an already running `worker`, on `store` and the reason it is not the file.
+    fn with_worker(
+        worker: WorkerHandle,
+        store: Option<Store>,
+        store_error: Option<String>,
+    ) -> Self {
+        let mut app = Self {
             worker,
             session: Session::default(),
-            form: ConnectForm::new(),
+            store,
+            store_error,
+            profiles: ProfileManager::new(Vec::new()),
+            connected: None,
             editor: Editor::new(),
             selected_set: 0,
             widths: Vec::new(),
-        }
+        };
+        app.reload_profiles();
+        app
     }
 
-    /// Hands every event that arrived since the last frame to the session and to the form,
-    /// waiting for none of them.
+    /// Hands every event that arrived since the last frame to the session and to the connection
+    /// manager, waiting for none of them.
     fn drain_events(&mut self) {
         while let Ok(event) = self.worker.events.try_recv() {
             match &event {
-                Event::ConnectFailed { message } => self.form.error = Some(message.clone()),
-                Event::Connected { .. } | Event::Disconnected => self.form.error = None,
+                Event::ConnectFailed { message } => {
+                    self.connected = None;
+                    self.profiles.set_error(Some(message.clone()));
+                }
+                Event::Connected { .. } => self.profiles.set_error(None),
+                Event::Disconnected => {
+                    self.connected = None;
+                    self.profiles.set_error(None);
+                }
                 _ => {}
             }
             self.session.apply(event);
@@ -65,10 +100,102 @@ impl App {
         if self.session.server.is_none() || self.session.is_running() {
             return;
         }
+        self.record(&sql);
         let query_id = self.session.start_query();
         self.selected_set = 0;
         self.widths.clear();
         self.send(Command::Execute { query_id, sql });
+    }
+
+    /// Files `sql` under the database it runs in; a query with no database yet is not recorded.
+    fn record(&mut self, sql: &str) {
+        let (Some(key), Some(store)) = (self.session.context.clone(), self.store.as_ref()) else {
+            return;
+        };
+        if let Err(error) = store.record_query(&key, sql, now_ms()) {
+            self.store_error = Some(format!("history is not saved: {error}"));
+        }
+    }
+
+    /// Carries out what the connection manager asked for, against the store and the keychain.
+    fn apply_action(&mut self, action: ProfileAction) {
+        match action {
+            ProfileAction::Connect(profile) => self.connect(profile),
+            ProfileAction::Save { profile, password } => self.save(profile, password),
+            ProfileAction::Delete(id) => self.delete(id),
+        }
+    }
+
+    /// Opens the connection a profile describes; its password comes from its keychain entry.
+    fn connect(&mut self, profile: Profile) {
+        let password = match profile.id {
+            Some(id) => match secrets::password(id) {
+                Ok(password) => password.unwrap_or_default(),
+                Err(error) => {
+                    self.profiles.set_error(Some(error.to_string()));
+                    return;
+                }
+            },
+            // A profile that was never saved has no id, so no keychain entry to read.
+            None => String::new(),
+        };
+        self.profiles.set_error(None);
+
+        let mut connected = profile.clone();
+        connected.cfg.password.clear();
+        self.connected = Some(connected);
+
+        let mut cfg = profile.cfg;
+        cfg.password = password;
+        self.send(Command::Connect(cfg));
+    }
+
+    /// Writes the profile, then its password when the form typed one, and shows the list again.
+    fn save(&mut self, profile: Profile, password: Option<String>) {
+        let Some(store) = self.store.as_ref() else {
+            self.profiles.set_error(self.store_error.clone());
+            return;
+        };
+        let id = match store.save_profile(&profile) {
+            Ok(id) => id,
+            Err(error) => {
+                self.profiles.set_error(Some(error.to_string()));
+                return;
+            }
+        };
+        let keychain = password
+            .as_deref()
+            .and_then(|password| secrets::set_password(id, password).err())
+            .map(|error| error.to_string());
+        self.reload_profiles();
+        if let Some(message) = keychain {
+            self.profiles.set_error(Some(message));
+        }
+    }
+
+    /// Removes the profile and its keychain entry, and shows the list again.
+    fn delete(&mut self, id: i64) {
+        let Some(store) = self.store.as_ref() else {
+            self.profiles.set_error(self.store_error.clone());
+            return;
+        };
+        if let Err(error) = store.delete_profile(id) {
+            self.profiles.set_error(Some(error.to_string()));
+            return;
+        }
+        self.reload_profiles();
+        if let Err(error) = secrets::delete_password(id) {
+            self.profiles.set_error(Some(error.to_string()));
+        }
+    }
+
+    /// Reads the saved profiles back into the manager; a store that cannot be read says so there.
+    fn reload_profiles(&mut self) {
+        match self.store.as_ref().map(Store::profiles) {
+            Some(Ok(profiles)) => self.profiles.set_profiles(profiles),
+            Some(Err(error)) => self.profiles.set_error(Some(error.to_string())),
+            None => {}
+        }
     }
 
     /// Sends `command` to the DB thread; a closed channel means that thread stopped.
@@ -94,32 +221,52 @@ impl App {
         );
     }
 
-    /// The top bar: the server line and a way to close the connection, or the reason there is none.
+    /// The bar of an open connection: the profile it was made from in that environment's colour,
+    /// the server line, and the way to close it.
     fn show_connection(&mut self, ui: &mut egui::Ui) {
+        let Some(server) = self.session.server.clone() else {
+            ui.label("Not connected");
+            return;
+        };
+        let connected = self.connected.clone();
+        let color = connected
+            .as_ref()
+            .map_or(ui.visuals().panel_fill, |profile| {
+                environment_color(profile.environment)
+            });
+        let text = bar_text(color);
         let mut disconnect = false;
-        match self.session.server.as_deref() {
-            Some(server) => {
-                ui.label(server);
-                disconnect = ui.button("Disconnect").clicked();
-            }
-            None => {
-                ui.label("Not connected");
-            }
-        }
+
+        egui::Frame::new()
+            .fill(color)
+            .inner_margin(8.0)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if let Some(profile) = &connected {
+                        ui.label(RichText::new(profile_label(profile)).color(text).strong());
+                        if profile.cfg.read_only {
+                            ui.label(RichText::new("READ ONLY").color(text).strong());
+                        }
+                    }
+                    ui.label(RichText::new(server).color(text));
+                    disconnect = ui.button("Disconnect").clicked();
+                });
+            });
+
         if disconnect {
             self.send(Command::Disconnect);
         }
     }
 
-    /// The form of a connection that is not open yet, and the attempt it asks for.
-    fn show_connect_window(&mut self, ui: &mut egui::Ui) {
-        let mut connect_to = None;
-        egui::Window::new("Connect")
+    /// The saved connections, and the attempt one of them asks for; the only way in while no
+    /// connection is open.
+    fn show_connections(&mut self, ui: &mut egui::Ui) {
+        let mut action = None;
+        egui::Window::new("Connections")
             .collapsible(false)
-            .resizable(false)
-            .show(ui.ctx(), |ui| connect_to = self.form.show(ui));
-        if let Some(cfg) = connect_to {
-            self.send(Command::Connect(cfg));
+            .show(ui.ctx(), |ui| action = self.profiles.show(ui));
+        if let Some(action) = action {
+            self.apply_action(action);
         }
     }
 
@@ -156,8 +303,14 @@ impl App {
         }
     }
 
-    /// The status line, in red when the query failed.
+    /// The status line: why nothing is saved, and what the latest query did, both in red when
+    /// they failed.
     fn show_status(&self, ui: &mut egui::Ui) {
+        if let Some(error) = &self.store_error {
+            let color = ui.visuals().error_fg_color;
+            ui.colored_label(color, error);
+        }
+
         let failed = matches!(self.session.status, Status::Failed(_));
         match status_text(&self.session.status) {
             Some(text) if failed => {
@@ -169,6 +322,50 @@ impl App {
             }
             None => {}
         }
+    }
+}
+
+/// The store profiles and history are kept in, and why it is not the file on disk.
+///
+/// An in-memory store keeps the app usable when the data directory cannot be written. A store that
+/// cannot be opened at all leaves the app with nothing to save to, which is what the message says.
+fn open_store() -> (Option<Store>, Option<String>) {
+    match Store::open_default() {
+        Ok(store) => (Some(store), None),
+        Err(error) => (
+            Store::open_in_memory().ok(),
+            Some(format!("history and profiles are not saved: {error}")),
+        ),
+    }
+}
+
+/// Milliseconds since the unix epoch, the clock the history timestamps run on.
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as i64)
+}
+
+/// The text colour that stays readable on a bar filled with `color`.
+fn bar_text(color: egui::Color32) -> egui::Color32 {
+    if color.intensity() > 0.5 {
+        egui::Color32::BLACK
+    } else {
+        egui::Color32::WHITE
+    }
+}
+
+/// How the bar names the connected profile: its folder, its name, its environment.
+fn profile_label(profile: &Profile) -> String {
+    if profile.folder.is_empty() {
+        format!("{} · {}", profile.name, profile.environment.label())
+    } else {
+        format!(
+            "{} / {} · {}",
+            profile.folder,
+            profile.name,
+            profile.environment.label()
+        )
     }
 }
 
@@ -200,7 +397,7 @@ impl eframe::App for App {
             self.run(sql);
         }
         if self.session.server.is_none() {
-            self.show_connect_window(ui);
+            self.show_connections(ui);
         }
     }
 
@@ -215,7 +412,9 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+    use crate::conn::config::{ConnConfig, DbKey};
     use crate::model::result::{ColumnMeta, ResultSet};
+    use crate::store::profiles::Environment;
 
     /// How wide a character is taken to be while sampling; the grid only has to agree with itself.
     const CHAR_WIDTH: f32 = 8.0;
@@ -224,11 +423,46 @@ mod tests {
     fn app_on_test_channels() -> (App, Receiver<Command>, Sender<Event>) {
         let (commands, sent) = mpsc::channel();
         let (events, received) = mpsc::channel();
-        let app = App::with_worker(WorkerHandle {
-            commands,
-            events: received,
-        });
+        let app = App::with_worker(
+            WorkerHandle {
+                commands,
+                events: received,
+            },
+            Some(Store::open_in_memory().expect("in memory store")),
+            None,
+        );
         (app, sent, events)
+    }
+
+    /// The store the test app writes to.
+    fn store(app: &App) -> &Store {
+        app.store.as_ref().expect("the test store")
+    }
+
+    /// A saved profile as the store hands it back: no password, `read_only` as given.
+    fn profile(
+        id: Option<i64>,
+        folder: &str,
+        name: &str,
+        env: Environment,
+        read_only: bool,
+    ) -> Profile {
+        Profile {
+            id,
+            folder: folder.to_owned(),
+            name: name.to_owned(),
+            environment: env,
+            cfg: ConnConfig {
+                host: "example.test".to_owned(),
+                port: 1433,
+                database: None,
+                user: "sa".to_owned(),
+                password: String::new(),
+                trust_cert: true,
+                encrypt: true,
+                read_only,
+            },
+        }
     }
 
     /// `count` columns named `c0..`, of the type the grid does not care about.
@@ -259,6 +493,42 @@ mod tests {
         app.session.server = Some("Microsoft SQL Server 2022".to_owned());
         app.run(sql.to_owned());
         app.session.query_id
+    }
+
+    /// The text `pane` draws for the user: the second of two frames, because a window lays out
+    /// its contents on the frame after the one that opened it.
+    fn drawn(mut pane: impl FnMut(&mut egui::Ui)) -> Vec<String> {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        ctx.run_ui(input.clone(), &mut pane)
+            .drop_without_applying_deltas();
+        let output = ctx.run_ui(input, pane);
+        let texts: Vec<String> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        output.drop_without_applying_deltas();
+        texts
+    }
+
+    /// The text of the connection bar of `app`.
+    fn bar_texts(app: &mut App) -> Vec<String> {
+        drawn(|ui| app.show_connection(ui))
+    }
+
+    /// The text of the connections window of `app`.
+    fn connection_texts(app: &mut App) -> Vec<String> {
+        drawn(|ui| app.show_connections(ui))
     }
 
     // a run request while a query runs, or with nothing to run it on, would leave the worker
@@ -302,33 +572,6 @@ mod tests {
 
         connected_query(&mut app, "SELECT 1");
         assert!(matches!(app.session.status, Status::Failed(_)));
-    }
-
-    // the form is the only place a connect failure is shown, and it must not keep one after a
-    // later Disconnect reopens it.
-    #[test]
-    fn a_connect_failure_shows_in_the_form_and_a_connect_clears_it() {
-        let (mut app, _sent, events) = app_on_test_channels();
-
-        events
-            .send(Event::ConnectFailed {
-                message: "tcp connect failed".to_owned(),
-            })
-            .unwrap();
-        app.drain_events();
-        assert_eq!(app.form.error.as_deref(), Some("tcp connect failed"));
-
-        events
-            .send(Event::Connected {
-                server: "Microsoft SQL Server 2022".to_owned(),
-            })
-            .unwrap();
-        app.drain_events();
-        assert_eq!(app.form.error, None);
-        assert_eq!(
-            app.session.server.as_deref(),
-            Some("Microsoft SQL Server 2022")
-        );
     }
 
     // the worker answers a whole query between two frames: draining one event per frame leaves
@@ -510,5 +753,173 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    // a query the history never saw is gone from the panel the moment its grid is replaced: the
+    // run that streams the rows has to file the sql under the database the server named.
+    #[test]
+    fn a_run_records_the_query_for_its_database() {
+        let (mut app, _sent, _events) = app_on_test_channels();
+        app.session.server = Some("Microsoft SQL Server 2022".to_owned());
+        app.session.context = Some(DbKey {
+            server_name: "example.test".to_owned(),
+            database: "master".to_owned(),
+        });
+
+        app.run("SELECT 1".to_owned());
+
+        let key = app
+            .session
+            .context
+            .as_ref()
+            .expect("the context of the run");
+        let entries = store(&app).history(key, "", 10).expect("history");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].sql, "SELECT 1");
+    }
+
+    // a query run before the worker reported which database it is in has no database to belong
+    // to: recording it anyway files it under a name no other query of that server shares.
+    #[test]
+    fn a_run_without_a_context_records_nothing() {
+        let (mut app, _sent, _events) = app_on_test_channels();
+        app.session.server = Some("Microsoft SQL Server 2022".to_owned());
+
+        app.run("SELECT 1".to_owned());
+
+        let rows: i64 = store(&app)
+            .conn()
+            .query_row("SELECT count(*) FROM history", [], |row| row.get(0))
+            .expect("history count");
+        assert_eq!(rows, 0);
+    }
+
+    // the profile's read_only is what gates every query, and the app must not hold the password
+    // of a connection it did not make: the worker gets the configuration, the bar gets the profile.
+    #[test]
+    fn connecting_a_profile_sends_its_configuration_and_keeps_no_password() {
+        let (mut app, sent, _events) = app_on_test_channels();
+        // id None: the profile was never saved, so there is no keychain entry to read and the
+        // connection opens with an empty password.
+        let typed = profile(None, "clients", "acerta", Environment::Acceptance, true);
+        let typed = Profile {
+            cfg: ConnConfig {
+                password: "secret".to_owned(),
+                ..typed.cfg
+            },
+            ..typed
+        };
+
+        app.apply_action(ProfileAction::Connect(typed.clone()));
+
+        let Command::Connect(cfg) = sent.try_recv().expect("Connect sends Command::Connect") else {
+            panic!("the manager's Connect asks the worker to connect");
+        };
+        assert_eq!(
+            cfg,
+            ConnConfig {
+                password: String::new(),
+                ..typed.cfg.clone()
+            },
+            "host, port, database, user and read_only go to the worker as the profile has them"
+        );
+
+        let mut kept = typed.clone();
+        kept.cfg.password.clear();
+        assert_eq!(
+            app.connected,
+            Some(kept),
+            "the connected profile keeps no password"
+        );
+    }
+
+    // the manager is the only place a connect failure is shown while no connection is open: an
+    // app that drops the event leaves the user staring at the profile list.
+    #[test]
+    fn a_connect_failure_shows_in_the_manager_and_a_connect_clears_it() {
+        let (mut app, _sent, events) = app_on_test_channels();
+
+        events
+            .send(Event::ConnectFailed {
+                message: "tcp connect failed".to_owned(),
+            })
+            .unwrap();
+        app.drain_events();
+        assert!(
+            connection_texts(&mut app)
+                .iter()
+                .any(|text| text == "tcp connect failed"),
+            "the failure is shown where the connection was asked for"
+        );
+
+        events
+            .send(Event::Connected {
+                server: "Microsoft SQL Server 2022".to_owned(),
+            })
+            .unwrap();
+        app.drain_events();
+        assert!(
+            !connection_texts(&mut app)
+                .iter()
+                .any(|text| text == "tcp connect failed"),
+            "an open connection retires the failure of the attempt before it"
+        );
+    }
+
+    // the bar is the warning a live server carries: without the profile line the user cannot see
+    // which environment they are on, nor that the connection cannot write.
+    #[test]
+    fn the_bar_names_the_connected_profile_and_its_read_only_state() {
+        let (mut app, _sent, _events) = app_on_test_channels();
+        app.session.server = Some("Microsoft SQL Server 2022".to_owned());
+        app.connected = Some(profile(
+            Some(1),
+            "clients",
+            "acerta",
+            Environment::Acceptance,
+            true,
+        ));
+
+        let texts = bar_texts(&mut app);
+        assert!(
+            texts.iter().any(|text| text == "clients / acerta · acc"),
+            "{texts:?}"
+        );
+        assert!(texts.iter().any(|text| text == "READ ONLY"), "{texts:?}");
+    }
+
+    // a Save that writes no row leaves the connection the user just filled in gone with the frame
+    // that closed the form.
+    #[test]
+    fn saving_a_profile_writes_its_row_to_the_store() {
+        let (mut app, _sent, _events) = app_on_test_channels();
+
+        app.apply_action(ProfileAction::Save {
+            profile: profile(None, "clients", "acerta", Environment::Test, true),
+            password: None,
+        });
+
+        let saved = store(&app).profiles().expect("profiles");
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].name, "acerta");
+        assert_eq!(saved[0].folder, "clients");
+        assert!(saved[0].id.is_some(), "the store names the new profile");
+    }
+
+    // a Delete that leaves the row behind keeps offering a connection to a profile the user removed.
+    #[test]
+    fn deleting_a_profile_removes_its_row_from_the_store() {
+        let (mut app, _sent, _events) = app_on_test_channels();
+        app.apply_action(ProfileAction::Save {
+            profile: profile(None, "", "acerta", Environment::Test, true),
+            password: None,
+        });
+        let id = store(&app).profiles().expect("profiles")[0]
+            .id
+            .expect("the id the save got");
+
+        app.apply_action(ProfileAction::Delete(id));
+
+        assert!(store(&app).profiles().expect("profiles").is_empty());
     }
 }
