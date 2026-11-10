@@ -89,6 +89,11 @@ CREATE TABLE tabs (
 
 ALTER TABLE profiles ADD COLUMN ai_local_only INTEGER NOT NULL DEFAULT 0;
 "#,
+    r#"
+ALTER TABLE profiles ADD COLUMN kind TEXT NOT NULL DEFAULT 'mssql';
+ALTER TABLE profiles ADD COLUMN color TEXT;
+ALTER TABLE tabs ADD COLUMN profile_id INTEGER;
+"#,
 ];
 
 /// The local SQLite file holding profiles, query history and favorite tables.
@@ -183,6 +188,8 @@ fn stopped_at(conn: &Connection) -> Result<Option<usize>, StoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::profiles::Kind;
+    use crate::store::tabs::SavedTab;
     use std::ffi::OsStr;
     use std::path::PathBuf;
     use std::sync::atomic::AtomicU32;
@@ -277,7 +284,7 @@ mod tests {
 
     // Without user_version the next open runs migration 1 again and dies on CREATE TABLE.
     #[test]
-    fn the_migrations_create_every_table_and_record_version_two() {
+    fn the_migrations_create_every_table_and_record_version_three() {
         let store = Store::open_in_memory().expect("in memory");
 
         assert_eq!(
@@ -307,13 +314,13 @@ mod tests {
             .conn()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("user_version");
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
     }
 
     // A migration that only runs on a fresh file, or a NOT NULL column without a default,
-    // leaves an existing store stuck at version 1 or its profiles unreadable.
+    // leaves an existing store stuck at its old version or its profiles unreadable.
     #[test]
-    fn a_version_one_file_with_a_profile_migrates_to_two_and_keeps_the_profile() {
+    fn a_version_one_file_with_a_profile_migrates_to_three_and_keeps_the_profile() {
         let file = TempPath::new("v1");
         {
             // A store as an older build left it: migration 1 only, version recorded as 1.
@@ -339,7 +346,7 @@ mod tests {
             .conn()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("user_version");
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
         assert_eq!(
             names(
                 store.conn(),
@@ -347,6 +354,64 @@ mod tests {
             ),
             ["local=0"],
             "the profile survives and the new flag starts at 0"
+        );
+    }
+
+    // A column added only to the fresh-file script, or a NOT NULL kind the older rows cannot get,
+    // leaves a version two store unopenable or its profile and tab gone on the next start.
+    #[test]
+    fn a_version_two_file_with_a_profile_and_a_tab_migrates_to_three_and_keeps_both() {
+        let file = TempPath::new("v2");
+        {
+            // A store as the build before this one left it: migrations 1 and 2, version 2.
+            let other = Connection::open(file.path()).expect("older build opens");
+            for script in &MIGRATIONS[..2] {
+                other.execute_batch(script).expect("older migration");
+            }
+            other
+                .pragma_update(None, "user_version", 2u32)
+                .expect("older version");
+            other
+                .execute(
+                    "INSERT INTO profiles \
+                     (folder, name, environment, host, port, \"database\", \"user\", \
+                      trust_cert, encrypt, read_only, ai_local_only) \
+                     VALUES ('', 'local', 'local', 'example.test', 1433, 'master', 'sa', 0, 1, 1, 0)",
+                    [],
+                )
+                .expect("profile of the older build");
+            other
+                .execute(
+                    "INSERT INTO tabs (position, title, sql) VALUES (0, 'Query 1', 'SELECT 1')",
+                    [],
+                )
+                .expect("tab of the older build");
+        }
+
+        let store = Store::open(file.path()).expect("open a version two store");
+
+        let version: u32 = store
+            .conn()
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .expect("user_version");
+        assert_eq!(version, 3);
+        let profiles = store.profiles().expect("profiles of the older build");
+        assert_eq!(
+            profiles
+                .iter()
+                .map(|profile| (profile.name.as_str(), profile.kind, profile.color))
+                .collect::<Vec<_>>(),
+            [("local", Kind::Mssql, None)],
+            "the profile survives with the kind and colour it never had"
+        );
+        assert_eq!(
+            store.tabs().expect("tabs of the older build"),
+            [SavedTab {
+                title: "Query 1".into(),
+                sql: "SELECT 1".into(),
+                profile_id: None,
+            }],
+            "the tab survives unbound"
         );
     }
 
@@ -452,7 +517,7 @@ mod tests {
 
         assert_eq!(
             error.to_string(),
-            "store: written by a newer mssql-ui: schema 99, this build knows 2"
+            "store: written by a newer mssql-ui: schema 99, this build knows 3"
         );
     }
 
@@ -468,7 +533,7 @@ mod tests {
             .conn()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("user_version");
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
     }
 
     // Two processes open a fresh file at once: the second must wait, not run the migration twice.

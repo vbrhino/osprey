@@ -539,7 +539,8 @@ fn a_definition_answer_opens_its_tab_and_a_stale_one_does_not() {
         app.tabs.saved(),
         [SavedTab {
             title: "Query 1".to_owned(),
-            sql: "SELECT 1".to_owned()
+            sql: "SELECT 1".to_owned(),
+            profile_id: None,
         }],
         "the answer of a replaced question is dropped"
     );

@@ -19,7 +19,7 @@ use crate::conn::config::{ConnConfig, DbKey};
 use crate::db::catalog::{Item, Node, ObjectKind};
 use crate::model::result::{ColumnMeta, ResultSet};
 use crate::store::ai::AiProvider;
-use crate::store::profiles::Environment;
+use crate::store::profiles::{Environment, Kind};
 use crate::ui::ai_panel::AiAction;
 use crate::ui::explorer::ExplorerAction;
 use crate::ui::history::HistoryAction;
@@ -213,6 +213,8 @@ fn profile(
             encrypt: true,
             read_only,
         },
+        kind: Kind::Mssql,
+        color: None,
     }
 }
 

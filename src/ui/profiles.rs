@@ -1,7 +1,7 @@
 //! The connection manager: profiles by folder, their edit form, save and delete.
 
 use crate::conn::config::ConnConfig;
-use crate::store::profiles::{Environment, Profile};
+use crate::store::profiles::{Environment, Kind, Profile};
 use crate::ui::connect;
 
 /// Width of the text fields in the profile form.
@@ -418,6 +418,8 @@ fn new_profile() -> Profile {
             encrypt: true,
             read_only: true,
         },
+        kind: Kind::Mssql,
+        color: None,
     }
 }
 
@@ -450,6 +452,8 @@ mod tests {
                 encrypt: true,
                 read_only: true,
             },
+            kind: Kind::Mssql,
+            color: None,
         }
     }
 
@@ -650,6 +654,8 @@ mod tests {
                     encrypt: true,
                     read_only: true,
                 },
+                kind: Kind::Mssql,
+                color: None,
             }
         );
         assert!(form.password.is_empty());

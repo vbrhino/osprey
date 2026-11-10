@@ -194,6 +194,7 @@ impl Tabs {
             .map(|tab| SavedTab {
                 title: tab.title.clone(),
                 sql: tab.editor.text.clone(),
+                profile_id: None,
             })
             .collect()
     }
@@ -307,6 +308,7 @@ mod tests {
         SavedTab {
             title: title.into(),
             sql: sql.into(),
+            profile_id: None,
         }
     }
 
