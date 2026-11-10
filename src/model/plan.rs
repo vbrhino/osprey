@@ -266,6 +266,36 @@ mod tests {
   </BatchSequence>
 </ShowPlanXML>"#;
 
+    /// Three levels of operators, each nested in the element of the operator above it.
+    const CHAIN: &str = r#"<?xml version="1.0" encoding="UTF-16"?>
+<ShowPlanXML xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Version="1.6" Build="16.0.4015.1">
+  <BatchSequence>
+    <Batch>
+      <Statements>
+        <StmtSimple StatementText="SELECT * FROM dbo.orders AS o JOIN dbo.customers AS c ON c.id = o.customer_id ORDER BY o.id"
+                    StatementSubTreeCost="6" StatementEstRows="10" StatementOptmLevel="FULL">
+          <QueryPlan DegreeOfParallelism="0">
+            <RelOp NodeId="0" PhysicalOp="Sort" LogicalOp="Sort" EstimateRows="10" EstimatedTotalSubtreeCost="6">
+              <Sort OrderBy="[example].[dbo].[orders].[id]">
+                <RelOp NodeId="1" PhysicalOp="Nested Loops" LogicalOp="Inner Join" EstimateRows="10"
+                       EstimatedTotalSubtreeCost="5">
+                  <NestedLoops>
+                    <RelOp NodeId="2" PhysicalOp="Clustered Index Scan" LogicalOp="Clustered Index Scan"
+                           EstimateRows="10" EstimatedTotalSubtreeCost="2">
+                      <Object Database="[example]" Schema="[dbo]" Table="[orders]" Index="[PK_orders]" />
+                      <IndexScan Ordered="0" ScanDirection="FORWARD" />
+                    </RelOp>
+                  </NestedLoops>
+                </RelOp>
+              </Sort>
+            </RelOp>
+          </QueryPlan>
+        </StmtSimple>
+      </Statements>
+    </Batch>
+  </BatchSequence>
+</ShowPlanXML>"#;
+
     /// A one-statement document around these operators, for the cases the fixtures cannot hold.
     fn showplan(operators: &str) -> String {
         format!(
@@ -329,6 +359,29 @@ mod tests {
         assert_eq!(loops.children[0].physical_op, "Table Scan");
         assert_eq!(loops.children[1].physical_op, "Clustered Index Scan");
         assert!(loops.children[0].children.is_empty());
+    }
+
+    // one operator per level, so a walk that collects every RelOp descendant hangs the grandchild on the root
+    #[test]
+    fn each_level_keeps_only_its_own_children() {
+        let root = &parse_showplan(CHAIN).unwrap().remove(0).roots[0];
+        assert_eq!(root.physical_op, "Sort");
+        assert_eq!(root.children.len(), 1, "child count of the root");
+        let loops = &root.children[0];
+        assert_eq!(loops.physical_op, "Nested Loops");
+        assert_eq!(
+            loops.children.len(),
+            1,
+            "child count of the middle operator"
+        );
+        let scan = &loops.children[0];
+        assert_eq!(scan.physical_op, "Clustered Index Scan");
+        assert_eq!(scan.children.len(), 0, "child count of the grandchild");
+        assert_eq!(
+            scan.object.as_deref(),
+            Some("[example].[dbo].[orders].[PK_orders]")
+        );
+        assert_eq!(loops.own_cost, 3.0, "own cost of the middle operator");
     }
 
     // a leaf's own cost is its subtree cost; every other node keeps only what its children do not account for
