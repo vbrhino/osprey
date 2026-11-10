@@ -159,16 +159,16 @@ enum Match<'a> {
 }
 
 impl Match<'_> {
-    fn candidate(&self) -> Candidate {
+    fn candidate(self) -> Candidate {
         match self {
             Match::Column { name, detail } => Candidate {
-                label: (*name).to_string(),
-                insert: (*name).to_string(),
-                detail: (*detail).to_string(),
+                label: name.to_string(),
+                insert: name.to_string(),
+                detail: detail.to_string(),
             },
             Match::Object { object, qualified } => Candidate {
                 label: format!("{}.{}", object.schema, object.name),
-                insert: if *qualified {
+                insert: if qualified {
                     object_insert(object)
                 } else {
                     quote_ident(&object.name)
@@ -176,8 +176,8 @@ impl Match<'_> {
                 detail: kind_name(object.kind).to_string(),
             },
             Match::Keyword(word) => Candidate {
-                label: (*word).to_string(),
-                insert: (*word).to_string(),
+                label: word.to_string(),
+                insert: word.to_string(),
                 detail: String::new(),
             },
         }
@@ -213,30 +213,36 @@ fn trigger<'a>(
     table_list: bool,
     catalog: &'a [CatalogObject],
 ) -> Option<Trigger<'a>> {
-    let (before, last) = match tokens {
-        [.., before, last] if is_dot(last) => (Some(before), last),
-        [.., last] => (None, last),
-        [] => return None,
-    };
-    if is_dot(last) {
-        let name = before
-            .filter(|token| matches!(token.kind, TokenKind::Word | TokenKind::QuotedIdent))?;
-        let qualifier = unquote(name.text);
-        let objects = named(&qualifier, references, catalog);
-        if !objects.is_empty() {
-            return Some(Trigger::Columns(objects));
+    match tokens {
+        [.., before, last] if is_dot(last) => dot_trigger(before, references, catalog),
+        [.., last] if is_table_word(last) || is_comma(last) && table_list => {
+            Some(Trigger::Objects(None))
         }
-        return catalog
-            .iter()
-            .find(|object| {
-                is_object_kind(object.kind) && object.schema.eq_ignore_ascii_case(&qualifier)
-            })
-            .map(|object| Trigger::Objects(Some(object.schema.as_str())));
+        _ => None,
     }
-    if is_table_word(last) || is_comma(last) && table_list {
-        return Some(Trigger::Objects(None));
+}
+
+/// What the word before the dot asks for: the columns of the objects it names, or, where it names a schema,
+/// the objects of that schema.
+fn dot_trigger<'a>(
+    before: &Token<'_>,
+    references: &[Reference<'_>],
+    catalog: &'a [CatalogObject],
+) -> Option<Trigger<'a>> {
+    if !matches!(before.kind, TokenKind::Word | TokenKind::QuotedIdent) {
+        return None;
     }
-    None
+    let qualifier = unquote(before.text);
+    let objects = named(&qualifier, references, catalog);
+    if !objects.is_empty() {
+        return Some(Trigger::Columns(objects));
+    }
+    catalog
+        .iter()
+        .find(|object| {
+            is_object_kind(object.kind) && object.schema.eq_ignore_ascii_case(&qualifier)
+        })
+        .map(|object| Trigger::Objects(Some(object.schema.as_str())))
 }
 
 /// The tables and views a reference with this qualifier names.
@@ -337,7 +343,14 @@ fn reference_at<'a>(tokens: &[Token<'a>], index: usize) -> Option<(Reference<'a>
         after += 1;
     }
     let end = if alias.is_some() { after } else { next };
-    Some((Reference { schema, name, alias }, end))
+    Some((
+        Reference {
+            schema,
+            name,
+            alias,
+        },
+        end,
+    ))
 }
 
 /// Columns of `object`, in column order.
