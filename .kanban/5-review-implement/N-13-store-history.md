@@ -45,3 +45,4 @@ As a user, I want every query I run kept per database (not per connection), re-r
 - 2026-11-10 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-10 08:57 kanban-flow: implement on local
+- 2026-11-10 09:01 kanban-flow: facets accept after 1 round(s) on local; merged; functional review: overseer
