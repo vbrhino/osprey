@@ -1,5 +1,7 @@
 //! Viewing one cell: long text in full, JSON and XML pretty-printed.
 
+use std::sync::Arc;
+
 /// Text shown in place of a NULL value.
 const NULL_TEXT: &str = "NULL";
 
@@ -8,6 +10,9 @@ const COPY: &str = "Copy";
 
 /// The indent one level of pretty-printed text gets.
 const INDENT: &str = "  ";
+
+/// Names the prettified text the viewer keeps between frames.
+const CACHE: &str = "cell view prettified";
 
 /// What kind of text a cell holds, and how it came back from [`prettify`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,17 +51,54 @@ pub fn show_cell(ui: &mut egui::Ui, column: &str, value: Option<&str>) {
         return;
     };
 
-    let (kind, text) = prettify(value);
+    let (kind, text) = prettified(ui, value);
     ui.horizontal(|ui| {
         ui.heading(column);
         ui.weak(kind.label());
         if ui.button(COPY).clicked() {
-            ui.ctx().copy_text(text.clone());
+            ui.ctx().copy_text(String::from(&*text));
         }
     });
     egui::ScrollArea::vertical().show(ui, |ui| {
-        ui.add(egui::Label::new(egui::RichText::new(&text).monospace()));
+        ui.add(egui::Label::new(egui::RichText::new(&*text).monospace()));
     });
+}
+
+/// The cell's text in its pretty-printed form, kept between frames: repainting a multi-megabyte XML
+/// or JSON column must not parse it again. One entry per viewer [`egui::Ui`], replaced as soon as
+/// that viewer is shown another cell.
+fn prettified(ui: &egui::Ui, value: &str) -> (Pretty, Arc<str>) {
+    let id = ui.make_persistent_id(CACHE);
+    ui.ctx().data_mut(|data| {
+        let shown = data.get_temp_mut_or_insert_with(id, || Prettified::of(value));
+        if shown.value != value {
+            *shown = Prettified::of(value);
+        }
+        (shown.kind, Arc::clone(&shown.text))
+    })
+}
+
+/// The prettified text of one cell, with the text it was made from.
+#[derive(Clone)]
+struct Prettified {
+    /// The cell text `kind` and `text` were made from.
+    value: String,
+    /// What that text is.
+    kind: Pretty,
+    /// Its pretty-printed form, shared with every frame that shows it.
+    text: Arc<str>,
+}
+
+impl Prettified {
+    /// The prettified form of `value`.
+    fn of(value: &str) -> Self {
+        let (kind, text) = prettify(value);
+        Self {
+            value: value.to_owned(),
+            kind,
+            text: Arc::from(text),
+        }
+    }
 }
 
 impl Pretty {
@@ -82,8 +124,7 @@ fn pretty_xml(text: &str) -> Option<String> {
 /// declarations it adds on the opening tag, its text kept, comments and processing instructions left
 /// out, and the whitespace between elements left out because it is layout rather than content.
 fn write_element(out: &mut String, element: roxmltree::Node<'_, '_>, depth: usize) {
-    let indent = INDENT.repeat(depth);
-    out.push_str(&indent);
+    push_indent(out, depth);
     out.push('<');
     write_name(
         out,
@@ -110,11 +151,7 @@ fn write_element(out: &mut String, element: roxmltree::Node<'_, '_>, depth: usiz
         out.push('"');
     }
 
-    let elements = element
-        .children()
-        .filter(|child| child.is_element())
-        .count();
-    if elements == 0 {
+    if !element.children().any(|child| child.is_element()) {
         let text = element
             .children()
             .filter(|child| child.is_text())
@@ -133,21 +170,33 @@ fn write_element(out: &mut String, element: roxmltree::Node<'_, '_>, depth: usiz
 
     out.push('>');
     for child in element.children() {
-        if child.is_element() {
-            out.push('\n');
-            write_element(out, child, depth + 1);
-        } else if child.is_text()
-            && let Some(text) = child.text().map(str::trim)
-            && !text.is_empty()
-        {
-            out.push('\n');
-            out.push_str(&INDENT.repeat(depth + 1));
-            escape(out, text);
+        match child.node_type() {
+            roxmltree::NodeType::Element => {
+                out.push('\n');
+                write_element(out, child, depth + 1);
+            }
+            roxmltree::NodeType::Text => {
+                if let Some(text) = child.text().map(str::trim)
+                    && !text.is_empty()
+                {
+                    out.push('\n');
+                    push_indent(out, depth + 1);
+                    escape(out, text);
+                }
+            }
+            _ => {}
         }
     }
     out.push('\n');
-    out.push_str(&indent);
+    push_indent(out, depth);
     write_closing_tag(out, element);
+}
+
+/// Writes `depth` levels of indent.
+fn push_indent(out: &mut String, depth: usize) {
+    for _ in 0..depth {
+        out.push_str(INDENT);
+    }
 }
 
 /// Writes `local` as it was written in the document: under the prefix bound to `namespace` here.
@@ -157,10 +206,11 @@ fn write_name(
     namespace: Option<&str>,
     local: &str,
 ) {
-    match namespace.and_then(|uri| element.lookup_prefix(uri)) {
-        Some(prefix) => out.push_str(&format!("{prefix}:{local}")),
-        None => out.push_str(local),
+    if let Some(prefix) = namespace.and_then(|uri| element.lookup_prefix(uri)) {
+        out.push_str(prefix);
+        out.push(':');
     }
+    out.push_str(local);
 }
 
 /// The closing tag of `element`.
@@ -219,11 +269,12 @@ mod tests {
         );
     }
 
-    // a column of JSON is padded with newlines: detecting on the first byte of the raw value calls
-    // it plain text.
+    // a column is padded with newlines: detecting on the first byte of the raw value calls both a
+    // JSON and an XML column plain text.
     #[test]
-    fn json_is_found_after_the_padding() {
+    fn padding_does_not_hide_json_or_xml() {
         assert_eq!(prettify("\n  [1,2]  \n").0, Pretty::Json);
+        assert_eq!(prettify("\n  <a/>  \n").0, Pretty::Xml);
     }
 
     // only an object or an array is worth prettifying: a number, a quoted string, or a bracket that
@@ -263,6 +314,16 @@ mod tests {
         assert_eq!(
             prettify("<a>   <b>x</b>   </a>"),
             (Pretty::Xml, "<a>\n  <b>x</b>\n</a>".to_owned())
+        );
+    }
+
+    // an element can hold text between its children: printing text only for elements without any
+    // drops the note the user opened the cell to read.
+    #[test]
+    fn text_between_child_elements_keeps_its_place() {
+        assert_eq!(
+            prettify("<a>note<b/>tail</a>"),
+            (Pretty::Xml, "<a>\n  note\n  <b />\n  tail\n</a>".to_owned())
         );
     }
 
@@ -330,18 +391,46 @@ mod tests {
         assert!(drawn.iter().any(|(text, _, _)| text == "payload"));
     }
 
-    // the label says what kind of text this is and the value is drawn monospace: without it the
-    // indentation the pretty printer just added is meaningless.
+    // the label says which kind of text the cell holds, for every kind, and the value is drawn
+    // monospace: without the label JSON and plain text look alike, without the font the indentation
+    // the pretty printer just added is meaningless.
     #[test]
-    fn a_pretty_cell_is_labelled_and_drawn_monospace() {
+    fn every_cell_is_labelled_and_drawn_monospace() {
+        for (value, label, drawn_value) in [
+            ("{\"a\":1}", "JSON", "  \"a\": 1"),
+            ("<a><b/></a>", "XML", "<b />"),
+            ("last login: Monday", "Text", "last login: Monday"),
+        ] {
+            let ctx = egui::Context::default();
+            let drawn = show(&ctx, "doc", Some(value), &[]);
+            assert!(
+                drawn.iter().any(|(text, _, _)| text == label),
+                "{label} {drawn:?}"
+            );
+            let shown = drawn
+                .iter()
+                .find(|(text, _, _)| text.contains(drawn_value))
+                .expect("the drawn value");
+            assert_eq!(
+                shown.1.font_id.family,
+                egui::FontFamily::Monospace,
+                "{label}"
+            );
+        }
+    }
+
+    // the prettified text is kept between frames, so it has to follow the cell: a viewer that is
+    // shown another cell would otherwise go on showing the text of the one before it.
+    #[test]
+    fn the_viewer_follows_the_cell_it_is_shown() {
         let ctx = egui::Context::default();
-        let drawn = show(&ctx, "doc", Some("<a><b/></a>"), &[]);
-        assert!(drawn.iter().any(|(text, _, _)| text == "XML"), "{drawn:?}");
-        let value = drawn
-            .iter()
-            .find(|(text, _, _)| text.contains("<b />"))
-            .expect("the drawn value");
-        assert_eq!(value.1.font_id.family, egui::FontFamily::Monospace);
+        show(&ctx, "payload", Some("<a/>"), &[]);
+        let drawn = show(&ctx, "payload", Some("<b/>"), &[]);
+        assert!(
+            drawn.iter().any(|(text, _, _)| text == "<b />"),
+            "{drawn:?}"
+        );
+        assert!(!drawn.iter().any(|(text, _, _)| text.contains("<a />")));
     }
 
     // Copy hands over what the user sees, the prettified text, and not the raw column value they
