@@ -220,7 +220,8 @@ pub fn definition_query(database: &str, schema: &str, object: &str) -> (String, 
                                AND ic.index_id = i.index_id \
                           JOIN {db}.sys.columns c ON c.object_id = ic.object_id \
                                AND c.column_id = ic.column_id \
-                          WHERE i.object_id = o.object_id AND i.is_primary_key = 1) pk \
+                          WHERE i.object_id = o.object_id AND i.is_primary_key = 1 \
+                          GROUP BY i.name) pk \
              WHERE o.object_id = OBJECT_ID(@P1) AND o.type IN ({codes})"
         ),
         vec![format!("{db}.{}", qualified(schema, object))],
@@ -525,6 +526,8 @@ mod tests {
 
     // A table has no OBJECT_DEFINITION: its script has to be built from its columns in declared order,
     // with the primary key as a line of its own and the type text the explorer shows for that column.
+    // The key line aggregates its columns, so the index name it also selects has to be grouped: without
+    // `GROUP BY i.name` the server rejects the whole query with 8120 and no definition comes back.
     #[test]
     fn definition_query_scripts_a_table_from_its_columns_and_primary_key() {
         let (sql, _) = definition_query("Sales", "sales", "Orders");
@@ -538,6 +541,7 @@ mod tests {
         assert!(sql.contains("c.is_nullable = 1 THEN ' null' ELSE ' not null'"));
         assert!(sql.contains("N'CONSTRAINT ' + QUOTENAME(i.name) + N' PRIMARY KEY ('"));
         assert!(sql.contains("WITHIN GROUP (ORDER BY ic.key_ordinal)"));
+        assert!(sql.contains("GROUP BY i.name) pk"));
         assert!(sql.contains("i.is_primary_key = 1"));
         assert!(sql.contains("CASE WHEN pk.line IS NULL THEN N''"));
         assert!(sql.contains("CHAR(10) + N');'"));
