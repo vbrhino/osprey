@@ -39,44 +39,50 @@ cargo fmt && cargo clippy --all-targets -- -D warnings && cargo test -q
 All three must be green. Commit your work on this branch (`git add -A && git commit -m "<id>: <title>"`).
 Never connect to a server on port 1433: on this machine it is a tunnel to a client's server.
 
+## Restart (overseer, 2026-11-10)
+
+Start fresh on the split app: `src/ui/app.rs` now holds only the struct and the event loop; the methods live in
+`src/ui/app/{connection,panels,run,view}.rs` and the tests in `src/ui/app/tests/`. Put the export menu and the
+cell viewer in a new `src/ui/app/export.rs` (its own `impl App` block) and their tests in
+`src/ui/app/tests/export.rs`. Read only the files you edit.
+
+An earlier attempt on the unsplit file is at `/Users/rhino/Agent/ce/mssql-ui/p14-attempt1.patch`: reuse its
+ideas (the `Dialog` seam for the save dialog, `export_name`), not its line positions.
+
+Cover these with tests (a reviewer found them missing in the earlier attempt):
+1. `export_name(index, format)` → `result-<index+1>.<ext>`; set 2 and every `Format::ALL`.
+2. the Export menu lists one entry per `Format`, and Export wins over Copy; a click reaches `start_export`
+   through the `Dialog` seam, never the native dialog.
+3. `Format::Insert` through export and copy with `query_sql = "SELECT * FROM orders"` → `INSERT INTO orders`;
+   with no query → `[dbo].[export]`.
+4. the copy guard at exactly `COPY_MAX_ROWS` copies; a successful copy clears `copy_error`.
+5. a click on a grid cell reaches `app.cell[index]` (two sets prove the index).
+6. exporting set index 1 of two distinct sets writes set 1's rows.
+
+Small targeted edits; commit after each step so a timeout keeps the progress.
+
 
 ## Rework round 2: fix these review findings (your code is on this branch)
 
 ### test-coverage
-# P-14 review r1 — test-coverage
+# P-14 review r2 — test-coverage
 
 fmt, clippy, tests: green.
 
+## r1 status
+1. fixed — `export_name` extracted (src/ui/app/export.rs:216), tested for set 2 × `Format::ALL`.
+2. fixed — export menu test lists every format, clicks through the seam, checks the written file; `apply_asks` test pins Export over Copy.
+3. NOT fixed — INSERT is tested through `copy_of` only (tests/export.rs `an_insert_names_the_table_the_query_reads`, `an_insert_names_the_fallback…`). `write_export` (export.rs:~113) is only run with CSV; passing `EXPORT_TABLE` or `""` instead of `insert_table(query_sql)` there passes every test. AC 5 "tested" for the export path is open.
+4. fixed — boundary `COPY_MAX_ROWS` test; `copy_error` cleared after a good copy.
+5. mostly NOT fixed — only subquery / second-FROM / INSERT-first / GO / no-SQL are covered. Still unpinned and each a real bug class in `insert_table`/`table_name` (export.rs:264-330): dangling dot `SELECT * FROM [s].` (must fall back, not name `[s].`), trailing `SELECT * FROM`, alias `FROM x a` / `FROM x AS a`, `FROM #tmp`, `FROM 'from y'` string/comment, `WITH … SELECT`. Add at least dangling dot, trailing FROM, alias and string/comment to the fallback/name tables.
+6. fixed (click test `a_click_selects_the_cell_of_the_set_on_screen`, uses set index 1). The viewer test still bundles show/close/out-of-range; taste, accept.
+7. fixed — `exporting_the_second_of_two_sets_writes_the_second_set`.
+8. not fixed — last answer wins in `drain_exports`; low priority, accept.
+9. not fixed — red colour of Failed/`copy_error`; accept.
+
 ## Findings
-
-1. src/ui/app.rs `start_export` — the name `result-<n>.<ext>` (AC 2) is built inline, only inside the dialog call, and has no test. `index + 1` → `index`, or a wrong extension, passes every test. Extract a pure `export_name(index, format)` and test it for set 2 and every `Format::ALL`.
-
-2. src/ui/app.rs `show_results` — the Export menu has no test; only Copy does. AC 1 says "one entry per Format" for both. A missing `ui.close()`, an Export menu that fires the copy, or `asked_export` never dispatched all pass. A menu-open test, like the Copy one, can assert the entries and that a click reaches `start_export`; the dialog stays out of reach, so a seam may be needed. At minimum assert the Export entries are listed, and that Export wins over Copy in the `match (asked_export, asked_copy)`.
-
-3. src/ui/app.rs, tests — INSERT never reaches the writer. `an_export_writes_the_set_on_its_thread…` and `a_copy_puts_the_whole_set…` use CSV only. `write_export` and `copy_set` pass `insert_table(query_sql)` to `export`; passing `EXPORT_TABLE`, or an empty `query_sql`, would go unnoticed. Add one test per path with `Format::Insert` and `query_sql = "SELECT * FROM orders"`, asserting `INSERT INTO orders`, plus one with no query asserting `[dbo].[export]` (AC 5 "tested", end to end).
-
-4. src/ui/app.rs `a_copy_above_the_guard…` — only `COPY_MAX_ROWS + 1` is tested. `>` → `>=` (an off-by-one on the guard, AC 3) passes. Add a case at exactly `COPY_MAX_ROWS` that copies. Also assert `copy_error` clears after a later successful copy (`self.copy_error = None` is untested; a stale red error would stay).
-
-5. src/ui/app.rs `an_insert_export_names_the_table_a_single_select_reads` — the JOIN case claims "hints and all" but has no hint. `FROM x a, y` (comma join, returns `x` today) is also unpinned, so the best-effort contract is unclear. Missing edge cases that guard against real bugs:
-   - `SELECT * FROM x UNION SELECT * FROM y` (second FROM → fallback)
-   - `WITH c AS (…) SELECT * FROM c` (first token is `WITH` → fallback)
-   - `FROM x AS a` and `FROM x a`
-   - `FROM #tmp` and `FROM @t`, which the lexer types as Word and Variable
-   - `FROM` inside a string or comment (`SELECT 'from y' FROM x`)
-   - `SELECT * FROM ` (trailing, nothing after FROM)
-   - `FROM [s].` (dangling dot, the `parts.len() % 2` rule)
-   Without these, the even/odd rule and the "second FROM" rule are only covered through subquery cases. Fix the misleading assertion message too.
-
-6. src/ui/app.rs `the_viewer_shows_the_cell_the_grid_handed_back…` — the "grid hands the selection back" step feeds a pre-set `app.cell` into `show_results` with no pointer input and asserts it is unchanged. It would pass if `show_grid` returned the selection untouched, and if `show_results` wrote `self.cell[index]` from the wrong index. It does not show that a click on a grid cell reaches `app.cell`. Click a cell (there is a `press_and_release` helper) and assert `app.cell[0]`; use a second set to prove the index. The test also bundles four behaviours (show, close, handback, out-of-range drop), so one failure hides the rest; split it.
-
-7. src/ui/app.rs `write_export` — exporting a non-first set (`index = 1`) is never tested, so a bug that always exports set 0 passes, and so does a wrong `result-<n>`. Use two distinct sets and export index 1.
-
-8. src/ui/app.rs `drain_exports` — "the last answer is the one the status line shows" is untested. Two sends before one drain, asserting the second wins, would catch `Running` overwriting a finished `Done` from a stale-order bug. Low priority.
-
-9. src/ui/app.rs `show_status` — the red colour for `Export::Failed` and `copy_error` (as against a plain label for Done/Running) is untested. Cheap to cover if the existing helpers expose colour; otherwise accept.
-
-## Not findings
-`show_*` drawing, `rfd` dialog call, and thread spawn/repaint are exempt or unreachable in a test.
+- tests/export.rs — INSERT never goes through `write_export` — a wrong table on the file path ships unnoticed. Add `write_export(…, Format::Insert, …)` with `query_sql = "SELECT * FROM orders"` asserting `INSERT INTO orders (` in the file, and with no query asserting `[dbo].[export]`.
+- tests/export.rs `an_insert_names_the_fallback_for_any_other_query` / `…table_the_query_reads` — `table_name` edge cases (dangling dot, trailing FROM, alias, string/comment) unpinned — the name/fallback rule can regress without a failure.
 
 
 
