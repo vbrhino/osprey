@@ -983,6 +983,45 @@ mod tests {
         assert_eq!(shown(&shapes, &catalog()), ["orders", "lines"]);
     }
 
+    // what Ctrl+Space holds up, typing closes again: Enter after that is the newline, not a candidate.
+    #[test]
+    fn typing_ends_the_hold_of_ctrl_space() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new();
+        let top = top_left(&mut editor, &ctx);
+        show(
+            &mut editor,
+            &ctx,
+            &catalog(),
+            click(top + egui::vec2(8.0, 30.0)),
+        );
+        editor.set_text("SELECT * FROM ".to_owned());
+        show(
+            &mut editor,
+            &ctx,
+            &catalog(),
+            [key(egui::Key::Space, egui::Modifiers::CTRL)],
+        );
+        let shapes = settle(&mut editor, &ctx, &catalog());
+        assert_eq!(shown(&shapes, &catalog()), ["orders", "lines"]);
+
+        show(&mut editor, &ctx, &catalog(), typed(" "));
+        let shapes = settle(&mut editor, &ctx, &catalog());
+        assert!(
+            shown(&shapes, &catalog()).is_empty(),
+            "{:?}",
+            drawn(&shapes)
+        );
+
+        show(
+            &mut editor,
+            &ctx,
+            &catalog(),
+            [enter(egui::Modifiers::NONE)],
+        );
+        assert_eq!(editor.text, "SELECT * FROM  \n");
+    }
+
     // the popup lists a screenful, not every object of a big catalog.
     #[test]
     fn the_popup_lists_at_most_twelve_candidates() {
