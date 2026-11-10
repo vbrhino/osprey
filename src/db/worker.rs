@@ -19,7 +19,8 @@ use crate::db::protocol::{Batcher, Command, Event};
 use crate::model::cell::write_cell;
 use crate::model::result::{CapacityError, ColumnMeta};
 use crate::sql::batch::split_batches;
-use crate::sql::readonly::check_read_only;
+use crate::sql::lex::{TokenKind, tokenize};
+use crate::sql::readonly::{Refused, check_read_only};
 
 /// How long one connect attempt may take before the UI is told it timed out.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -41,6 +42,8 @@ const STATISTICS_XML_ON: &str = "SET STATISTICS XML ON";
 const STATISTICS_XML_OFF: &str = "SET STATISTICS XML OFF";
 /// The one column of a result set the server sends a plan XML document in.
 const SHOWPLAN_COLUMN: &str = "Microsoft SQL Server 2005 XML Showplan";
+/// The word every SET that changes the plan request starts with.
+const SHOWPLAN_WORD: &str = "SHOWPLAN";
 /// The server and database the connection runs in, as the server itself names them.
 const CONTEXT_QUERY: &str = "SELECT CAST(SERVERPROPERTY('ServerName') AS nvarchar(128)), DB_NAME()";
 /// Rows one `Rows` event carries at most.
@@ -316,11 +319,16 @@ async fn query(
         });
     };
     // Refused before a single byte of the script goes out: a batch that ran already wrote. An
-    // estimated plan is not a run, so the gate is not asked about it.
-    if guarded
-        && plans.runs()
-        && let Err(refused) = check_read_only(&sql)
-    {
+    // estimated plan is not a run, so the gate is not asked about it — except in a script that
+    // changes the plan request itself, which would run with nothing gating it.
+    let refused = if !guarded {
+        None
+    } else if plans.runs() {
+        check_read_only(&sql).err()
+    } else {
+        check_estimated_script(&sql).err()
+    };
+    if let Some(refused) = refused {
         *connection = Some(open);
         return uplink.send(Event::QueryFailed {
             query_id,
@@ -338,6 +346,28 @@ async fn query(
             reconnect_after_cancel(connection, open, query_id, connect_timeout, uplink).await
         }
     }
+}
+
+/// Why an estimated plan of `sql` may not be asked for on a read-only connection: the script changes
+/// the plan request itself, so its batches run for real with nothing gating them. A script that does
+/// not tokenize is refused with it, as the gate refuses it.
+fn check_estimated_script(sql: &str) -> Result<(), Refused> {
+    for token in tokenize(sql).map_err(|error| Refused(error.to_string()))? {
+        if !matches!(token.kind, TokenKind::Word | TokenKind::QuotedIdent) {
+            continue;
+        }
+        let word = unquoted(token.text);
+        if word.to_uppercase().starts_with(SHOWPLAN_WORD) {
+            return Err(Refused(format!("an estimated plan may not change {word}")));
+        }
+    }
+    Ok(())
+}
+
+/// A `[bracketed]` or `"quoted"` name without its quotes.
+fn unquoted(name: &str) -> &str {
+    name.trim_start_matches(['[', '"'])
+        .trim_end_matches([']', '"'])
 }
 
 /// Switches the connection to another database, naming it the way the server does.
@@ -501,9 +531,14 @@ impl Plans {
     fn runs(self) -> bool {
         !matches!(self, Plans::Estimated)
     }
+
+    /// Whether the plans the server reports are collected instead of streamed to the grid.
+    fn collects(self) -> bool {
+        !matches!(self, Plans::None)
+    }
 }
 
-/// How an `Execute` ended, and what that means for the connection it ran on.
+/// How a query ended, and what that means for the connection it ran on.
 enum Ended {
     /// Its result is reported and the connection is still there.
     Reported,
@@ -580,6 +615,7 @@ async fn execute(
                 query_id,
                 &mut set_index,
                 &mut xml,
+                plans,
                 uplink,
             )
             .await
@@ -635,7 +671,8 @@ async fn execute(
     }
     // The plans go out before the query is reported, and a query that failed still sends the plans
     // of the batches that did come back: they are what the user asked for, and the failure of one
-    // batch says nothing about the plan of the one before it.
+    // batch says nothing about the plan of the one before it. A script whose batches report no plan
+    // at all — only DECLARE and SET — sends no Plan event, only its end event.
     if !xml.is_empty() && !uplink.send(Event::Plan { query_id, xml }) {
         return Ended::Gone;
     }
@@ -668,14 +705,16 @@ async fn drain(
 /// Streams one batch to the UI: what the server announces opens a set, its rows go out in chunks,
 /// and a set ends with its batch — the last chunk goes out even when the batch fails, and even when
 /// a cancel interrupts it. `set_index` numbers the sets across all batches; the result is the number
-/// of rows the batch read. A set the server sent a plan in is the exception: its XML is collected in
-/// `xml` for the `Plan` event, costing the query neither a set number nor a row.
+/// of rows the batch read. For a query that asked for plans, a set the server sent a plan in is the
+/// exception: its XML is collected in `xml` for the `Plan` event, costing the query neither a set
+/// number nor a row.
 async fn run_batch(
     client: &mut Client<Compat<TcpStream>>,
     batch: &str,
     query_id: u64,
     set_index: &mut usize,
     xml: &mut Vec<String>,
+    plans: Plans,
     uplink: Uplink<'_>,
 ) -> Result<u64, QueryError> {
     let mut stream = wait_for(client.simple_query(batch), uplink.cancel).await?;
@@ -713,7 +752,7 @@ async fn run_batch(
                 QueryItem::Metadata(meta) => {
                     flush(&mut open)?;
                     let columns = columns_of(meta.columns());
-                    if is_plan_set(&columns) {
+                    if plans.collects() && is_plan_set(&columns) {
                         // A plan is no result set: nothing is announced for it and no set is opened.
                         plan_set = true;
                     } else {
@@ -912,6 +951,29 @@ mod tests {
         assert!(
             matches!(event, Event::QueryFailed { query_id: 9, message } if message == "not connected")
         );
+    }
+
+    // The estimated path skips the read-only gate because nothing runs: a script that changes the
+    // plan request itself runs anyway, and a script that cannot be tokenized cannot be judged.
+    #[test]
+    fn an_estimated_script_that_changes_showplan_is_refused() {
+        for script in [
+            "SET SHOWPLAN_XML OFF\nGO\nKILL 53",
+            "set showplan_all on",
+            "SELECT [SHOWPLAN_XML] FROM t",
+            "SELECT 'unterminated",
+        ] {
+            assert!(
+                check_estimated_script(script).is_err(),
+                "{script} would run for real on the ungated estimated path"
+            );
+        }
+        for script in ["UPDATE orders SET total = 2", "SELECT * FROM plan_cache"] {
+            assert!(
+                check_estimated_script(script).is_ok(),
+                "{script} runs nothing, so its plan is asked for as usual"
+            );
+        }
     }
 
     // The definition pane matches the answer to the request_id it sent: without one it waits for a

@@ -1272,9 +1272,10 @@ fn an_estimated_plan_is_plan_xml_and_opens_no_result_set() {
     assert_eq!(chunk_of(&events, 0).cell(0, 0), Some("1"));
 }
 
-// Nothing of an estimated plan executes, so the read-only gate has nothing to refuse on it — and the
-// write it planned is still not there afterwards, with the backstop transaction it ran inside closed
-// again behind it.
+// Nothing of an estimated plan executes, so the read-only gate is not asked about it — and the write
+// it planned is still not there afterwards. The trancount probe witnesses the backstop transaction
+// being closed again: a rollback sent while the server was still planning would leave it open, and
+// this query's own transaction would nest in it.
 #[test]
 #[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
 fn an_estimated_plan_on_a_read_only_connection_is_not_refused_and_writes_nothing() {
@@ -1299,7 +1300,51 @@ fn an_estimated_plan_on_a_read_only_connection_is_not_refused_and_writes_nothing
     assert_eq!(
         chunk_of(&events, 0).cell(0, 1),
         Some("1"),
-        "the plan left its backstop transaction open, so this one nests in it"
+        "one transaction for this probe, not one nested in a transaction the plan left open"
+    );
+}
+
+// A script that changes the plan request itself would have its later batches run for real, with the
+// gate skipped because an estimated plan runs nothing: on a read-only connection such a script is
+// refused before a byte of it goes out.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn an_estimated_plan_that_changes_showplan_on_a_read_only_connection_is_refused() {
+    let worker = read_only_worker();
+
+    let events = run_plan(
+        &worker,
+        "SET SHOWPLAN_XML OFF\nGO\nSELECT 1 AS x INTO #planned",
+        false,
+    );
+    assert_eq!(sequence(&events), ["failed"], "no plan came back");
+    assert!(
+        matches!(events.last(), Some(Event::QueryFailed { message, .. })
+            if message.starts_with("read-only connection:")),
+        "the user sees the gate's own words: {events:?}"
+    );
+
+    let events = run_query(&worker, "SELECT OBJECT_ID('tempdb..#planned') AS t");
+    assert_eq!(
+        chunk_of(&events, 0).cell(0, 0),
+        None,
+        "the refused script still ran its SELECT INTO"
+    );
+}
+
+// Every batch of the script is planned for itself: an XML list started over per batch would leave the
+// UI with the plan of the last batch only.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn an_estimated_plan_comes_as_one_document_per_batch() {
+    let worker = connected_worker();
+
+    let events = run_plan(&worker, "SELECT 1 AS one\nGO\nSELECT 2 AS two", false);
+    assert_eq!(sequence(&events), ["plan", "done"]);
+    assert_eq!(
+        plan_xml(&events).len(),
+        2,
+        "one plan for each of the two batches"
     );
 }
 
@@ -1335,6 +1380,38 @@ fn an_actual_plan_streams_its_rows_and_adds_one_plan() {
     );
 }
 
+// A plan set is no set in the grid's numbering and no statement loses its plan: with two statements
+// the second result set is still set 1, and both statements come back planned.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn an_actual_plan_numbers_only_its_result_sets_and_plans_every_statement() {
+    let worker = connected_worker();
+
+    let events = run_plan(&worker, "SELECT 1 AS a; SELECT 2 AS b", true);
+    assert_eq!(
+        sequence(&events),
+        [
+            "started(0)",
+            "rows(0)",
+            "started(1)",
+            "rows(1)",
+            "plan",
+            "done"
+        ],
+        "a plan set numbered as a result set would push the second set to started(2)"
+    );
+    assert_eq!(chunks(&events), [(0, 1), (1, 1)]);
+    assert!(
+        matches!(events.last(), Some(Event::QueryDone { total_rows: 2, .. })),
+        "both statements ran, and neither plan's XML counts as a row"
+    );
+    assert_eq!(
+        plan_xml(&events).len(),
+        2,
+        "one plan for each of the two statements"
+    );
+}
+
 // An actual plan really runs its script, so the read-only gate stands between it and a write, exactly
 // as it does for a run.
 #[test]
@@ -1362,31 +1439,46 @@ fn an_actual_plan_on_a_read_only_connection_is_refused_before_it_runs() {
     );
 }
 
-// A plan request is undone after a batch that failed, and the plans of the batches that did come back
-// are still sent: a session left planning would answer every later run with a plan instead of rows.
+// The plan request is undone after a batch that failed, for both kinds of plan, and the plans of the
+// batches that did come back are still sent: a session left planning would answer every later run
+// with a plan instead of rows.
 #[test]
 #[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
 fn a_plan_with_a_failing_batch_still_turns_its_request_off() {
-    let worker = connected_worker();
+    for actual in [false, true] {
+        let worker = connected_worker();
 
-    let events = run_plan(
-        &worker,
-        "SELECT 1 AS one\nGO\nSELECT * FROM dbo.no_such_table",
-        false,
-    );
-    assert_eq!(
-        sequence(&events),
-        ["plan", "failed"],
-        "the plan of the batch that came back is held back by the one that failed"
-    );
-    assert_eq!(plan_xml(&events).len(), 1, "the failed batch has no plan");
+        let events = run_plan(
+            &worker,
+            "SELECT 1 AS one\nGO\nSELECT * FROM dbo.no_such_table",
+            actual,
+        );
+        let mut expected = if actual {
+            vec!["started(0)", "rows(0)"]
+        } else {
+            Vec::new()
+        };
+        expected.extend(["plan", "failed"]);
+        assert_eq!(
+            sequence(&events),
+            expected,
+            "the plan of the batch that came back is held back by the one that failed \
+             (actual: {actual})"
+        );
+        assert_eq!(
+            plan_xml(&events).len(),
+            1,
+            "the failed batch has no plan (actual: {actual})"
+        );
 
-    let events = run_query(&worker, "SELECT 1 AS one");
-    assert_eq!(
-        sequence(&events),
-        ["started(0)", "rows(0)", "done"],
-        "the failed plan left the session planning, so this run came back as a plan"
-    );
+        let events = run_query(&worker, "SELECT 1 AS one");
+        assert_eq!(
+            sequence(&events),
+            ["started(0)", "rows(0)", "done"],
+            "the failed plan left the session planning, so this run came back as a plan \
+             (actual: {actual})"
+        );
+    }
 }
 
 // A plan request is cancelled like the run it plans: the query stops, its connection goes with it and
