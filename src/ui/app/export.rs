@@ -9,7 +9,7 @@ use crate::sql::batch::split_batches;
 use crate::sql::lex::{Token, TokenKind, tokenize};
 use crate::ui::cell_view::show_cell;
 
-use super::App;
+use super::{App, ResultsTab, set_of, slot_index};
 
 /// Menu above the result sets that writes one out to a file.
 pub(super) const EXPORT: &str = "Export ▾";
@@ -62,13 +62,13 @@ impl App {
             self.export = Some(outcome);
         }
     }
-    /// The `Export ▾` and `Copy ▾` menus of the result sets, one entry per format, and what a
-    /// click on one of them asked for. While the plans are on screen there is no set to take, so the
-    /// menus are not drawn.
+    /// The `Export ▾` and `Copy ▾` menus of the set on screen, one entry per format, and what a
+    /// click on one of them asked for. While the plans are on screen there is no set to take, so
+    /// the menus are not drawn.
     pub(super) fn show_result_menus(&mut self, ui: &mut egui::Ui) {
-        let Some(index) = self.set_on_screen() else {
+        if set_of(self.tabs.active(), self.tab).is_none() {
             return;
-        };
+        }
         let mut asked_export = None;
         let mut asked_copy = None;
         ui.menu_button(EXPORT, |ui| {
@@ -88,45 +88,39 @@ impl App {
             }
         });
 
-        self.apply_asks(ui.ctx(), index, asked_export, asked_copy);
+        self.apply_asks(ui.ctx(), asked_export, asked_copy);
     }
     /// What this frame's menus asked for, carried out once the toolbar is done: an export beats a
     /// copy, so a frame that asked for both writes the file.
     pub(super) fn apply_asks(
         &mut self,
         ctx: &egui::Context,
-        index: usize,
         asked_export: Option<Format>,
         asked_copy: Option<Format>,
     ) {
         match (asked_export, asked_copy) {
-            (Some(format), _) => self.start_export(ctx, index, format),
-            (_, Some(format)) => self.copy_set(ctx, index, format),
+            (Some(format), _) => self.start_export(ctx, format),
+            (_, Some(format)) => self.copy_set(ctx, format),
             (None, None) => {}
         }
     }
-    /// Asks for a file to write set `index` to in `format`, then writes it; a dialog the user
-    /// closes asks for nothing.
-    fn start_export(&mut self, ctx: &egui::Context, index: usize, format: Format) {
-        if let Some(path) = (self.dialog.save_file)(format, &export_name(index, format)) {
-            self.write_export(ctx, index, format, path);
+    /// Asks for a file to write the set on screen to in `format`, then writes it; a dialog the
+    /// user closes asks for nothing.
+    fn start_export(&mut self, ctx: &egui::Context, format: Format) {
+        let name = export_name(slot_index(self.tabs.active(), self.tab), format);
+        if let Some(path) = (self.dialog.save_file)(format, &name) {
+            self.write_export(ctx, format, path);
         }
     }
-    /// Writes set `index` to `path` on a thread of its own, with a clone of the set: the status
-    /// line stays on `exporting…` until that thread reports back on the channel.
-    pub(super) fn write_export(
-        &mut self,
-        ctx: &egui::Context,
-        index: usize,
-        format: Format,
-        path: PathBuf,
-    ) {
+    /// Writes the set on screen to `path` on a thread of its own, with a clone of the set: the
+    /// status line stays on `exporting…` until that thread reports back on the channel.
+    pub(super) fn write_export(&mut self, ctx: &egui::Context, format: Format, path: PathBuf) {
         // One export at a time: two threads answering on one channel would let the one that
         // started first overwrite the status of the one that is still running.
         if matches!(self.export, Some(Export::Running)) {
             return;
         }
-        let Some(set) = self.session.sets.get(index).cloned() else {
+        let Some(set) = set_of(self.tabs.active(), self.tab).cloned() else {
             return;
         };
         let table = insert_table(self.query_sql.as_deref().unwrap_or_default());
@@ -138,10 +132,10 @@ impl App {
             ctx.request_repaint();
         });
     }
-    /// Puts the whole set on the clipboard in `format`; a set too big for a clipboard is sent to
-    /// Export instead of being attempted.
-    pub(super) fn copy_set(&mut self, ctx: &egui::Context, index: usize, format: Format) {
-        let Some(set) = self.session.sets.get(index) else {
+    /// Puts the whole set on screen on the clipboard in `format`; a set too big for a clipboard is
+    /// sent to Export instead of being attempted.
+    pub(super) fn copy_set(&mut self, ctx: &egui::Context, format: Format) {
+        let Some(set) = set_of(self.tabs.active(), self.tab) else {
             return;
         };
         let rows = set.row_count();
@@ -164,15 +158,16 @@ impl App {
         }
     }
     /// The viewer of the selected cell: a bottom panel the user resizes and closes, showing the
-    /// cell of the result set on screen.
+    /// cell of the set the results area draws.
     pub(super) fn show_cell_viewer(&mut self, ui: &mut egui::Ui) {
-        let Some(index) = self.set_on_screen() else {
+        let (ResultsTab::Set(_) | ResultsTab::Pinned(_)) = self.tab else {
             return;
         };
+        let index = slot_index(self.tabs.active(), self.tab);
         let Some(cell) = self.cell.get(index).copied().flatten() else {
             return;
         };
-        let Some(set) = self.session.sets.get(index) else {
+        let Some(set) = set_of(self.tabs.active(), self.tab) else {
             return;
         };
         if cell.row >= set.row_count() || cell.col >= set.columns().len() {

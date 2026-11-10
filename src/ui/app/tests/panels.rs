@@ -346,11 +346,11 @@ fn a_history_row_loads_its_sql_and_a_double_click_runs_it() {
     connect_to(&mut app, "example.test", "master");
 
     app.apply_history_action(HistoryAction::Load("SELECT 1".to_owned()));
-    assert_eq!(app.editor.text, "SELECT 1");
+    assert_eq!(app.tabs.active().editor.text, "SELECT 1");
     assert!(sent.try_recv().is_err(), "a load runs nothing");
 
     app.apply_history_action(HistoryAction::Run("SELECT 2".to_owned()));
-    assert_eq!(app.editor.text, "SELECT 2");
+    assert_eq!(app.tabs.active().editor.text, "SELECT 2");
     let Command::Execute { query_id, sql, .. } = sent.try_recv().expect("a run goes to the worker")
     else {
         panic!("HistoryAction::Run starts a query");
@@ -599,7 +599,7 @@ fn a_tree_select_lands_in_the_editor() {
     ));
 
     assert_eq!(
-        app.editor.text,
+        app.tabs.active().editor.text,
         "SELECT TOP (1000) * FROM [reporting].[dbo].[Invoice];"
     );
 }
@@ -647,7 +647,7 @@ fn the_log_lists_the_last_five_hundred_queries() {
 #[test]
 fn a_failed_database_switch_is_retired_by_a_reconnect_and_a_disconnect() {
     let (mut app, _sent, events) = app_on_test_channels();
-    let failed = |app: &App| {
+    let failed = |app: &mut App| {
         texts(|ui| app.show_status(ui))
             .iter()
             .any(|text| text.starts_with("cannot use reporting: "))
@@ -659,7 +659,7 @@ fn a_failed_database_switch_is_retired_by_a_reconnect_and_a_disconnect() {
 
     events.send(refusal()).unwrap();
     app.drain_events();
-    assert!(failed(&app), "the failure is on the status line");
+    assert!(failed(&mut app), "the failure is on the status line");
 
     events
         .send(Event::Connected {
@@ -667,13 +667,13 @@ fn a_failed_database_switch_is_retired_by_a_reconnect_and_a_disconnect() {
         })
         .unwrap();
     app.drain_events();
-    assert!(!failed(&app), "a new connection retires it");
+    assert!(!failed(&mut app), "a new connection retires it");
 
     events.send(refusal()).unwrap();
     app.drain_events();
-    assert!(failed(&app), "and a new failure is shown again");
+    assert!(failed(&mut app), "and a new failure is shown again");
 
     events.send(Event::Disconnected).unwrap();
     app.drain_events();
-    assert!(!failed(&app), "a closed connection retires it");
+    assert!(!failed(&mut app), "a closed connection retires it");
 }

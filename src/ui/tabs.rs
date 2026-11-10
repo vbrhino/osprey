@@ -23,6 +23,8 @@ const RENAME_WIDTH: f32 = 140.0;
 
 /// One editor tab: its buffer, and the results of the query that ran in it.
 pub struct Tab {
+    /// What makes this tab this tab: no tab of the `Tabs` that hold it ever had this id before.
+    pub id: u64,
     /// Name shown in the tab strip.
     pub title: String,
     /// The SQL typed in this tab.
@@ -48,26 +50,34 @@ pub struct Tabs {
     draft: String,
     /// The rename box already had its one chance at the keyboard.
     draft_focused: bool,
+    /// The id the next tab of these `Tabs` gets: raised for every tab, restored ones included, so
+    /// an id never comes back with a new tab.
+    next_id: u64,
 }
 
 impl Tabs {
-    /// The tabs as the store saved them, or one empty `Query 1` when nothing was saved.
+    /// The tabs as the store saved them, or one empty `Query 1` when nothing was saved. Every tab
+    /// gets an id of its own, also when the store's tabs come back under the same titles.
     pub fn new(saved: Vec<SavedTab>) -> Self {
-        let mut tabs: Vec<Tab> = saved
-            .into_iter()
-            .map(|saved| new_tab(saved.title, saved.sql))
-            .collect();
-        if tabs.is_empty() {
-            tabs.push(new_tab(default_title(&[]), String::new()));
-        }
-        Self {
-            tabs,
+        let mut tabs = Self {
+            tabs: Vec::new(),
             active: 0,
             running: None,
             renaming: None,
             draft: String::new(),
             draft_focused: false,
+            next_id: 1,
+        };
+        let restored: Vec<Tab> = saved
+            .into_iter()
+            .map(|saved| tabs.fresh_tab(saved.title, saved.sql))
+            .collect();
+        tabs.tabs = restored;
+        if tabs.tabs.is_empty() {
+            let tab = tabs.fresh_tab(default_title(&[]), String::new());
+            tabs.tabs.push(tab);
         }
+        tabs
     }
 
     /// The tab whose editor and results the app shows.
@@ -75,11 +85,13 @@ impl Tabs {
         &mut self.tabs[self.active]
     }
 
-    /// Appends a tab named `Query N` for the lowest free N and shows it; returns its index.
+    /// Appends a tab named `Query N` for the lowest free N and shows it; returns its index. The tab
+    /// is a new one under a new id, never the one that was closed at this place.
     pub fn add(&mut self) -> usize {
         let title = default_title(&self.tabs);
         let index = self.tabs.len();
-        self.tabs.push(new_tab(title, String::new()));
+        let tab = self.fresh_tab(title, String::new());
+        self.tabs.push(tab);
         self.active = index;
         index
     }
@@ -92,7 +104,8 @@ impl Tabs {
         }
         self.renaming = None;
         if self.tabs.len() == 1 {
-            self.tabs[0] = new_tab(default_title(&[]), String::new());
+            let tab = self.fresh_tab(default_title(&[]), String::new());
+            self.tabs[0] = tab;
             self.active = 0;
             self.running = None;
             return;
@@ -113,6 +126,24 @@ impl Tabs {
     pub fn select(&mut self, index: usize) {
         if index < self.tabs.len() {
             self.active = index;
+        }
+    }
+
+    /// A tab titled `title` with `sql` in its editor and nothing it has run yet, under the next id
+    /// these `Tabs` hand out.
+    fn fresh_tab(&mut self, title: String, sql: String) -> Tab {
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut editor = Editor::new();
+        editor.set_text(sql);
+        Tab {
+            id,
+            title,
+            editor,
+            sets: Vec::new(),
+            status: Status::Idle,
+            plans: Vec::new(),
+            pinned: Vec::new(),
         }
     }
 
@@ -240,20 +271,6 @@ impl Tabs {
     }
 }
 
-/// A tab named `title` with `sql` in its editor and nothing it has run yet.
-fn new_tab(title: String, sql: String) -> Tab {
-    let mut editor = Editor::new();
-    editor.set_text(sql);
-    Tab {
-        title,
-        editor,
-        sets: Vec::new(),
-        status: Status::Idle,
-        plans: Vec::new(),
-        pinned: Vec::new(),
-    }
-}
-
 /// Draws the box a tab title is retyped in; `focus` hands it the keyboard this frame. True when
 /// the user left the box, by Enter or by clicking away.
 fn rename(ui: &mut egui::Ui, draft: &mut String, focus: bool) -> bool {
@@ -366,6 +383,36 @@ mod tests {
 
         assert_eq!(tabs.saved(), [saved("Query 1", "")]);
         assert!(tabs.active().sets.is_empty());
+    }
+
+    // A tab closed and a new one opened in its place, or the store's tabs coming back under the
+    // same titles, must not read as the tab that was there: an id handed out twice hands one tab's
+    // results area to another.
+    #[test]
+    fn every_tab_keeps_an_id_no_other_tab_of_its_tabs_ever_had() {
+        let mut tabs = Tabs::new(vec![saved("orders", ""), saved("orders", "")]);
+        let restored = tabs.tabs[1].id;
+        assert_ne!(
+            tabs.tabs[0].id, restored,
+            "two tabs of one title are still two tabs"
+        );
+
+        let closed = tabs.tabs[0].id;
+        tabs.close(0);
+        tabs.add();
+        tabs.close(0);
+        tabs.close(0);
+
+        let ids: Vec<u64> = tabs.tabs.iter().map(|tab| tab.id).collect();
+        for gone in [closed, restored] {
+            assert!(!ids.contains(&gone), "the id {gone} comes back: {ids:?}");
+        }
+        for (index, id) in ids.iter().enumerate() {
+            assert!(
+                !ids[index + 1..].contains(id),
+                "two tabs share an id: {ids:?}"
+            );
+        }
     }
 
     // A closed tab that was running keeps the query, so its rows land in a tab the user cannot

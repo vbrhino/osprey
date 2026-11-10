@@ -77,7 +77,7 @@ fn one_drain_hands_over_every_queued_event() {
         .unwrap();
     app.drain_events();
 
-    assert_eq!(app.session.sets[0].row_count(), 3);
+    assert_eq!(app.tabs.active().sets[0].row_count(), 3);
     assert_eq!(
         app.session.status,
         Status::Done {
@@ -110,7 +110,7 @@ fn a_new_query_drops_the_widths_of_the_one_it_replaces() {
         })
         .unwrap();
     app.drain_events();
-    app.ensure_widths(0, CHAR_WIDTH);
+    app.ensure_widths(ResultsTab::Set(0), CHAR_WIDTH);
     assert_eq!(app.widths[0].len(), 3);
 
     events
@@ -138,7 +138,7 @@ fn a_new_query_drops_the_widths_of_the_one_it_replaces() {
         })
         .unwrap();
     app.drain_events();
-    app.ensure_widths(0, CHAR_WIDTH);
+    app.ensure_widths(ResultsTab::Set(0), CHAR_WIDTH);
     assert_eq!(app.widths[0].len(), 5, "the new set is sampled on its own");
 }
 
@@ -157,7 +157,7 @@ fn a_set_is_sampled_once_and_only_once_it_has_rows() {
         })
         .unwrap();
     app.drain_events();
-    app.ensure_widths(0, CHAR_WIDTH);
+    app.ensure_widths(ResultsTab::Set(0), CHAR_WIDTH);
     assert!(app.widths[0].is_empty(), "no rows yet: nothing sampled");
 
     events
@@ -168,7 +168,7 @@ fn a_set_is_sampled_once_and_only_once_it_has_rows() {
         })
         .unwrap();
     app.drain_events();
-    app.ensure_widths(0, CHAR_WIDTH);
+    app.ensure_widths(ResultsTab::Set(0), CHAR_WIDTH);
     let sampled = app.widths[0].clone();
     assert_eq!(sampled.len(), 1);
 
@@ -180,7 +180,7 @@ fn a_set_is_sampled_once_and_only_once_it_has_rows() {
         })
         .unwrap();
     app.drain_events();
-    app.ensure_widths(0, CHAR_WIDTH);
+    app.ensure_widths(ResultsTab::Set(0), CHAR_WIDTH);
     assert_eq!(
         app.widths[0], sampled,
         "the set keeps the widths it was sampled at"

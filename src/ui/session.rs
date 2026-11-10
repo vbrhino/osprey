@@ -4,7 +4,6 @@ use std::time::Duration;
 
 use crate::conn::config::DbKey;
 use crate::db::protocol::Event;
-use crate::model::result::{CapacityError, ResultSet};
 
 /// What the latest query is doing.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -28,7 +27,8 @@ pub enum Status {
     Failed(String),
 }
 
-/// Everything the UI shows about one connection and the query it last started.
+/// Everything the UI shows about one connection and the query it last started. It holds no rows:
+/// they live in the tab that ran the query.
 #[derive(Default)]
 pub struct Session {
     /// Server version line, while connected.
@@ -37,8 +37,6 @@ pub struct Session {
     pub context: Option<DbKey>,
     /// Id of the latest query; events of older queries are ignored.
     pub query_id: u64,
-    /// Result sets of the latest query, by set index.
-    pub sets: Vec<ResultSet>,
     /// State of the latest query.
     pub status: Status,
     /// Why the last connect attempt failed.
@@ -46,10 +44,9 @@ pub struct Session {
 }
 
 impl Session {
-    /// Starts a query: fresh result sets, `Running`, and a new id to send with `Execute`.
+    /// Starts a query: `Running` without rows, and a new id to send with `Execute`.
     pub fn start_query(&mut self) -> u64 {
         self.query_id += 1;
-        self.sets.clear();
         self.status = Status::Running { rows: 0 };
         self.query_id
     }
@@ -76,19 +73,10 @@ impl Session {
                     self.status = Status::Failed("disconnected".to_owned());
                 }
             }
-            Event::ResultStarted {
-                query_id,
-                set_index,
-                columns,
-            } if self.accepts(query_id) => {
-                *self.set_at(set_index) = ResultSet::new(columns);
-            }
-            Event::Rows {
-                query_id,
-                set_index,
-                rows,
-            } if self.accepts(query_id) => {
-                self.add_rows(set_index, rows);
+            Event::Rows { query_id, rows, .. } if self.accepts(query_id) => {
+                if let Status::Running { rows: seen } = &mut self.status {
+                    *seen += rows.row_count() as u64;
+                }
             }
             Event::QueryDone {
                 query_id,
@@ -104,8 +92,10 @@ impl Session {
                 self.status = Status::Failed(message);
             }
             // The app routes these: the explorer, the database switch, the definitions, the plans
-            // and the completion catalog are not part of the session.
-            Event::Explored { .. }
+            // and the completion catalog are not part of the session, and a result set is not: the
+            // tab that ran the query is where its sets appear.
+            Event::ResultStarted { .. }
+            | Event::Explored { .. }
             | Event::ExploreFailed { .. }
             | Event::UseFailed { .. }
             | Event::Plan { .. }
@@ -114,45 +104,15 @@ impl Session {
             | Event::Catalog { .. } => {}
             // The worker keeps streaming to a query the UI replaced, and to one it gave up on —
             // it cannot know the UI stopped listening. Those events end here.
-            Event::ResultStarted { .. }
-            | Event::Rows { .. }
-            | Event::QueryDone { .. }
-            | Event::QueryFailed { .. } => {}
+            Event::Rows { .. } | Event::QueryDone { .. } | Event::QueryFailed { .. } => {}
         }
     }
 
     /// Whether an event of `query_id` still counts: it belongs to the latest query and that query
-    /// is still running. A query that ended in `Failed` stays failed — its grid is known to be
-    /// incomplete, and a later `QueryDone` would present that grid as a complete result.
+    /// is still running. A query that ended in `Failed` stays failed — its rows are known to be
+    /// incomplete, and a later `QueryDone` would present them as a complete result.
     fn accepts(&self, query_id: u64) -> bool {
         query_id == self.query_id && self.is_running()
-    }
-
-    /// The set at `set_index`, filling any gap before it with empty sets.
-    fn set_at(&mut self, set_index: usize) -> &mut ResultSet {
-        if set_index >= self.sets.len() {
-            self.sets.resize_with(set_index + 1, ResultSet::default);
-        }
-        &mut self.sets[set_index]
-    }
-
-    /// Appends a chunk to its set and counts its rows.
-    ///
-    /// Defensive: a set with no columns — a gap filled by [`Session::set_at`], which the protocol
-    /// never leaves open — takes the chunk whole, where `append` would shift its offsets against
-    /// a column count that is not its own.
-    fn add_rows(&mut self, set_index: usize, chunk: ResultSet) {
-        let received = chunk.row_count() as u64;
-        let set = self.set_at(set_index);
-        if set.columns().is_empty() {
-            *set = chunk;
-        } else if let Err(CapacityError) = set.append(chunk) {
-            self.status = Status::Failed("result too large".to_owned());
-            return;
-        }
-        if let Status::Running { rows } = &mut self.status {
-            *rows += received;
-        }
     }
 }
 
@@ -160,7 +120,7 @@ impl Session {
 mod tests {
     use super::*;
     use crate::db::catalog::{CatalogObject, Item, Node, ObjectKind};
-    use crate::model::result::ColumnMeta;
+    use crate::model::result::{ColumnMeta, ResultSet};
 
     fn columns(count: usize) -> Vec<ColumnMeta> {
         (0..count)
@@ -184,20 +144,15 @@ mod tests {
         set
     }
 
-    // a second query must not inherit the id, the sets or the row count of the one it replaces:
-    // a reused id lets the old query's events back in.
+    // a second query must not inherit the id or the row count of the one it replaces: a reused id
+    // lets the old query's events back in.
     #[test]
-    fn start_query_returns_a_new_id_and_clears_the_previous_result() {
+    fn start_query_returns_a_new_id_and_starts_the_row_count_over() {
         let mut session = Session::default();
         assert_eq!(session.status, Status::Idle);
 
         let first = session.start_query();
         assert_eq!(first, 1);
-        session.apply(Event::ResultStarted {
-            query_id: first,
-            set_index: 0,
-            columns: columns(2),
-        });
         session.apply(Event::Rows {
             query_id: first,
             set_index: 0,
@@ -207,7 +162,6 @@ mod tests {
 
         let second = session.start_query();
         assert_eq!(second, 2);
-        assert!(session.sets.is_empty());
         assert_eq!(session.status, Status::Running { rows: 0 });
     }
 
@@ -217,11 +171,6 @@ mod tests {
     fn events_of_an_older_query_change_nothing() {
         let mut session = Session::default();
         let stale = session.start_query();
-        session.apply(Event::ResultStarted {
-            query_id: stale,
-            set_index: 0,
-            columns: columns(1),
-        });
         session.apply(Event::Rows {
             query_id: stale,
             set_index: 0,
@@ -251,7 +200,6 @@ mod tests {
             },
         ] {
             session.apply(event);
-            assert!(session.sets.is_empty());
             assert_eq!(session.status, Status::Running { rows: 0 });
         }
 
@@ -269,77 +217,12 @@ mod tests {
         );
     }
 
-    // a query whose first result set arrives at set_index 2 must not panic and must keep its sets
-    // in server order: indexing straight into an empty vec panics, appending lands them in 0, 1, 2.
+    // every chunk of the running query counts, whichever result set it belongs to: counting
+    // chunks instead of rows, or only the rows of the first set, misreads the status line.
     #[test]
-    fn result_started_creates_the_set_at_its_index() {
+    fn rows_count_towards_the_running_query_whatever_their_set() {
         let mut session = Session::default();
         let id = session.start_query();
-        session.apply(Event::ResultStarted {
-            query_id: id,
-            set_index: 2,
-            columns: columns(1),
-        });
-        assert_eq!(session.sets.len(), 3);
-        assert!(session.sets[0].columns().is_empty());
-        assert!(session.sets[1].columns().is_empty());
-        assert_eq!(session.sets[2].columns(), columns(1));
-
-        session.apply(Event::ResultStarted {
-            query_id: id,
-            set_index: 1,
-            columns: columns(3),
-        });
-        assert_eq!(session.sets.len(), 3);
-        assert_eq!(session.sets[1].columns(), columns(3));
-        assert_eq!(session.sets[2].columns(), columns(1));
-    }
-
-    // a chunk carries its own columns: appending one to a set that never got a `ResultStarted`
-    // shifts its offsets against a column count that is not its own, so such a set takes the chunk.
-    #[test]
-    fn rows_at_a_fresh_set_index_bring_their_own_columns() {
-        let mut session = Session::default();
-        let id = session.start_query();
-        session.apply(Event::ResultStarted {
-            query_id: id,
-            set_index: 2,
-            columns: columns(1),
-        });
-        session.apply(Event::Rows {
-            query_id: id,
-            set_index: 0,
-            rows: chunk(3, 2, "x"),
-        });
-
-        assert_eq!(session.sets.len(), 3);
-        assert_eq!(session.sets[0].columns(), columns(3));
-        assert_eq!(session.sets[0].row_count(), 2);
-        assert_eq!(session.status, Status::Running { rows: 2 });
-
-        session.apply(Event::Rows {
-            query_id: id,
-            set_index: 0,
-            rows: chunk(3, 1, "y"),
-        });
-        assert_eq!(session.sets[0].row_count(), 3);
-        assert_eq!(session.sets[0].cell(2, 0), Some("y"));
-        assert_eq!(session.status, Status::Running { rows: 3 });
-    }
-
-    // every chunk of a set extends that set and nothing else: appending to the last set instead of
-    // the one named by set_index, or counting chunks instead of rows, misreads the grid and the status line.
-    #[test]
-    fn rows_extend_their_own_set_and_count_towards_running() {
-        let mut session = Session::default();
-        let id = session.start_query();
-        for set_index in 0..2 {
-            session.apply(Event::ResultStarted {
-                query_id: id,
-                set_index,
-                columns: columns(2),
-            });
-        }
         for (set_index, rows) in [(0, 2), (1, 1), (0, 3)] {
             session.apply(Event::Rows {
                 query_id: id,
@@ -348,9 +231,6 @@ mod tests {
             });
         }
 
-        assert_eq!(session.sets[0].row_count(), 5);
-        assert_eq!(session.sets[1].row_count(), 1);
-        assert_eq!(session.sets[0].cell(4, 1), Some("x"));
         assert_eq!(session.status, Status::Running { rows: 6 });
         assert!(session.is_running());
     }
@@ -361,6 +241,11 @@ mod tests {
     fn query_done_reports_the_totals_of_the_worker() {
         let mut session = Session::default();
         let id = session.start_query();
+        session.apply(Event::Rows {
+            query_id: id,
+            set_index: 0,
+            rows: chunk(1, 2, "x"),
+        });
         session.apply(Event::QueryDone {
             query_id: id,
             elapsed: Duration::from_millis(1_234),
@@ -377,17 +262,12 @@ mod tests {
         assert!(!session.is_running());
     }
 
-    // a query that dies halfway still streamed rows the user can read: clearing the sets, or
-    // reporting the failure as Done, throws the partial result away.
+    // a query that dies halfway still streamed rows the user can read: reporting the failure as
+    // Done, or losing its message, hides that the result on screen is incomplete.
     #[test]
-    fn query_failed_keeps_the_rows_already_received() {
+    fn query_failed_reports_why_the_query_died() {
         let mut session = Session::default();
         let id = session.start_query();
-        session.apply(Event::ResultStarted {
-            query_id: id,
-            set_index: 0,
-            columns: columns(1),
-        });
         session.apply(Event::Rows {
             query_id: id,
             set_index: 0,
@@ -398,26 +278,21 @@ mod tests {
             query_id: id,
             message: "Incorrect syntax near 'SELCT'.".to_owned(),
         });
+
         assert_eq!(
             session.status,
             Status::Failed("Incorrect syntax near 'SELCT'.".to_owned())
         );
-        assert_eq!(session.sets[0].row_count(), 7);
-        assert_eq!(session.sets[0].cell(6, 0), Some("partial"));
+        assert!(!session.is_running());
     }
 
     // a query the UI gave up on is still being streamed by the worker, which cannot know the UI
-    // stopped: without a terminal Failed, its late rows extend the grid and its QueryDone
-    // relabels that half-read grid as a complete result.
+    // stopped: without a terminal Failed, its late rows keep counting and its QueryDone relabels
+    // a half-read result as a complete one.
     #[test]
     fn a_failed_query_ignores_the_rest_of_its_stream() {
         let mut session = Session::default();
         let id = session.start_query();
-        session.apply(Event::ResultStarted {
-            query_id: id,
-            set_index: 0,
-            columns: columns(1),
-        });
         session.apply(Event::Rows {
             query_id: id,
             set_index: 0,
@@ -449,9 +324,6 @@ mod tests {
         }
 
         assert_eq!(session.status, Status::Failed("server died".to_owned()));
-        assert_eq!(session.sets.len(), 1);
-        assert_eq!(session.sets[0].row_count(), 2);
-        assert_eq!(session.sets[0].cell(1, 0), Some("kept"));
     }
 
     // the connection banner and its error have to follow each other, and a connection lost
@@ -535,8 +407,9 @@ mod tests {
     }
 
     // the app answers the explorer, a failed `USE`, plans, definitions and the completion catalog
-    // itself: if the reducer touched the session as well, one of those answers would rewrite the
-    // status or the rows of the query on screen — a `Plan` carries the id of the running query.
+    // itself, and opens the result sets in the tab that ran the query: if the reducer touched the
+    // session for any of them, one of those answers would rewrite the status of the query on
+    // screen — a `Plan` and a `ResultStarted` carry the id of the running query.
     #[test]
     fn events_the_app_routes_leave_the_session_unchanged() {
         let mut session = Session::default();
@@ -548,11 +421,6 @@ mod tests {
             database: "master".to_owned(),
         }));
         let id = session.start_query();
-        session.apply(Event::ResultStarted {
-            query_id: id,
-            set_index: 0,
-            columns: columns(1),
-        });
         session.apply(Event::Rows {
             query_id: id,
             set_index: 0,
@@ -561,6 +429,11 @@ mod tests {
 
         let before = snapshot(&session);
         for event in [
+            Event::ResultStarted {
+                query_id: id,
+                set_index: 0,
+                columns: columns(1),
+            },
             Event::Explored {
                 request_id: 7,
                 node: Node::Databases,
@@ -608,90 +481,14 @@ mod tests {
         }
     }
 
-    /// The fields an explorer event could disturb.
-    fn snapshot(
-        session: &Session,
-    ) -> (
-        Option<String>,
-        Option<DbKey>,
-        u64,
-        usize,
-        usize,
-        Status,
-        Option<String>,
-    ) {
+    /// The fields an event the app routes could disturb.
+    fn snapshot(session: &Session) -> (Option<String>, Option<DbKey>, u64, Status, Option<String>) {
         (
             session.server.clone(),
             session.context.clone(),
             session.query_id,
-            session.sets.len(),
-            session.sets.first().map_or(0, |set| set.row_count()),
             session.status.clone(),
             session.connect_error.clone(),
         )
-    }
-
-    // cell offsets are u32: a chunk that no longer fits the arena has to fail the query, not
-    // wrap the offset and hand the grid garbage. Fills a 4 GiB arena: run with `cargo test -- --ignored`.
-    #[test]
-    #[ignore = "fills a 4 GiB arena"]
-    fn a_result_too_large_fails_the_query() {
-        let limit = u32::MAX as usize;
-        let block = "x".repeat(1 << 26);
-        let mut full = chunk(1, 0, "");
-        full.push_cell(|text| {
-            text.reserve(limit);
-            while text.len() < limit {
-                let rest = limit - text.len();
-                text.push_str(&block[..block.len().min(rest)]);
-            }
-            true
-        })
-        .unwrap();
-
-        let mut session = Session::default();
-        let id = session.start_query();
-        session.apply(Event::ResultStarted {
-            query_id: id,
-            set_index: 0,
-            columns: columns(1),
-        });
-        session.apply(Event::Rows {
-            query_id: id,
-            set_index: 0,
-            rows: full,
-        });
-        assert_eq!(session.status, Status::Running { rows: 1 });
-
-        session.apply(Event::Rows {
-            query_id: id,
-            set_index: 0,
-            rows: chunk(1, 1, "y"),
-        });
-        assert_eq!(
-            session.status,
-            Status::Failed("result too large".to_owned())
-        );
-        assert_eq!(session.sets[0].text_bytes(), limit);
-        assert_eq!(session.sets[0].row_count(), 1);
-
-        // the worker never learns of the UI-side failure: its last chunks and its QueryDone
-        // arrive under the same id and must not reopen or relabel the query.
-        session.apply(Event::Rows {
-            query_id: id,
-            set_index: 0,
-            rows: chunk(1, 1, "z"),
-        });
-        session.apply(Event::QueryDone {
-            query_id: id,
-            elapsed: Duration::from_secs(3),
-            total_rows: 2,
-        });
-        assert_eq!(
-            session.status,
-            Status::Failed("result too large".to_owned())
-        );
-        assert_eq!(session.sets[0].text_bytes(), limit);
-        assert_eq!(session.sets[0].row_count(), 1);
     }
 }

@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::mpsc::{Receiver, Sender};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::CreationContext;
 
@@ -10,19 +10,25 @@ use crate::conn::config::DbKey;
 use crate::db::catalog::{CatalogObject, Item, Node};
 use crate::db::protocol::{Command, Event};
 use crate::db::worker::{self, WorkerHandle};
-use crate::model::plan::{Plan, parse_showplan};
+use crate::model::plan::parse_showplan;
+use crate::model::result::{CapacityError, ColumnMeta, ResultSet};
 use crate::store::db::{Store, StoreError};
 use crate::store::favorites::TableRef;
 use crate::store::profiles::Profile;
 use crate::store::secrets::{self, SecretError};
-use crate::ui::editor::{Editor, EditorAction};
+use crate::store::tabs::SavedTab;
+use crate::ui::editor::EditorAction;
 use crate::ui::explorer::{Explorer, select_top_sql};
 use crate::ui::grid::Selection;
 use crate::ui::history::HistoryPanel;
 use crate::ui::palette::{Palette, PaletteAction};
 use crate::ui::profiles::ProfileManager;
 use crate::ui::run_gate::ConfirmDialog;
-use crate::ui::session::Session;
+use crate::ui::session::{Session, Status};
+use crate::ui::tabs::{Tab, Tabs};
+
+/// How long the app waits between two looks at the open tabs.
+const TABS_SAVED_AFTER: Duration = Duration::from_secs(30);
 
 /// Where the app reads and writes profile passwords.
 struct Keychain {
@@ -42,12 +48,15 @@ impl Default for Keychain {
     }
 }
 
-/// Which part of the results area is on screen: one of the query's result sets, or its plans.
+/// Which part of a tab's results is on screen: one of its result sets, one of the sets it pinned,
+/// or its plans.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ResultsTab {
-    /// The result set at this index.
+    /// The result set at this index of the tab.
     Set(usize),
-    /// The plans of the query.
+    /// The set pinned at this index of the tab.
+    Pinned(usize),
+    /// The plans of the query the tab ran.
     Plan,
 }
 
@@ -64,10 +73,12 @@ struct Question {
     asked: Asked,
 }
 
-/// The window: connection bar, SQL editor, result sets and status line, fed by the DB thread.
+/// The window: connection bar, SQL editor tabs, result sets and status line, fed by the DB thread.
 pub struct App {
     worker: WorkerHandle,
     session: Session,
+    /// The editor tabs: each holds its own buffer, result sets, plans and pinned sets.
+    tabs: Tabs,
     /// Profiles, history and favorite tables; None when not even an in-memory store opened.
     store: Option<Store>,
     /// Why the store is not the file on disk; while it is set, the keychain is left alone.
@@ -80,12 +91,15 @@ pub struct App {
     use_error: Option<String>,
     /// Why the confirm-before-write setting of the current database could not be read or written.
     settings_error: Option<String>,
+    /// Why the open tabs could not be read from, or written back to, the store.
+    tabs_error: Option<String>,
+    /// Why the last run or plan request was refused.
+    run_error: Option<String>,
     keychain: Keychain,
     /// The saved connections, listed while no connection is open.
     profiles: ProfileManager,
     /// The profile the open connection was made from, kept without its password.
     connected: Option<Profile>,
-    editor: Editor,
     /// The object tree of the connected server.
     explorer: Explorer,
     /// The query log of the database queries run in.
@@ -111,22 +125,32 @@ pub struct App {
     insert_at: usize,
     /// Id of the definition the app last asked for; an answer under another id is stale.
     definition_id: u64,
+    /// What the tab the last definition asked for is titled after.
+    definition_title: Option<String>,
     /// Why the last definition was not shown: an object the catalog does not know, or the server
     /// refusing to read it.
     definition_error: Option<String>,
     /// A cancel the DB thread has not answered yet.
     cancelling: bool,
-    /// Which part of the results area is on screen.
+    /// Which part of the tab on screen its results area shows.
     tab: ResultsTab,
+    /// Id of the tab `tab`, `widths`, `cell` and `query_sql` belong to: another tab on screen
+    /// retires them with it.
+    results_of: u64,
     widths: Vec<Vec<f32>>,
-    /// The execution plans of the query on screen, one per statement.
-    plans: Vec<Plan>,
-    /// Why a plan of the query on screen could not be read.
+    /// Bytes of cell text a set may hold before its query fails: `ARENA_LIMIT`, the largest arena
+    /// the grid can read. A test sets a smaller one to reach that failure without filling 4 GiB.
+    append_limit: usize,
+    /// Why a plan of the tab on screen could not be read.
     plan_error: Option<String>,
-    /// The script the result sets on screen came from; an `INSERT` export names its table after it.
+    /// The script the result sets of the tab on screen came from; an `INSERT` export names its
+    /// table after it.
     query_sql: Option<String>,
-    /// The cell the viewer shows, per result set of the query on screen.
+    /// The cell the viewer shows, per slot of the tab on screen.
     cell: Vec<Option<Selection>>,
+    /// When the open tabs were last compared with the store, and what the store holds.
+    tabs_saved: Instant,
+    saved_tabs: Vec<SavedTab>,
     /// The export the app last asked for, and the channel its thread reports back on.
     export: Option<export::Export>,
     export_tx: Sender<export::Export>,
@@ -151,28 +175,34 @@ impl App {
     }
 
     /// The app around an already running `worker`, on `store` and the reason it is not the file.
+    /// Its tabs are the ones the store saved.
     fn with_worker(
         worker: WorkerHandle,
         store: Option<Store>,
         store_error: Option<String>,
     ) -> Self {
         let (export_tx, export_rx) = std::sync::mpsc::channel();
+        let (mut tabs, tabs_error) = open_tabs(store.as_ref());
+        let saved_tabs = tabs.saved();
+        let results_of = tabs.active().id;
         let mut app = Self {
             worker,
             session: Session::default(),
+            tabs,
             store,
             store_error,
             history_error: None,
             keychain: Keychain::default(),
             profiles: ProfileManager::new(Vec::new()),
             connected: None,
-            editor: Editor::new(),
             explorer: Explorer::new(),
             history: HistoryPanel::new(),
             favorites: BTreeMap::new(),
             favorites_error: None,
             use_error: None,
             settings_error: None,
+            tabs_error,
+            run_error: None,
             override_on: false,
             confirm: None,
             confirm_writes: BTreeMap::new(),
@@ -181,14 +211,18 @@ impl App {
             palette: Palette::new(),
             insert_at: 0,
             definition_id: 0,
+            definition_title: None,
             definition_error: None,
             cancelling: false,
             tab: ResultsTab::Set(0),
+            results_of,
             widths: Vec::new(),
-            plans: Vec::new(),
+            append_limit: ARENA_LIMIT,
             plan_error: None,
             query_sql: None,
             cell: Vec::new(),
+            tabs_saved: Instant::now(),
+            saved_tabs,
             export: None,
             export_tx,
             export_rx,
@@ -199,8 +233,8 @@ impl App {
         app
     }
 
-    /// Hands every event that arrived since the last frame to the tree first, then to the session
-    /// and the connection manager, waiting for none of them.
+    /// Hands every event that arrived since the last frame to the tree first, then to the tab that
+    /// ran its query, the session and the connection manager, waiting for none of them.
     fn drain_events(&mut self) {
         while let Ok(event) = self.worker.events.try_recv() {
             if self.explorer.apply(&event) {
@@ -231,8 +265,7 @@ impl App {
                 }
                 Event::Definition { request_id, text } => {
                     if request_id == self.definition_id {
-                        self.editor.set_text(text);
-                        self.definition_error = None;
+                        self.show_definition(text);
                     }
                 }
                 Event::DefinitionFailed {
@@ -243,13 +276,34 @@ impl App {
                         self.definition_error = Some(message);
                     }
                 }
-                // The plans belong to the query that asked for them: one of a query the user
-                // replaced would take the results of the query now on screen.
-                Event::Plan { query_id, xml } => {
-                    if query_id == self.session.query_id {
-                        self.show_plans(&xml);
+                // A result set belongs to the tab that ran the query: it opens there whichever tab
+                // the user is looking at, and a tab the user closed drops it.
+                Event::ResultStarted {
+                    query_id,
+                    set_index,
+                    columns,
+                } => {
+                    self.begin_set(query_id, set_index, columns);
+                }
+                Event::Rows {
+                    query_id,
+                    set_index,
+                    rows,
+                } => {
+                    // The chunk goes to the tab that ran the query; the session counts its rows by
+                    // the rule of its own reducer — the latest query, still running — taken from
+                    // the chunk before it moves, so a chunk whose tab the user closed is counted
+                    // too and one of a query the session no longer runs is counted nowhere.
+                    let counted = query_id == self.session.query_id && self.session.is_running();
+                    let received = rows.row_count() as u64;
+                    self.add_rows(query_id, set_index, rows);
+                    if counted && let Status::Running { rows: seen } = &mut self.session.status {
+                        *seen += received;
                     }
                 }
+                // The plans belong to the tab that asked for them: one of a query the user
+                // replaced would take the results of the tab now on screen.
+                Event::Plan { query_id, xml } => self.show_plans(query_id, &xml),
                 event => {
                     match &event {
                         Event::ConnectFailed { message } => {
@@ -271,6 +325,7 @@ impl App {
                             self.use_error = None;
                             self.definition_error = None;
                             self.retire_run_state();
+                            self.end_running_tab("disconnected");
                             self.explorer.reset();
                         }
                         Event::ContextChanged(key) => {
@@ -296,6 +351,22 @@ impl App {
                             }
                             self.use_error = Some(format!("cannot use {database}: {message}"));
                         }
+                        Event::QueryDone {
+                            query_id,
+                            elapsed,
+                            total_rows,
+                        } => {
+                            self.finish_tab(
+                                *query_id,
+                                Status::Done {
+                                    rows: *total_rows,
+                                    elapsed: *elapsed,
+                                },
+                            );
+                        }
+                        Event::QueryFailed { query_id, message } => {
+                            self.finish_tab(*query_id, Status::Failed(message.clone()));
+                        }
                         _ => {}
                     }
                     self.session.apply(event);
@@ -307,10 +378,72 @@ impl App {
         }
     }
 
-    /// Files the plans a query reported where the results area draws them: every showplan document
-    /// through the parser, one entry per statement. The first document the parser refuses says so in
-    /// the status line, and the plans that did parse stay on screen.
-    fn show_plans(&mut self, xml: &[String]) {
+    /// The tab still streaming `query_id`, unless it gave up on that query itself.
+    fn streaming(&mut self, query_id: u64) -> Option<&mut Tab> {
+        self.tabs
+            .running(query_id)
+            .filter(|tab| matches!(tab.status, Status::Running { .. }))
+    }
+
+    /// Opens a result set of the running query in the tab that ran it.
+    fn begin_set(&mut self, query_id: u64, set_index: usize, columns: Vec<ColumnMeta>) {
+        if let Some(tab) = self.streaming(query_id) {
+            *set_at(tab, set_index) = ResultSet::new(columns);
+        }
+    }
+
+    /// Appends a chunk to the set of the tab that ran its query and counts its rows in that tab's
+    /// status: a tab the user closed takes none, and a set whose cell text no longer fits fails the
+    /// query in that tab, where the grid would otherwise read cells past the end of the arena.
+    fn add_rows(&mut self, query_id: u64, set_index: usize, rows: ResultSet) {
+        let limit = self.append_limit;
+        let Some(tab) = self.streaming(query_id) else {
+            return;
+        };
+        let received = rows.row_count() as u64;
+        let set = set_at(tab, set_index);
+        if set.columns().is_empty() {
+            // A chunk that arrived without a `ResultStarted` brings its own columns, where
+            // `append` would shift its offsets against a column count that is not its own.
+            *set = rows;
+        } else if let Err(CapacityError) = append_rows(set, rows, limit) {
+            let message = "result too large".to_owned();
+            tab.status = Status::Failed(message.clone());
+            self.session.status = Status::Failed(message);
+            self.tabs.finish();
+            return;
+        }
+        if let Status::Running { rows } = &mut tab.status {
+            *rows += received;
+        }
+    }
+
+    /// Ends the query in the tab that ran it, whichever tab is on screen, and stops its events; a
+    /// tab that gave up on the query itself keeps the failure it found.
+    fn finish_tab(&mut self, query_id: u64, status: Status) {
+        if let Some(tab) = self.tabs.running(query_id) {
+            if matches!(tab.status, Status::Running { .. }) {
+                tab.status = status;
+            }
+            self.tabs.finish();
+        }
+    }
+
+    /// Ends the query in flight in the tab that ran it, with `message`: a DB thread that closed its
+    /// channel, or a connection that went down, will not answer it.
+    fn end_running_tab(&mut self, message: &str) {
+        self.finish_tab(self.session.query_id, Status::Failed(message.to_owned()));
+    }
+
+    /// Files the plans a query reported in the tab that asked for them: every showplan document
+    /// through the parser, one entry per statement. The first document the parser refuses says so
+    /// in the status line, and the plans that did parse stay on screen.
+    fn show_plans(&mut self, query_id: u64, xml: &[String]) {
+        let active = self.tabs.active().id;
+        let Some(tab) = self.tabs.running(query_id) else {
+            return;
+        };
+        let on_screen = tab.id == active;
         let mut parsed = Vec::new();
         let mut refused: Option<String> = None;
         for document in xml {
@@ -323,10 +456,53 @@ impl App {
                 }
             }
         }
+        tab.plans = parsed;
+        if !on_screen {
+            return;
+        }
         self.plan_error = refused;
-        self.plans = parsed;
-        if !self.plans.is_empty() {
+        if !tab.plans.is_empty() {
             self.tab = ResultsTab::Plan;
+        }
+    }
+
+    /// Shows the source of an object in a new tab titled after it, leaving the buffer the user was
+    /// typing where it was.
+    fn show_definition(&mut self, text: String) {
+        self.definition_error = None;
+        self.tabs.add();
+        let tab = self.tabs.active();
+        if let Some(title) = self.definition_title.take() {
+            tab.title = title;
+        }
+        tab.editor.set_text(text);
+    }
+
+    /// Writes the open tabs to the store when they hold something the store does not; a store that
+    /// refuses says so in the status line and is asked again in a while.
+    pub(super) fn save_tabs(&mut self) {
+        self.tabs_saved = Instant::now();
+        let saved = self.tabs.saved();
+        if saved == self.saved_tabs {
+            return;
+        }
+        match self.store.as_ref().map(|store| store.save_tabs(&saved)) {
+            Some(Ok(())) => {
+                self.saved_tabs = saved;
+                self.tabs_error = None;
+            }
+            Some(Err(error)) => {
+                self.tabs_error = Some(format!("tabs are not saved: {error}"));
+            }
+            None => {}
+        }
+    }
+
+    /// Gives the open tabs a place in the store every [`TABS_SAVED_AFTER`], so a window that dies
+    /// without an exit still comes back with its buffers.
+    pub(super) fn save_tabs_when_due(&mut self) {
+        if self.tabs_saved.elapsed() >= TABS_SAVED_AFTER {
+            self.save_tabs();
         }
     }
 
@@ -348,14 +524,17 @@ impl App {
         objects_of(&self.catalog, self.session.context.as_ref())
     }
 
-    /// The editor bar and the buffer of this frame, over the objects of the database queries run
-    /// in: what the buffer asks for comes back to the frame that drew it. The cursor egui keeps
-    /// for the buffer is remembered with it, because that is where a name from the search goes.
+    /// The tab strip, the editor bar and the buffer of this tab, over the objects of the database
+    /// queries run in: what the buffer asks for comes back to the frame that drew it. The cursor
+    /// egui keeps for the buffer is remembered with it, because that is where a name from the
+    /// search goes.
     pub(super) fn show_editor(&mut self, ui: &mut egui::Ui) -> Option<EditorAction> {
+        self.tabs.show_bar(ui);
         self.show_editor_bar(ui);
         let objects = objects_of(&self.catalog, self.session.context.as_ref());
-        let asked = self.editor.show(ui, objects);
-        self.insert_at = editor_cursor(ui, &self.editor.text);
+        let asked = self.tabs.active().editor.show(ui, objects);
+        let text = &self.tabs.active().editor.text;
+        self.insert_at = editor_cursor(ui, text);
         asked
     }
 
@@ -382,7 +561,7 @@ impl App {
                 };
                 let table = TableRef { schema, name };
                 let sql = select_top_sql(&database, &table);
-                self.editor.set_text(sql.clone());
+                self.tabs.active().editor.set_text(sql.clone());
                 self.run(sql);
             }
             PaletteAction::Definition { schema, name } => {
@@ -402,17 +581,18 @@ impl App {
             .map(|context| context.database.clone())
     }
 
-    /// Puts `name` in the buffer where its cursor stood, leaving the rest of the buffer where it
-    /// is; the cursor index counts characters, the buffer is cut at a byte.
+    /// Puts `name` in the buffer of the tab on screen where its cursor stood, leaving the rest of
+    /// the buffer where it is; the cursor index counts characters, the buffer is cut at a byte.
     fn insert_at_cursor(&mut self, name: &str) {
-        let at = self.insert_at.min(self.editor.text.chars().count());
-        let byte = self
+        let tab = self.tabs.active();
+        let at = self.insert_at.min(tab.editor.text.chars().count());
+        let byte = tab
             .editor
             .text
             .char_indices()
             .nth(at)
-            .map_or(self.editor.text.len(), |(byte, _)| byte);
-        self.editor.text.insert_str(byte, name);
+            .map_or(tab.editor.text.len(), |(byte, _)| byte);
+        tab.editor.text.insert_str(byte, name);
         self.insert_at = at + name.chars().count();
     }
 
@@ -443,9 +623,10 @@ impl App {
     }
 
     /// Asks the DB thread for the source of one object, under an id that retires the answer of
-    /// every earlier question.
+    /// every earlier question, and for a tab titled after that object.
     pub(super) fn request_definition(&mut self, database: &str, schema: &str, object: &str) {
         self.definition_id += 1;
+        self.definition_title = Some(object.to_owned());
         self.definition_error = None;
         self.send(Command::Definition {
             request_id: self.definition_id,
@@ -536,6 +717,65 @@ fn objects_of<'a>(
         .unwrap_or_default()
 }
 
+/// The tabs the store saved, and why it could not read them.
+fn open_tabs(store: Option<&Store>) -> (Tabs, Option<String>) {
+    match store.map(Store::tabs) {
+        Some(Ok(saved)) => (Tabs::new(saved), None),
+        Some(Err(error)) => (
+            Tabs::new(Vec::new()),
+            Some(format!("tabs are not shown: {error}")),
+        ),
+        None => (Tabs::new(Vec::new()), None),
+    }
+}
+
+/// The largest arena a result set can hold: its cells are indexed by `u32` byte offsets, so past
+/// this many bytes of cell text the grid reads cells that are not there.
+const ARENA_LIMIT: usize = u32::MAX as usize;
+
+/// Appends `rows` to `set`, refusing a set whose cell text would pass `limit` bytes: the same
+/// limit `append` itself checks, read here so a test can fail a query without filling 4 GiB.
+fn append_rows(set: &mut ResultSet, rows: ResultSet, limit: usize) -> Result<(), CapacityError> {
+    if set.text_bytes() + rows.text_bytes() > limit {
+        return Err(CapacityError);
+    }
+    set.append(rows)
+}
+
+/// The set at `set_index` of `tab`, filling any gap before it with empty sets.
+fn set_at(tab: &mut Tab, set_index: usize) -> &mut ResultSet {
+    if set_index >= tab.sets.len() {
+        tab.sets.resize_with(set_index + 1, ResultSet::default);
+    }
+    &mut tab.sets[set_index]
+}
+
+/// The set of `tab` that a slot of the results area draws: one of its own result sets, one of the
+/// sets it pinned, and neither while its plans are on screen.
+fn set_of(tab: &Tab, slot: ResultsTab) -> Option<&ResultSet> {
+    match slot {
+        ResultsTab::Set(index) => tab.sets.get(index),
+        ResultsTab::Pinned(index) => tab.pinned.get(index).map(|(_, set)| set),
+        ResultsTab::Plan => None,
+    }
+}
+
+/// The slot of the results area a set of this kind draws in, and with it the slot its widths and
+/// its open cell live in: the tab's own sets first, then the sets it pinned. Its plans have no
+/// slot, and nothing asks for one while they are on screen.
+fn slot_index(tab: &Tab, slot: ResultsTab) -> usize {
+    match slot {
+        ResultsTab::Set(index) => index,
+        ResultsTab::Pinned(index) => tab.sets.len() + index,
+        ResultsTab::Plan => 0,
+    }
+}
+
+/// How many slots of the results area hold a set of `tab`.
+fn slot_count(tab: &Tab) -> usize {
+    tab.sets.len() + tab.pinned.len()
+}
+
 /// Whether `object` is the one the editor names: it carries `name`, and when the identifier names
 /// a schema, that schema too.
 fn named(object: &CatalogObject, name: &str, schema: Option<&str>) -> bool {
@@ -580,6 +820,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain_events();
         self.drain_exports();
+        self.save_tabs_when_due();
 
         egui::Panel::top("connection").show(ui, |ui| self.show_connection(ui));
         egui::Panel::bottom("status").show(ui, |ui| self.show_status(ui));
@@ -608,6 +849,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_tabs();
         let _ = self.worker.commands.send(Command::Shutdown);
     }
 }

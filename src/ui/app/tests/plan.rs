@@ -37,7 +37,7 @@ fn sent_commands(sent: &Receiver<Command>) -> Vec<Command> {
 }
 
 /// Whether the status line says in red that a plan could not be read.
-fn plan_failure_shown(app: &App) -> bool {
+fn plan_failure_shown(app: &mut App) -> bool {
     let color = egui::Visuals::light().error_fg_color;
     colored(|ui| app.show_status(ui))
         .iter()
@@ -251,7 +251,7 @@ fn a_plan_event_shows_one_plan_per_statement_and_selects_the_plan_tab() {
         .unwrap();
     app.drain_events();
 
-    assert_eq!(app.plans.len(), 2, "one plan per statement");
+    assert_eq!(app.tabs.active().plans.len(), 2, "one plan per statement");
     assert_eq!(
         app.tab,
         ResultsTab::Plan,
@@ -342,9 +342,13 @@ fn a_refused_showplan_keeps_the_plan_that_parsed() {
         .unwrap();
     app.drain_events();
 
-    assert_eq!(app.plans.len(), 1, "the plan that parsed stays on screen");
+    assert_eq!(
+        app.tabs.active().plans.len(),
+        1,
+        "the plan that parsed stays on screen"
+    );
     assert_eq!(app.tab, ResultsTab::Plan, "on the tab it belongs to");
-    assert!(plan_failure_shown(&app), "and the refusal is said");
+    assert!(plan_failure_shown(&mut app), "and the refusal is said");
 }
 
 // a showplan the parser refuses must say so where the user reads it: an empty plan tab, or the
@@ -361,13 +365,16 @@ fn an_unparsable_plan_says_so_in_the_status() {
         .unwrap();
     app.drain_events();
 
-    assert!(app.plans.is_empty(), "nothing was parsed, nothing is shown");
+    assert!(
+        app.tabs.active().plans.is_empty(),
+        "nothing was parsed, nothing is shown"
+    );
     assert_eq!(
         app.tab,
         ResultsTab::Set(0),
         "and no empty plan tab is opened for it"
     );
-    assert!(plan_failure_shown(&app), "the status line says why");
+    assert!(plan_failure_shown(&mut app), "the status line says why");
 }
 
 // the worker keeps answering a query the user replaced: the plan of that query would take the tab
@@ -391,7 +398,10 @@ fn a_plan_of_a_replaced_query_changes_nothing() {
         .unwrap();
     app.drain_events();
 
-    assert!(app.plans.is_empty(), "the late plan is not shown");
+    assert!(
+        app.tabs.active().plans.is_empty(),
+        "the late plan is not shown"
+    );
     assert_eq!(app.plan_error, None, "and its failure is not blamed");
     assert_eq!(app.tab, ResultsTab::Set(0), "the new query keeps its tabs");
 }
@@ -425,7 +435,10 @@ fn the_next_query_drops_the_plan_on_screen() {
 
     finish_query(&mut app, &events);
     connected_query(&mut app, "SELECT id FROM dbo.customers");
-    assert!(app.plans.is_empty(), "the plan of the query before is gone");
+    assert!(
+        app.tabs.active().plans.is_empty(),
+        "the plan of the query before is gone"
+    );
     assert_eq!(app.plan_error, None, "and so is its failure");
     assert_eq!(
         app.tab,
@@ -478,4 +491,50 @@ fn the_plan_tab_offers_no_export_and_no_cell_viewer() {
         texts(|ui| app.show_cell_viewer(ui)).is_empty(),
         "and no cell viewer"
     );
+}
+
+// a plan belongs to the tab that asked for it: taking the plan tab forward in the tab on screen
+// hides the results the user is looking at, and its refusal is not that tab's to report.
+#[test]
+fn a_plan_of_another_tab_leaves_the_results_on_screen() {
+    let (mut app, _sent, events) = app_on_test_channels();
+    let query_id = connected_query(&mut app, "SELECT id FROM dbo.orders");
+    events
+        .send(Event::ResultStarted {
+            query_id,
+            set_index: 0,
+            columns: columns(1),
+        })
+        .unwrap();
+    events
+        .send(Event::Rows {
+            query_id,
+            set_index: 0,
+            rows: chunk(1, 3, "x"),
+        })
+        .unwrap();
+    app.drain_events();
+    app.tabs.add();
+
+    events
+        .send(Event::Plan {
+            query_id,
+            xml: vec![showplan(
+                "SELECT id FROM dbo.orders",
+                "Clustered Index Scan",
+                "orders",
+            )],
+        })
+        .unwrap();
+    app.drain_events();
+
+    assert!(
+        app.tabs.active().plans.is_empty(),
+        "the plan is not the tab on screen's"
+    );
+    let drawn = texts(|ui| app.show_results(ui));
+    assert!(!names(&drawn, PLAN_TAB), "no plan tab here: {drawn:?}");
+
+    app.tabs.select(0);
+    assert_eq!(app.tabs.active().plans.len(), 1, "it waits in its own tab");
 }

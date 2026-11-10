@@ -11,7 +11,10 @@ use crate::ui::run_gate::ConfirmKind;
 use crate::ui::session::Status;
 
 use super::now_ms;
-use super::{App, Asked, ResultsTab};
+use super::{App, Asked, ResultsTab, set_of, slot_count, slot_index};
+
+/// Button that forgets a pinned result set.
+pub(super) const UNPIN: &str = "×";
 
 /// Rows of a result set sampled once for its column widths.
 const SAMPLE_ROWS: usize = 200;
@@ -40,16 +43,68 @@ pub(super) const PLAN_TAB: &str = "Plan";
 /// What the status line says about a query whose cancel the DB thread has not answered yet.
 pub(super) const CANCELLING: &str = "cancelling…";
 
+/// Button that keeps the result set on screen in the tab that ran it.
+pub(super) const PIN: &str = "📌";
+
 impl App {
-    /// Samples the widths of set `index` on the first frame it has rows and keeps them after that;
-    /// a set without rows has nothing to sample and stays without widths.
-    pub(super) fn ensure_widths(&mut self, index: usize, char_width: f32) {
-        self.widths.resize(self.session.sets.len(), Vec::new());
-        if self.session.sets[index].row_count() == 0 || !self.widths[index].is_empty() {
+    /// Brings the results area to the state of the tab on screen: another tab means its own first
+    /// result tab, its own sampled widths, its own open cell, and its own script. A tab that took
+    /// another's place when one was closed is another tab; a tab that was only renamed is not.
+    pub(super) fn show_tab_results(&mut self) {
+        let tab = self.tabs.active().id;
+        if self.results_of == tab {
+            return;
+        }
+        self.results_of = tab;
+        self.tab = ResultsTab::Set(0);
+        self.widths.clear();
+        self.cell.clear();
+        self.query_sql = None;
+        self.plan_error = None;
+    }
+    /// The slots of the results area of the tab on screen, in the order they are drawn: its own
+    /// result sets, the sets it pinned, and its plans when its query had any.
+    fn result_slots(&mut self) -> Vec<(ResultsTab, String)> {
+        let tab = self.tabs.active();
+        let mut slots = tab
+            .sets
+            .iter()
+            .enumerate()
+            .map(|(index, set)| {
+                (
+                    ResultsTab::Set(index),
+                    format!("Result {} ({} rows)", index + 1, set.row_count()),
+                )
+            })
+            .collect::<Vec<_>>();
+        slots.extend(
+            tab.pinned
+                .iter()
+                .enumerate()
+                .map(|(index, (title, _))| (ResultsTab::Pinned(index), format!("{PIN} {title}"))),
+        );
+        if !tab.plans.is_empty() {
+            slots.push((ResultsTab::Plan, PLAN_TAB.to_owned()));
+        }
+        slots
+    }
+    /// Samples the widths of the set in `slot` on the first frame it has rows and keeps them after
+    /// that; a set without rows has nothing to sample and stays without widths. Widths of another
+    /// column count than the set on hand are sampled again: the slot can hold the sample of a set
+    /// that is no longer there.
+    pub(super) fn ensure_widths(&mut self, slot: ResultsTab, char_width: f32) {
+        let index = slot_index(self.tabs.active(), slot);
+        let slots = slot_count(self.tabs.active());
+        self.widths.resize(slots, Vec::new());
+        let Some(set) = set_of(self.tabs.active(), slot) else {
+            return;
+        };
+        let fits = self.widths[index].len() == set.columns().len();
+        if set.row_count() == 0 || fits {
             return;
         }
         self.widths[index] = column_widths(
-            &self.session.sets[index],
+            set,
             SAMPLE_ROWS,
             char_width,
             MIN_SAMPLED_WIDTH,
@@ -188,56 +243,91 @@ impl App {
             self.apply_history_action(action);
         }
     }
-    /// What the latest query gave: a tab per result set and, when the query planned, a `Plan` tab;
-    /// the export and copy menus, and below the tabs the grid or the plans that are selected.
+    /// What the tab on screen gave: a tab per result set, a tab per set it pinned, and, when its
+    /// query planned, a `Plan` tab; the export and copy menus, a pin for the set on screen, and
+    /// below them the grid or the plans that are selected.
     pub(super) fn show_results(&mut self, ui: &mut egui::Ui) {
-        if self.session.sets.is_empty() && self.plans.is_empty() {
+        self.show_tab_results();
+        let slots = self.result_slots();
+        if slots.is_empty() {
             return;
         }
 
+        let selected = self.tab;
+        let mut chosen = None;
+        let mut unpinned = None;
+        let mut pin = None;
         ui.horizontal_wrapped(|ui| {
-            for (index, set) in self.session.sets.iter().enumerate() {
-                let label = format!("Result {} ({} rows)", index + 1, set.row_count());
-                if ui
-                    .selectable_label(self.tab == ResultsTab::Set(index), label)
-                    .clicked()
+            for (slot, label) in &slots {
+                if ui.selectable_label(*slot == selected, label).clicked() {
+                    chosen = Some(*slot);
+                }
+                if let ResultsTab::Pinned(index) = *slot
+                    && ui
+                        .add(egui::Button::new(UNPIN).small())
+                        .on_hover_text("forget this pinned set")
+                        .clicked()
                 {
-                    self.tab = ResultsTab::Set(index);
+                    unpinned = Some(index);
                 }
             }
-            if !self.plans.is_empty()
+            if let ResultsTab::Set(index) = selected
                 && ui
-                    .selectable_label(self.tab == ResultsTab::Plan, PLAN_TAB)
+                    .add(egui::Button::new(PIN).small())
+                    .on_hover_text("keep this result set across the next run")
                     .clicked()
             {
-                self.tab = ResultsTab::Plan;
+                pin = Some(index);
             }
             self.show_result_menus(ui);
         });
+
+        if let Some(slot) = chosen {
+            self.tab = slot;
+        }
+        if let Some(index) = unpinned {
+            self.tabs.active().pinned.remove(index);
+            // Every pinned set after the one gone shifts its slot, and with it its widths and its
+            // open cell: the results area starts over at the tab's own first set.
+            self.tab = ResultsTab::Set(0);
+            let sets = self.tabs.active().sets.len();
+            self.widths.truncate(sets);
+            self.cell.truncate(sets);
+        }
+        if let Some(index) = pin {
+            self.tabs.pin(index);
+        }
         ui.separator();
 
         match self.tab {
             ResultsTab::Plan => {
-                for plan in &self.plans {
+                for plan in &self.tabs.active().plans {
                     show_plan(ui, plan);
                 }
             }
-            ResultsTab::Set(index) => self.show_set(ui, index),
+            ResultsTab::Set(_) | ResultsTab::Pinned(_) => self.show_slot(ui, self.tab),
         }
     }
-    /// The grid of result set `index`: its widths sampled once, and the cell the viewer shows.
-    fn show_set(&mut self, ui: &mut egui::Ui, index: usize) {
+    /// The grid of the set the results area draws: its widths sampled once, and the cell the
+    /// viewer shows.
+    fn show_slot(&mut self, ui: &mut egui::Ui, slot: ResultsTab) {
         let font_id = egui::TextStyle::Body.resolve(ui.style());
         let char_width = ui.fonts_mut(|fonts| fonts.glyph_width(&font_id, '0'));
-        self.ensure_widths(index, char_width);
-        self.cell.resize(self.session.sets.len(), None);
+        self.ensure_widths(slot, char_width);
+        let index = slot_index(self.tabs.active(), slot);
+        let slots = slot_count(self.tabs.active());
+        self.cell.resize(slots, None);
 
-        let set = &self.session.sets[index];
+        let Some(set) = set_of(self.tabs.active(), slot) else {
+            return;
+        };
         // a grid cell is clicked to be looked at, not selected as text: a selectable label would
         // take the click the grid reads, and copy has its own menu and its own Ctrl+C.
         ui.style_mut().interaction.selectable_labels = false;
         let flat;
-        let widths = if self.widths[index].is_empty() {
+        // Widths are only handed to the grid while they count as many columns as the set on hand:
+        // a slot holding the sample of another set would put every cell in the wrong column.
+        let widths = if self.widths[index].len() != set.columns().len() {
             flat = vec![MIN_SAMPLED_WIDTH; set.columns().len()];
             &flat
         } else {
@@ -245,10 +335,17 @@ impl App {
         };
         self.cell[index] = show_grid(ui, set, widths, self.cell[index]);
     }
+    /// What the query on screen is doing: the tab that runs it says, whichever tab the user is
+    /// looking at; once none runs, the session says what its last query did.
+    fn query_status(&mut self) -> Status {
+        self.tabs
+            .running(self.session.query_id)
+            .map_or_else(|| self.session.status.clone(), |tab| tab.status.clone())
+    }
     /// The status line: why nothing is saved, what a panel could not read or write, why the last
-    /// database switch failed, why a plan could not be read, what the last export and copy did, and
-    /// what the last query did — the failures in red.
-    pub(super) fn show_status(&self, ui: &mut egui::Ui) {
+    /// database switch failed, why a plan could not be read, why a run was refused, what the last
+    /// export and copy did, and what the last query did — the failures in red.
+    pub(super) fn show_status(&mut self, ui: &mut egui::Ui) {
         let color = ui.visuals().error_fg_color;
         for error in self
             .store_error
@@ -257,18 +354,21 @@ impl App {
             .chain(self.favorites_error.iter())
             .chain(self.use_error.iter())
             .chain(self.settings_error.iter())
+            .chain(self.tabs_error.iter())
             .chain(self.definition_error.iter())
             .chain(self.plan_error.iter())
+            .chain(self.run_error.iter())
         {
             ui.colored_label(color, error);
         }
         self.show_export_status(ui);
 
-        let failed = matches!(self.session.status, Status::Failed(_));
+        let status = self.query_status();
+        let failed = matches!(status, Status::Failed(_));
         let text = if self.cancelling && self.session.is_running() {
             Some(CANCELLING.to_owned())
         } else {
-            status_text(&self.session.status)
+            status_text(&status)
         };
         match text {
             Some(text) if failed => {
