@@ -1,16 +1,8 @@
----
-id: Q-04
-title: Store schema v3: profile kind and colour, tab profile
-type: build
-complexity: standard
-depends_on: []
-reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
----
+# Review brief Q-04 — facet: architecture
 
+You review ONE facet of card Q-04. You do not fix anything; you do not commit.
+
+## The card
 ## Story
 
 As a user, I want profiles to carry a kind and a colour and tabs to remember their connection, so that Redis profiles, coloured pills and bound tabs survive a restart.
@@ -34,15 +26,19 @@ As a user, I want profiles to carry a kind and a colour and tabs to remember the
 - [ ] `save_profile` / `profiles` round-trip `kind` and `color` (`#rrggbb` lower-case in the column); an unreadable colour text reads back as `None`; an unknown kind text makes `profiles()` return a `StoreError`
 - [ ] `save_tabs` / `tabs` round-trip `profile_id`
 
-## Artifacts
 
-- brief (= plan): `.kanban/briefs/Q-04.md`
-- design: `.kanban/architecture.md`
-- reports: `.kanban/reports/Q-04-*.md`
+## What to judge (only this facet)
 
-## Log
+Judge only this card's commits: `git diff build...HEAD`. The card fills the file(s) `architecture.md`
+assigns to it and implements the exact public signatures listed there; nothing else changes (no other
+module, no `Cargo.toml`, no `lib.rs`/`mod.rs` beyond what the card names). Threading rules hold: the UI
+never blocks, the DB thread owns the client, channels are `std::sync::mpsc`. Over-engineering (extra
+abstractions, traits, generics nobody needs) is a finding as much as a gap.
 
-- 2026-11-10 `1-requirement` — card written from the user's third feedback round (table click opens rows, sort, filter, nicer UI with pills, IntelliJ-style connections tree, Redis as a datasource).
-- 2026-11-10 `2-plan` — brief written by the overseer (plan = brief).
-- 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
-- 2026-11-10 22:13 kanban-flow: implement on local
+## How
+- The change is on this branch: `git log --oneline -5`, `git diff main...HEAD`.
+- You may run `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test -q`.
+
+## Report
+Findings as a short list: file:line — problem — why it matters. Only actionable findings; no praise.
+Then one line exactly: `VERDICT: accept` or `VERDICT: rework` (rework only for real defects in this facet, not taste).
