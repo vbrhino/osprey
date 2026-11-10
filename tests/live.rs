@@ -7,7 +7,7 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
 use mssql_ui::conn::config::ConnConfig;
-use mssql_ui::db::catalog::{Item, Node, ObjectKind};
+use mssql_ui::db::catalog::{CatalogObject, Item, Node, ObjectKind};
 use mssql_ui::db::protocol::{Command, Event};
 use mssql_ui::db::worker::{WorkerHandle, spawn};
 use mssql_ui::model::result::{ColumnMeta, ResultSet};
@@ -30,6 +30,11 @@ const CHUNK_ROWS: usize = 2_000;
 /// The database the explorer tests walk: created by the test that needs it, on a server that has
 /// not seen this app before.
 const LIVE_DATABASE: &str = "mssql_ui_live";
+/// A database no server has: the catalog of it can only fail.
+const MISSING_DATABASE: &str = "mssql_ui_live_no_such_database";
+/// One test at a time prepares [`LIVE_DATABASE`]: the tests run in parallel against one server, and
+/// two of them finding it missing leaves the other to fail on it already being there.
+static LIVE_SETUP: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// The password these tests log in with; a scratch login is created with the same one.
 fn live_password() -> String {
@@ -155,9 +160,96 @@ fn names_of<'a>(event: &'a Event, request_id: u64, node: &Node) -> Vec<&'a str> 
         .collect()
 }
 
+/// Sends one `Definition` and returns the event that answers it.
+fn definition(
+    worker: &WorkerHandle,
+    request_id: u64,
+    database: &str,
+    schema: &str,
+    object: &str,
+) -> Event {
+    worker
+        .commands
+        .send(Command::Definition {
+            request_id,
+            database: database.to_owned(),
+            schema: schema.to_owned(),
+            object: object.to_owned(),
+        })
+        .unwrap();
+    worker.events.recv_timeout(QUERY_WITHIN).unwrap()
+}
+
+/// The source a `Definition` carries, checked to answer the request it was asked under: the pane
+/// shows the text of the object it asked for and drops an answer of another request.
+fn definition_text(event: &Event, request_id: u64) -> &str {
+    match event {
+        Event::Definition {
+            request_id: id,
+            text,
+        } => {
+            assert_eq!(*id, request_id, "answered under another request id");
+            text
+        }
+        other => panic!("expected Definition, got {other:?}"),
+    }
+}
+
+/// Sends one `LoadCatalog` and returns the event that answers it.
+fn load_catalog(worker: &WorkerHandle, database: &str) -> Event {
+    worker
+        .commands
+        .send(Command::LoadCatalog {
+            database: database.to_owned(),
+        })
+        .unwrap();
+    worker.events.recv_timeout(QUERY_WITHIN).unwrap()
+}
+
+/// The objects a `Catalog` carries, checked to be the catalog of the database it was asked for: the
+/// UI keeps one catalog per database and files an answer of another one under the wrong name.
+fn objects_of<'a>(event: &'a Event, database: &str) -> &'a [CatalogObject] {
+    match event {
+        Event::Catalog {
+            database: loaded,
+            objects,
+        } => {
+            assert_eq!(loaded, database, "answered for another database");
+            objects
+        }
+        other => panic!("expected Catalog, got {other:?}"),
+    }
+}
+
+/// The kind and the column names of `[schema].[name]` in a catalog, `None` when the catalog does not
+/// hold that object.
+fn object_of<'a>(
+    objects: &'a [CatalogObject],
+    schema: &str,
+    name: &str,
+) -> Option<(ObjectKind, Vec<&'a str>)> {
+    objects
+        .iter()
+        .find(|object| object.schema == schema && object.name == name)
+        .map(|object| {
+            (
+                object.kind,
+                object
+                    .columns
+                    .iter()
+                    .map(|column| column.name.as_str())
+                    .collect(),
+            )
+        })
+}
+
 /// Creates [`LIVE_DATABASE`] and its table `dbo.t` where they are missing, on a connection that may
 /// write, and moves that connection into it.
 fn create_live_database(worker: &WorkerHandle) {
+    let _setup = LIVE_SETUP
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
     let events = run_query(
         worker,
         &format!(
@@ -185,6 +277,39 @@ fn create_live_database(worker: &WorkerHandle) {
         matches!(events.last(), Some(Event::QueryDone { .. })),
         "{LIVE_DATABASE}.dbo.t could not be created: {events:?}"
     );
+}
+
+/// Replaces the view `dbo.v` of [`LIVE_DATABASE`] with the source these tests read back, so the text
+/// the server kept is the text written here. `CREATE VIEW` has to stand alone in its batch, hence the
+/// `EXEC`.
+fn create_live_view(worker: &WorkerHandle) {
+    for sql in [
+        "IF OBJECT_ID('dbo.v') IS NOT NULL BEGIN DROP VIEW dbo.v END",
+        "EXEC('CREATE VIEW dbo.v AS SELECT t.id, t.name FROM dbo.t')",
+    ] {
+        let events = run_query(worker, sql);
+        assert!(
+            matches!(events.last(), Some(Event::QueryDone { .. })),
+            "{LIVE_DATABASE}.dbo.v could not be prepared: {sql}: {events:?}"
+        );
+    }
+}
+
+/// Creates `dbo.o` of [`LIVE_DATABASE`] with its columns in an order that is not the alphabetical one,
+/// and the view `dbo.v_o` over them, so a catalog that sorts names or guesses kinds is told apart
+/// from one that keeps what the server declares.
+fn create_live_reordered_objects(worker: &WorkerHandle) {
+    for sql in [
+        "IF OBJECT_ID('dbo.o') IS NULL BEGIN CREATE TABLE dbo.o (b int not null, a int not null) END",
+        "IF OBJECT_ID('dbo.v_o') IS NOT NULL BEGIN DROP VIEW dbo.v_o END",
+        "EXEC('CREATE VIEW dbo.v_o AS SELECT o.b, o.a FROM dbo.o')",
+    ] {
+        let events = run_query(worker, sql);
+        assert!(
+            matches!(events.last(), Some(Event::QueryDone { .. })),
+            "{LIVE_DATABASE}.dbo.o and its view could not be prepared: {sql}: {events:?}"
+        );
+    }
 }
 
 /// The database the connection is in, as the server itself answers it.
@@ -1504,5 +1629,99 @@ fn cancelling_a_plan_reopens_the_connection_it_cancelled() {
         sequence(&events),
         ["started(0)", "rows(0)", "done"],
         "the reopened connection was still asking for plans"
+    );
+}
+
+// A table has no stored source, so its script is built from its columns, and a view's is what the
+// server kept of its CREATE. Both are asked for from a session in another database: only the database
+// in the request can find them there.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn a_table_and_a_view_answer_the_source_of_the_object_that_was_asked_for() {
+    let worker = connected_worker();
+    create_live_database(&worker);
+    create_live_view(&worker);
+    assert!(
+        matches!(use_database(&worker, "tempdb"), Event::ContextChanged(key)
+            if key.database == "tempdb")
+    );
+
+    let event = definition(&worker, 1, LIVE_DATABASE, "dbo", "t");
+    let table = definition_text(&event, 1);
+    assert!(
+        table.contains("CREATE TABLE [dbo].[t]") && table.contains("[id] INT NOT NULL"),
+        "{LIVE_DATABASE}.dbo.t as a script: {table}"
+    );
+
+    let event = definition(&worker, 2, LIVE_DATABASE, "dbo", "v");
+    let view = definition_text(&event, 2);
+    assert!(
+        view.contains("CREATE VIEW") && view.contains("FROM dbo.t"),
+        "{LIVE_DATABASE}.dbo.v as the source it was created from: {view}"
+    );
+}
+
+// Completion and quick search read a whole database in one go: every object carries its kind as the
+// server types it and its columns in declared order, which for `dbo.o` is not the alphabetical one.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn a_database_answers_its_objects_with_their_columns_in_declared_order() {
+    let worker = connected_worker();
+    create_live_database(&worker);
+    create_live_reordered_objects(&worker);
+    // From a session in another database: an unqualified catalog query answers tempdb instead.
+    assert!(
+        matches!(use_database(&worker, "tempdb"), Event::ContextChanged(key)
+            if key.database == "tempdb")
+    );
+
+    let event = load_catalog(&worker, LIVE_DATABASE);
+    let objects = objects_of(&event, LIVE_DATABASE);
+
+    assert_eq!(
+        object_of(objects, "dbo", "t"),
+        Some((ObjectKind::Table, vec!["id", "name"])),
+        "{LIVE_DATABASE}.dbo.t in its own catalog: {objects:?}"
+    );
+    assert_eq!(
+        object_of(objects, "dbo", "o"),
+        Some((ObjectKind::Table, vec!["b", "a"])),
+        "{LIVE_DATABASE}.dbo.o as declared, not sorted by name: {objects:?}"
+    );
+    assert_eq!(
+        object_of(objects, "dbo", "v_o"),
+        Some((ObjectKind::View, vec!["b", "a"])),
+        "{LIVE_DATABASE}.dbo.v_o typed by the server, not guessed: {objects:?}"
+    );
+}
+
+// An object the server does not have fails the request it was asked under: an error answered under
+// another id, or as a Definition with empty text, leaves the pane blank without a word why.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn an_object_that_is_not_there_fails_the_definition_it_was_asked_for() {
+    let worker = connected_worker();
+    create_live_database(&worker);
+
+    let event = definition(&worker, 3, LIVE_DATABASE, "dbo", "no_such_object");
+    assert!(
+        matches!(&event, Event::DefinitionFailed { request_id, message }
+            if *request_id == 3 && message.contains("no_such_object")),
+        "a missing object in a database that is there: {event:?}"
+    );
+}
+
+// A catalog that cannot be read has no event of its own to fail with: left silent, completion and
+// quick search stay empty and the status line never says why.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn a_catalog_that_cannot_be_read_names_the_database_it_failed_to_read() {
+    let worker = connected_worker();
+
+    let event = load_catalog(&worker, MISSING_DATABASE);
+    assert!(
+        matches!(&event, Event::UseFailed { database, message }
+            if database == MISSING_DATABASE && !message.is_empty()),
+        "the catalog of a database that is not there answered nothing: {event:?}"
     );
 }

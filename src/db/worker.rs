@@ -1,6 +1,6 @@
 //! The DB thread: connecting, enforcing read-only, running batches, streaming rows, asking the
-//! server for execution plans, stopping a query the UI cancels, listing the catalog, reporting which
-//! database the connection is in.
+//! server for execution plans, stopping a query the UI cancels, listing the catalog, reading the
+//! source of an object, reporting which database the connection is in.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -281,13 +281,44 @@ async fn handle(
                 report_context(connection, uplink).await
             }
         },
-        // Placeholder until the definitions card.
-        Command::Definition { request_id, .. } => uplink.send(Event::DefinitionFailed {
+        // No context query after either of these: both read a database named in the command, with
+        // every name in the query qualified to it, so the session never moves.
+        Command::Definition {
             request_id,
-            message: "not implemented".to_owned(),
-        }),
-        // Placeholder until the completion catalog card: a catalog has no answer to give back yet.
-        Command::LoadCatalog { .. } => true,
+            database,
+            schema,
+            object,
+        } => match connection.as_mut() {
+            None => uplink.send(Event::DefinitionFailed {
+                request_id,
+                message: "not connected".to_owned(),
+            }),
+            Some(connection) => {
+                let answer =
+                    match catalog::definition(&mut connection.client, &database, &schema, &object)
+                        .await
+                    {
+                        Ok(text) => Event::Definition { request_id, text },
+                        Err(message) => Event::DefinitionFailed {
+                            request_id,
+                            message,
+                        },
+                    };
+                uplink.send(answer)
+            }
+        },
+        // A catalog that could not be read has no event of its own to fail with; `UseFailed` is what
+        // the status line shows for a database this connection cannot read.
+        Command::LoadCatalog { database } => match connection.as_mut() {
+            None => uplink.send(Event::UseFailed {
+                database,
+                message: "not connected".to_owned(),
+            }),
+            Some(connection) => match catalog::catalog(&mut connection.client, &database).await {
+                Ok(objects) => uplink.send(Event::Catalog { database, objects }),
+                Err(message) => uplink.send(Event::UseFailed { database, message }),
+            },
+        },
         Command::Disconnect => {
             *connection = None;
             uplink.send(Event::Disconnected)
@@ -976,10 +1007,10 @@ mod tests {
         }
     }
 
-    // The definition pane matches the answer to the request_id it sent: without one it waits for a
-    // request that can never be answered, and the pane stays empty without a word about why.
+    // The definition pane matches its answer to the request_id it sent: without a connection there is
+    // no source to read, and the pane still has to be told why it stays empty.
     #[test]
-    fn definition_answers_its_own_request_while_definitions_are_not_implemented() {
+    fn definition_without_a_connection_answers_its_own_request() {
         let worker = spawn(|| {});
         worker
             .commands
@@ -994,13 +1025,30 @@ mod tests {
         let event = worker.events.recv_timeout(ANSWER_WITHIN).unwrap();
         assert!(
             matches!(event, Event::DefinitionFailed { request_id: 5, message }
-                if message == "not implemented")
+                if message == "not connected")
         );
     }
 
+    // Completion and quick search wait for a catalog that never arrives: a load that cannot be read
+    // has no event of its own to fail with, so the database it could not read has to reach the UI.
+    #[test]
+    fn load_catalog_without_a_connection_names_the_database_it_could_not_read() {
+        let worker = spawn(|| {});
+        worker
+            .commands
+            .send(Command::LoadCatalog {
+                database: "tempdb".to_owned(),
+            })
+            .unwrap();
+
+        let event = worker.events.recv_timeout(ANSWER_WITHIN).unwrap();
+        assert!(matches!(event, Event::UseFailed { database, message }
+                if database == "tempdb" && message == "not connected"));
+    }
+
     // notify fires once per event: zero leaves the window unpainted, twice repaints it every frame.
-    // A command that answers nothing (LoadCatalog) fires no notify and must not end the thread: the
-    // Disconnect behind it would never be answered.
+    // And a command answered in the middle of the queue must not end the thread: the Disconnect
+    // behind it would never be answered.
     #[test]
     fn notify_fires_once_per_event() {
         let notified = Arc::new(AtomicUsize::new(0));
@@ -1029,10 +1077,11 @@ mod tests {
         while let Ok(event) = worker.events.recv() {
             events.push(event);
         }
-        assert_eq!(events.len(), 2);
+        assert_eq!(events.len(), 3);
         assert!(matches!(events[0], Event::QueryFailed { query_id: 1, .. }));
-        assert!(matches!(events[1], Event::Disconnected));
-        assert_eq!(notified.load(Ordering::Relaxed), 2);
+        assert!(matches!(events[1], Event::UseFailed { .. }));
+        assert!(matches!(events[2], Event::Disconnected));
+        assert_eq!(notified.load(Ordering::Relaxed), 3);
     }
 
     // A server that takes the socket and never answers has to end in "connect timeout": without the
