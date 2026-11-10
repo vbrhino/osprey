@@ -5,10 +5,10 @@ type: build
 complexity: mechanical
 depends_on: [P-02]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -27,8 +27,8 @@ As a user with sensitive client connections, I want a per-profile switch that on
 
 ## Acceptance criteria
 
-- [ ] `ai_local_only` round-trips through `save_profile` / `profiles()`
-- [ ] the form shows and edits it; a new profile starts with it off
+- [x] `ai_local_only` round-trips through `save_profile` / `profiles()`
+- [x] the form shows and edits it; a new profile starts with it off
 
 ## Artifacts
 
@@ -43,3 +43,4 @@ As a user with sensitive client connections, I want a per-profile switch that on
 - 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-10 10:14 kanban-flow: implement on local
 - 2026-11-10 10:20 kanban-flow: facets accept after 1 round(s) on local; merged; functional review: overseer
+- 2026-11-10 14:50 overseer: functional accept — ai_local_only round-trips; unit tests green → 6-done
