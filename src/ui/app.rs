@@ -134,9 +134,9 @@ pub struct App {
     cancelling: bool,
     /// Which part of the tab on screen its results area shows.
     tab: ResultsTab,
-    /// The tab `tab`, `widths`, `cell` and `query_sql` belong to, by address: another tab on
-    /// screen retires them with it.
-    results_of: usize,
+    /// The tab `tab`, `widths`, `cell` and `query_sql` belong to: another tab on screen retires
+    /// them with it.
+    results_of: ShownTab,
     widths: Vec<Vec<f32>>,
     /// Why a plan of the tab on screen could not be read.
     plan_error: Option<String>,
@@ -179,8 +179,9 @@ impl App {
         store_error: Option<String>,
     ) -> Self {
         let (export_tx, export_rx) = std::sync::mpsc::channel();
-        let (tabs, tabs_error) = open_tabs(store.as_ref());
+        let (mut tabs, tabs_error) = open_tabs(store.as_ref());
         let saved_tabs = tabs.saved();
+        let results_of = shown_tab(tabs.active());
         let mut app = Self {
             worker,
             session: Session::default(),
@@ -211,7 +212,7 @@ impl App {
             definition_error: None,
             cancelling: false,
             tab: ResultsTab::Set(0),
-            results_of: 0,
+            results_of,
             widths: Vec::new(),
             plan_error: None,
             query_sql: None,
@@ -224,7 +225,6 @@ impl App {
             dialog: export::Dialog::default(),
             copy_error: None,
         };
-        app.results_of = tab_address(app.tabs.active());
         app.reload_profiles();
         app
     }
@@ -286,15 +286,13 @@ impl App {
                     set_index,
                     rows,
                 } => {
-                    // The session counts the rows of the query it last started, the tab that ran
-                    // it is where they are read: the worker's chunks are bounded, so the count is
-                    // worth the copy it costs.
-                    self.session.apply(Event::Rows {
-                        query_id,
-                        set_index,
-                        rows: rows.clone(),
-                    });
-                    self.add_rows(query_id, set_index, rows);
+                    // The chunk goes to the tab that ran the query; the session only counts its
+                    // rows, so the count is taken from what the tab took instead of copying the
+                    // chunk for the session to read a number out of.
+                    let received = self.add_rows(query_id, set_index, rows);
+                    if let Status::Running { rows } = &mut self.session.status {
+                        *rows += received;
+                    }
                 }
                 // The plans belong to the tab that asked for them: one of a query the user
                 // replaced would take the results of the tab now on screen.
@@ -375,12 +373,9 @@ impl App {
 
     /// The tab still streaming `query_id`, unless it gave up on that query itself.
     fn streaming(&mut self, query_id: u64) -> Option<&mut Tab> {
-        let tab = self.tabs.running(query_id)?;
-        if matches!(tab.status, Status::Running { .. }) {
-            Some(tab)
-        } else {
-            None
-        }
+        self.tabs
+            .running(query_id)
+            .filter(|tab| matches!(tab.status, Status::Running { .. }))
     }
 
     /// Opens a result set of the running query in the tab that ran it.
@@ -390,14 +385,15 @@ impl App {
         }
     }
 
-    /// Appends a chunk to the set of the tab that ran its query, and counts its rows in that tab's
-    /// status: a tab the user closed drops it, and a set whose cell text no longer fits fails the
-    /// query in that tab, where the grid would otherwise read cells past the end of the arena.
-    fn add_rows(&mut self, query_id: u64, set_index: usize, rows: ResultSet) {
-        let Some(tab) = self.streaming(query_id) else {
-            return;
-        };
+    /// Appends a chunk to the set of the tab that ran its query and counts its rows in that tab's
+    /// status, returning the rows the tab took: a tab the user closed takes none, and a set whose
+    /// cell text no longer fits fails the query in that tab, where the grid would otherwise read
+    /// cells past the end of the arena.
+    fn add_rows(&mut self, query_id: u64, set_index: usize, rows: ResultSet) -> u64 {
         let received = rows.row_count() as u64;
+        let Some(tab) = self.streaming(query_id) else {
+            return 0;
+        };
         let set = set_at(tab, set_index);
         if set.columns().is_empty() {
             // A chunk that arrived without a `ResultStarted` brings its own columns, where
@@ -408,11 +404,12 @@ impl App {
             tab.status = Status::Failed(message.clone());
             self.session.status = Status::Failed(message);
             self.tabs.finish();
-            return;
+            return 0;
         }
         if let Status::Running { rows } = &mut tab.status {
             *rows += received;
         }
+        received
     }
 
     /// Ends the query in the tab that ran it, whichever tab is on screen, and stops its events; a
@@ -436,11 +433,11 @@ impl App {
     /// through the parser, one entry per statement. The first document the parser refuses says so
     /// in the status line, and the plans that did parse stay on screen.
     fn show_plans(&mut self, query_id: u64, xml: &[String]) {
-        let active = tab_address(self.tabs.active());
+        let active = shown_tab(self.tabs.active());
         let Some(tab) = self.tabs.running(query_id) else {
             return;
         };
-        let on_screen = tab_address(tab) == active;
+        let on_screen = shown_tab(tab) == active;
         let mut parsed = Vec::new();
         let mut refused: Option<String> = None;
         for document in xml {
@@ -726,11 +723,24 @@ fn open_tabs(store: Option<&Store>) -> (Tabs, Option<String>) {
     }
 }
 
-/// What the results area of a tab belongs to: where that tab sits in the list. `Tabs` names no
-/// tab, so this address is the only thing that tells one tab from another; another address means
-/// another tab, and with it another set of widths, another open cell and another script.
-fn tab_address(tab: &Tab) -> usize {
-    std::ptr::from_ref(tab).addr()
+/// The tab the results area's state belongs to. `Tabs` names no tab, so the app recognises the tab
+/// on screen by where it sits in the list and what it is called: a tab that took another's place
+/// when one was closed is another tab, and the widths, the open cell and the script of the closed
+/// tab go with it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ShownTab {
+    /// Where the tab sits in `Tabs`' list.
+    address: usize,
+    /// Its title: the part of it the app can see.
+    title: String,
+}
+
+/// The identity `tab` has for the results area.
+fn shown_tab(tab: &Tab) -> ShownTab {
+    ShownTab {
+        address: std::ptr::from_ref(tab).addr(),
+        title: tab.title.clone(),
+    }
 }
 
 /// The set at `set_index` of `tab`, filling any gap before it with empty sets.
@@ -743,7 +753,7 @@ fn set_at(tab: &mut Tab, set_index: usize) -> &mut ResultSet {
 
 /// The set of `tab` that a slot of the results area draws: one of its own result sets, one of the
 /// sets it pinned, and neither while its plans are on screen.
-fn set_of(tab: &mut Tab, slot: ResultsTab) -> Option<&ResultSet> {
+fn set_of(tab: &Tab, slot: ResultsTab) -> Option<&ResultSet> {
     match slot {
         ResultsTab::Set(index) => tab.sets.get(index),
         ResultsTab::Pinned(index) => tab.pinned.get(index).map(|(_, set)| set),
@@ -752,8 +762,9 @@ fn set_of(tab: &mut Tab, slot: ResultsTab) -> Option<&ResultSet> {
 }
 
 /// The slot of the results area a set of this kind draws in, and with it the slot its widths and
-/// its open cell live in: the tab's own sets first, then the sets it pinned.
-fn slot_index(tab: &mut Tab, slot: ResultsTab) -> usize {
+/// its open cell live in: the tab's own sets first, then the sets it pinned. Its plans have no
+/// slot, and nothing asks for one while they are on screen.
+fn slot_index(tab: &Tab, slot: ResultsTab) -> usize {
     match slot {
         ResultsTab::Set(index) => index,
         ResultsTab::Pinned(index) => tab.sets.len() + index,
@@ -762,7 +773,7 @@ fn slot_index(tab: &mut Tab, slot: ResultsTab) -> usize {
 }
 
 /// How many slots of the results area hold a set of `tab`.
-fn slot_count(tab: &mut Tab) -> usize {
+fn slot_count(tab: &Tab) -> usize {
     tab.sets.len() + tab.pinned.len()
 }
 

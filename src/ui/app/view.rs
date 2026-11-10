@@ -11,7 +11,7 @@ use crate::ui::run_gate::ConfirmKind;
 use crate::ui::session::Status;
 
 use super::now_ms;
-use super::{App, Asked, ResultsTab, set_of, slot_count, slot_index, tab_address};
+use super::{App, Asked, ResultsTab, set_of, shown_tab, slot_count, slot_index};
 
 /// Button that forgets a pinned result set.
 pub(super) const UNPIN: &str = "×";
@@ -48,9 +48,10 @@ pub(super) const PIN: &str = "📌";
 
 impl App {
     /// Brings the results area to the state of the tab on screen: another tab means its own first
-    /// result tab, its own sampled widths, its own open cell, and its own script.
+    /// result tab, its own sampled widths, its own open cell, and its own script. A tab that took
+    /// another's place when one was closed is another tab.
     pub(super) fn show_tab_results(&mut self) {
-        let tab = tab_address(self.tabs.active());
+        let tab = shown_tab(self.tabs.active());
         if self.results_of == tab {
             return;
         }
@@ -88,18 +89,18 @@ impl App {
         slots
     }
     /// Samples the widths of the set in `slot` on the first frame it has rows and keeps them after
-    /// that; a set without rows has nothing to sample and stays without widths.
+    /// that; a set without rows has nothing to sample and stays without widths. Widths of another
+    /// column count than the set on hand are sampled again: the slot can hold the sample of a set
+    /// that is no longer there.
     pub(super) fn ensure_widths(&mut self, slot: ResultsTab, char_width: f32) {
         let index = slot_index(self.tabs.active(), slot);
         let slots = slot_count(self.tabs.active());
         self.widths.resize(slots, Vec::new());
-        if !self.widths[index].is_empty() {
-            return;
-        }
         let Some(set) = set_of(self.tabs.active(), slot) else {
             return;
         };
-        if set.row_count() == 0 {
+        let fits = self.widths[index].len() == set.columns().len();
+        if set.row_count() == 0 || fits {
             return;
         }
         self.widths[index] = column_widths(
@@ -324,7 +325,9 @@ impl App {
         // take the click the grid reads, and copy has its own menu and its own Ctrl+C.
         ui.style_mut().interaction.selectable_labels = false;
         let flat;
-        let widths = if self.widths[index].is_empty() {
+        // Widths are only handed to the grid while they count as many columns as the set on hand:
+        // a slot holding the sample of another set would put every cell in the wrong column.
+        let widths = if self.widths[index].len() != set.columns().len() {
             flat = vec![MIN_SAMPLED_WIDTH; set.columns().len()];
             &flat
         } else {

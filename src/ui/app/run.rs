@@ -103,11 +103,9 @@ impl App {
         if self.blocked() {
             return;
         }
-        if self.session.is_running() {
-            self.run_error = Some(ANOTHER_RUNNING.to_owned());
+        if self.refused_while_running() {
             return;
         }
-        self.run_error = None;
         match decide(
             &sql,
             self.read_only(),
@@ -125,11 +123,9 @@ impl App {
         if self.blocked() {
             return;
         }
-        if self.session.is_running() {
-            self.run_error = Some(ANOTHER_RUNNING.to_owned());
+        if self.refused_while_running() {
             return;
         }
-        self.run_error = None;
         if !actual {
             self.send_explain(sql, false);
             return;
@@ -149,6 +145,16 @@ impl App {
     /// Whether nothing can start now: a question is open, or there is no connection to send on.
     fn blocked(&self) -> bool {
         self.session.server.is_none() || self.confirm.is_some()
+    }
+    /// Whether a run or a plan request is refused because a query already runs: the reason goes in
+    /// the status line, and a request that may go through clears the reason of the last refusal.
+    fn refused_while_running(&mut self) -> bool {
+        if !self.session.is_running() {
+            self.run_error = None;
+            return false;
+        }
+        self.run_error = Some(ANOTHER_RUNNING.to_owned());
+        true
     }
     /// Opens the question the gate wants asked, naming the database its script runs in and what
     /// confirming it sends; the override is spent by the question it was ticked for.

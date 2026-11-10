@@ -67,11 +67,246 @@ fn rows_land_in_the_tab_that_ran_them_and_the_status_line_follows_them() {
     app.tabs.select(0);
     assert_eq!(app.tabs.active().sets[0].row_count(), 3);
 
+    // the session counts the same rows, so only a count it does not agree on tells whether the
+    // status line reads the tab or the session.
+    app.session.status = Status::Running { rows: 99 };
     app.tabs.select(1);
     let drawn = texts(|ui| app.show_status(ui));
     assert!(
         names(&drawn, "3 rows…"),
         "the running tab reports: {drawn:?}"
+    );
+    assert!(!names(&drawn, "99 rows…"), "not the session: {drawn:?}");
+}
+
+// once no tab runs the query any more, the status line is the session's word about its last query:
+// a tab closed mid-query would otherwise leave the line saying nothing while the worker runs.
+#[test]
+fn the_status_line_falls_back_to_the_session_while_no_tab_runs_the_query() {
+    let (mut app, _sent, events) = app_on_test_channels();
+    let query_id = connected_query(&mut app, "SELECT id FROM dbo.orders");
+    events
+        .send(Event::ResultStarted {
+            query_id,
+            set_index: 0,
+            columns: columns(1),
+        })
+        .unwrap();
+    events
+        .send(Event::Rows {
+            query_id,
+            set_index: 0,
+            rows: chunk(1, 3, "x"),
+        })
+        .unwrap();
+    app.drain_events();
+    app.tabs.close(0);
+    app.session.status = Status::Running { rows: 99 };
+
+    let drawn = texts(|ui| app.show_status(ui));
+    assert!(names(&drawn, "99 rows…"), "the session reports: {drawn:?}");
+}
+
+// the query ends in the tab that ran it: writing its status to the tab on screen leaves the tab
+// that ran it spinning, and gives the other tab a query it never ran.
+#[test]
+fn a_query_that_finishes_ends_in_the_tab_that_ran_it_whichever_tab_is_on_screen() {
+    let (mut app, _sent, events) = app_on_test_channels();
+    let query_id = connected_query(&mut app, "SELECT id FROM dbo.orders");
+    events
+        .send(Event::ResultStarted {
+            query_id,
+            set_index: 0,
+            columns: columns(1),
+        })
+        .unwrap();
+    events
+        .send(Event::Rows {
+            query_id,
+            set_index: 0,
+            rows: chunk(1, 3, "x"),
+        })
+        .unwrap();
+    app.drain_events();
+    app.tabs.add();
+
+    events
+        .send(Event::QueryDone {
+            query_id,
+            elapsed: Duration::from_millis(5),
+            total_rows: 3,
+        })
+        .unwrap();
+    app.drain_events();
+
+    assert!(app.tabs.running(query_id).is_none(), "no tab runs it");
+    app.tabs.select(0);
+    assert_eq!(
+        app.tabs.active().status,
+        Status::Done {
+            rows: 3,
+            elapsed: Duration::from_millis(5)
+        }
+    );
+    app.tabs.select(1);
+    assert_eq!(app.tabs.active().status, Status::Idle, "it ran nothing");
+}
+
+// a query that fails fails the tab that ran it: a tab left Running{N} keeps its spinner and keeps
+// taking events for a query the server already answered.
+#[test]
+fn a_query_that_fails_fails_the_tab_that_ran_it_whichever_tab_is_on_screen() {
+    let (mut app, _sent, events) = app_on_test_channels();
+    let query_id = connected_query(&mut app, "SELECT id FROM dbo.orders");
+    events
+        .send(Event::Rows {
+            query_id,
+            set_index: 0,
+            rows: chunk(1, 3, "x"),
+        })
+        .unwrap();
+    app.drain_events();
+    app.tabs.add();
+
+    events
+        .send(Event::QueryFailed {
+            query_id,
+            message: "invalid column name 'id'".to_owned(),
+        })
+        .unwrap();
+    app.drain_events();
+
+    assert!(app.tabs.running(query_id).is_none(), "no tab runs it");
+    app.tabs.select(0);
+    assert_eq!(
+        app.tabs.active().status,
+        Status::Failed("invalid column name 'id'".to_owned())
+    );
+    app.tabs.select(1);
+    assert_eq!(app.tabs.active().status, Status::Idle, "it ran nothing");
+    let drawn = texts(|ui| app.show_status(ui));
+    assert!(names(&drawn, "invalid column name 'id'"), "{drawn:?}");
+}
+
+// a connection that went down leaves its query in the tab that ran it: a tab left running keeps
+// its frozen row count in the status line, hiding the word that says the rows stopped coming.
+#[test]
+fn disconnecting_ends_the_query_in_the_tab_that_ran_it() {
+    let (mut app, _sent, events) = app_on_test_channels();
+    let query_id = connected_query(&mut app, "SELECT id FROM dbo.orders");
+    events
+        .send(Event::ResultStarted {
+            query_id,
+            set_index: 0,
+            columns: columns(1),
+        })
+        .unwrap();
+    events
+        .send(Event::Rows {
+            query_id,
+            set_index: 0,
+            rows: chunk(1, 3, "x"),
+        })
+        .unwrap();
+    app.drain_events();
+
+    events.send(Event::Disconnected).unwrap();
+    app.drain_events();
+
+    assert!(
+        app.tabs.running(query_id).is_none(),
+        "the tab stops running its query"
+    );
+    assert_eq!(
+        app.tabs.active().status,
+        Status::Failed("disconnected".to_owned())
+    );
+    let drawn = texts(|ui| app.show_status(ui));
+    assert!(names(&drawn, "disconnected"), "{drawn:?}");
+}
+
+// a DB thread that closed its channel answers nothing: the tab in flight has to say so, where a
+// command that went nowhere would otherwise leave "3 rows…" on the line for ever.
+#[test]
+fn a_stopped_database_thread_ends_the_query_in_flight() {
+    let (mut app, sent, events) = app_on_test_channels();
+    let query_id = connected_query(&mut app, "SELECT id FROM dbo.orders");
+    events
+        .send(Event::Rows {
+            query_id,
+            set_index: 0,
+            rows: chunk(1, 3, "x"),
+        })
+        .unwrap();
+    app.drain_events();
+    drop(sent);
+
+    app.send(Command::LoadCatalog {
+        database: "reporting".to_owned(),
+    });
+
+    assert!(
+        app.tabs.running(query_id).is_none(),
+        "the tab stops running its query"
+    );
+    assert_eq!(
+        app.tabs.active().status,
+        Status::Failed("the database thread stopped".to_owned())
+    );
+    let drawn = texts(|ui| app.show_status(ui));
+    assert!(names(&drawn, "the database thread stopped"), "{drawn:?}");
+}
+
+// a worker numbers its sets: without the empty places before a set announced past the ones it
+// named, its rows land in the grid of another set.
+#[test]
+fn a_set_announced_past_the_ones_before_it_arrives_with_empty_places() {
+    let (mut app, _sent, events) = app_on_test_channels();
+    let query_id = connected_query(&mut app, "SELECT 1; SELECT 2; SELECT 3");
+    events
+        .send(Event::ResultStarted {
+            query_id,
+            set_index: 2,
+            columns: columns(1),
+        })
+        .unwrap();
+    events
+        .send(Event::Rows {
+            query_id,
+            set_index: 2,
+            rows: chunk(1, 3, "x"),
+        })
+        .unwrap();
+    app.drain_events();
+
+    let tab = app.tabs.active();
+    assert_eq!(tab.sets.len(), 3, "the sets before it are empty places");
+    assert_eq!(tab.sets[0].row_count(), 0);
+    assert_eq!(tab.sets[2].row_count(), 3, "its rows are its own");
+}
+
+// a chunk that arrived without a `ResultStarted` brings its own columns: appending it to a set
+// with no columns of its own would shift its offsets against a column count that is not its own.
+#[test]
+fn a_chunk_that_arrived_without_a_result_started_brings_its_own_columns() {
+    let (mut app, _sent, events) = app_on_test_channels();
+    let query_id = connected_query(&mut app, "SELECT id, total FROM dbo.orders");
+    events
+        .send(Event::Rows {
+            query_id,
+            set_index: 0,
+            rows: chunk(2, 3, "x"),
+        })
+        .unwrap();
+    app.drain_events();
+
+    let tab = app.tabs.active();
+    assert_eq!(tab.sets[0].columns().len(), 2, "its own columns");
+    assert_eq!(tab.sets[0].row_count(), 3);
+    assert_eq!(
+        tab.sets[0].cell(0, 1),
+        Some("x"),
+        "offsets of those columns"
     );
 }
 
@@ -200,6 +435,52 @@ fn closing_a_pinned_result_tab_forgets_the_pinned_set() {
     );
 }
 
+// the pin button keeps the set the user is looking at: pinning the tab's first set whatever slot
+// is on screen keeps a result the user never meant to keep.
+#[test]
+fn pinning_keeps_the_set_on_screen_and_not_the_first_of_the_tab() {
+    let (mut app, _sent, events) = app_on_test_channels();
+    let query_id = connected_query(
+        &mut app,
+        "SELECT id FROM dbo.orders; SELECT id FROM dbo.lines",
+    );
+    for (set_index, value) in [(0, "first"), (1, "second")] {
+        events
+            .send(Event::ResultStarted {
+                query_id,
+                set_index,
+                columns: columns(1),
+            })
+            .unwrap();
+        events
+            .send(Event::Rows {
+                query_id,
+                set_index,
+                rows: chunk(1, 2, value),
+            })
+            .unwrap();
+    }
+    app.drain_events();
+    finish_query(&mut app, &events);
+
+    let ctx = egui::Context::default();
+    frame_of(|ui| app.show_results(ui), &ctx, Vec::new());
+    let second = text_center(&ctx, |ui| app.show_results(ui), "Result 2 (2 rows)");
+    frame_of(|ui| app.show_results(ui), &ctx, press_and_release(second));
+    assert_eq!(app.tab, ResultsTab::Set(1), "the second set is on screen");
+
+    let pin = text_center(&ctx, |ui| app.show_results(ui), PIN);
+    frame_of(|ui| app.show_results(ui), &ctx, press_and_release(pin));
+
+    let (title, set) = &app.tabs.active().pinned[0];
+    assert_eq!(title.split_once(" — ").expect("titled set").0, "Result 1");
+    assert_eq!(
+        set.cell(0, 0),
+        Some("second"),
+        "the set on screen was pinned"
+    );
+}
+
 // a definition is read next to the query that led to it: replacing the buffer, or titling the new
 // tab after the query, loses what the user was typing.
 #[test]
@@ -228,7 +509,7 @@ fn a_definition_answer_opens_a_new_tab_titled_after_the_object() {
 }
 
 // the tabs are the half-typed queries of the session: a store that holds them and an app that
-// starts without reading them lose that work, and an app with no store still has to leave a buffer.
+// starts without reading them lose that work.
 #[test]
 fn the_app_starts_with_the_tabs_the_store_saved() {
     let store = Store::open_in_memory().expect("in memory store");
@@ -291,6 +572,269 @@ fn the_open_tabs_reach_the_store_after_the_interval_and_only_when_they_changed()
         store(&app).tabs().expect("tabs"),
         [saved("keepme", "")],
         "tabs the store already has are not written again"
+    );
+}
+
+// the app starts with the tabs the store saved: a store that cannot be read from lost those tabs,
+// and an app that starts with empty buffers without saying so hides the work that is gone.
+#[test]
+fn tabs_the_store_cannot_be_read_from_are_said_and_leave_a_buffer() {
+    let store = Store::open_in_memory().expect("in memory store");
+    store
+        .conn()
+        .execute("DROP TABLE tabs", [])
+        .expect("tabs gone");
+
+    let (mut app, _sent, _events) = app_on_channels(Some(store), None);
+
+    assert_eq!(app.tabs.saved(), [saved("Query 1", "")]);
+    let drawn = texts(|ui| app.show_status(ui));
+    assert!(
+        drawn
+            .iter()
+            .any(|text| text.starts_with("tabs are not shown")),
+        "the store that could not answer is said: {drawn:?}"
+    );
+}
+
+// a store that will not take the tabs loses the buffers of the session on exit: the failure has to
+// be said, and the app has to keep the tabs as unsaved so it asks again.
+#[test]
+fn tabs_the_store_will_not_take_are_said_and_stay_unsaved() {
+    let store = Store::open_in_memory().expect("in memory store");
+    store
+        .conn()
+        .execute("DROP TABLE tabs", [])
+        .expect("tabs gone");
+    let (mut app, _sent, _events) = app_on_channels(Some(store), None);
+    app.tabs.active().editor.set_text("SELECT 1".to_owned());
+
+    app.save_tabs();
+
+    let drawn = texts(|ui| app.show_status(ui));
+    assert!(
+        drawn
+            .iter()
+            .any(|text| text.starts_with("tabs are not saved")),
+        "{drawn:?}"
+    );
+    assert_eq!(
+        app.saved_tabs,
+        [saved("Query 1", "")],
+        "the store was not told, so the tabs stay unsaved"
+    );
+
+    app.save_tabs();
+    let drawn = texts(|ui| app.show_status(ui));
+    assert!(
+        drawn
+            .iter()
+            .any(|text| text.starts_with("tabs are not saved")),
+        "asked again: {drawn:?}"
+    );
+}
+
+// an app with no store has nothing to save to and still has to leave a buffer to type in.
+#[test]
+fn an_app_without_a_store_starts_with_one_empty_tab_and_saves_nothing() {
+    let (mut app, _sent, _events) = app_on_channels(None, Some(NOT_SAVED.to_owned()));
+
+    assert_eq!(app.tabs.saved(), [saved("Query 1", "")]);
+    app.tabs.active().editor.set_text("SELECT 1".to_owned());
+    app.save_tabs();
+
+    assert!(app.tabs_error.is_none(), "no store is not a tabs failure");
+    let drawn = texts(|ui| app.show_status(ui));
+    assert!(names(&drawn, NOT_SAVED), "{drawn:?}");
+}
+
+// a plan request starts a query too: letting one through while another tab runs gives the worker
+// two queries at once and moves the running tab away from the results still streaming in.
+#[test]
+fn a_plan_request_while_another_tab_runs_is_refused_and_said() {
+    let (mut app, sent, _events) = app_on_test_channels();
+    connected_query(&mut app, "SELECT 1");
+    sent_execute(&sent);
+    app.tabs.add();
+
+    app.explain("SELECT 2".to_owned(), false);
+
+    assert!(no_run_sent(&sent), "nothing goes to the worker");
+    let drawn = texts(|ui| app.show_status(ui));
+    assert!(names(&drawn, ANOTHER_RUNNING), "{drawn:?}");
+}
+
+// a refusal that outlives the query it was about keeps saying a query runs after one finished and
+// a new run went through.
+#[test]
+fn a_refusal_is_forgotten_by_the_next_request_that_goes_through() {
+    let (mut app, sent, events) = app_on_test_channels();
+    connected_query(&mut app, "SELECT 1");
+    sent_execute(&sent);
+    app.tabs.add();
+    app.run("SELECT 2".to_owned());
+    assert!(names(&texts(|ui| app.show_status(ui)), ANOTHER_RUNNING));
+
+    finish_query(&mut app, &events);
+    app.run("SELECT 2".to_owned());
+
+    assert!(!no_run_sent(&sent), "the run goes through");
+    let drawn = texts(|ui| app.show_status(ui));
+    assert!(!names(&drawn, ANOTHER_RUNNING), "{drawn:?}");
+}
+
+// a run that goes through the gate clears the refusal too: it leaves the app by another path than
+// a run the gate let through at once, and the red line would stay over the result it produced.
+#[test]
+fn a_refusal_is_forgotten_by_a_run_that_goes_through_the_gate() {
+    let (mut app, sent, events) = app_on_test_channels();
+    connect_as(&mut app, Environment::Production, false, "reporting");
+    app.confirm_writes.insert("reporting".to_owned(), true);
+    connected_query(&mut app, "SELECT 1");
+    sent_execute(&sent);
+    app.tabs.add();
+    app.run("SELECT 2".to_owned());
+    assert!(names(&texts(|ui| app.show_status(ui)), ANOTHER_RUNNING));
+
+    finish_query(&mut app, &events);
+    app.run("DELETE FROM dbo.orders".to_owned());
+    assert!(app.confirm.is_some(), "the write is asked about first");
+    let ctx = egui::Context::default();
+    frame_of(|ui| app.show_confirm(ui), &ctx, Vec::new());
+    let confirm = text_center(&ctx, |ui| app.show_confirm(ui), "Confirm");
+    frame_of(|ui| app.show_confirm(ui), &ctx, press_and_release(confirm));
+
+    assert!(!no_run_sent(&sent), "the confirmed run goes through");
+    let drawn = texts(|ui| app.show_status(ui));
+    assert!(!names(&drawn, ANOTHER_RUNNING), "{drawn:?}");
+}
+
+// the results area belongs to the tab on screen: its widths, its open cell and its script are of
+// that tab, and a tab switch that leaves them behind draws another tab's grid.
+#[test]
+fn switching_tabs_retires_the_widths_the_cell_and_the_script_of_the_other_tab() {
+    let (mut app, _sent, events) = app_on_test_channels();
+    let first = connected_query(&mut app, "SELECT id FROM dbo.orders");
+    events
+        .send(Event::ResultStarted {
+            query_id: first,
+            set_index: 0,
+            columns: columns(1),
+        })
+        .unwrap();
+    events
+        .send(Event::Rows {
+            query_id: first,
+            set_index: 0,
+            rows: chunk(1, 2, "x"),
+        })
+        .unwrap();
+    app.drain_events();
+    finish_query(&mut app, &events);
+    let ctx = egui::Context::default();
+    frame_of(|ui| app.show_results(ui), &ctx, Vec::new());
+    app.cell[0] = Some(Selection { row: 0, col: 0 });
+    assert!(!app.widths[0].is_empty(), "the set on screen is sampled");
+    assert_eq!(
+        app.query_sql.as_deref(),
+        Some("SELECT id FROM dbo.orders"),
+        "the script of the sets on screen"
+    );
+
+    app.tabs.add();
+    frame_of(|ui| app.show_results(ui), &ctx, Vec::new());
+
+    assert_eq!(
+        app.tab,
+        ResultsTab::Set(0),
+        "the new tab starts at its first set"
+    );
+    assert!(
+        app.widths.is_empty(),
+        "its widths are its own: {:?}",
+        app.widths
+    );
+    assert!(
+        app.cell.is_empty(),
+        "no cell of the other tab: {:?}",
+        app.cell
+    );
+    assert_eq!(app.query_sql, None, "and no script of the other tab");
+}
+
+// closing a tab moves the tab beside it into its place in the strip: the selected result tab, the
+// sampled widths and the open cell of the closed tab belong to a tab that is gone, and the
+// survivor is drawn as a tab with nothing in it.
+#[test]
+fn closing_the_tab_on_screen_gives_the_tab_that_takes_its_place_its_own_results() {
+    let (mut app, _sent, events) = app_on_test_channels();
+    let first = connected_query(
+        &mut app,
+        "SELECT a, b, c FROM dbo.orders; SELECT a, b, c FROM dbo.lines",
+    );
+    for set_index in 0..2 {
+        events
+            .send(Event::ResultStarted {
+                query_id: first,
+                set_index,
+                columns: columns(3),
+            })
+            .unwrap();
+        events
+            .send(Event::Rows {
+                query_id: first,
+                set_index,
+                rows: chunk(3, 2, "x"),
+            })
+            .unwrap();
+    }
+    app.drain_events();
+    finish_query(&mut app, &events);
+
+    app.tabs.add();
+    let second = connected_query(&mut app, "SELECT a, b FROM dbo.customers");
+    events
+        .send(Event::ResultStarted {
+            query_id: second,
+            set_index: 0,
+            columns: columns(2),
+        })
+        .unwrap();
+    events
+        .send(Event::Rows {
+            query_id: second,
+            set_index: 0,
+            rows: chunk(2, 2, "y"),
+        })
+        .unwrap();
+    app.drain_events();
+    finish_query(&mut app, &events);
+
+    let ctx = egui::Context::default();
+    app.tabs.select(0);
+    frame_of(|ui| app.show_results(ui), &ctx, Vec::new());
+    let other = text_center(&ctx, |ui| app.show_results(ui), "Result 2 (2 rows)");
+    frame_of(|ui| app.show_results(ui), &ctx, press_and_release(other));
+    assert_eq!(
+        app.tab,
+        ResultsTab::Set(1),
+        "the second set of the first tab is on screen"
+    );
+    assert_eq!(app.widths[1].len(), 3, "sampled for its three columns");
+
+    app.tabs.close(0);
+    frame_of(|ui| app.show_results(ui), &ctx, Vec::new());
+
+    assert_eq!(
+        app.tab,
+        ResultsTab::Set(0),
+        "the survivor starts at its own first set"
+    );
+    assert_eq!(app.widths[0].len(), 2, "and for its own columns");
+    let drawn = texts(|ui| app.show_results(ui));
+    assert!(
+        names(&drawn, "y"),
+        "the survivor's rows are drawn: {drawn:?}"
     );
 }
 

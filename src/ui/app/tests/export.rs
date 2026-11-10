@@ -370,6 +370,37 @@ fn a_copy_of_exactly_the_guarded_number_of_rows_still_copies() {
     assert_eq!(app.copy_error, None);
 }
 
+// a pinned set is a result tab of its own: taking the tab's live set for its slot copies rows the
+// user never pinned.
+#[test]
+fn copying_from_a_pinned_result_tab_copies_the_pinned_set() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    app.tabs.active().sets = vec![chunk(1, 2, "first")];
+    app.tabs.pin(0);
+    app.tabs.active().sets = vec![chunk(1, 3, "second")];
+
+    app.tab = ResultsTab::Pinned(0);
+
+    assert_eq!(copy_of(&mut app, Format::Csv), "c0\r\nfirst\r\nfirst\r\n");
+}
+
+// the viewer of a pinned result tab shows a cell of the pinned set: a slot index counted from the
+// tab's live sets shows another set's cell, or none at all.
+#[test]
+fn the_viewer_of_a_pinned_result_tab_shows_a_cell_of_the_pinned_set() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    app.tabs.active().sets = vec![chunk(1, 2, "first")];
+    app.tabs.pin(0);
+    app.tabs.active().sets = vec![chunk(1, 2, "live")];
+    app.cell = vec![None, Some(Selection { row: 1, col: 0 })];
+
+    app.tab = ResultsTab::Pinned(0);
+    let drawn = viewer(&mut app);
+
+    assert!(names(&drawn, "first"), "the pinned cell: {drawn:?}");
+    assert!(!names(&drawn, "live"), "not the live set: {drawn:?}");
+}
+
 // one selection shared by every set shows a cell of "Result 1" while the grid draws "Result 2".
 #[test]
 fn a_click_selects_the_cell_of_the_set_on_screen() {
