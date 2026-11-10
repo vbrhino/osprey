@@ -14,7 +14,7 @@ const DEFAULT_PORT: u16 = 1433;
 const NO_FOLDER: &str = "(no folder)";
 
 /// What the connection manager asks the app to do.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum ProfileAction {
     /// Open a connection with this profile; its password comes from the keychain.
     Connect(Profile),
@@ -25,6 +25,21 @@ pub enum ProfileAction {
     },
     /// Remove this profile and the keychain entry of its id.
     Delete(i64),
+}
+
+/// Hand-written: a derived one would print the password the form typed.
+impl std::fmt::Debug for ProfileAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Connect(profile) => f.debug_tuple("Connect").field(profile).finish(),
+            Self::Save { profile, password } => f
+                .debug_struct("Save")
+                .field("profile", profile)
+                .field("password", &password.as_ref().map_or("kept", |_| "***"))
+                .finish(),
+            Self::Delete(id) => f.debug_tuple("Delete").field(id).finish(),
+        }
+    }
 }
 
 /// The fields of the profile being edited; an empty `password` keeps the stored one.
@@ -90,7 +105,7 @@ impl ProfileManager {
         let mut connect: Option<Profile> = None;
 
         egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
+            .auto_shrink([false, true])
             .show(ui, |ui| {
                 let selected = &mut self.selected;
                 for (folder, profiles) in grouped(&self.profiles) {
@@ -126,9 +141,12 @@ impl ProfileManager {
 
         ui.separator();
         let selected = self.selected;
-        let selected_exists =
-            selected.is_some() && self.profiles.iter().any(|profile| profile.id == selected);
+        let selected_exists = self.selected_profile().is_some();
         let form_open = self.form.is_some();
+        let form_on_selection = self
+            .form
+            .as_ref()
+            .is_some_and(|form| form.profile.id == selected);
 
         ui.horizontal(|ui| {
             if ui
@@ -144,20 +162,19 @@ impl ProfileManager {
                 self.open_form(false);
             }
             if ui
-                .add_enabled(selected_exists, egui::Button::new("Delete"))
+                .add_enabled(
+                    selected_exists && (!form_open || form_on_selection),
+                    egui::Button::new("Delete"),
+                )
                 .clicked()
             {
-                self.open_form(true);
+                self.ask_delete();
             }
             if ui
                 .add_enabled(selected_exists, egui::Button::new("Connect"))
                 .clicked()
             {
-                connect = self
-                    .profiles
-                    .iter()
-                    .find(|profile| profile.id == selected)
-                    .cloned();
+                connect = self.selected_profile().cloned();
             }
         });
 
@@ -169,20 +186,29 @@ impl ProfileManager {
         connect.map(ProfileAction::Connect)
     }
 
-    /// Open the form on the selected profile, asking that profile's name be confirmed for a delete.
-    fn open_form(&mut self, confirm_delete: bool) {
-        let Some(selected) = self.selected else {
-            return;
-        };
-        let Some(profile) = self
-            .profiles
+    /// The selected profile, `None` when nothing is selected or it left the list.
+    fn selected_profile(&self) -> Option<&Profile> {
+        let selected = self.selected?;
+        self.profiles
             .iter()
             .find(|profile| profile.id == Some(selected))
-            .cloned()
-        else {
+    }
+
+    /// Open the form on the selected profile, without a delete confirmation.
+    fn open_form(&mut self, confirm_delete: bool) {
+        let Some(profile) = self.selected_profile().cloned() else {
             return;
         };
         self.form = Some(Form::new(profile, confirm_delete));
+    }
+
+    /// Ask for a delete: on the open form when it already shows the selected profile.
+    fn ask_delete(&mut self) {
+        if let Some(form) = self.form.as_mut() {
+            form.confirm_delete = true;
+            return;
+        }
+        self.open_form(true);
     }
 
     /// The form of the profile being edited; `Some(action)` for a Save or a Delete.
@@ -192,7 +218,6 @@ impl ProfileManager {
             return None;
         };
 
-        let mut database = form.profile.cfg.database.clone().unwrap_or_default();
         let editing = form.profile.id.is_some();
         let environment = form.profile.environment;
 
@@ -245,8 +270,9 @@ impl ProfileManager {
                 ui.end_row();
 
                 ui.label("Database");
+                let database = form.profile.cfg.database.get_or_insert_default();
                 ui.add(
-                    egui::TextEdit::singleline(&mut database)
+                    egui::TextEdit::singleline(database)
                         .desired_width(FIELD_WIDTH)
                         .hint_text("the login's default"),
                 );
@@ -279,16 +305,27 @@ impl ProfileManager {
                 ui.end_row();
             });
 
-        form.profile.cfg.database = (!database.trim().is_empty()).then_some(database);
+        form.profile.cfg.database = form
+            .profile
+            .cfg
+            .database
+            .take()
+            .filter(|database| !database.trim().is_empty());
 
-        let mut action = None;
+        let mut saved = false;
+        let mut confirmed = false;
         let mut close = false;
 
         if form.confirm_delete {
             ui.horizontal(|ui| {
-                ui.label(format!("Delete {}?", form.profile.name));
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.label("Delete");
+                    ui.label(&form.profile.name);
+                    ui.label("?");
+                });
                 if ui.button("Yes").clicked() {
-                    action = form.profile.id.map(ProfileAction::Delete);
+                    confirmed = true;
                     close = true;
                 }
                 if ui.button("No").clicked() {
@@ -300,14 +337,8 @@ impl ProfileManager {
         ui.horizontal(|ui| {
             if ui.button("Save").clicked() {
                 form.error = validate(&form.profile).err();
-                if form.error.is_none() {
-                    let password = (!form.password.is_empty()).then(|| form.password.clone());
-                    action = Some(ProfileAction::Save {
-                        profile: form.profile.clone(),
-                        password,
-                    });
-                    close = true;
-                }
+                saved = form.error.is_none();
+                close = saved;
             }
             if ui.button("Cancel").clicked() {
                 close = true;
@@ -319,10 +350,17 @@ impl ProfileManager {
             ui.colored_label(color, error);
         }
 
-        if close {
-            self.form = None;
+        if !close {
+            return None;
         }
-        action
+        let form = self.form.take()?;
+        if confirmed {
+            return form.profile.id.map(ProfileAction::Delete);
+        }
+        saved.then(|| ProfileAction::Save {
+            profile: form.profile,
+            password: (!form.password.is_empty()).then_some(form.password),
+        })
     }
 }
 
@@ -410,8 +448,65 @@ mod tests {
         }
     }
 
-    // Grouping on the unsorted list, or putting the folderless profiles last, splits a folder in two
-    // pieces and hides where a profile sits.
+    /// One frame of the manager: the action it asks for and the shapes it drew.
+    fn frame(
+        manager: &mut ProfileManager,
+        ctx: &egui::Context,
+        events: impl IntoIterator<Item = egui::Event>,
+    ) -> (Option<ProfileAction>, Vec<egui::epaint::ClippedShape>) {
+        let input = egui::RawInput {
+            events: events.into_iter().collect(),
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let mut action = None;
+        let mut output = ctx.run_ui(input, |ui| action = manager.show(ui));
+        output.textures_delta.clear();
+        (action, output.shapes)
+    }
+
+    /// Press and release at `pos`: one click on whatever is drawn there.
+    fn click(pos: egui::Pos2) -> [egui::Event; 3] {
+        [
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    }
+
+    /// Press the button, or select the row, whose text is `label`.
+    fn press(
+        manager: &mut ProfileManager,
+        ctx: &egui::Context,
+        label: &str,
+    ) -> Option<ProfileAction> {
+        let (_, shapes) = frame(manager, ctx, []);
+        let center = shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    Some(text.pos + text.galley.rect.center().to_vec2())
+                }
+                _ => None,
+            })
+            .expect("label is drawn");
+        frame(manager, ctx, click(center)).0
+    }
+
+    // Grouping the unsorted list, or putting the folderless profiles last, splits a folder in two pieces.
     #[test]
     fn folders_come_out_sorted_with_the_folderless_profiles_first() {
         let profiles = [
@@ -435,8 +530,7 @@ mod tests {
         );
     }
 
-    // Inside a folder the environments go local to prod and names sort within them: by name alone,
-    // "2 prod" would open the list before "0 tst".
+    // Inside a folder the environments go local to prod: by name alone "2 prod" opens the list.
     #[test]
     fn profiles_in_a_folder_follow_environment_then_name() {
         let profiles = [
@@ -455,8 +549,7 @@ mod tests {
         assert_eq!(names, ["1 local", "3 dev", "4 dev", "0 tst", "2 prod"]);
     }
 
-    // The colour is the only warning before a connection opens: two environments sharing one, or a
-    // swapped match arm, paints a live server in the colour of a test box.
+    // The colour is the only warning before a connection opens: a shared or swapped colour hides a live server.
     #[test]
     fn every_environment_is_drawn_in_its_own_colour() {
         let [local, dev, test, acceptance, production] = Environment::ALL.map(environment_color);
@@ -487,5 +580,179 @@ mod tests {
                 );
             }
         }
+    }
+
+    // a derived Debug would print the typed password into a log, a panic or an assert_eq! failure.
+    #[test]
+    fn a_debug_of_a_save_never_prints_the_password() {
+        let action = ProfileAction::Save {
+            profile: profile("", "acerta", Environment::Acceptance),
+            password: Some("secret".into()),
+        };
+        let debug = format!("{action:?}");
+        assert!(!debug.contains("secret"), "{debug}");
+        assert!(debug.contains("***"), "{debug}");
+    }
+
+    // an action leaking every frame, e.g. a click guard dropped, reconnects or resaves continuously.
+    #[test]
+    fn a_frame_without_a_press_asks_for_nothing() {
+        let ctx = egui::Context::default();
+        let mut manager = ProfileManager::new(vec![profile("", "acerta", Environment::Acceptance)]);
+        assert_eq!(frame(&mut manager, &ctx, []).0, None);
+
+        press(&mut manager, &ctx, "acerta");
+        press(&mut manager, &ctx, "Edit");
+        assert_eq!(frame(&mut manager, &ctx, []).0, None);
+    }
+
+    // read_only defaulting to off, or the defaults coming from ConnConfig::default(), opens a live server writable.
+    #[test]
+    fn new_starts_read_only_on_the_local_port() {
+        let ctx = egui::Context::default();
+        let mut manager = ProfileManager::new(Vec::new());
+
+        assert_eq!(press(&mut manager, &ctx, "New"), None);
+        let form = manager.form.as_ref().expect("New opens a form");
+        assert_eq!(
+            form.profile,
+            Profile {
+                id: None,
+                folder: String::new(),
+                name: String::new(),
+                environment: Environment::Local,
+                cfg: ConnConfig {
+                    host: String::new(),
+                    port: 1433,
+                    database: None,
+                    user: String::new(),
+                    password: String::new(),
+                    trust_cert: true,
+                    encrypt: true,
+                    read_only: true,
+                },
+            }
+        );
+        assert!(form.password.is_empty());
+    }
+
+    // a Save that carries Some("") for an untouched password field overwrites the keychain entry with nothing.
+    #[test]
+    fn an_edit_keeps_the_stored_password_and_a_typed_one_replaces_it() {
+        let ctx = egui::Context::default();
+        let stored = profile("clients", "acerta", Environment::Acceptance);
+        let mut manager = ProfileManager::new(vec![stored.clone()]);
+
+        press(&mut manager, &ctx, "acerta");
+        press(&mut manager, &ctx, "Edit");
+        assert_eq!(
+            manager.form.as_ref().expect("Edit opens the form").password,
+            ""
+        );
+        assert_eq!(
+            press(&mut manager, &ctx, "Save"),
+            Some(ProfileAction::Save {
+                profile: stored,
+                password: None,
+            })
+        );
+        assert!(
+            manager.form.is_none(),
+            "the form closes with its password field"
+        );
+
+        press(&mut manager, &ctx, "acerta");
+        press(&mut manager, &ctx, "Edit");
+        manager.form.as_mut().expect("Edit opens the form").password = "secret".into();
+        let action = press(&mut manager, &ctx, "Save");
+        let Some(ProfileAction::Save { password, .. }) = action else {
+            panic!("Save asks for a save");
+        };
+        assert_eq!(password.as_deref(), Some("secret"));
+    }
+
+    // is_empty() without trim lets a profile named only with spaces into the store.
+    #[test]
+    fn a_blank_name_is_not_saved() {
+        let ctx = egui::Context::default();
+        let mut manager = ProfileManager::new(vec![profile("", "   ", Environment::Dev)]);
+        manager.selected = Some(1);
+
+        press(&mut manager, &ctx, "Edit");
+        assert_eq!(press(&mut manager, &ctx, "Save"), None);
+        assert_eq!(
+            manager
+                .form
+                .as_ref()
+                .expect("the form stays open")
+                .error
+                .as_deref(),
+            Some("Enter a name for this connection.")
+        );
+    }
+
+    // dropping the connect::validate call saves a profile that cannot connect.
+    #[test]
+    fn a_named_profile_without_a_host_is_not_saved() {
+        let ctx = egui::Context::default();
+        let mut unusable = profile("", "acerta", Environment::Dev);
+        unusable.cfg.host = String::new();
+        let mut manager = ProfileManager::new(vec![unusable]);
+        manager.selected = Some(1);
+
+        press(&mut manager, &ctx, "Edit");
+        assert_eq!(press(&mut manager, &ctx, "Save"), None);
+        assert_eq!(
+            manager
+                .form
+                .as_ref()
+                .expect("the form stays open")
+                .error
+                .as_deref(),
+            Some("Enter a host name or address.")
+        );
+    }
+
+    // a Delete that acts on the button press removes a profile, and its keychain entry, without asking.
+    #[test]
+    fn delete_asks_before_it_removes_the_profile() {
+        let ctx = egui::Context::default();
+        let mut manager = ProfileManager::new(vec![profile("", "acerta", Environment::Acceptance)]);
+
+        press(&mut manager, &ctx, "acerta");
+        assert_eq!(
+            press(&mut manager, &ctx, "Delete"),
+            None,
+            "the button only asks"
+        );
+        assert!(
+            manager
+                .form
+                .as_ref()
+                .expect("the form opens on the selected profile")
+                .confirm_delete
+        );
+        assert_eq!(
+            press(&mut manager, &ctx, "Yes"),
+            Some(ProfileAction::Delete(1))
+        );
+    }
+
+    // a No that still returns Delete, or that closes the form without clearing the flag, deletes on the next Yes.
+    #[test]
+    fn no_in_the_confirmation_removes_nothing() {
+        let ctx = egui::Context::default();
+        let mut manager = ProfileManager::new(vec![profile("", "acerta", Environment::Acceptance)]);
+
+        press(&mut manager, &ctx, "acerta");
+        press(&mut manager, &ctx, "Delete");
+        assert_eq!(press(&mut manager, &ctx, "No"), None);
+        assert!(
+            !manager
+                .form
+                .as_ref()
+                .expect("the form stays open")
+                .confirm_delete
+        );
     }
 }
