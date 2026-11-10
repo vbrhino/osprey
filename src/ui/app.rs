@@ -1330,6 +1330,13 @@ mod tests {
         }
     }
 
+    /// Whether nothing that runs a script is waiting on the channel; the tree's catalog asks are not
+    /// runs, and a retired question may leave one of those behind.
+    fn no_run_sent(sent: &Receiver<Command>) -> bool {
+        sent.try_iter()
+            .all(|command| !matches!(command, Command::Execute { .. } | Command::Explain { .. }))
+    }
+
     /// The `Explore` the app sent, or a failure naming what it sent instead.
     fn sent_explore(sent: &Receiver<Command>) -> (u64, Node) {
         match sent.try_recv() {
@@ -3092,6 +3099,9 @@ mod tests {
     fn a_database_switch_or_a_new_connection_retires_the_question_and_the_override() {
         let (mut app, sent, events) = app_on_test_channels();
         connect_as(&mut app, Environment::Acceptance, true, "reporting");
+        store(&app)
+            .set_confirm_writes(&test_key("sandbox"), true)
+            .expect("a setting was chosen before");
         app.override_on = true;
         app.run("INSERT INTO t VALUES (1)".to_owned());
         assert!(app.confirm.is_some(), "the override question is open");
@@ -3104,16 +3114,40 @@ mod tests {
             app.confirm.is_none(),
             "a switch drops the question about another database"
         );
-        assert!(sent.try_recv().is_err(), "and nothing goes out with it");
+        assert!(no_run_sent(&sent), "and nothing runs with it");
+        assert!(
+            app.confirm_writes,
+            "the switch takes the setting of the database it landed in"
+        );
 
+        app.override_on = true;
+        app.run("INSERT INTO u VALUES (1)".to_owned());
+        assert!(app.confirm.is_some(), "the next question is open");
+        // ticked again and not yet spent by a run: this is what the bar leaves behind.
         app.override_on = true;
         events.send(Event::Disconnected).unwrap();
         app.drain_events();
         assert!(
+            app.confirm.is_none(),
+            "a connection that drops mid-question leaves no question behind"
+        );
+        assert!(no_run_sent(&sent), "and no run with it");
+        assert!(
             !app.override_on,
-            "a closed connection retires the override ticked for it"
+            "and it retires the override ticked for it"
+        );
+        assert!(
+            !app.confirm_writes,
+            "and the setting of the database it ran in"
         );
 
+        connect_as(&mut app, Environment::Acceptance, true, "reporting");
+        app.override_on = true;
+        app.run("INSERT INTO v VALUES (1)".to_owned());
+        assert!(
+            app.confirm.is_some(),
+            "a question asked on the connection before it is open"
+        );
         app.override_on = true;
         events
             .send(Event::Connected {
@@ -3121,7 +3155,15 @@ mod tests {
             })
             .unwrap();
         app.drain_events();
-        assert!(!app.override_on, "so does the connection that replaces it");
+        assert!(
+            app.confirm.is_none(),
+            "a connection that replaces the one it was asked on drops that question too"
+        );
+        assert!(no_run_sent(&sent), "and runs nothing for it");
+        assert!(
+            !app.override_on,
+            "and the override of the connection before it"
+        );
     }
 
     // the bar is where the setting of the database queries run in is visible and reachable: a label
