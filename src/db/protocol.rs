@@ -2,7 +2,8 @@
 
 use std::time::{Duration, Instant};
 
-use crate::conn::config::ConnConfig;
+use crate::conn::config::{ConnConfig, DbKey};
+use crate::db::catalog::{Item, Node};
 use crate::model::result::{ColumnMeta, ResultSet};
 
 /// A request for the DB thread. Not `Debug`: a derived `Debug` would print the password of `ConnConfig`.
@@ -16,6 +17,15 @@ pub enum Command {
         /// The script to run; the DB thread splits it into batches on `GO`.
         sql: String,
     },
+    /// Ask for the children of one catalog node, answered under `request_id`.
+    Explore {
+        /// Identifies this request so the UI can match its answer to the node it asked for.
+        request_id: u64,
+        /// The node to list the children of.
+        node: Node,
+    },
+    /// Run `USE` so the connection queries another database.
+    UseDatabase(String),
     /// Close the current connection.
     Disconnect,
     /// End the DB thread.
@@ -37,6 +47,8 @@ pub enum Event {
     },
     /// The connection was closed.
     Disconnected,
+    /// The server and database queries now run in.
+    ContextChanged(DbKey),
     /// A result set is starting; its columns are known before its first row.
     ResultStarted {
         /// Query this set belongs to.
@@ -68,6 +80,31 @@ pub enum Event {
     QueryFailed {
         /// Query that failed.
         query_id: u64,
+        /// Message to show the user.
+        message: String,
+    },
+    /// The children of one catalog node.
+    Explored {
+        /// Request this answers.
+        request_id: u64,
+        /// The node these are the children of.
+        node: Node,
+        /// Its children, in the order the server listed them.
+        items: Vec<Item>,
+    },
+    /// Listing the children of one catalog node failed.
+    ExploreFailed {
+        /// Request this answers.
+        request_id: u64,
+        /// The node whose children could not be listed.
+        node: Node,
+        /// Message to show the user.
+        message: String,
+    },
+    /// Switching database failed.
+    UseFailed {
+        /// The database that was asked for.
+        database: String,
         /// Message to show the user.
         message: String,
     },
