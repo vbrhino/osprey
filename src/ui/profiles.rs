@@ -303,6 +303,9 @@ impl ProfileManager {
 
                 ui.checkbox(&mut form.profile.cfg.encrypt, "Encrypt connection");
                 ui.end_row();
+
+                ui.checkbox(&mut form.profile.ai_local_only, "AI: local providers only");
+                ui.end_row();
             });
 
         form.profile.cfg.database = form
@@ -404,6 +407,7 @@ fn new_profile() -> Profile {
         folder: String::new(),
         name: String::new(),
         environment: Environment::Local,
+        ai_local_only: false,
         cfg: ConnConfig {
             host: String::new(),
             port: DEFAULT_PORT,
@@ -435,6 +439,7 @@ mod tests {
             folder: folder.into(),
             name: name.into(),
             environment,
+            ai_local_only: false,
             cfg: ConnConfig {
                 host: "example.test".into(),
                 port: 1433,
@@ -618,7 +623,8 @@ mod tests {
         assert_eq!(frame(&mut manager, &ctx, []).0, None);
     }
 
-    // read_only defaulting to off, or the defaults coming from ConnConfig::default(), opens a live server writable.
+    // read_only defaulting to off, or the defaults coming from ConnConfig::default(), opens a live server writable;
+    // an AI flag on from the start sends a half-filled profile's schema to a local model nobody asked for.
     #[test]
     fn new_starts_read_only_on_the_local_port() {
         let ctx = egui::Context::default();
@@ -633,6 +639,7 @@ mod tests {
                 folder: String::new(),
                 name: String::new(),
                 environment: Environment::Local,
+                ai_local_only: false,
                 cfg: ConnConfig {
                     host: String::new(),
                     port: 1433,
@@ -681,6 +688,43 @@ mod tests {
             panic!("Save asks for a save");
         };
         assert_eq!(password.as_deref(), Some("secret"));
+    }
+
+    // a checkbox bound to a copy the save never reads, or one left out of the form, keeps sending a
+    // sensitive profile's schema to a cloud model whatever the user ticked.
+    #[test]
+    fn the_form_toggles_the_local_only_flag_into_the_saved_profile() {
+        let ctx = egui::Context::default();
+        let stored = profile("clients", "acerta", Environment::Acceptance);
+        let mut manager = ProfileManager::new(vec![stored.clone()]);
+
+        press(&mut manager, &ctx, "acerta");
+        press(&mut manager, &ctx, "Edit");
+        let (_, shapes) = frame(&mut manager, &ctx, []);
+        let flag = center(&shapes, "AI: local providers only");
+        assert_eq!(
+            frame(&mut manager, &ctx, click(flag)).0,
+            None,
+            "ticking the box saves nothing by itself"
+        );
+        assert!(
+            manager
+                .form
+                .as_ref()
+                .expect("the form stays open")
+                .profile
+                .ai_local_only
+        );
+        assert_eq!(
+            press(&mut manager, &ctx, "Save"),
+            Some(ProfileAction::Save {
+                profile: Profile {
+                    ai_local_only: true,
+                    ..stored
+                },
+                password: None,
+            })
+        );
     }
 
     // is_empty() without trim lets a profile named only with spaces into the store.

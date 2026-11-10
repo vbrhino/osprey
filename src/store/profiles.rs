@@ -62,6 +62,8 @@ pub struct Profile {
     pub name: String,
     /// Environment the profile points at.
     pub environment: Environment,
+    /// Only AI providers flagged local may be used with this profile.
+    pub ai_local_only: bool,
     /// How to reach the server, without its password.
     pub cfg: ConnConfig,
 }
@@ -71,7 +73,7 @@ impl Store {
     pub fn profiles(&self) -> Result<Vec<Profile>, StoreError> {
         let mut statement = self.conn().prepare(
             "SELECT id, folder, name, environment, host, port, \"database\", \"user\", \
-             trust_cert, encrypt, read_only FROM profiles",
+             trust_cert, encrypt, read_only, ai_local_only FROM profiles",
         )?;
         let mut profiles = statement
             .query_map([], row_to_profile)?
@@ -90,14 +92,14 @@ impl Store {
         self.conn().execute(
             "INSERT INTO profiles \
                  (id, folder, name, environment, host, port, \"database\", \"user\", \
-                  trust_cert, encrypt, read_only) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                  trust_cert, encrypt, read_only, ai_local_only) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
                  ON CONFLICT (id) DO UPDATE SET \
                  folder = excluded.folder, name = excluded.name, \
                  environment = excluded.environment, host = excluded.host, port = excluded.port, \
                  \"database\" = excluded.\"database\", \"user\" = excluded.\"user\", \
                  trust_cert = excluded.trust_cert, encrypt = excluded.encrypt, \
-                 read_only = excluded.read_only",
+                 read_only = excluded.read_only, ai_local_only = excluded.ai_local_only",
             params![
                 profile.id,
                 profile.folder,
@@ -110,6 +112,7 @@ impl Store {
                 profile.cfg.trust_cert,
                 profile.cfg.encrypt,
                 profile.cfg.read_only,
+                profile.ai_local_only,
             ],
         )?;
         Ok(profile
@@ -134,6 +137,7 @@ fn row_to_profile(row: &Row<'_>) -> rusqlite::Result<Profile> {
         folder: row.get(1)?,
         name: row.get(2)?,
         environment: Environment::parse(environment).unwrap_or(Environment::Production),
+        ai_local_only: row.get(11)?,
         cfg: ConnConfig {
             host: row.get(4)?,
             port: u16::try_from(port).unwrap_or(0),
@@ -157,6 +161,7 @@ mod tests {
             folder: folder.into(),
             name: name.into(),
             environment,
+            ai_local_only: false,
             cfg: ConnConfig {
                 host: "example.test".into(),
                 port: 1433,
@@ -225,6 +230,7 @@ mod tests {
             folder: "clients/acme".into(),
             name: "renamed".into(),
             environment: Environment::Dev,
+            ai_local_only: true,
             cfg: ConnConfig {
                 host: "dev.example.test".into(),
                 port: 14_330,
@@ -270,6 +276,7 @@ mod tests {
             folder: "clients/acme".into(),
             name: "acc".into(),
             environment: Environment::Acceptance,
+            ai_local_only: true,
             cfg: ConnConfig {
                 host: "acc.example.test".into(),
                 port: 1433,
@@ -286,6 +293,7 @@ mod tests {
             folder: "home".into(),
             name: "local".into(),
             environment: Environment::Local,
+            ai_local_only: false,
             cfg: ConnConfig {
                 host: "local.example.test".into(),
                 port: 14_330,
