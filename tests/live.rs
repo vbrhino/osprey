@@ -22,7 +22,9 @@ const CANCEL_WITHIN: Duration = Duration::from_secs(2);
 /// `Execute`, so a flag set before the DB thread got into the query is wiped by that clear.
 const STARTED: Duration = Duration::from_millis(250);
 /// The login the failed-reconnect test disconnects from the server while its query runs.
-const LIVE_LOGIN: &str = "mssql_ui_live_cancel";
+const CANCEL_DISCONNECT_LOGIN: &str = "mssql_ui_live_cancel_disconnect";
+/// The login the reconnect test shuts out of the database its query ran in.
+const CANCEL_CONTEXT_LOGIN: &str = "mssql_ui_live_cancel_context";
 /// The chunk size the worker batches at, `CHUNK_ROWS` in `db::worker`.
 const CHUNK_ROWS: usize = 2_000;
 /// The database the explorer tests walk: created by the test that needs it, on a server that has
@@ -267,16 +269,17 @@ fn collect_until_rows(worker: &WorkerHandle) -> Vec<Event> {
     }
 }
 
-/// The login the cancel tests take away from the server: made fresh, with the server's own test
-/// password, so no login the server came with is touched.
-fn scratch_login(keeper: &WorkerHandle) {
+/// Makes `login` fresh on the server, with the server's own test password, so no login the server
+/// came with is touched. Each cancel test owns one login: they run in parallel and would otherwise
+/// drop and disable each other's login while its query runs.
+fn scratch_login(keeper: &WorkerHandle, login: &str) {
     for sql in [
         format!(
-            "IF EXISTS (SELECT 1 FROM sys.server_principals WHERE name = '{LIVE_LOGIN}') \
-             DROP LOGIN [{LIVE_LOGIN}]"
+            "IF EXISTS (SELECT 1 FROM sys.server_principals WHERE name = '{login}') \
+             DROP LOGIN [{login}]"
         ),
         format!(
-            "CREATE LOGIN [{LIVE_LOGIN}] WITH PASSWORD = {}",
+            "CREATE LOGIN [{login}] WITH PASSWORD = {}",
             sql_literal(&live_password())
         ),
     ] {
@@ -285,18 +288,18 @@ fn scratch_login(keeper: &WorkerHandle) {
                 run_query(keeper, &sql).last(),
                 Some(Event::QueryDone { .. })
             ),
-            "{LIVE_LOGIN} could not be prepared: {sql}"
+            "{login} could not be prepared: {sql}"
         );
     }
 }
 
 /// Lets that login go again; the next run of these tests makes its own.
-fn drop_scratch_login(keeper: &WorkerHandle) {
+fn drop_scratch_login(keeper: &WorkerHandle, login: &str) {
     let _ = run_query(
         keeper,
         &format!(
-            "IF EXISTS (SELECT 1 FROM sys.server_principals WHERE name = '{LIVE_LOGIN}') \
-             DROP LOGIN [{LIVE_LOGIN}]"
+            "IF EXISTS (SELECT 1 FROM sys.server_principals WHERE name = '{login}') \
+             DROP LOGIN [{login}]"
         ),
     );
 }
@@ -896,19 +899,23 @@ fn a_stale_cancel_flag_does_not_stop_the_next_query() {
 #[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
 fn a_cancel_whose_connection_cannot_reopen_reports_disconnected() {
     let keeper = connected_worker();
-    scratch_login(&keeper);
+    scratch_login(&keeper, CANCEL_DISCONNECT_LOGIN);
 
     let mut config = live_server();
-    config.user = LIVE_LOGIN.to_owned();
+    config.user = CANCEL_DISCONNECT_LOGIN.to_owned();
     let worker = connected(config);
 
     send_query(&worker, "WAITFOR DELAY '00:00:30'; SELECT 1 AS one", false);
     assert!(
         matches!(
-            run_query(&keeper, &format!("ALTER LOGIN [{LIVE_LOGIN}] DISABLE")).last(),
+            run_query(
+                &keeper,
+                &format!("ALTER LOGIN [{CANCEL_DISCONNECT_LOGIN}] DISABLE")
+            )
+            .last(),
             Some(Event::QueryDone { .. })
         ),
-        "{LIVE_LOGIN} could not be disabled while its query ran"
+        "{CANCEL_DISCONNECT_LOGIN} could not be disabled while its query ran"
     );
     let (events, _) = cancel_and_collect(&worker);
 
@@ -928,7 +935,7 @@ fn a_cancel_whose_connection_cannot_reopen_reports_disconnected() {
         "the worker kept a connection the UI was told had failed: {events:?}"
     );
 
-    drop_scratch_login(&keeper);
+    drop_scratch_login(&keeper, CANCEL_DISCONNECT_LOGIN);
 }
 
 // A reconnect does not always get back into the database the cancelled query ran in, and the UI has
@@ -939,30 +946,33 @@ fn a_cancel_whose_connection_cannot_reopen_reports_disconnected() {
 fn a_reconnect_that_cannot_move_back_reports_the_database_it_landed_in() {
     let keeper = connected_worker();
     create_live_database(&keeper);
-    scratch_login(&keeper);
+    scratch_login(&keeper, CANCEL_CONTEXT_LOGIN);
     for sql in [
         format!(
-            "USE [{LIVE_DATABASE}]; IF DATABASE_PRINCIPAL_ID('{LIVE_LOGIN}') IS NOT NULL \
-             DROP USER [{LIVE_LOGIN}]"
+            "USE [{LIVE_DATABASE}]; IF DATABASE_PRINCIPAL_ID('{CANCEL_CONTEXT_LOGIN}') IS NOT NULL \
+             DROP USER [{CANCEL_CONTEXT_LOGIN}]"
         ),
-        format!("USE [{LIVE_DATABASE}]; CREATE USER [{LIVE_LOGIN}] FOR LOGIN [{LIVE_LOGIN}]"),
+        format!(
+            "USE [{LIVE_DATABASE}]; CREATE USER [{CANCEL_CONTEXT_LOGIN}] \
+             FOR LOGIN [{CANCEL_CONTEXT_LOGIN}]"
+        ),
     ] {
         assert!(
             matches!(
                 run_query(&keeper, &sql).last(),
                 Some(Event::QueryDone { .. })
             ),
-            "{LIVE_LOGIN} could not be made a user of {LIVE_DATABASE}: {sql}"
+            "{CANCEL_CONTEXT_LOGIN} could not be made a user of {LIVE_DATABASE}: {sql}"
         );
     }
 
     let mut config = live_server();
-    config.user = LIVE_LOGIN.to_owned();
+    config.user = CANCEL_CONTEXT_LOGIN.to_owned();
     let worker = connected(config);
     assert!(
         matches!(use_database(&worker, LIVE_DATABASE), Event::ContextChanged(key)
             if key.database == LIVE_DATABASE),
-        "{LIVE_LOGIN} did not move into {LIVE_DATABASE}"
+        "{CANCEL_CONTEXT_LOGIN} did not move into {LIVE_DATABASE}"
     );
 
     send_query(&worker, "WAITFOR DELAY '00:00:30'; SELECT 1 AS one", false);
@@ -971,12 +981,12 @@ fn a_reconnect_that_cannot_move_back_reports_the_database_it_landed_in() {
         matches!(
             run_query(
                 &keeper,
-                &format!("USE [{LIVE_DATABASE}]; DENY CONNECT TO [{LIVE_LOGIN}]")
+                &format!("USE [{LIVE_DATABASE}]; DENY CONNECT TO [{CANCEL_CONTEXT_LOGIN}]")
             )
             .last(),
             Some(Event::QueryDone { .. })
         ),
-        "{LIVE_LOGIN} could not be shut out of {LIVE_DATABASE} while its query ran"
+        "{CANCEL_CONTEXT_LOGIN} could not be shut out of {LIVE_DATABASE} while its query ran"
     );
     let (events, _) = cancel_and_collect(&worker);
 
@@ -1001,11 +1011,11 @@ fn a_reconnect_that_cannot_move_back_reports_the_database_it_landed_in() {
     let _ = run_query(
         &keeper,
         &format!(
-            "USE [{LIVE_DATABASE}]; IF DATABASE_PRINCIPAL_ID('{LIVE_LOGIN}') IS NOT NULL \
-             DROP USER [{LIVE_LOGIN}]"
+            "USE [{LIVE_DATABASE}]; IF DATABASE_PRINCIPAL_ID('{CANCEL_CONTEXT_LOGIN}') IS NOT NULL \
+             DROP USER [{CANCEL_CONTEXT_LOGIN}]"
         ),
     );
-    drop_scratch_login(&keeper);
+    drop_scratch_login(&keeper, CANCEL_CONTEXT_LOGIN);
 }
 
 // The tree starts at the root: a root listing no database, or answering under another request id,
