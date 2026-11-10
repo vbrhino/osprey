@@ -138,6 +138,9 @@ pub struct App {
     /// retires them with it.
     results_of: u64,
     widths: Vec<Vec<f32>>,
+    /// Bytes of cell text a set may hold before its query fails: `ARENA_LIMIT`, the largest arena
+    /// the grid can read. A test sets a smaller one to reach that failure without filling 4 GiB.
+    append_limit: usize,
     /// Why a plan of the tab on screen could not be read.
     plan_error: Option<String>,
     /// The script the result sets of the tab on screen came from; an `INSERT` export names its
@@ -214,6 +217,7 @@ impl App {
             tab: ResultsTab::Set(0),
             results_of,
             widths: Vec::new(),
+            append_limit: ARENA_LIMIT,
             plan_error: None,
             query_sql: None,
             cell: Vec::new(),
@@ -392,6 +396,7 @@ impl App {
     /// status: a tab the user closed takes none, and a set whose cell text no longer fits fails the
     /// query in that tab, where the grid would otherwise read cells past the end of the arena.
     fn add_rows(&mut self, query_id: u64, set_index: usize, rows: ResultSet) {
+        let limit = self.append_limit;
         let Some(tab) = self.streaming(query_id) else {
             return;
         };
@@ -401,7 +406,7 @@ impl App {
             // A chunk that arrived without a `ResultStarted` brings its own columns, where
             // `append` would shift its offsets against a column count that is not its own.
             *set = rows;
-        } else if let Err(CapacityError) = set.append(rows) {
+        } else if let Err(CapacityError) = append_rows(set, rows, limit) {
             let message = "result too large".to_owned();
             tab.status = Status::Failed(message.clone());
             self.session.status = Status::Failed(message);
@@ -722,6 +727,19 @@ fn open_tabs(store: Option<&Store>) -> (Tabs, Option<String>) {
         ),
         None => (Tabs::new(Vec::new()), None),
     }
+}
+
+/// The largest arena a result set can hold: its cells are indexed by `u32` byte offsets, so past
+/// this many bytes of cell text the grid reads cells that are not there.
+const ARENA_LIMIT: usize = u32::MAX as usize;
+
+/// Appends `rows` to `set`, refusing a set whose cell text would pass `limit` bytes: the same
+/// limit `append` itself checks, read here so a test can fail a query without filling 4 GiB.
+fn append_rows(set: &mut ResultSet, rows: ResultSet, limit: usize) -> Result<(), CapacityError> {
+    if set.text_bytes() + rows.text_bytes() > limit {
+        return Err(CapacityError);
+    }
+    set.append(rows)
 }
 
 /// The set at `set_index` of `tab`, filling any gap before it with empty sets.

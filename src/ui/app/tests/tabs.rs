@@ -1102,6 +1102,69 @@ fn closing_a_tab_and_adding_one_leaves_the_new_tab_a_fresh_results_area() {
     assert_eq!(app.query_sql, None, "and no script of the closed tab");
 }
 
+// the app fails a query the moment a set passes the arena it can read: without that failure the
+// grid keeps drawing a set whose later cells were never stored, and the tab keeps taking rows for a
+// query it already gave up on.
+#[test]
+fn a_set_that_grows_past_the_app_limit_fails_the_query_in_its_tab() {
+    let (mut app, _sent, events) = app_on_test_channels();
+    app.append_limit = 4;
+    let query_id = connected_query(&mut app, "SELECT blob FROM t");
+    for value in ["xx", "yyy"] {
+        events
+            .send(Event::Rows {
+                query_id,
+                set_index: 0,
+                rows: chunk(1, 1, value),
+            })
+            .unwrap();
+    }
+    app.drain_events();
+
+    let tab = app.tabs.active();
+    assert_eq!(
+        tab.status,
+        Status::Failed("result too large".to_owned()),
+        "the tab that ran it says why"
+    );
+    assert_eq!(tab.sets[0].row_count(), 1, "the rows that fit stay");
+    assert_eq!(
+        app.session.status,
+        Status::Failed("result too large".to_owned()),
+        "and so does the status line"
+    );
+    assert!(
+        app.tabs.running(query_id).is_none(),
+        "the tab stops taking this query's events"
+    );
+
+    // the worker never learns of the UI-side failure: its late rows and its QueryDone arrive under
+    // the same id and may not reopen or relabel the query.
+    events
+        .send(Event::Rows {
+            query_id,
+            set_index: 0,
+            rows: chunk(1, 1, "z"),
+        })
+        .unwrap();
+    events
+        .send(Event::QueryDone {
+            query_id,
+            elapsed: Duration::from_secs(1),
+            total_rows: 3,
+        })
+        .unwrap();
+    app.drain_events();
+
+    assert_eq!(
+        app.tabs.active().status,
+        Status::Failed("result too large".to_owned())
+    );
+    assert_eq!(app.tabs.active().sets[0].row_count(), 1);
+    let drawn = texts(|ui| app.show_status(ui));
+    assert!(names(&drawn, "result too large"), "{drawn:?}");
+}
+
 // cell offsets are u32: a chunk that no longer fits the arena has to fail the query in the tab
 // that ran it, not wrap the offset and hand its grid garbage. Fills a 4 GiB arena: run with
 // `cargo test -- --ignored`.
