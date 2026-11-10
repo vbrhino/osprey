@@ -9,8 +9,8 @@ use super::ai::{AI_THREAD_STOPPED, LOCAL_ONLY, PROVIDER_GONE};
 use super::connection::PASSWORD_NOT_TOUCHED;
 use super::panels::HISTORY_LIMIT;
 use super::view::{
-    AI_TAB, CANCEL, CANCELLING, EXPLORER_WIDTH, HISTORY_TAB, OVERRIDE, PLAN_TAB, SETTINGS,
-    SIDE_WIDTH, bar_text, status_text,
+    AI_TAB, CANCEL, CANCELLING, EXPLORER_WIDTH, HISTORY_TAB, OVERRIDE, PLAN_TAB, READ_ONLY,
+    SETTINGS, SIDE_WIDTH, status_text,
 };
 use super::*;
 use crate::ai::runner::{AiCommand, AiEvent, AiHandle};
@@ -23,7 +23,8 @@ use crate::store::profiles::{Environment, Kind};
 use crate::ui::ai_panel::AiAction;
 use crate::ui::explorer::ExplorerAction;
 use crate::ui::history::HistoryAction;
-use crate::ui::profiles::{ProfileAction, environment_color};
+use crate::ui::icons;
+use crate::ui::profiles::{ProfileAction, profile_color};
 use crate::ui::run_gate::ConfirmKind;
 use crate::ui::session::Status;
 use crate::ui::settings::SettingsAction;
@@ -529,12 +530,12 @@ fn names(drawn: &[String], text: &str) -> bool {
     drawn.iter().any(|shown| shown == text)
 }
 
-/// The colours `pane` fills a rectangle with.
-fn fills(pane: impl FnMut(&mut egui::Ui)) -> Vec<egui::Color32> {
+/// The rectangles `pane` paints: what fills them and where they are.
+fn rects(pane: impl FnMut(&mut egui::Ui)) -> Vec<(egui::Color32, egui::Rect)> {
     shapes(pane)
         .iter()
         .filter_map(|clipped| match &clipped.shape {
-            egui::Shape::Rect(rect) => Some(rect.fill),
+            egui::Shape::Rect(rect) => Some((rect.fill, rect.rect)),
             _ => None,
         })
         .collect()

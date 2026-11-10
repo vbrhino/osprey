@@ -294,8 +294,8 @@ fn disconnecting_retires_the_connected_profile_and_the_failure_before_it() {
     );
 }
 
-// the bar is the warning a live server carries: without the profile line the user cannot see
-// which environment they are on, nor that the connection cannot write.
+// the bar is the warning a live server carries: without the pill, the profile and the chip the
+// user cannot see which environment they are on, nor that the connection cannot write.
 #[test]
 fn the_bar_names_the_connected_profile_and_its_read_only_state() {
     let (mut app, _sent, _events) = app_on_test_channels();
@@ -310,62 +310,131 @@ fn the_bar_names_the_connected_profile_and_its_read_only_state() {
 
     let drawn = texts(|ui| app.show_connection(ui));
     assert!(
-        drawn.iter().any(|text| text == "clients / acerta · acc"),
-        "{drawn:?}"
+        names(&drawn, "acc"),
+        "the pill says the environment: {drawn:?}"
     );
-    assert!(drawn.iter().any(|text| text == "READ ONLY"), "{drawn:?}");
+    assert!(names(&drawn, "clients / acerta"), "{drawn:?}");
+    assert!(names(&drawn, READ_ONLY), "{drawn:?}");
+    assert!(names(&drawn, icons::LOCK), "{drawn:?}");
 }
 
-// the badge's point is to be absent on a writable connection, and a profile without a folder
+// the chip's point is to be absent on a writable connection, and a profile without a folder
 // must not be drawn as " / name".
 #[test]
-fn a_writable_profile_without_a_folder_is_named_without_the_badge() {
+fn a_writable_profile_without_a_folder_is_named_without_the_chip() {
     let (mut app, _sent, _events) = app_on_test_channels();
     app.session.server = Some("Microsoft SQL Server 2022".to_owned());
     app.connected = Some(profile(None, "", "acerta", Environment::Acceptance, false));
 
     let drawn = texts(|ui| app.show_connection(ui));
-    assert!(drawn.iter().any(|text| text == "acerta · acc"), "{drawn:?}");
+    assert!(names(&drawn, "acerta"), "{drawn:?}");
     assert!(
-        !drawn.iter().any(|text| text == "READ ONLY"),
-        "a writable connection carries no badge"
+        !drawn.iter().any(|text| text == READ_ONLY),
+        "a writable connection carries no chip"
     );
     assert!(
-        drawn.iter().any(|text| text == "Microsoft SQL Server 2022"),
-        "{drawn:?}"
+        !drawn.iter().any(|text| text == icons::LOCK),
+        "and no lock to go with it"
     );
-    assert!(drawn.iter().any(|text| text == "Disconnect"), "{drawn:?}");
+    assert!(names(&drawn, "Microsoft SQL Server 2022"), "{drawn:?}");
+    assert!(names(&drawn, "Disconnect"), "{drawn:?}");
+    assert!(names(&drawn, SETTINGS), "the settings button: {drawn:?}");
 }
 
-// the colour is the warning before a live server: a bar filled with the panel colour instead
-// of the environment's hides which connection is open.
+// the database a run goes to has to be on the bar: two profiles on one server with different
+// databases look the same without it, and before the server names one the bar must not invent one.
 #[test]
-fn the_bar_is_filled_with_the_environment_colour_of_the_connected_profile() {
+fn the_bar_names_the_database_its_queries_run_in() {
+    let (mut app, _sent, events) = app_on_test_channels();
+    app.connected = Some(profile(None, "", "acerta", Environment::Test, false));
+    app.session.server = Some("Microsoft SQL Server 2022".to_owned());
+
+    let drawn = texts(|ui| app.show_connection(ui));
+    assert!(
+        !drawn.iter().any(|text| text == "reporting"),
+        "no database named yet: {drawn:?}"
+    );
+
+    events
+        .send(Event::ContextChanged(test_key("reporting")))
+        .unwrap();
+    app.drain_events();
+    assert!(
+        names(&texts(|ui| app.show_connection(ui)), "reporting"),
+        "the bar names the database queries run in"
+    );
+}
+
+// the server line is metadata about the connection: in the same colour as the profile it competes
+// with the name of the connection the user is on.
+#[test]
+fn the_bar_shows_the_server_line_in_weak_text() {
     let (mut app, _sent, _events) = app_on_test_channels();
     app.session.server = Some("Microsoft SQL Server 2022".to_owned());
-    app.connected = Some(profile(None, "", "acerta", Environment::Production, true));
+    app.connected = Some(profile(None, "", "acerta", Environment::Test, false));
 
-    assert!(
-        fills(|ui| app.show_connection(ui)).contains(&environment_color(Environment::Production)),
-        "the bar wears the colour of the connected profile's environment"
+    let style = egui::Style::default();
+    let drawn = colored(|ui| app.show_connection(ui));
+    let server = drawn
+        .iter()
+        .find(|(shown, _)| shown == "Microsoft SQL Server 2022")
+        .expect("the server line");
+    assert_eq!(server.1, style.visuals.weak_text_color(), "{drawn:?}");
+    let name = drawn
+        .iter()
+        .find(|(shown, _)| shown == "acerta")
+        .expect("the profile name");
+    assert_eq!(
+        name.1,
+        style.visuals.strong_text_color(),
+        "the profile is what the bar shouts: {drawn:?}"
     );
 }
 
-// an inverted choice makes the bar unreadable exactly where it matters: every colour in the
-// palette is light enough to carry dark text, and a dark fill has to carry light text.
+// the line is the only colour a calm bar carries: without it a production connection looks like
+// any other, and a bar that lines every environment warns about nothing.
 #[test]
-fn the_bar_text_stays_readable_on_every_environment_colour() {
-    for environment in Environment::ALL {
-        assert_eq!(
-            bar_text(environment_color(environment)),
-            egui::Color32::BLACK,
-            "{environment:?}"
-        );
-    }
-    assert_eq!(
-        bar_text(egui::Color32::from_rgb(0x10, 0x10, 0x10)),
-        egui::Color32::WHITE,
-        "a dark fill"
+fn only_a_production_profile_lines_the_bar_in_its_colour() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    app.session.server = Some("Microsoft SQL Server 2022".to_owned());
+
+    let prod = profile(None, "", "acerta", Environment::Production, true);
+    app.connected = Some(prod.clone());
+    let drawn = rects(|ui| app.show_connection(ui));
+    let bar = drawn
+        .iter()
+        .map(|(_, rect)| *rect)
+        .reduce(|widest, rect| {
+            if rect.width() > widest.width() {
+                rect
+            } else {
+                widest
+            }
+        })
+        .expect("the bar");
+    let lines: Vec<egui::Rect> = drawn
+        .iter()
+        .filter(|(fill, _)| *fill == profile_color(&prod))
+        .map(|(_, rect)| *rect)
+        .collect();
+    let [line] = lines.as_slice() else {
+        panic!("a production bar carries one line in its colour: {lines:?}");
+    };
+    assert_eq!(line.height(), 2.0, "2 px thick");
+    assert!(
+        (line.bottom() - bar.bottom()).abs() < 0.5
+            && (line.left() - bar.left()).abs() < 0.5
+            && (line.right() - bar.right()).abs() < 0.5,
+        "along the bottom of the whole bar: {line:?} in {bar:?}"
+    );
+
+    let tst = profile(None, "", "acerta", Environment::Test, true);
+    app.connected = Some(tst.clone());
+    assert!(
+        !rects(|ui| app.show_connection(ui))
+            .iter()
+            .any(|(fill, _)| *fill == profile_color(&tst)),
+        "only production is lined"
     );
 }
 

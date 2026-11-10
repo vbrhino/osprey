@@ -3,13 +3,14 @@
 use egui::RichText;
 
 use crate::db::protocol::Command;
-use crate::store::profiles::Profile;
+use crate::store::profiles::{Environment, Profile};
 use crate::ui::grid::{GridView, column_widths, show_grid};
 use crate::ui::icons;
 use crate::ui::plan_view::show_plan;
-use crate::ui::profiles::environment_color;
+use crate::ui::profiles::profile_color;
 use crate::ui::run_gate::ConfirmKind;
 use crate::ui::session::Status;
+use crate::ui::theme;
 
 use super::now_ms;
 use super::{App, Asked, ResultsTab, Side, set_of, slot_count, slot_index};
@@ -30,7 +31,20 @@ pub(super) const EXPLORER_WIDTH: f32 = 260.0;
 pub(super) const SIDE_WIDTH: f32 = 320.0;
 
 /// Button in the connection bar that opens the AI provider settings window.
-pub(super) const SETTINGS: &str = "Settings";
+pub(super) const SETTINGS: &str = icons::GEAR;
+
+/// What the chip of a connection that cannot write says.
+pub(super) const READ_ONLY: &str = "READ ONLY";
+
+/// How thick the line under the bar of a production connection is.
+const PRODUCTION_LINE: f32 = 2.0;
+
+/// Air between the edge of the connection bar and what it holds.
+const BAR_MARGIN: f32 = 8.0;
+
+/// Air between the edge of the read-only chip and what it holds.
+const CHIP_MARGIN_X: i8 = 6;
+const CHIP_MARGIN_Y: i8 = 2;
 
 /// Tab of the side panel that shows the query log of the database queries run in.
 pub(super) const HISTORY_TAB: &str = "History";
@@ -115,8 +129,10 @@ impl App {
             MAX_SAMPLED_WIDTH,
         );
     }
-    /// The bar of an open connection: the profile it was made from in that environment's colour,
-    /// the server line, and the way to close it.
+    /// The bar of an open connection: where it is — the environment as a pill in the profile's
+    /// colour, the profile, the database its queries run in — whether it may write, what the
+    /// server says it is, and the way to close it or reach the settings. Only a production
+    /// connection colours the bar, and then only with a line under it.
     pub(super) fn show_connection(&mut self, ui: &mut egui::Ui) {
         let Some(server) = self.session.server.as_deref() else {
             ui.horizontal(|ui| {
@@ -127,45 +143,68 @@ impl App {
             });
             return;
         };
-        let color = self
-            .connected
+
+        let connected = self.connected.clone();
+        let color = connected
             .as_ref()
-            .map_or(ui.visuals().panel_fill, |profile| {
-                environment_color(profile.environment)
-            });
-        let text = bar_text(color);
+            .map_or_else(|| ui.visuals().panel_fill, profile_color);
+        let database = self
+            .session
+            .context
+            .as_ref()
+            .map(|context| context.database.clone());
+        let writes_confirmed = self.confirm_writes_on();
+        let production = connected
+            .as_ref()
+            .is_some_and(|profile| profile.environment == Environment::Production);
+
         let mut disconnect = false;
         let mut toggle_writes = false;
         let mut settings = false;
-        let has_database = self.session.context.is_some();
-        let writes_confirmed = self.confirm_writes_on();
 
-        egui::Frame::new()
-            .fill(color)
-            .inner_margin(8.0)
+        let bar = egui::Frame::new()
+            .fill(ui.visuals().panel_fill)
+            .inner_margin(BAR_MARGIN)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    if let Some(profile) = self.connected.as_ref() {
-                        ui.label(RichText::new(profile_label(profile)).color(text).strong());
+                    if let Some(profile) = &connected {
+                        theme::pill(ui, profile.environment.label(), color);
+                        ui.label(RichText::new(profile_label(profile)).strong());
                         if profile.cfg.read_only {
-                            ui.label(RichText::new("READ ONLY").color(text).strong());
+                            read_only_chip(ui, color);
                         }
                     }
-                    ui.label(RichText::new(server).color(text));
-                    if has_database
-                        && ui
+                    if let Some(database) = &database {
+                        ui.label(database.as_str());
+                        if ui
                             .selectable_label(
                                 writes_confirmed,
                                 confirm_writes_label(writes_confirmed),
                             )
                             .clicked()
-                    {
-                        toggle_writes = true;
+                        {
+                            toggle_writes = true;
+                        }
                     }
-                    disconnect = ui.button("Disconnect").clicked();
-                    settings = ui.button(SETTINGS).clicked();
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        settings = ui.button(SETTINGS).clicked();
+                        disconnect = ui.button("Disconnect").clicked();
+                        ui.label(RichText::new(server).weak());
+                    });
                 });
             });
+
+        if production {
+            let rect = bar.response.rect;
+            ui.painter().rect_filled(
+                egui::Rect::from_min_max(
+                    egui::pos2(rect.left(), rect.bottom() - PRODUCTION_LINE),
+                    rect.right_bottom(),
+                ),
+                0.0,
+                color,
+            );
+        }
 
         if toggle_writes {
             self.toggle_confirm_writes();
@@ -422,26 +461,29 @@ impl App {
     }
 }
 
-/// The text colour that stays readable on a bar filled with `color`.
-pub(super) fn bar_text(color: egui::Color32) -> egui::Color32 {
-    if color.intensity() > 0.5 {
-        egui::Color32::BLACK
-    } else {
-        egui::Color32::WHITE
-    }
+/// The bar's badge that this connection cannot write: the lock and the words in a chip outlined
+/// in the profile's colour.
+fn read_only_chip(ui: &mut egui::Ui, color: egui::Color32) {
+    egui::Frame::new()
+        .fill(ui.visuals().faint_bg_color)
+        .stroke(egui::Stroke::new(1.0, color))
+        .corner_radius(6_u8)
+        .inner_margin(egui::Margin::symmetric(CHIP_MARGIN_X, CHIP_MARGIN_Y))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(icons::LOCK));
+                ui.label(RichText::new(READ_ONLY).strong());
+            });
+        });
 }
 
-/// How the bar names the connected profile: its folder, its name, its environment.
+/// How the bar names the connected profile: its folder when it has one, then its name. The
+/// environment is not part of the name: the pill beside it says that.
 fn profile_label(profile: &Profile) -> String {
     if profile.folder.is_empty() {
-        format!("{} · {}", profile.name, profile.environment.label())
+        profile.name.clone()
     } else {
-        format!(
-            "{} / {} · {}",
-            profile.folder,
-            profile.name,
-            profile.environment.label()
-        )
+        format!("{} / {}", profile.folder, profile.name)
     }
 }
 
