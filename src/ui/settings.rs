@@ -1,6 +1,7 @@
 //! The AI provider settings window: the configured commands, the form that edits one, save and delete.
 
 use crate::store::ai::AiProvider;
+use crate::ui::icons;
 
 /// Width of the text fields in the provider form.
 const FIELD_WIDTH: f32 = 260.0;
@@ -11,9 +12,6 @@ const EXAMPLES: [&str; 3] = ["claude -p", "qwen", "ollama run qwen3"];
 /// What the window warns the user about: the prompt carries the app's data to the command.
 const NOTE: &str = "The prompt carries schema, SQL and, when you include them, result rows: \
                    run the command without tool or file permissions.";
-
-/// The star marking the provider the AI panel starts with.
-const DEFAULT_STAR: &str = "★";
 
 /// What the settings window asks the app to do.
 #[derive(Clone, Debug, PartialEq)]
@@ -108,7 +106,9 @@ impl Settings {
                                 ui.weak("local");
                             }
                             if provider.is_default {
-                                ui.label(DEFAULT_STAR);
+                                let star = egui::RichText::new(icons::STAR)
+                                    .color(ui.visuals().selection.stroke.color);
+                                ui.label(star);
                             }
                             name
                         })
@@ -596,11 +596,15 @@ mod tests {
             "Ollama",
             "ollama run qwen3",
             "local",
-            "★",
+            icons::STAR,
         ] {
             assert!(drawn.iter().any(|text| text == label), "{label}");
         }
-        assert_eq!(drawn.iter().filter(|text| **text == "★").count(), 1);
+        assert_eq!(
+            drawn.iter().filter(|text| **text == icons::STAR).count(),
+            1,
+            "only one provider is the default"
+        );
     }
 
     // without the examples nobody knows what to type, and without the note the user runs a tool-carrying

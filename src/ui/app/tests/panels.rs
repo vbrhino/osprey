@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui::icons;
 
 // the tree's answers are not query events: an `Explored` the tree never saw leaves its branch
 // on "loading…" forever, and one it did see would otherwise be asked again every frame.
@@ -386,9 +387,15 @@ fn starring_or_deleting_a_history_entry_writes_the_store_and_redraws_the_list() 
         store(&app).history(&key, "", HISTORY_LIMIT).unwrap()[0].favorite,
         "the starred entry is first, so the store shows the star"
     );
-    assert!(
-        names(&texts(|ui| app.show_panels(ui)), "★"),
-        "the row shows its star"
+    let stars: Vec<egui::Color32> = colored(|ui| app.show_panels(ui))
+        .into_iter()
+        .filter(|(text, _)| text == icons::STAR)
+        .map(|(_, color)| color)
+        .collect();
+    assert_eq!(stars.len(), 2, "one star per row of the log");
+    assert_ne!(
+        stars[0], stars[1],
+        "the starred row shows its star in another colour than the row that is not starred"
     );
 
     app.apply_history_action(HistoryAction::Delete(id));
@@ -636,7 +643,7 @@ fn the_log_lists_the_last_five_hundred_queries() {
 
     let drawn = panels_in_window(&mut app, 20_000.0);
     assert_eq!(
-        drawn.iter().filter(|text| **text == "☆").count(),
+        drawn.iter().filter(|text| **text == icons::STAR).count(),
         500,
         "one row per query the store gave back"
     );

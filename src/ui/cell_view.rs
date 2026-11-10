@@ -2,10 +2,12 @@
 
 use std::sync::Arc;
 
+use crate::ui::icons;
+
 /// Text shown in place of a NULL value.
 const NULL_TEXT: &str = "NULL";
 
-/// Button that puts the cell's text on the clipboard.
+/// The word on the button that puts the cell's text on the clipboard.
 const COPY: &str = "Copy";
 
 /// The indent one level of pretty-printed text gets.
@@ -55,7 +57,7 @@ pub fn show_cell(ui: &mut egui::Ui, column: &str, value: Option<&str>) {
     ui.horizontal(|ui| {
         ui.heading(column);
         ui.weak(kind.label());
-        if ui.button(COPY).clicked() {
+        if ui.button(format!("{} {COPY}", icons::COPY)).clicked() {
             ui.ctx().copy_text(String::from(&*text));
         }
     });
@@ -440,7 +442,7 @@ mod tests {
         let ctx = egui::Context::default();
         let center = show(&ctx, "doc", Some("{\"a\":1}"), &[])
             .into_iter()
-            .find(|(text, _, _)| text == COPY)
+            .find(|(text, _, _)| text == &format!("{} {COPY}", icons::COPY))
             .expect("the drawn button")
             .2
             .center();

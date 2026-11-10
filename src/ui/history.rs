@@ -1,6 +1,7 @@
 //! The query log of the current database: filter, favorites, load and re-run.
 
 use crate::store::history::HistoryEntry;
+use crate::ui::icons;
 
 /// Characters of SQL a row shows before its preview ends in `…`.
 const PREVIEW_CHARS: usize = 60;
@@ -10,12 +11,6 @@ const FILTER_HINT: &str = "filter queries";
 
 /// Shown where the rows would be while this database has no queries yet.
 const EMPTY: &str = "No queries yet on this database";
-
-/// Row button of a starred entry.
-const STARRED: &str = "★";
-
-/// Row button of an entry that is not starred.
-const UNSTARRED: &str = "☆";
 
 /// Context menu entry that removes one entry from the history.
 const DELETE: &str = "Delete";
@@ -120,10 +115,12 @@ fn show_row(ui: &mut egui::Ui, row: &Row, now_ms: i64) -> Option<HistoryAction> 
     let mut action = None;
 
     ui.horizontal(|ui| {
-        if ui
-            .button(if favorite { STARRED } else { UNSTARRED })
-            .clicked()
-        {
+        let star = if favorite {
+            egui::RichText::new(icons::STAR).color(ui.visuals().selection.stroke.color)
+        } else {
+            egui::RichText::new(icons::STAR).weak()
+        };
+        if ui.button(star).clicked() {
             action = Some(HistoryAction::SetFavorite {
                 id: row.entry.id,
                 favorite: !favorite,

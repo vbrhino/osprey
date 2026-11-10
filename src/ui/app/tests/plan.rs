@@ -1,5 +1,6 @@
-use super::super::export::{COPY, EXPORT};
+use super::super::export::{COPY, EXPORT, menu_label};
 use super::*;
+use crate::ui::icons;
 
 /// A showplan document of one statement: `op` over `object`, one batch.
 fn showplan(statement: &str, op: &str, object: &str) -> String {
@@ -483,10 +484,13 @@ fn the_plan_tab_offers_no_export_and_no_cell_viewer() {
 
     let drawn = texts(|ui| app.show_results(ui));
     assert!(
-        !names(&drawn, EXPORT),
+        !names(&drawn, &menu_label(icons::EXPORT, EXPORT)),
         "no export menu over a plan: {drawn:?}"
     );
-    assert!(!names(&drawn, COPY), "no copy menu over a plan: {drawn:?}");
+    assert!(
+        !names(&drawn, &menu_label(icons::COPY, COPY)),
+        "no copy menu over a plan: {drawn:?}"
+    );
     assert!(
         texts(|ui| app.show_cell_viewer(ui)).is_empty(),
         "and no cell viewer"

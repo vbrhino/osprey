@@ -8,14 +8,15 @@ use crate::model::result::ResultSet;
 use crate::sql::batch::split_batches;
 use crate::sql::lex::{Token, TokenKind, tokenize};
 use crate::ui::cell_view::show_cell;
+use crate::ui::icons;
 
 use super::{App, ResultsTab, set_of, slot_index};
 
 /// Menu above the result sets that writes one out to a file.
-pub(super) const EXPORT: &str = "Export ▾";
+pub(super) const EXPORT: &str = "Export";
 
 /// Menu above the result sets that puts one on the clipboard.
-pub(super) const COPY: &str = "Copy ▾";
+pub(super) const COPY: &str = "Copy";
 
 /// Button that closes the cell viewer.
 pub(super) const CLOSE: &str = "Close";
@@ -25,6 +26,11 @@ pub(super) const COPY_MAX_ROWS: usize = 100_000;
 
 /// Table an `INSERT` export names when the query is not a single `SELECT … FROM x`.
 pub(super) const EXPORT_TABLE: &str = "[dbo].[export]";
+
+/// The label of a menu button: its icon, its word, and the caret that shows it opens.
+pub(super) fn menu_label(icon: &str, word: &str) -> String {
+    format!("{icon} {word} {}", icons::CARET_DOWN)
+}
 
 /// Height of the cell viewer before the user drags it.
 const CELL_VIEWER_HEIGHT: f32 = 180.0;
@@ -62,7 +68,7 @@ impl App {
             self.export = Some(outcome);
         }
     }
-    /// The `Export ▾` and `Copy ▾` menus of the set on screen, one entry per format, and what a
+    /// The export and copy menus of the set on screen, one entry per format, and what a
     /// click on one of them asked for. While the plans are on screen there is no set to take, so
     /// the menus are not drawn.
     pub(super) fn show_result_menus(&mut self, ui: &mut egui::Ui) {
@@ -71,7 +77,7 @@ impl App {
         }
         let mut asked_export = None;
         let mut asked_copy = None;
-        ui.menu_button(EXPORT, |ui| {
+        ui.menu_button(menu_label(icons::EXPORT, EXPORT), |ui| {
             for format in Format::ALL {
                 if ui.button(format.label()).clicked() {
                     ui.close();
@@ -79,7 +85,7 @@ impl App {
                 }
             }
         });
-        ui.menu_button(COPY, |ui| {
+        ui.menu_button(menu_label(icons::COPY, COPY), |ui| {
             for format in Format::ALL {
                 if ui.button(format.label()).clicked() {
                     ui.close();

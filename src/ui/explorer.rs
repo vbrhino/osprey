@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use crate::db::catalog::{Item, Node, ObjectKind, quote_ident};
 use crate::db::protocol::{Command, Event};
 use crate::store::favorites::TableRef;
+use crate::ui::icons;
 
 /// The branches of a schema, in the order the tree shows them.
 const KINDS: [(ObjectKind, &str); 4] = [
@@ -15,10 +16,13 @@ const KINDS: [(ObjectKind, &str); 4] = [
 ];
 
 /// Header of the branch holding the starred tables of a database.
-const STARRED: &str = "★ Favorites";
+const FAVORITES: &str = "Favorites";
+
+/// Air between the star of a starred object and its name.
+const STAR_GAP: f32 = 4.0;
 
 /// Context menu entry that stars a table.
-const STAR: &str = "★ Favorite";
+const FAVORITE: &str = "Favorite";
 
 /// Context menu entry that un-stars a table.
 const UNSTAR: &str = "Remove favorite";
@@ -314,7 +318,7 @@ impl Explorer {
         starred: &[TableRef],
         frame: &mut Frame<'_>,
     ) {
-        egui::CollapsingHeader::new(STARRED)
+        egui::CollapsingHeader::new(format!("{} {FAVORITES}", icons::STAR))
             .id_salt(("favorites", database))
             .show(ui, |ui| {
                 for table in starred {
@@ -377,7 +381,8 @@ impl Explorer {
         match kind {
             ObjectKind::Table | ObjectKind::View => {
                 let starred = is_favorite(frame.favorites, database, schema, name);
-                let response = egui::CollapsingHeader::new(object_label(name, starred))
+                let label = object_label(ui, name, starred, egui::TextStyle::Button);
+                let response = egui::CollapsingHeader::new(label)
                     .id_salt(("columns", database, schema, name))
                     .show(ui, |ui| {
                         let node = Node::Columns {
@@ -463,8 +468,8 @@ fn show_row(
     starred: bool,
     frame: &mut Frame<'_>,
 ) {
-    let response =
-        ui.add(egui::Label::new(object_label(name, starred)).sense(egui::Sense::click()));
+    let label = object_label(ui, name, starred, egui::TextStyle::Body);
+    let response = ui.add(egui::Label::new(label).sense(egui::Sense::click()));
     object_menu(&response, database, schema, name, starred, frame);
 }
 
@@ -489,11 +494,16 @@ fn object_menu(
             frame.actions.push(ExplorerAction::InsertSql(sql));
             ui.close();
         }
-        if ui.button("Copy name").clicked() {
+        if ui.button(format!("{} Copy name", icons::COPY)).clicked() {
             ui.ctx().copy_text(qualified_name(schema, name));
             ui.close();
         }
-        if ui.button(if starred { UNSTAR } else { STAR }).clicked() {
+        let star_entry = if starred {
+            UNSTAR.to_owned()
+        } else {
+            format!("{} {FAVORITE}", icons::STAR)
+        };
+        if ui.button(star_entry).clicked() {
             frame.actions.push(ExplorerAction::ToggleFavorite {
                 database: database.to_owned(),
                 table: table_ref(schema, name),
@@ -518,13 +528,37 @@ fn script_definition(database: &str, schema: &str, name: &str) -> ExplorerAction
     }
 }
 
-/// The row label of an object, starred ones carrying a `★` in front.
-fn object_label(name: &str, starred: bool) -> egui::WidgetText {
-    if starred {
-        egui::RichText::new(format!("★ {name}")).into()
-    } else {
-        egui::WidgetText::from(name)
+/// The row label of an object: a starred one carries the star in the accent colour.
+fn object_label(
+    ui: &egui::Ui,
+    name: &str,
+    starred: bool,
+    text_style: egui::TextStyle,
+) -> egui::WidgetText {
+    if !starred {
+        return egui::WidgetText::from(name);
     }
+    let font_id = text_style.resolve(ui.style());
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        icons::STAR,
+        0.0,
+        egui::TextFormat {
+            font_id: font_id.clone(),
+            color: ui.visuals().selection.stroke.color,
+            ..Default::default()
+        },
+    );
+    job.append(
+        name,
+        STAR_GAP,
+        egui::TextFormat {
+            font_id,
+            color: ui.visuals().text_color(),
+            ..Default::default()
+        },
+    );
+    job.into()
 }
 
 /// `schema`.`name` as the tree names it, every part bracketed.

@@ -1,9 +1,10 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 
-use super::super::export::{CLOSE, COPY_MAX_ROWS, Dialog, EXPORT, Export, export_name};
+use super::super::export::{CLOSE, COPY_MAX_ROWS, Dialog, EXPORT, Export, export_name, menu_label};
 use super::*;
 use crate::model::export::Format;
+use crate::ui::icons;
 
 thread_local! {
     // what the fake save dialog was asked for: the format and the name suggested for it
@@ -121,7 +122,7 @@ fn the_export_menu_lists_every_format_and_a_click_exports_through_the_dialog() {
     save_to(&mut app, path.clone());
 
     let ctx = egui::Context::default();
-    let menu = results_at(&mut app, &ctx, EXPORT);
+    let menu = results_at(&mut app, &ctx, &menu_label(icons::EXPORT, EXPORT));
     frame_of(|ui| app.show_results(ui), &ctx, press_and_release(menu));
     let drawn = frame_of(|ui| app.show_results(ui), &ctx, Vec::new());
     for format in Format::ALL {
