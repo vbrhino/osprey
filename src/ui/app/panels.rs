@@ -209,10 +209,10 @@ impl App {
     }
     /// Asks the DB thread of `profile_id` for the objects of `key` unless they are cached for it or
     /// on their way; completion, quick search and go-to-definition have nothing to offer without
-    /// them. A Redis connection lists no objects.
+    /// them. An engine without a catalog lists no objects.
     pub(super) fn request_catalog(&mut self, profile_id: i64, key: &DbKey) {
         let asked = self.link(profile_id).is_some_and(|link| {
-            !link.is_kv()
+            link.kind().caps().catalog
                 && !link.catalog.contains_key(key)
                 && link.catalog_pending.as_ref() != Some(key)
         });
@@ -252,12 +252,13 @@ impl App {
         });
         self.sync_active_tab();
         self.show_editor_bar(ui);
-        // A Redis tab completes from nothing: its buffer holds Redis commands, and the objects of a
-        // SQL database would only offer names that cannot run there.
-        let objects: &[CatalogObject] = if self.tab_is_kv() {
-            &[]
-        } else {
+        // A tab whose engine does not complete from objects gets none: its buffer holds commands
+        // that engine runs, and the objects of a SQL database would only offer names that cannot
+        // run there.
+        let objects: &[CatalogObject] = if self.tab_caps().completion {
             cached_objects(self.active, &self.links)
+        } else {
+            &[]
         };
         let tab = self.tabs.active();
         let asked = tab.editor.show(ui, objects);

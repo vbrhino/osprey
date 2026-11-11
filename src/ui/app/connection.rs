@@ -7,6 +7,7 @@ use super::App;
 use crate::conn::config::ConnConfig;
 use crate::db::catalog::Node;
 use crate::db::protocol::Command;
+use crate::engine::Caps;
 use crate::kv::protocol::{KvCommand, KvConfig};
 use crate::store::db::Store;
 use crate::store::profiles::{Environment, Kind, Profile};
@@ -72,19 +73,6 @@ impl App {
         self.link_mut(profile_id)
     }
 
-    /// Whether the tab on screen runs on a Redis connection: what its open link says, or, while the
-    /// connection is closed, the profile the tab is bound to.
-    pub(super) fn tab_is_kv(&self) -> bool {
-        let Some(profile_id) = self.active else {
-            return false;
-        };
-        self.link(profile_id).is_some_and(|link| link.is_kv())
-            || self
-                .profiles
-                .iter()
-                .any(|profile| profile.id == Some(profile_id) && profile.kind == Kind::Redis)
-    }
-
     /// Brings the `active` mirror up to date with the tab on screen and returns the connection that
     /// tab belongs to, None for a tab that belongs to none: whoever runs something against a
     /// connection, or draws what a connection holds, asks here first.
@@ -105,6 +93,29 @@ impl App {
     pub(super) fn link_ready(&self, profile_id: i64) -> bool {
         self.link(profile_id)
             .is_some_and(|link| link.session.context.is_some())
+    }
+
+    /// The engine `profile_id` runs on: what its open connection's thread says, SQL Server for a
+    /// connection that is not open, because nothing runs there yet.
+    pub(super) fn kind(&self, profile_id: i64) -> Kind {
+        self.link(profile_id)
+            .map_or(Kind::default(), |link| link.kind())
+    }
+
+    /// What the engine of the tab on screen offers: the kind of its open connection, the kind of
+    /// the profile that tab is bound to while its connection is closed, SQL Server for a tab that
+    /// belongs to no connection.
+    pub(super) fn tab_caps(&self) -> Caps {
+        let Some(profile_id) = self.active else {
+            return Kind::default().caps();
+        };
+        if let Some(link) = self.link(profile_id) {
+            return link.kind().caps();
+        }
+        self.profiles
+            .iter()
+            .find(|profile| profile.id == Some(profile_id))
+            .map_or_else(|| Kind::default().caps(), |profile| profile.kind.caps())
     }
 
     /// Opens a connection for `profile` on a thread of its own: every connection runs one command
@@ -224,21 +235,21 @@ impl App {
     }
 
     /// Closes the connection of `profile_id`: its thread is asked to hang up and the link goes with
-    /// it, so the bar and the tree stop naming a server the user left.
+    /// it, so the bar and the tree stop naming a server the user left. Hanging up is the engine's
+    /// own command.
     pub(super) fn disconnect_link(&mut self, profile_id: i64) {
-        if self.link(profile_id).is_some_and(|link| link.is_kv()) {
-            self.send_kv(profile_id, KvCommand::Disconnect);
-        } else {
-            self.send_to(profile_id, Command::Disconnect);
+        match self.kind(profile_id) {
+            Kind::Redis => self.send_kv(profile_id, KvCommand::Disconnect),
+            _ => self.send_to(profile_id, Command::Disconnect),
         }
         self.close_link(profile_id);
     }
 
     /// Asks the connection of `profile_id` for the databases of its server; the tree marks that node
-    /// loading, so a connection costs one catalog query however long it stays open. A Redis
-    /// connection has no databases to list.
+    /// loading, so a connection costs one catalog query however long it stays open. An engine
+    /// without databases has none to list.
     pub(super) fn request_databases(&mut self, profile_id: i64) {
-        if self.link(profile_id).is_some_and(|link| link.is_kv()) {
+        if !self.kind(profile_id).caps().databases {
             return;
         }
         let command = self

@@ -168,12 +168,6 @@ impl App {
             confirm_writes,
         )
     }
-    /// The engine `profile_id` runs on: the kind of the profile its connection was made from. The
-    /// gate is only asked of an open connection, so a connection that is not open answers default.
-    fn kind(&self, profile_id: i64) -> Kind {
-        self.link(profile_id)
-            .map_or(Kind::default(), |link| link.profile.kind)
-    }
     /// Starts `sql` as a plan request for the tab on screen. An estimated plan runs nothing, so no
     /// question is asked of it; an actual plan runs the script and goes through the same gate as a
     /// run. A tab whose connection is closed opens that connection first; while another query runs,
@@ -192,7 +186,7 @@ impl App {
         if self.refused_while_running(profile_id) {
             return;
         }
-        if self.link(profile_id).is_some_and(|link| link.is_kv()) {
+        if !self.kind(profile_id).caps().explain {
             self.run_error = Some(NO_PLAN_FOR_REDIS.to_owned());
             return;
         }
@@ -341,25 +335,24 @@ impl App {
         self.record(profile_id, &sql);
         self.clear_results();
         self.query_sql = Some(sql.clone());
-        if self.link(profile_id).is_some_and(|link| link.is_kv()) {
-            self.send_kv(
+        match self.kind(profile_id) {
+            Kind::Redis => self.send_kv(
                 profile_id,
                 KvCommand::Execute {
                     query_id,
                     script: sql,
                     allow_write,
                 },
-            );
-            return;
+            ),
+            _ => self.send_to(
+                profile_id,
+                Command::Execute {
+                    query_id,
+                    sql,
+                    allow_write,
+                },
+            ),
         }
-        self.send_to(
-            profile_id,
-            Command::Execute {
-                query_id,
-                sql,
-                allow_write,
-            },
-        );
     }
     /// Sends the plan request under a new query id, retiring the results of the tab's query it
     /// replaces; the script is not filed in the log — a plan request is not a query the user ran.
