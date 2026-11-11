@@ -42,3 +42,4 @@ As a user on Linux or WSL without a Secret Service, I want to connect anyway by 
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-11 22:20 kanban-flow: implement on sonnet
 - 2026-11-11 22:27 kanban-flow: STOPPED for the overseer: no convergence after 3 rounds (architecture)
+- 2026-11-11 overseer: overrule the r2/r3 architecture finding: in egui 0.37 `Id::unique` is a deterministic hash (`Id::new` is its deprecated alias), so the modal id is stable across frames. Merged by hand.
