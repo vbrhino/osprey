@@ -47,3 +47,4 @@ As a user, I want a command my connection cannot run to fail visibly, so that a 
 - 2026-11-11 14:50 kanban-flow: implement on sonnet
 - 2026-11-11 15:00 kanban-flow: STOPPED for the overseer: implement ended rc=3 (no report)
 - 2026-11-11 overseer: the red verify was the shared target dir (.cargo/config.toml, removed from the repo); green in its own target (915). Back to implement for the report + reviews.
+- 2026-11-11 15:01 kanban-flow: implement on sonnet
