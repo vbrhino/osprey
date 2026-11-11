@@ -184,7 +184,9 @@ impl App {
             // A plan request carries no `allow_write`: on a read-only connection the worker keeps
             // every plan request inside the backstop transaction.
             Gate::Run { .. } => self.send_explain(profile_id, sql, true),
-            Gate::Confirm { kind, reason } => self.ask(profile_id, sql, kind, reason, Asked::ActualPlan),
+            Gate::Confirm { kind, reason } => {
+                self.ask(profile_id, sql, kind, reason, Asked::ActualPlan)
+            }
         }
     }
     /// Holds the request the tab on screen asked for and opens the connection it belongs to: the
@@ -208,7 +210,10 @@ impl App {
     }
     /// The saved profile of `profile_id`, as the store holds it.
     fn stored_profile(&self, profile_id: i64) -> Option<Profile> {
-        let profiles = self.store.as_ref().and_then(|store| store.profiles().ok())?;
+        let profiles = self
+            .store
+            .as_ref()
+            .and_then(|store| store.profiles().ok())?;
         profiles
             .into_iter()
             .find(|profile| profile.id == Some(profile_id))
@@ -255,9 +260,16 @@ impl App {
         true
     }
     /// Opens the question the gate wants asked, naming the database its script runs in, the
-    /// connection it goes back to, and what confirming it sends; the override is spent by the
-    /// question it was ticked for.
-    fn ask(&mut self, profile_id: i64, sql: String, kind: ConfirmKind, reason: String, asked: Asked) {
+    /// connection it goes back to, the tab whose query it is, and what confirming it sends; the
+    /// override is spent by the question it was ticked for.
+    fn ask(
+        &mut self,
+        profile_id: i64,
+        sql: String,
+        kind: ConfirmKind,
+        reason: String,
+        asked: Asked,
+    ) {
         if let Some(link) = self.link_mut(profile_id) {
             link.override_on = false;
         }
@@ -269,6 +281,7 @@ impl App {
             dialog: ConfirmDialog::new(sql, database, kind, reason),
             asked,
             profile_id,
+            tab: self.tabs.active().id,
         });
     }
     /// Starts the query of a run or a plan request in the tab on screen, under the id the session of
@@ -300,11 +313,14 @@ impl App {
         self.record(profile_id, &sql);
         self.clear_results();
         self.query_sql = Some(sql.clone());
-        self.send_to(profile_id, Command::Execute {
-            query_id,
-            sql,
-            allow_write,
-        });
+        self.send_to(
+            profile_id,
+            Command::Execute {
+                query_id,
+                sql,
+                allow_write,
+            },
+        );
     }
     /// Sends the plan request under a new query id, retiring the results of the tab's query it
     /// replaces; the script is not filed in the log — a plan request is not a query the user ran.
@@ -312,9 +328,7 @@ impl App {
         // An actual plan runs its script and went through the gate like a run, so it spends the
         // write override like a run; an estimated plan runs nothing and leaves the tick for the run
         // it was ticked for.
-        if actual
-            && let Some(link) = self.link_mut(profile_id)
-        {
+        if actual && let Some(link) = self.link_mut(profile_id) {
             link.override_on = false;
         }
         self.run_error = None;
@@ -323,11 +337,14 @@ impl App {
         };
         self.clear_results();
         self.query_sql = Some(sql.clone());
-        self.send_to(profile_id, Command::Explain {
-            query_id,
-            sql,
-            actual,
-        });
+        self.send_to(
+            profile_id,
+            Command::Explain {
+                query_id,
+                sql,
+                actual,
+            },
+        );
     }
     /// Retires what the results area showed of the query before: the next one starts at its first
     /// tab, with its own widths and its own cell open. The tab keeps what it pinned.

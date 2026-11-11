@@ -480,7 +480,9 @@ fn a_replaced_block_takes_the_buffer() {
 fn a_block_run_replaces_the_buffer_and_goes_through_the_gate() {
     let (mut app, sent, _events) = app_on_test_channels();
     connect_as(&mut app, Environment::Production, false, "reporting");
-    link_mut(&mut app).confirm_writes.insert("reporting".to_owned(), true);
+    link_mut(&mut app)
+        .confirm_writes
+        .insert("reporting".to_owned(), true);
 
     app.apply_ai_action(AiAction::Run("DELETE FROM dbo.Orders".to_owned()));
 

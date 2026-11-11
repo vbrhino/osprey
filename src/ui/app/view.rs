@@ -164,7 +164,12 @@ impl App {
         };
 
         let profile = &link.profile;
-        let server = link.session.server.as_deref().unwrap_or_default().to_owned();
+        let server = link
+            .session
+            .server
+            .as_deref()
+            .unwrap_or_default()
+            .to_owned();
         let color = profile_color(profile);
         let database = link
             .session
@@ -246,9 +251,7 @@ impl App {
             return;
         }
         ui.horizontal(|ui| {
-            if read_only
-                && let Some(link) = self.active_link_mut()
-            {
+            if read_only && let Some(link) = self.active_link_mut() {
                 ui.checkbox(&mut link.override_on, OVERRIDE);
             }
             if running && (ui.button(CANCEL).clicked() || escape_pressed(ui)) {
@@ -257,8 +260,8 @@ impl App {
         });
     }
     /// The dialog of the request the gate wants asked about: its answer sends that request to the
-    /// connection it was asked for, whichever tab is on screen when it is answered, or drops it
-    /// without a command and without a line in the log.
+    /// connection it was asked for and runs it in the tab that asked, whichever tab is on screen
+    /// when it is answered, or drops it without a command and without a line in the log.
     pub(super) fn show_confirm(&mut self, ui: &mut egui::Ui) {
         let Some(mut question) = self.confirm.take() else {
             return;
@@ -266,22 +269,44 @@ impl App {
         match question.dialog.show(ui.ctx()) {
             // Only the override lets a write through a gate: a write question confirms a write the
             // connection itself already allows.
-            Some(true) => match question.asked {
-                Asked::Run => {
-                    let allow_write = question.dialog.kind() == ConfirmKind::Override;
-                    self.send_run(
-                        question.profile_id,
-                        question.dialog.sql().to_owned(),
-                        allow_write,
-                    );
+            Some(true) => {
+                // The script was agreed to in its own tab: a run that started in the tab now on
+                // screen would put its rows in another connection's buffer.
+                self.show_tab(question.tab);
+                match question.asked {
+                    Asked::Run => {
+                        let allow_write = question.dialog.kind() == ConfirmKind::Override;
+                        self.send_run(
+                            question.profile_id,
+                            question.dialog.sql().to_owned(),
+                            allow_write,
+                        );
+                    }
+                    Asked::ActualPlan => {
+                        self.send_explain(
+                            question.profile_id,
+                            question.dialog.sql().to_owned(),
+                            true,
+                        );
+                    }
                 }
-                Asked::ActualPlan => {
-                    self.send_explain(question.profile_id, question.dialog.sql().to_owned(), true);
-                }
-            },
+            }
             Some(false) => {}
             None => self.confirm = Some(question),
         }
+    }
+    /// Shows the tab `id` again and says whether a tab of that id is still there: the strip keeps
+    /// no lookup by id, so the app walks it the way a click on the strip does.
+    fn show_tab(&mut self, id: u64) -> bool {
+        let last = self.tabs.saved().len();
+        for index in 0..last {
+            self.tabs.select(index);
+            if self.tabs.active().id == id {
+                self.active_profile_id();
+                return true;
+            }
+        }
+        false
     }
     /// The saved connections, and the attempt one of them asks for; the only way in while no
     /// connection is open.

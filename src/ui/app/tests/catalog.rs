@@ -691,7 +691,10 @@ fn the_tree_writes_confirm_writes_for_the_database_it_names() {
         Some(false),
         "the same entry turns it over again"
     );
-    assert_eq!(link_mut(&mut app).confirm_writes.get("reporting"), Some(&false));
+    assert_eq!(
+        link_mut(&mut app).confirm_writes.get("reporting"),
+        Some(&false)
+    );
 
     app.apply_explorer_action(ExplorerAction::SetConfirmWrites {
         database: "master".to_owned(),

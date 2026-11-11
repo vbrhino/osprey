@@ -127,13 +127,11 @@ impl App {
             server_name: server_name.clone(),
             database: database.to_owned(),
         };
-        let favorite = !self
-            .link(profile_id)
-            .is_some_and(|link| {
-                link.favorites
-                    .get(database)
-                    .is_some_and(|tables| tables.contains(table))
-            });
+        let favorite = !self.link(profile_id).is_some_and(|link| {
+            link.favorites
+                .get(database)
+                .is_some_and(|tables| tables.contains(table))
+        });
         match self
             .store
             .as_ref()

@@ -76,12 +76,14 @@ enum Asked {
     ActualPlan,
 }
 
-/// The question the run gate wants asked, what confirming it sends, and the connection it was
-/// asked for: the answer goes back to that link, whichever tab is on screen when it is given.
+/// The question the run gate wants asked, what confirming it sends, and the connection and the tab
+/// it was asked for: the answer goes back to that link and runs in that tab, whichever tab is on
+/// screen when it is given.
 struct Question {
     dialog: ConfirmDialog,
     asked: Asked,
     profile_id: i64,
+    tab: u64,
 }
 
 /// A run the app asked for in a tab whose connection is not open: it goes out when that connection
@@ -232,7 +234,12 @@ impl App {
         let ai_ctx = cc.egui_ctx.clone();
         let (store, store_error) = open_store(Store::open_default);
         Self::with_worker(
-            Box::new(move || worker::spawn({ let ctx = ctx.clone(); move || ctx.request_repaint() })),
+            Box::new(move || {
+                worker::spawn({
+                    let ctx = ctx.clone();
+                    move || ctx.request_repaint()
+                })
+            }),
             runner::spawn(move || ai_ctx.request_repaint()),
             store,
             store_error,
@@ -340,6 +347,10 @@ impl App {
         if self.link_index(profile_id).is_none() {
             return;
         }
+        // A connection that names itself is only ready to run once its session has taken that
+        // answer, which happens below: the DB thread sends `Connected` and `ContextChanged` in one
+        // go, so the run waiting for this connection is asked for after the session moved.
+        let names_itself = matches!(&event, Event::Connected { .. } | Event::ContextChanged(_));
         match event {
             // The tree answers the asks of its own nodes; the databases it lists carry the
             // confirm-before-write settings its menus show.
@@ -420,7 +431,6 @@ impl App {
                 self.retire_run_state(profile_id);
                 self.with_link(profile_id, |_, link| link.explorer.reset());
                 self.request_databases(profile_id);
-                self.run_pending();
             }
             Event::Disconnected => {
                 self.profiles.set_error(None);
@@ -438,7 +448,6 @@ impl App {
                 self.set_history(loaded);
                 self.reload_favorites(profile_id, &key.server_name);
                 self.request_catalog(profile_id, key);
-                self.run_pending();
             }
             Event::UseFailed {
                 ref database,
@@ -472,7 +481,10 @@ impl App {
                     },
                 );
             }
-            Event::QueryFailed { query_id, ref message } => {
+            Event::QueryFailed {
+                query_id,
+                ref message,
+            } => {
                 self.finish_tab(profile_id, query_id, Status::Failed(message.clone()));
             }
         }
@@ -482,6 +494,9 @@ impl App {
                 link.cancelling = false;
             }
         });
+        if names_itself {
+            self.run_pending();
+        }
     }
 
     /// Files the objects of one catalog answer under the database they were read from.
@@ -508,7 +523,13 @@ impl App {
     }
 
     /// Opens a result set of the running query in the tab that ran it.
-    fn begin_set(&mut self, profile_id: i64, query_id: u64, set_index: usize, columns: &[ColumnMeta]) {
+    fn begin_set(
+        &mut self,
+        profile_id: i64,
+        query_id: u64,
+        set_index: usize,
+        columns: &[ColumnMeta],
+    ) {
         if let Some(tab) = self.streaming(profile_id, query_id) {
             *set_at(tab, set_index) = ResultSet::new(columns.to_vec());
         }
@@ -522,9 +543,9 @@ impl App {
         // its own reducer — the latest query, still running — taken from the chunk before it moves,
         // so a chunk whose tab the user closed is counted too and one of a query the session no
         // longer runs is counted nowhere.
-        let counted = self.link(profile_id).is_some_and(|link| {
-            query_id == link.session.query_id && link.session.is_running()
-        });
+        let counted = self
+            .link(profile_id)
+            .is_some_and(|link| query_id == link.session.query_id && link.session.is_running());
         let limit = self.append_limit;
         let received = rows.row_count() as u64;
         if let Some(tab) = self.streaming(profile_id, query_id) {
@@ -643,7 +664,9 @@ impl App {
         if ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::P)) {
             self.palette.open();
         }
-        let chosen = self.palette.show(ctx, cached_objects(self.active, &self.links));
+        let chosen = self
+            .palette
+            .show(ctx, cached_objects(self.active, &self.links));
         if let Some(action) = chosen {
             self.apply_palette_action(action);
         }

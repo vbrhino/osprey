@@ -705,8 +705,8 @@ fn pinning_keeps_the_set_on_screen_and_not_the_first_of_the_tab() {
     );
 }
 
-// a definition is read next to the query that led to it: replacing the buffer, or titling the new
-// tab after the query, loses what the user was typing.
+// a definition is read next to the query that led to it: replacing the buffer, titling the new tab
+// after the query, or binding the new tab to another connection loses what the user was working on.
 #[test]
 fn a_definition_answer_opens_a_new_tab_titled_after_the_object() {
     let (mut app, sent, events) = app_on_test_channels();
@@ -726,9 +726,16 @@ fn a_definition_answer_opens_a_new_tab_titled_after_the_object() {
     assert_eq!(
         app.tabs.saved(),
         [
-            saved("Query 1", "SELECT 1"),
-            saved("orders", "CREATE VIEW dbo.orders AS SELECT 1;")
-        ]
+            SavedTab {
+                profile_id: Some(STORED_PROFILE),
+                ..saved("Query 1", "SELECT 1")
+            },
+            SavedTab {
+                profile_id: Some(STORED_PROFILE),
+                ..saved("orders", "CREATE VIEW dbo.orders AS SELECT 1;")
+            }
+        ],
+        "the source tab is bound to the connection its query ran on"
     );
 }
 
@@ -913,7 +920,9 @@ fn a_refusal_is_forgotten_by_the_next_request_that_goes_through() {
 fn a_refusal_is_forgotten_by_a_run_that_goes_through_the_gate() {
     let (mut app, sent, events) = app_on_test_channels();
     connect_as(&mut app, Environment::Production, false, "reporting");
-    link_mut(&mut app).confirm_writes.insert("reporting".to_owned(), true);
+    link_mut(&mut app)
+        .confirm_writes
+        .insert("reporting".to_owned(), true);
     connected_query(&mut app, "SELECT 1");
     sent_execute(&sent);
     app.tabs.add();

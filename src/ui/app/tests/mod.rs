@@ -159,10 +159,7 @@ fn queued_spawner(workers: &Workers) -> Box<dyn FnMut() -> WorkerHandle> {
 
 /// An app that spawns every connection it opens on a fake worker of its own, on `store` and the
 /// reason it is not the file; it has no connection open yet.
-fn app_on_workers(
-    store: Option<Store>,
-    store_error: Option<String>,
-) -> (App, Workers) {
+fn app_on_workers(store: Option<Store>, store_error: Option<String>) -> (App, Workers) {
     let workers = Workers::default();
     let mut app = App::with_worker(
         queued_spawner(&workers),
@@ -188,14 +185,24 @@ fn app_on_channels(
     (app, sent, events)
 }
 
+/// Opens `profile` through the app on a fake worker of its own and lets that worker report its
+/// server; returns the ends of that worker, with the `Connect` the app sent already spent.
+fn open_connection(app: &mut App, workers: &Workers, profile: Profile) -> WorkerEnds {
+    app.connect(profile);
+    let (sent, events) = workers.last().expect("the worker of the new connection");
+    sent.try_iter().for_each(drop);
+    events
+        .send(Event::Connected {
+            server: SERVER.to_owned(),
+        })
+        .unwrap();
+    app.drain_events();
+    (sent, events)
+}
+
 /// Opens a second connection for `profile` through the app, on a fake worker of its own, and lets
 /// that worker report it is on `example.test` in `database`; returns the ends of that worker.
-fn connect(
-    app: &mut App,
-    workers: &Workers,
-    profile: Profile,
-    database: &str,
-) -> WorkerEnds {
+fn connect(app: &mut App, workers: &Workers, profile: Profile, database: &str) -> WorkerEnds {
     app.connect(profile);
     let (sent, events) = workers.last().expect("the worker of the new connection");
     events
@@ -204,7 +211,9 @@ fn connect(
         })
         .unwrap();
     if !database.is_empty() {
-        events.send(Event::ContextChanged(test_key(database))).unwrap();
+        events
+            .send(Event::ContextChanged(test_key(database)))
+            .unwrap();
     }
     app.drain_events();
     (sent, events)
@@ -228,12 +237,14 @@ fn new_link(handle: WorkerHandle, profile: Profile) -> Link {
 
 /// The connection the tab on screen runs its queries on: what a single-connection test works on.
 fn link(app: &App) -> &Link {
-    app.active_link().expect("the connection of the tab on screen")
+    app.active_link()
+        .expect("the connection of the tab on screen")
 }
 
 /// The connection the tab on screen runs its queries on, to change.
 fn link_mut(app: &mut App) -> &mut Link {
-    app.active_link_mut().expect("the connection of the tab on screen")
+    app.active_link_mut()
+        .expect("the connection of the tab on screen")
 }
 
 /// An AI thread that is not there: its commands go nowhere and it answers nothing, which is what

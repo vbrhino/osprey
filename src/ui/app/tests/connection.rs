@@ -122,7 +122,9 @@ fn connecting_a_profile_sends_its_configuration_and_keeps_no_password() {
 
     app.apply_action(ProfileAction::Connect(typed.clone()));
 
-    let (sent, _events) = workers.last().expect("the connection runs on a worker of its own");
+    let (sent, _events) = workers
+        .last()
+        .expect("the connection runs on a worker of its own");
     let Command::Connect(cfg) = sent.try_recv().expect("Connect sends Command::Connect") else {
         panic!("the manager's Connect asks the worker to connect");
     };
@@ -138,7 +140,8 @@ fn connecting_a_profile_sends_its_configuration_and_keeps_no_password() {
     let mut kept = typed.clone();
     kept.cfg.password.clear();
     assert_eq!(
-        link(&app).profile, kept,
+        link(&app).profile,
+        kept,
         "the connected profile keeps no password"
     );
 }
@@ -166,7 +169,8 @@ fn connecting_a_saved_profile_takes_its_password_from_the_keychain() {
         "the keychain entry opens the connection"
     );
     assert_eq!(
-        link(&app).profile.cfg.password, "",
+        link(&app).profile.cfg.password,
+        "",
         "the app itself keeps no password"
     );
 
@@ -183,7 +187,10 @@ fn connecting_a_saved_profile_takes_its_password_from_the_keychain() {
     let Command::Connect(cfg) = sent.try_recv().expect("the second attempt goes out") else {
         panic!("the manager's Connect asks the worker to connect");
     };
-    assert_eq!(cfg.password, "", "a profile without a keychain entry has no password");
+    assert_eq!(
+        cfg.password, "",
+        "a profile without a keychain entry has no password"
+    );
 }
 
 // a keychain that cannot be read must not open a connection without a password: the worker
@@ -205,7 +212,10 @@ fn a_keychain_that_fails_shows_the_reason_and_connects_nothing() {
     )));
 
     assert!(workers.last().is_none(), "no thread was started for it");
-    assert!(app.links.is_empty(), "a failed attempt leaves no open connection");
+    assert!(
+        app.links.is_empty(),
+        "a failed attempt leaves no open connection"
+    );
     assert!(shows(&mut app, "keychain: cannot unlock the keychain"));
 }
 
@@ -230,7 +240,10 @@ fn a_connect_failure_closes_its_link_and_is_shown_in_the_manager() {
         .unwrap();
     app.drain_events();
 
-    assert!(app.links.is_empty(), "a failed attempt leaves no open connection");
+    assert!(
+        app.links.is_empty(),
+        "a failed attempt leaves no open connection"
+    );
     assert!(
         shows(&mut app, "tcp connect failed"),
         "the failure is shown where the connection was asked for"
@@ -269,11 +282,13 @@ fn disconnecting_retires_the_connected_profile_and_the_failure_before_it() {
         .unwrap();
     app.drain_events();
     assert_eq!(
-        link(&app).profile.name, "acerta",
+        link(&app).profile.name,
+        "acerta",
         "an open connection has a profile"
     );
 
-    app.profiles.set_error(Some("tcp connect failed".to_owned()));
+    app.profiles
+        .set_error(Some("tcp connect failed".to_owned()));
     events.send(Event::Disconnected).unwrap();
     app.drain_events();
 
@@ -317,7 +332,13 @@ fn the_bar_names_the_connected_profile_and_its_read_only_state() {
 fn a_writable_profile_without_a_folder_is_named_without_the_chip() {
     let (mut app, _sent, _events) = app_on_test_channels();
     link_mut(&mut app).session.server = Some("Microsoft SQL Server 2022".to_owned());
-    link_mut(&mut app).profile = profile(Some(STORED_PROFILE), "", "acerta", Environment::Acceptance, false);
+    link_mut(&mut app).profile = profile(
+        Some(STORED_PROFILE),
+        "",
+        "acerta",
+        Environment::Acceptance,
+        false,
+    );
 
     let drawn = texts(|ui| app.show_connection(ui));
     assert!(names(&drawn, "acerta"), "{drawn:?}");
@@ -339,7 +360,8 @@ fn a_writable_profile_without_a_folder_is_named_without_the_chip() {
 #[test]
 fn the_bar_names_the_database_its_queries_run_in() {
     let (mut app, _sent, events) = app_on_test_channels();
-    link_mut(&mut app).profile = profile(Some(STORED_PROFILE), "", "acerta", Environment::Test, false);
+    link_mut(&mut app).profile =
+        profile(Some(STORED_PROFILE), "", "acerta", Environment::Test, false);
     link_mut(&mut app).session.server = Some("Microsoft SQL Server 2022".to_owned());
 
     let drawn = texts(|ui| app.show_connection(ui));
@@ -364,7 +386,8 @@ fn the_bar_names_the_database_its_queries_run_in() {
 fn the_bar_shows_the_server_line_in_weak_text() {
     let (mut app, _sent, _events) = app_on_test_channels();
     link_mut(&mut app).session.server = Some("Microsoft SQL Server 2022".to_owned());
-    link_mut(&mut app).profile = profile(Some(STORED_PROFILE), "", "acerta", Environment::Test, false);
+    link_mut(&mut app).profile =
+        profile(Some(STORED_PROFILE), "", "acerta", Environment::Test, false);
 
     let drawn = colored(|ui| app.show_connection(ui));
     let server = drawn
@@ -384,7 +407,13 @@ fn the_bar_shows_the_server_line_in_weak_text() {
 fn the_bar_pills_the_environment_in_the_profile_colour() {
     let (mut app, _sent, _events) = app_on_test_channels();
     link_mut(&mut app).session.server = Some("Microsoft SQL Server 2022".to_owned());
-    let mut acc = profile(Some(STORED_PROFILE), "", "acerta", Environment::Acceptance, false);
+    let mut acc = profile(
+        Some(STORED_PROFILE),
+        "",
+        "acerta",
+        Environment::Acceptance,
+        false,
+    );
     acc.color = Some([0x12, 0x34, 0x56]);
     link_mut(&mut app).profile = acc.clone();
     let color = profile_color(&acc);
@@ -411,7 +440,13 @@ fn only_a_production_profile_lines_the_bar_in_its_colour() {
     let (mut app, _sent, _events) = app_on_test_channels();
     link_mut(&mut app).session.server = Some("Microsoft SQL Server 2022".to_owned());
 
-    let mut prod = profile(Some(STORED_PROFILE), "", "acerta", Environment::Production, true);
+    let mut prod = profile(
+        Some(STORED_PROFILE),
+        "",
+        "acerta",
+        Environment::Production,
+        true,
+    );
     prod.color = Some([0x12, 0x34, 0x56]);
     link_mut(&mut app).profile = prod.clone();
     let drawn = rects(|ui| app.show_connection(ui));
@@ -600,4 +635,99 @@ fn deleting_a_profile_removes_its_row_and_its_password() {
     assert!(!names.iter().any(|name| name == "acerta"), "{names:?}");
     assert_eq!(stored_password(741), None, "the entry goes with the row");
     assert!(!shows(&mut app, "acerta"), "the list shows the row is gone");
+}
+
+// a connection joins the ones that are open instead of replacing them: closing the other one drops
+// the query the user is still watching on that server.
+#[test]
+fn connecting_a_second_profile_keeps_the_first_open_on_its_own_worker() {
+    let (mut app, workers) = app_on_test_workers();
+    let (_sent_shop, events_shop) = connect(
+        &mut app,
+        &workers,
+        profile(Some(61), "", "shop", Environment::Test, false),
+        "shop",
+    );
+    let (sent_orders, _events_orders) = connect(
+        &mut app,
+        &workers,
+        profile(Some(62), "", "orders", Environment::Test, false),
+        "reporting",
+    );
+
+    assert_eq!(app.links.len(), 2, "both connections are open");
+    assert!(
+        matches!(sent_orders.try_iter().next(), Some(Command::Connect(_))),
+        "the second connection was asked of a worker of its own"
+    );
+
+    events_shop
+        .send(Event::ContextChanged(test_key("warehouse")))
+        .unwrap();
+    app.drain_events();
+
+    assert_eq!(
+        app.link(61).expect("the first connection").session.context,
+        Some(test_key("warehouse")),
+        "the first connection follows its own worker"
+    );
+    assert_eq!(
+        app.link(62).expect("the second connection").session.context,
+        Some(test_key("reporting")),
+        "and the second connection its own"
+    );
+}
+
+// Disconnect closes the connection of the tab on screen, and its tabs keep the rows they already
+// have: emptying that grid throws away the result the user still wants to read.
+#[test]
+fn disconnecting_closes_the_active_connection_and_keeps_the_results_of_its_tabs() {
+    let (mut app, workers) = app_on_test_workers();
+    let (_sent_shop, events_shop) = connect(
+        &mut app,
+        &workers,
+        profile(Some(63), "", "shop", Environment::Test, false),
+        "shop",
+    );
+    app.run("SELECT a FROM dbo.orders".to_owned());
+    let query = app.link(63).expect("the first connection").session.query_id;
+    events_shop
+        .send(Event::ResultStarted {
+            query_id: query,
+            set_index: 0,
+            columns: columns(1),
+        })
+        .unwrap();
+    events_shop
+        .send(Event::Rows {
+            query_id: query,
+            set_index: 0,
+            rows: chunk(1, 4, "x"),
+        })
+        .unwrap();
+    app.drain_events();
+    let (_sent_orders, _events_orders) = connect(
+        &mut app,
+        &workers,
+        profile(Some(64), "", "orders", Environment::Test, false),
+        "reporting",
+    );
+
+    app.tabs.select(0);
+    app.disconnect();
+    events_shop.send(Event::Disconnected).unwrap();
+    app.drain_events();
+
+    assert_eq!(
+        app.links.len(),
+        1,
+        "only the connection of the tab on screen closes"
+    );
+    assert!(app.link(64).is_some(), "the other connection stays open");
+    app.tabs.select(0);
+    assert_eq!(
+        app.tabs.active().sets[0].row_count(),
+        4,
+        "the tab of the closed connection keeps its rows"
+    );
 }

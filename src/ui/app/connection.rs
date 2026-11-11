@@ -23,7 +23,9 @@ impl App {
     /// The place of the link of `profile_id` in the app's open connections, None when that profile
     /// is not open.
     pub(super) fn link_index(&self, profile_id: i64) -> Option<usize> {
-        self.links.iter().position(|link| link_id(link) == profile_id)
+        self.links
+            .iter()
+            .position(|link| link_id(link) == profile_id)
     }
 
     /// The open connection of `profile_id`, None when that profile is not open.
@@ -33,7 +35,9 @@ impl App {
 
     /// The open connection of `profile_id`, None when that profile is not open.
     pub(super) fn link_mut(&mut self, profile_id: i64) -> Option<&mut Link> {
-        self.links.iter_mut().find(|link| link_id(link) == profile_id)
+        self.links
+            .iter_mut()
+            .find(|link| link_id(link) == profile_id)
     }
 
     /// The connection the tab on screen runs its queries on: None when that tab belongs to no

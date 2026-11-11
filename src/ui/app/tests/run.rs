@@ -45,74 +45,196 @@ fn a_command_to_a_stopped_db_thread_fails_the_query() {
     drop(sent);
 
     connected_query(&mut app, "SELECT 1");
-    assert!(matches!(link_mut(&mut app).session.status, Status::Failed(_)));
+    assert!(matches!(
+        link_mut(&mut app).session.status,
+        Status::Failed(_)
+    ));
 }
 
-// a run whose tab belongs to another connection would run this server's query in that other tab
-// and file a script the user never ran in the log: the app refuses it, sends nothing, and leaves
-// the session and the tab as they were.
+// a run never starts in a tab of another connection: the tab the question was asked in is closed,
+// and running the agreed script in the tab now on screen would file its rows in another server's
+// buffer and its script in another database's log.
 #[test]
-fn a_run_in_a_tab_of_another_connection_is_refused() {
-    let (mut app, sent, _events) = app_on_test_channels();
-    connect_to(&mut app, "example.test", "shop");
-    let last = Status::Done {
-        rows: 3,
-        elapsed: Duration::from_millis(10),
-    };
-    link_mut(&mut app).session.status = last.clone();
-    app.tabs.add_for(Some(5));
-    let history = store(&app)
-        .history(&test_key("shop"), "", 10)
-        .expect("the log reads");
+fn a_question_whose_tab_is_closed_runs_in_no_tab() {
+    let (mut app, workers) = app_on_test_workers();
+    let (sent_shop, _events_shop) = connect(
+        &mut app,
+        &workers,
+        profile(Some(43), "", "shop", Environment::Production, false),
+        "reporting",
+    );
+    let (sent_orders, _events_orders) = connect(
+        &mut app,
+        &workers,
+        profile(Some(44), "", "orders", Environment::Production, false),
+        "sandbox",
+    );
+    app.tabs.select(0);
+    app.run("DELETE FROM t".to_owned());
+    assert!(app.confirm.is_some(), "prod asks before it writes");
+    let last = app
+        .link(43)
+        .expect("the connection the question was asked on")
+        .session
+        .status
+        .clone();
 
-    app.run("SELECT id FROM dbo.orders".to_owned());
-
-    assert!(sent.try_recv().is_err(), "nothing goes out");
+    app.tabs.close(0);
     assert_eq!(
-        link_mut(&mut app).session.status, last,
-        "the session keeps its last query"
+        app.tabs.active().profile_id,
+        Some(44),
+        "the tab now on screen belongs to the other connection"
+    );
+
+    let ctx = egui::Context::default();
+    frame_of(|ui| app.show_confirm(ui), &ctx, Vec::new());
+    let confirm = text_center(&ctx, |ui| app.show_confirm(ui), "Confirm");
+    frame_of(|ui| app.show_confirm(ui), &ctx, press_and_release(confirm));
+
+    assert!(
+        no_run_sent(&sent_shop),
+        "the answered question sends nothing"
+    );
+    assert!(
+        no_run_sent(&sent_orders),
+        "and least of all to the connection now on screen"
+    );
+    assert_eq!(
+        app.link(43)
+            .expect("the connection the question was asked on")
+            .session
+            .status,
+        last,
+        "its session keeps its last query"
     );
     assert_eq!(
         app.tabs.active().status,
         Status::Idle,
-        "the tab is left alone"
+        "the tab on screen is left alone"
     );
     assert!(
         names(&texts(|ui| app.show_status(ui)), TAB_OF_ANOTHER_CONNECTION),
         "the refusal is on the status line"
     );
-    assert_eq!(
+    assert!(
         store(&app)
-            .history(&test_key("shop"), "", 10)
-            .expect("the log reads"),
-        history,
+            .history(&test_key("reporting"), "", 10)
+            .expect("the log reads")
+            .is_empty(),
         "a refused run is not filed in the log"
     );
 }
 
-// a plan request for a tab of another connection is refused the same way: an estimated plan runs
-// nothing, so it is the request the worker would answer with a plan no tab holds.
+// a tab keeps its query across a closed connection: running in it opens that connection first and
+// runs the script once the server names the database it runs in, instead of losing what the user
+// pressed Run on.
 #[test]
-fn a_plan_request_in_a_tab_of_another_connection_is_refused() {
-    let (mut app, sent, _events) = app_on_test_channels();
-    connect_to(&mut app, "example.test", "shop");
-    let last = Status::Done {
-        rows: 1,
-        elapsed: Duration::from_millis(2),
-    };
-    link_mut(&mut app).session.status = last.clone();
-    app.tabs.add_for(Some(5));
+fn a_run_in_a_tab_of_a_closed_connection_opens_it_and_runs_when_it_is_connected() {
+    let store = Store::open_in_memory().expect("in memory store");
+    store
+        .save_profile(&profile(Some(45), "", "shop", Environment::Test, false))
+        .expect("the profile is saved");
+    let (mut app, workers) = app_on_workers(Some(store), None);
+    app.tabs.active().profile_id = Some(45);
 
-    app.explain("SELECT id FROM dbo.orders".to_owned(), false);
+    app.run("SELECT id FROM dbo.orders".to_owned());
+    let (sent, events) = workers.last().expect("the connection the run asked for");
+    assert!(no_run_sent(&sent), "the run waits for its connection");
 
-    assert!(no_run_sent(&sent), "no plan request goes out");
+    events
+        .send(Event::Connected {
+            server: SERVER.to_owned(),
+        })
+        .unwrap();
+    events
+        .send(Event::ContextChanged(test_key("shop")))
+        .unwrap();
+    app.drain_events();
+
     assert_eq!(
-        link_mut(&mut app).session.status, last,
-        "the session keeps its last query"
+        sent_execute(&sent).0,
+        "SELECT id FROM dbo.orders",
+        "the run goes out when its connection is there"
+    );
+    assert_eq!(
+        app.tabs.active().status,
+        Status::Running { rows: 0 },
+        "and starts in the tab that asked for it"
+    );
+}
+
+// two connections stream at once: the rows of a query belong to the tab of the connection that ran
+// it, and every link drains its own channel, so one slow server does not hold up the other's grid.
+#[test]
+fn rows_of_a_query_land_in_the_tab_of_their_connection_while_another_runs() {
+    let (mut app, workers) = app_on_test_workers();
+    let (_sent_shop, events_shop) = connect(
+        &mut app,
+        &workers,
+        profile(Some(46), "", "shop", Environment::Test, false),
+        "shop",
+    );
+    app.run("SELECT a FROM dbo.orders".to_owned());
+    let shop_query = app.link(46).expect("the first connection").session.query_id;
+
+    let (_sent_orders, events_orders) = connect(
+        &mut app,
+        &workers,
+        profile(Some(47), "", "orders", Environment::Test, false),
+        "reporting",
+    );
+    app.run("SELECT b FROM dbo.customers".to_owned());
+    let orders_query = app
+        .link(47)
+        .expect("the second connection")
+        .session
+        .query_id;
+
+    events_shop
+        .send(Event::ResultStarted {
+            query_id: shop_query,
+            set_index: 0,
+            columns: columns(1),
+        })
+        .unwrap();
+    events_shop
+        .send(Event::Rows {
+            query_id: shop_query,
+            set_index: 0,
+            rows: chunk(1, 3, "x"),
+        })
+        .unwrap();
+    events_orders
+        .send(Event::ResultStarted {
+            query_id: orders_query,
+            set_index: 0,
+            columns: columns(1),
+        })
+        .unwrap();
+    events_orders
+        .send(Event::Rows {
+            query_id: orders_query,
+            set_index: 0,
+            rows: chunk(1, 5, "y"),
+        })
+        .unwrap();
+    app.drain_events();
+
+    assert_eq!(
+        app.tabs.active().sets[0].row_count(),
+        5,
+        "the rows of the second connection land in its own tab"
+    );
+    app.tabs.select(0);
+    assert_eq!(
+        app.tabs.active().sets[0].row_count(),
+        3,
+        "while the first connection fills its own tab"
     );
     assert!(
-        names(&texts(|ui| app.show_status(ui)), TAB_OF_ANOTHER_CONNECTION),
-        "the refusal is on the status line"
+        app.link(46).is_some_and(|link| link.session.is_running())
+            && app.link(47).is_some_and(|link| link.session.is_running()),
+        "both connections still run their own query"
     );
 }
 
@@ -296,8 +418,10 @@ fn on_exit_ends_every_db_thread() {
                 move || ctx.request_repaint()
             });
             let commands = handle.commands.clone();
-            app.links
-                .push(new_link(handle, profile(Some(*id), "", "acerta", Environment::Test, false)));
+            app.links.push(new_link(
+                handle,
+                profile(Some(*id), "", "acerta", Environment::Test, false),
+            ));
             commands
         })
         .collect();
