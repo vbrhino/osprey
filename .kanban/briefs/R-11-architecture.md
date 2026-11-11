@@ -35,6 +35,22 @@ abstractions, traits, generics nobody needs) is a finding as much as a gap.
 - The change is on this branch: `git log --oneline -5`, `git diff main...HEAD`.
 - You may run `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test -q`.
 
+## This is a re-review (convergence rule)
+Your previous findings are below. Judge ONLY whether they are fixed, and whether the fix introduced a new defect.
+Do not raise new findings about code that did not change since then. Unfixed or newly broken = rework; otherwise accept.
+
+# R-11 review — architecture (r2)
+
+No commit since r1 (HEAD fc32bc3, worktree clean); the diff is unchanged. Both r1 defects remain:
+
+- src/ui/conn_tree.rs:188 — still `if !link.kind().caps().catalog` to pick KeyTree vs Explorer. Unfixed: a cap stands in for an engine-specific UI choice; Elasticsearch would get the KeyTree.
+- src/ui/app/run.rs:338, src/ui/app/connection.rs:241 — still `Kind::Redis => kv, _ => sql`. Unfixed: wildcard sends SQL commands for any other engine; no compiler help for a third engine.
+
+The r1 no-action notes stand.
+
+VERDICT: rework
+
+
 ## Report
 Findings as a short list: file:line — problem — why it matters. Only actionable findings; no praise.
 Then one line exactly: `VERDICT: accept` or `VERDICT: rework` (rework only for real defects in this facet, not taste).
