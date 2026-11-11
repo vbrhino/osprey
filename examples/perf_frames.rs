@@ -112,18 +112,8 @@ struct ExplorerState {
 /// Runs the selected scenarios, printing a JSON line per scenario to stdout and a table to stderr.
 fn main() -> Result<(), Box<dyn Error>> {
     let only = env::var("PERF_ONLY").ok();
-    if let Some(name) = &only
-        && !SCENARIOS.iter().any(|scenario| scenario.name == name)
-    {
-        return Err(format!("PERF_ONLY: unknown scenario `{name}`").into());
-    }
-    let frames_override = match env::var("PERF_RUNS") {
-        Ok(value) => match value.parse::<usize>() {
-            Ok(frames) if frames > 0 => Some(frames),
-            _ => return Err(format!("PERF_RUNS: `{value}` is not a positive number").into()),
-        },
-        Err(_) => None,
-    };
+    check_only(only.as_deref())?;
+    let frames_override = parse_frames(env::var("PERF_RUNS").ok().as_deref())?;
     let mut out = match env::var("PERF_OUT") {
         Ok(path) => Some(OpenOptions::new().create(true).append(true).open(path)?),
         Err(_) => None,
@@ -158,6 +148,27 @@ fn main() -> Result<(), Box<dyn Error>> {
         );
     }
     Ok(())
+}
+
+/// Fails when `only` names no scenario.
+fn check_only(only: Option<&str>) -> Result<(), String> {
+    match only {
+        Some(name) if !SCENARIOS.iter().any(|scenario| scenario.name == name) => {
+            Err(format!("PERF_ONLY: unknown scenario `{name}`"))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The frames per scenario `PERF_RUNS` asks for; fails when it is not a positive number.
+fn parse_frames(value: Option<&str>) -> Result<Option<usize>, String> {
+    match value {
+        None => Ok(None),
+        Some(value) => match value.parse::<usize>() {
+            Ok(frames) if frames > 0 => Ok(Some(frames)),
+            _ => Err(format!("PERF_RUNS: `{value}` is not a positive number")),
+        },
+    }
 }
 
 /// Whether the p95 of `stats` exceeds the budget of `scenario`.
@@ -415,8 +426,8 @@ fn settle(
                 continue;
             };
             let items = match &node {
-                Node::Databases => names_of(&[DATABASE]),
-                Node::Schemas { .. } => names_of(&[SCHEMA]),
+                Node::Databases => items_named(&[DATABASE]),
+                Node::Schemas { .. } => items_named(&[SCHEMA]),
                 Node::Objects {
                     kind: ObjectKind::Table,
                     ..
@@ -477,11 +488,11 @@ fn names(stem: &str, count: usize) -> Vec<Item> {
 }
 
 /// Items with exactly these names and nothing in `detail`.
-fn names_of(names: &[&str]) -> Vec<Item> {
-    names
+fn items_named(labels: &[&str]) -> Vec<Item> {
+    labels
         .iter()
-        .map(|name| Item {
-            name: (*name).to_owned(),
+        .map(|label| Item {
+            name: (*label).to_owned(),
             detail: String::new(),
         })
         .collect()
@@ -518,6 +529,46 @@ mod tests {
     fn the_big_cells_scenario_draws_cells_of_the_asked_size() {
         let timings = grid_big_cells(3, 2, 5_000, 2).unwrap();
         assert_eq!(timings.len(), 2);
+    }
+
+    // the card's acceptance data: a typo in a size, frame count or budget passes every other test.
+    #[test]
+    fn the_scenarios_have_the_sizes_frames_and_budgets_of_the_card() {
+        let table: Vec<_> = SCENARIOS
+            .iter()
+            .map(|s| (s.name, s.n, s.frames, s.budget_ms))
+            .collect();
+        assert_eq!(
+            table,
+            [
+                ("grid_wide_scroll", 100_000, 60, 8.0),
+                ("grid_big_cells", 50, 30, 16.0),
+                ("key_tree_10k", 10_000, 30, 4.0),
+                ("explorer_10k", 10_000, 30, 4.0),
+            ]
+        );
+        assert_eq!(
+            (WIDE_COLUMNS, BIG_COLUMNS, BIG_CELL_BYTES),
+            (200, 4, 1_000_000)
+        );
+    }
+
+    // a scenario that times an empty tree must fail, not report fast frames.
+    #[test]
+    fn a_scenario_whose_content_never_shows_fails() {
+        assert!(key_tree(0, 2).is_err());
+    }
+
+    // env values: garbage or zero frames and an unknown scenario must be refused, not ignored.
+    #[test]
+    fn env_values_are_validated() {
+        assert_eq!(parse_frames(None), Ok(None));
+        assert_eq!(parse_frames(Some("7")), Ok(Some(7)));
+        assert!(parse_frames(Some("0")).is_err());
+        assert!(parse_frames(Some("x")).is_err());
+        assert!(check_only(None).is_ok());
+        assert!(check_only(Some("key_tree_10k")).is_ok());
+        assert!(check_only(Some("nope")).is_err());
     }
 
     // the budgets are p95 budgets: a median-based `over` hides the slow frames this suite is for.
