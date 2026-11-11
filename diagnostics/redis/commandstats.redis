@@ -1,0 +1,4 @@
+# title: Command stats
+# engine: redis
+# delta-key: command
+INFO commandstats

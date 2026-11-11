@@ -8,6 +8,26 @@ use crate::engine::Kind;
 /// The scripts compiled into the app: engine, file name and text.
 const BUNDLED: &[(Kind, &str, &str)] = &[
     (
+        Kind::Redis,
+        "slowlog",
+        include_str!("../../diagnostics/redis/slowlog.redis"),
+    ),
+    (
+        Kind::Redis,
+        "clients",
+        include_str!("../../diagnostics/redis/clients.redis"),
+    ),
+    (
+        Kind::Redis,
+        "commandstats",
+        include_str!("../../diagnostics/redis/commandstats.redis"),
+    ),
+    (
+        Kind::Redis,
+        "config",
+        include_str!("../../diagnostics/redis/config.redis"),
+    ),
+    (
         Kind::Mssql,
         "activity",
         include_str!("../../diagnostics/mssql/activity.sql"),
@@ -175,12 +195,12 @@ mod tests {
         }
     }
 
-    // a Redis or Elasticsearch tab must not list the T-SQL scripts: their `--` header is no `#`
-    // header, so without the bundled engine they pass as scripts of any engine and go to Redis.
+    // a Redis or Elasticsearch tab must not list the T-SQL scripts (nor the reverse): their `--`
+    // header is no `#` header, so without the bundled engine they pass as scripts of any engine.
     #[test]
-    fn the_bundled_sql_scripts_are_listed_for_sql_server_only() {
+    fn the_bundled_scripts_are_listed_for_their_own_engine_only() {
         assert_eq!(load(Kind::Mssql, None).len(), 2);
-        assert_eq!(load(Kind::Redis, None), []);
+        assert_eq!(load(Kind::Redis, None).len(), 4);
         assert_eq!(load(Kind::Elastic, None), []);
     }
 

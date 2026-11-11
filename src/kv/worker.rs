@@ -435,6 +435,9 @@ fn execute(
             failed = Some(CANCELLED.to_owned());
             break;
         }
+        if line.trim_start().starts_with('#') {
+            continue;
+        }
         let args = match parse_line(line) {
             Ok(args) if args.is_empty() => continue,
             Ok(args) => args,
