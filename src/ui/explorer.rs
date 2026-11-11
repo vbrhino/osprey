@@ -1,6 +1,6 @@
 //! The object tree: databases, schemas, objects and columns, loaded on first expand.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::db::catalog::{Item, Node, ObjectKind, quote_ident};
 use crate::db::protocol::{Command, Event};
@@ -88,6 +88,10 @@ enum Loaded {
 /// The object tree, every node's children loaded on first expand and kept until [`Explorer::reset`].
 pub struct Explorer {
     loaded: HashMap<Node, Loaded>,
+    /// The tables and views whose columns are open. Only their arrow opens and closes them, so the
+    /// arrow is where this is kept; a window needs them to count an open row at the height its
+    /// columns take.
+    open: HashSet<Node>,
     next_id: u64,
     filter: String,
 }
@@ -109,6 +113,7 @@ impl Explorer {
     pub fn new() -> Self {
         Self {
             loaded: HashMap::new(),
+            open: HashSet::new(),
             next_id: 0,
             filter: String::new(),
         }
@@ -130,6 +135,7 @@ impl Explorer {
     /// Forgets every node and every pending request: the tree starts over with a new connection.
     pub fn reset(&mut self) {
         self.loaded.clear();
+        self.open.clear();
     }
 
     /// Stores the answer of an `Explored` or `ExploreFailed` this explorer awaits; false, and
@@ -272,13 +278,20 @@ impl Explorer {
                 kind,
             } => {
                 let (rows, kept) = self.picked(items, |item| item.name.as_str());
-                show_rows(ui, tree_row_height(ui), rows, |ui, row| {
-                    let object = row_at(items, &kept, row);
-                    self.show_object(ui, database, schema, *kind, &object.name, frame);
-                });
+                let spans = self.spans(node, items, &kept, rows);
+                show_rows(
+                    ui,
+                    tree_row_height(ui),
+                    rows,
+                    spans.as_deref(),
+                    |ui, row| {
+                        let object = row_at(items, &kept, row);
+                        self.show_object(ui, database, schema, *kind, &object.name, frame);
+                    },
+                );
             }
             Node::Columns { .. } => {
-                show_rows(ui, tree_row_height(ui), items.len(), |ui, row| {
+                show_rows(ui, tree_row_height(ui), items.len(), None, |ui, row| {
                     let column = &items[row];
                     ui.horizontal(|ui| {
                         ui.label(&column.name);
@@ -345,7 +358,7 @@ impl Explorer {
             .id_salt(("favorites", database))
             .show(ui, |ui| {
                 let (rows, kept) = self.picked(starred, |table| table.name.as_str());
-                show_rows(ui, tree_row_height(ui), rows, |ui, row| {
+                show_rows(ui, tree_row_height(ui), rows, None, |ui, row| {
                     let table = row_at(starred, &kept, row);
                     show_row(ui, database, &table.schema, &table.name, true, frame);
                 });
@@ -393,7 +406,7 @@ impl Explorer {
                 let starred = is_favorite(frame.favorites, database, schema, name);
                 let columns = columns_node(database, schema, name);
                 let id = ui.make_persistent_id(("columns", database, schema, name));
-                let (arrow, header, _) =
+                let (arrow, header, body) =
                     CollapsingState::load_with_default_open(ui.ctx(), id, false)
                         .show_header(ui, |ui| {
                             ui.add(
@@ -404,6 +417,13 @@ impl Explorer {
                         .body(|ui| {
                             self.show_children(ui, &columns, frame);
                         });
+                if arrow.clicked() {
+                    if body.is_some() {
+                        self.open.insert(columns.clone());
+                    } else {
+                        self.open.remove(&columns);
+                    }
+                }
                 if header.inner.clicked() {
                     frame.actions.push(open_table(database, schema, name));
                 }
@@ -436,6 +456,44 @@ impl Explorer {
         if let Some(command) = self.retry(node) {
             frame.actions.push(ExplorerAction::Send(command));
         }
+    }
+
+    /// How many lines each row of the objects branch `objects` takes: one, plus the columns of a
+    /// table whose columns are open. While no table anywhere is open — every frame of a tree that is
+    /// only being scrolled through — this costs no pass over its rows and no allocation.
+    fn spans(
+        &self,
+        objects: &Node,
+        items: &[Item],
+        kept: &Option<Vec<usize>>,
+        rows: usize,
+    ) -> Option<Vec<usize>> {
+        let Node::Objects {
+            database, schema, ..
+        } = objects
+        else {
+            return None;
+        };
+        if self.open.is_empty() {
+            return None;
+        }
+        let open = |name: &str| self.open.contains(&columns_node(database, schema, name));
+        if !(0..rows).any(|row| open(row_at(items, kept, row).name.as_str())) {
+            return None;
+        }
+        Some(
+            (0..rows)
+                .map(|row| {
+                    let name = row_at(items, kept, row).name.as_str();
+                    let columns = match self.loaded.get(&columns_node(database, schema, name)) {
+                        Some(Loaded::Ready(items)) => items.len(),
+                        Some(_) => 1,
+                        None => 0,
+                    };
+                    usize::from(open(name)) + columns
+                })
+                .collect(),
+        )
     }
 
     /// Does `name` survive the filter box?
@@ -482,28 +540,39 @@ fn row_at<'a, T>(rows: &'a [T], kept: &Option<Vec<usize>>, row: usize) -> &'a T 
     kept.as_ref().map_or(&rows[row], |kept| &rows[kept[row]])
 }
 
-/// Draws `total` rows of the same height in the scroll area the tree lives in: the rows the
-/// viewport shows are laid out, the rows above and below it are the space they would take. A row
-/// that is open and shows children of its own is taller than one row, so scrolling past one moves
-/// the rows below it up by what it grew.
+/// Draws `rows` rows in the scroll area the tree lives in: the rows the viewport shows are laid
+/// out, the rows above and below it are the space they would take. `spans` says how many lines a
+/// row takes — one, unless it is open and shows children of its own — and stands for one line per
+/// row when it is `None`.
 fn show_rows(
     ui: &mut egui::Ui,
     row_height: f32,
-    total: usize,
+    rows: usize,
+    spans: Option<&[usize]>,
     mut draw: impl FnMut(&mut egui::Ui, usize),
 ) {
     let view = ui.clip_rect();
-    let above = ((view.min.y - ui.cursor().min.y) / row_height)
-        .floor()
-        .clamp(0.0, total as f32) as usize;
-    ui.add_space(above as f32 * row_height);
+    let span = |row: usize| spans.map_or(1, |spans| spans[row]) as f32 * row_height;
+    let top = view.min.y - ui.cursor().min.y;
 
-    let mut next = above;
-    while next < total && ui.cursor().min.y <= view.max.y {
+    let mut above = 0.0;
+    let mut next = 0;
+    while next < rows && above + span(next) <= top {
+        above += span(next);
+        next += 1;
+    }
+    ui.add_space(above);
+
+    while next < rows && ui.cursor().min.y <= view.max.y {
         draw(ui, next);
         next += 1;
     }
-    ui.add_space((total - next) as f32 * row_height);
+
+    let mut below = 0.0;
+    for row in next..rows {
+        below += span(row);
+    }
+    ui.add_space(below);
 }
 
 /// A table or view that is not a branch of its own: a row whose name senses clicks.
@@ -847,6 +916,67 @@ mod tests {
         frame(explorer, ctx, favorites, Vec::new())
     }
 
+    /// Answers every catalog query `drawn` asked for: one database, one schema, `rows` under the
+    /// branch that was opened and `columns` under every table of it.
+    fn answer_with(explorer: &mut Explorer, drawn: &Drawn, rows: &[Item], columns: &[Item]) {
+        for action in &drawn.actions {
+            let ExplorerAction::Send(Command::Explore { request_id, node }) = action else {
+                continue;
+            };
+            let items = match node {
+                Node::Databases => vec![item("Sales")],
+                Node::Schemas { .. } => vec![item("dbo")],
+                Node::Objects { .. } => rows.to_vec(),
+                Node::Columns { .. } => columns.to_vec(),
+            };
+            let answer = Event::Explored {
+                request_id: *request_id,
+                node: node.clone(),
+                items,
+            };
+            explorer.apply(&answer);
+        }
+    }
+
+    /// The tree opened down to the `branch` of `dbo` in `Sales`, with `rows` as the objects that
+    /// branch lists and `columns` as the columns of every one of them, and the frame that draws
+    /// those rows.
+    fn tree_at_rows(
+        ctx: &egui::Context,
+        explorer: &mut Explorer,
+        favorites: &BTreeMap<String, Vec<TableRef>>,
+        branch: &str,
+        rows: &[Item],
+        columns: &[Item],
+    ) -> Drawn {
+        let mut drawn = frame(explorer, ctx, favorites, Vec::new());
+        answer_with(explorer, &drawn, rows, columns);
+        for header in ["Sales", "dbo", branch] {
+            drawn = frame(explorer, ctx, favorites, Vec::new());
+            let opened = drawn.center(header);
+            drawn = frame(explorer, ctx, favorites, click_at(opened));
+            answer_with(explorer, &drawn, rows, columns);
+        }
+        frame(explorer, ctx, favorites, Vec::new())
+    }
+
+    /// The events that scroll the tree to its end with the wheel over `over`.
+    fn wheel_to_end(over: egui::Pos2) -> Vec<egui::Event> {
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -10_000.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        };
+        vec![egui::Event::PointerMoved(over), wheel]
+    }
+
+    /// `count` items named `name 0` … `name <count-1>`.
+    fn named(count: usize, name: &str) -> Vec<Item> {
+        (0..count).map(|n| item(&format!("{name} {n}"))).collect()
+    }
+
     /// The starred tables of `Sales` with one starred table, and the tree opened to its `Favorites`
     /// branch, with the frame that draws the starred row.
     fn tree_at_a_starred_table(
@@ -1123,40 +1253,8 @@ mod tests {
         let ctx = ctx_without_animation();
         let favorites = BTreeMap::new();
         let mut explorer = Explorer::new();
-        let tables: Vec<Item> = (0..1_000).map(|n| item(&format!("table {n}"))).collect();
-
-        let answer = |explorer: &mut Explorer, drawn: &Drawn| {
-            for action in &drawn.actions {
-                let ExplorerAction::Send(Command::Explore { request_id, node }) = action else {
-                    continue;
-                };
-                let items = match node {
-                    Node::Databases => vec![item("Sales")],
-                    Node::Schemas { .. } => vec![item("dbo")],
-                    Node::Objects {
-                        kind: ObjectKind::Table,
-                        ..
-                    } => tables.clone(),
-                    _ => Vec::new(),
-                };
-                let answer = Event::Explored {
-                    request_id: *request_id,
-                    node: node.clone(),
-                    items,
-                };
-                explorer.apply(&answer);
-            }
-        };
-
-        let mut drawn = frame(&mut explorer, &ctx, &favorites, Vec::new());
-        answer(&mut explorer, &drawn);
-        for header in ["Sales", "dbo", "Tables"] {
-            drawn = frame(&mut explorer, &ctx, &favorites, Vec::new());
-            let opened = drawn.center(header);
-            drawn = frame(&mut explorer, &ctx, &favorites, click_at(opened));
-            answer(&mut explorer, &drawn);
-        }
-        let drawn = frame(&mut explorer, &ctx, &favorites, Vec::new());
+        let tables = named(1_000, "table");
+        let drawn = tree_at_rows(&ctx, &mut explorer, &favorites, "Tables", &tables, &[]);
 
         assert!(
             drawn.texts().contains(&"table 0"),
@@ -1164,20 +1262,100 @@ mod tests {
         );
 
         let over_tree = drawn.center("table 0");
-        let wheel = egui::Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Line,
-            delta: egui::vec2(0.0, -10_000.0),
-            phase: egui::TouchPhase::Move,
-            source: egui::MouseWheelSource::Wheel,
-            modifiers: egui::Modifiers::NONE,
-        };
-        let events = vec![egui::Event::PointerMoved(over_tree), wheel];
-        frame(&mut explorer, &ctx, &favorites, events);
+        frame(&mut explorer, &ctx, &favorites, wheel_to_end(over_tree));
         let drawn = frame(&mut explorer, &ctx, &favorites, Vec::new());
 
         assert!(
             drawn.texts().contains(&"table 999"),
             "scrolling reaches the last row: {:?}",
+            drawn.texts()
+        );
+    }
+
+    // the filter picks the rows before the window takes them: a window that indexes the list itself
+    // draws the tables the filter dropped, and one sized by the whole list cuts the kept rows off.
+    #[test]
+    fn a_filter_on_a_long_list_draws_the_rows_it_keeps() {
+        let ctx = ctx_without_animation();
+        let favorites = BTreeMap::new();
+        let mut explorer = Explorer::new();
+        let tables = named(1_000, "table");
+        let drawn = tree_at_rows(&ctx, &mut explorer, &favorites, "Tables", &tables, &[]);
+        assert!(
+            drawn.texts().contains(&"table 0"),
+            "without a filter the list starts at its first row"
+        );
+
+        explorer.filter = "table 99".to_owned();
+        let drawn = frame(&mut explorer, &ctx, &favorites, Vec::new());
+
+        assert!(
+            drawn.texts().contains(&"table 99"),
+            "the first row the filter keeps: {:?}",
+            drawn.texts()
+        );
+        assert!(
+            drawn.texts().contains(&"table 999"),
+            "the last row the filter keeps: {:?}",
+            drawn.texts()
+        );
+        assert!(
+            !drawn.texts().contains(&"table 0"),
+            "a row the filter drops is not drawn"
+        );
+    }
+
+    // a table's columns are drawn while the rows of their branch are out of the cache: a branch that
+    // is not put back loses its other tables the moment one of them is expanded.
+    #[test]
+    fn expanding_a_table_keeps_the_other_tables_of_its_branch() {
+        let ctx = ctx_without_animation();
+        let favorites = BTreeMap::new();
+        let mut explorer = Explorer::new();
+        let tables = vec![item("Orders"), item("Invoices"), item("Shipments")];
+        let columns = vec![item("OrderId"), item("Customer"), item("Total")];
+        let drawn = tree_at_rows(&ctx, &mut explorer, &favorites, "Tables", &tables, &columns);
+
+        let arrow = arrow_of(&ctx, &drawn.rect("Orders"));
+        let drawn = frame(&mut explorer, &ctx, &favorites, click_at(arrow));
+        answer_with(&mut explorer, &drawn, &tables, &columns);
+        let drawn = frame(&mut explorer, &ctx, &favorites, Vec::new());
+
+        assert!(
+            drawn.texts().contains(&"OrderId"),
+            "the open table shows its columns: {:?}",
+            drawn.texts()
+        );
+        assert!(
+            drawn.texts().contains(&"Invoices"),
+            "the tables beside it are still drawn: {:?}",
+            drawn.texts()
+        );
+    }
+
+    // the columns of a table are a windowed list of their own: without the space of the columns it
+    // leaves out, the last column of a wide table can never be reached.
+    #[test]
+    fn a_long_column_list_scrolls_to_its_last_column() {
+        let ctx = ctx_without_animation();
+        let favorites = BTreeMap::new();
+        let mut explorer = Explorer::new();
+        let tables = vec![item("Orders"), item("Invoices")];
+        let columns = named(1_000, "column");
+        let drawn = tree_at_rows(&ctx, &mut explorer, &favorites, "Tables", &tables, &columns);
+
+        let arrow = arrow_of(&ctx, &drawn.rect("Orders"));
+        let drawn = frame(&mut explorer, &ctx, &favorites, click_at(arrow));
+        answer_with(&mut explorer, &drawn, &tables, &columns);
+        let drawn = frame(&mut explorer, &ctx, &favorites, Vec::new());
+        let over_columns = drawn.center("column 0");
+
+        frame(&mut explorer, &ctx, &favorites, wheel_to_end(over_columns));
+        let drawn = frame(&mut explorer, &ctx, &favorites, Vec::new());
+
+        assert!(
+            drawn.texts().contains(&"column 999"),
+            "scrolling reaches the last column: {:?}",
             drawn.texts()
         );
     }
