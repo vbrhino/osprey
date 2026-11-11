@@ -92,7 +92,12 @@ pub fn check_read_only(req: &EsRequest) -> Result<(), Refused> {
             "with scroll keeps a context on the server",
         ));
     }
-    let Some(at) = segments.iter().position(|segment| segment.starts_with('_')) else {
+    let index_end = usize::from(segments.first() == Some(&"_all"));
+    let Some(at) = segments[index_end..]
+        .iter()
+        .position(|segment| segment.starts_with('_'))
+        .map(|offset| offset + index_end)
+    else {
         return match req.method {
             Method::Get | Method::Head => Ok(()),
             _ => Err(refused(req.method, &path, "is read with GET or HEAD")),
@@ -435,6 +440,37 @@ mod tests {
             refusal(Method::Post, "/orders/_search/scroll"),
             "read-only connection: POST /orders/_search/scroll is not on the read-only list"
         );
+    }
+
+    // `_all` starts with `_` but names every index: judging it as the endpoint refuses reads on all indices.
+    #[test]
+    fn a_leading_all_is_an_index_name_not_an_endpoint() {
+        for (method, path) in [
+            (Method::Get, "/_all/_search"),
+            (Method::Post, "/_all/_count"),
+            (Method::Get, "/_all/_mapping"),
+            (Method::Get, "/_all"),
+        ] {
+            assert!(
+                check_read_only(&request(method, path)).is_ok(),
+                "{method:?} {path} must be allowed"
+            );
+        }
+        for (method, path, why) in [
+            (Method::Post, "/_all/_bulk", "is not on the read-only list"),
+            (
+                Method::Post,
+                "/_all/_update_by_query",
+                "is not on the read-only list",
+            ),
+            (Method::Delete, "/_all", "can change data"),
+            (Method::Post, "/_all", "is read with GET or HEAD"),
+        ] {
+            assert_eq!(
+                refusal(method, path),
+                format!("read-only connection: {} {path} {why}", name(method))
+            );
+        }
     }
 
     fn request(method: Method, path: &str) -> EsRequest {
