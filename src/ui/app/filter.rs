@@ -1,16 +1,24 @@
 //! Filtering the rows of the set on screen locally: the box Ctrl+F opens, the thread that finds the
 //! matching rows, and the row order they land on.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
 use crate::model::filter::filter_rows;
 use crate::ui::icons;
 use crate::ui::session::Status;
 use crate::ui::tabs::Tab;
 use crate::ui::theme;
 
+use super::sort::local_sort;
 use super::{App, ResultsTab, set_of};
 
 /// Hover text of the button that closes the filter box.
 const CLOSE_FILTER: &str = "Close filter";
+/// How long the text of the box stands still before a thread filters the set: typing a word
+/// starts one scan, not one per letter.
+const FILTER_DEBOUNCE: Duration = Duration::from_millis(150);
 /// Hint in the empty filter box.
 const HINT: &str = "Filter rows";
 
@@ -23,10 +31,9 @@ pub(super) struct FilterBox {
     focus: bool,
 }
 
-/// What the app waits a filter thread for: where the rows are, how they were ordered and what they
-/// must contain.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Asking {
+/// The rows a filter is asked of: where they are and how they are ordered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Rows {
     /// Tab the filter was asked in.
     tab: u64,
     /// Query the rows on screen came from; a later run makes the answer stale.
@@ -37,21 +44,15 @@ pub(super) struct Asking {
     rows: usize,
     /// The column and direction the rows were ordered by, which the answer keeps.
     sorted: Option<(usize, bool)>,
-    /// The text a row must contain.
-    needle: String,
 }
 
-impl Asking {
-    /// Whether `other` filters the same rows in the same order, whatever text it looks for.
-    fn same_rows(&self, other: &Asking) -> bool {
-        Asking {
-            needle: String::new(),
-            ..self.clone()
-        } == Asking {
-            needle: String::new(),
-            ..other.clone()
-        }
-    }
+/// What the app waits a filter thread for: the rows, and the text a row must contain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Asking {
+    /// The rows to filter.
+    rows: Rows,
+    /// The text a row must contain.
+    needle: String,
 }
 
 /// What a filter thread reports back: the ask it answers, and the rows it kept.
@@ -69,10 +70,11 @@ impl Answer {
     /// Whether the rows this answer kept are the rows of `slot` of `tab`, drawn in the order they
     /// were filtered in.
     fn holds(&self, tab: &Tab, slot: ResultsTab, sorted: Option<(usize, bool)>) -> bool {
-        self.asking.tab == tab.id
-            && self.asking.slot == slot
-            && self.asking.sorted == sorted
-            && set_of(tab, slot).is_some_and(|set| set.row_count() == self.asking.rows)
+        let rows = &self.asking.rows;
+        rows.tab == tab.id
+            && rows.slot == slot
+            && rows.sorted == sorted
+            && set_of(tab, slot).is_some_and(|set| set.row_count() == rows.rows)
     }
 }
 
@@ -84,13 +86,7 @@ pub(super) fn live<'a>(
     filtered: Option<&'a Answer>,
     slot: ResultsTab,
 ) -> Option<&'a Answer> {
-    let sorted = (sorted_slot == Some((tab.id, slot)))
-        .then(|| {
-            tab.order
-                .as_ref()
-                .map(|&(col, descending, _)| (col, descending))
-        })
-        .flatten();
+    let sorted = local_sort(tab, sorted_slot, slot).map(|&(col, descending, _)| (col, descending));
     filtered.filter(|answer| answer.holds(tab, slot, sorted))
 }
 
@@ -117,7 +113,7 @@ pub(super) fn serial_of(
 
 impl App {
     /// Hands the rows a filter thread kept to the app; an answer to a question the app has moved
-    /// on from changes nothing.
+    /// on from changes nothing, and neither does a filter of rows a new run of the tab replaced.
     pub(super) fn drain_filters(&mut self) {
         while let Ok(mut answer) = self.filter_rx.try_recv() {
             if self.filtering.as_ref() != Some(&answer.asking) {
@@ -128,11 +124,18 @@ impl App {
             answer.serial = self.filter_serial;
             self.filtered = Some(answer);
         }
+        let (active, query_id) = (self.tabs.active().id, self.active_query_id());
+        if self.filtered.as_ref().is_some_and(|held| {
+            held.asking.rows.tab == active && held.asking.rows.query_id != query_id
+        }) {
+            self.filtered = None;
+        }
     }
 
-    /// Ctrl+F on a result set opens the filter box and puts the keyboard in it.
+    /// Ctrl+F on a result set opens the filter box and puts the keyboard in it; the text already
+    /// typed stays.
     pub(super) fn open_filter_on_shortcut(&mut self, ui: &egui::Ui) {
-        if !matches!(self.tab, ResultsTab::Set(_) | ResultsTab::Pinned(_)) {
+        if !self.shows_set() {
             return;
         }
         let asked = ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::F));
@@ -141,9 +144,17 @@ impl App {
         }
     }
 
+    /// Whether the results area draws a result set, which is what a filter applies to.
+    fn shows_set(&self) -> bool {
+        matches!(self.tab, ResultsTab::Set(_) | ResultsTab::Pinned(_))
+    }
+
     /// The box above the grid: the text, how many rows it keeps of how many there are, and a
     /// button that closes it. Esc closes it too, and closing it shows every row again.
     pub(super) fn show_filter_box(&mut self, ui: &mut egui::Ui) {
+        if !self.shows_set() {
+            return;
+        }
         let Some(filter) = &mut self.filter_box else {
             return;
         };
@@ -167,7 +178,7 @@ impl App {
                 && let Some(set) = set_of(tab, self.tab)
             {
                 let kept = order_in(tab, self.sorted_slot, self.filtered.as_ref(), self.tab)
-                    .map_or("…".to_owned(), |order| grouped(order.len()));
+                    .map_or_else(|| "…".to_owned(), |order| grouped(order.len()));
                 ui.weak(format!("{kept} of {}", grouped(set.row_count())));
             }
             if theme::icon_button(ui, icons::X, CLOSE_FILTER).clicked() {
@@ -179,43 +190,83 @@ impl App {
         }
     }
 
-    /// Keeps the filter thread in step with the box and the rows on screen: a new text, a new order
-    /// or new rows start a thread over a clone of the set, an emptied or closed box drops the
-    /// filter. Nothing is filtered while the tab still streams its rows.
+    /// Keeps the filter thread in step with the box and the rows on screen: once the text has stood
+    /// still for a moment, or the rows or their order changed, a thread starts over a clone of the
+    /// set and the one it replaces is told to stop. An emptied or closed box drops the filter.
+    /// Nothing is filtered while the tab still streams its rows.
     pub(super) fn sync_filter(&mut self, ctx: &egui::Context) {
-        let Some(wanted) = self.wanted_filter() else {
-            self.filtered = None;
-            self.filtering = None;
+        let Some(rows) = self.wanted_rows() else {
+            self.drop_filter();
             return;
         };
+        let text = self
+            .filter_box
+            .as_ref()
+            .map_or("", |held| held.text.as_str());
+        let current = |asking: &Asking| asking.rows == rows && asking.needle == text;
         if self
             .filtered
             .as_ref()
-            .is_some_and(|held| !held.asking.same_rows(&wanted))
+            .is_some_and(|held| held.asking.rows != rows)
         {
             self.filtered = None;
         }
         if self
             .filtered
             .as_ref()
-            .is_some_and(|held| held.asking == wanted)
-            || self.filtering.as_ref() == Some(&wanted)
+            .is_some_and(|held| current(&held.asking))
+            || self.filtering.as_ref().is_some_and(current)
         {
+            self.filter_wait = None;
             return;
         }
+        if self.filtering.take().is_some() {
+            self.filter_cancel.store(true, Ordering::Relaxed);
+        }
+        let started = match &self.filter_wait {
+            Some((asking, since)) if current(asking) => *since,
+            _ => {
+                let since = Instant::now();
+                self.filter_wait = Some((
+                    Asking {
+                        rows,
+                        needle: text.to_owned(),
+                    },
+                    since,
+                ));
+                since
+            }
+        };
+        let waited = started.elapsed();
+        if waited < FILTER_DEBOUNCE {
+            ctx.request_repaint_after(FILTER_DEBOUNCE - waited);
+            return;
+        }
+        let Some((wanted, _)) = self.filter_wait.take() else {
+            return;
+        };
+        self.start_filter(ctx, wanted);
+    }
+
+    /// Starts the thread that filters the set on screen as `wanted` asks.
+    fn start_filter(&mut self, ctx: &egui::Context, wanted: Asking) {
         let tab = self.tabs.active();
-        let Some(set) = set_of(tab, wanted.slot) else {
+        let Some(set) = set_of(tab, wanted.rows.slot) else {
             return;
         };
-        let base = (self.sorted_slot == Some((tab.id, wanted.slot)))
-            .then(|| tab.order.as_ref().map(|(_, _, order)| order.clone()))
-            .flatten();
+        let base =
+            local_sort(tab, self.sorted_slot, wanted.rows.slot).map(|(_, _, order)| order.clone());
         let set = set.clone();
+        self.filter_cancel = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::clone(&self.filter_cancel);
         self.filtering = Some(wanted.clone());
         let sender = self.filter_tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let order = filter_rows(&set, base.as_deref(), &wanted.needle);
+            let order = filter_rows(&set, base.as_deref(), &wanted.needle, &cancel);
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
             let _ = sender.send(Answer {
                 asking: wanted,
                 order,
@@ -225,12 +276,22 @@ impl App {
         });
     }
 
-    /// What the box asks of the set on screen: None without text, without a set, or while the tab
-    /// still streams its rows.
-    fn wanted_filter(&mut self) -> Option<Asking> {
-        let needle = self.filter_box.as_ref()?.text.clone();
-        if needle.is_empty()
-            || !matches!(self.tab, ResultsTab::Set(_) | ResultsTab::Pinned(_))
+    /// Forgets the filter, the one being found and the one being waited for, and stops the thread.
+    fn drop_filter(&mut self) {
+        self.filtered = None;
+        self.filtering = None;
+        self.filter_wait = None;
+        self.filter_cancel.store(true, Ordering::Relaxed);
+    }
+
+    /// The rows the box asks to filter: None without text, without a set, or while the tab still
+    /// streams its rows.
+    fn wanted_rows(&mut self) -> Option<Rows> {
+        if self
+            .filter_box
+            .as_ref()
+            .is_none_or(|held| held.text.is_empty())
+            || !self.shows_set()
             || matches!(self.tabs.active().status, Status::Running { .. })
         {
             return None;
@@ -239,20 +300,13 @@ impl App {
         let slot = self.tab;
         let tab = self.tabs.active();
         let set = set_of(tab, slot)?;
-        let sorted = (self.sorted_slot == Some((tab.id, slot)))
-            .then(|| {
-                tab.order
-                    .as_ref()
-                    .map(|&(col, descending, _)| (col, descending))
-            })
-            .flatten();
-        Some(Asking {
+        Some(Rows {
             tab: tab.id,
             query_id,
             slot,
             rows: set.row_count(),
-            sorted,
-            needle,
+            sorted: local_sort(tab, self.sorted_slot, slot)
+                .map(|&(col, descending, _)| (col, descending)),
         })
     }
 }

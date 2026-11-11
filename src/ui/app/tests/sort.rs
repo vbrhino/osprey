@@ -99,7 +99,7 @@ fn results_at(app: &mut App, ctx: &egui::Context, wanted: &str) -> egui::Pos2 {
 }
 
 /// One frame of the results area with a click on `wanted` in it.
-fn click_in_results(app: &mut App, ctx: &egui::Context, wanted: &str) {
+pub(super) fn click_in_results(app: &mut App, ctx: &egui::Context, wanted: &str) {
     let at = text_center(ctx, |ui| app.show_results(ui), wanted);
     frame_of(|ui| app.show_results(ui), ctx, click_in(at));
 }

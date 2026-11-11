@@ -115,15 +115,8 @@ impl App {
     /// was computed for this very set — a tab keeps one order, so the app remembers which of its
     /// sets the permutation belongs to.
     fn sorted_of(&mut self, slot: ResultsTab) -> Option<(usize, bool)> {
-        let (tab_id, sorted_slot) = self.sorted_slot?;
-        let tab = self.tabs.active();
-        (tab.id == tab_id && sorted_slot == slot)
-            .then(|| {
-                tab.order
-                    .as_ref()
-                    .map(|&(col, descending, _)| (col, descending))
-            })
-            .flatten()
+        local_sort(self.tabs.active(), self.sorted_slot, slot)
+            .map(|&(col, descending, _)| (col, descending))
     }
 
     /// Files the row order a thread found on the tab and set that asked for it. An answer for an
@@ -152,11 +145,20 @@ pub(super) fn order_of<'a>(
     filtered: Option<&'a filter::Answer>,
     slot: ResultsTab,
 ) -> Option<&'a [u32]> {
-    filter::order_in(tab, sorted_slot, filtered, slot).or_else(|| {
-        (sorted_slot == Some((tab.id, slot)))
-            .then(|| tab.order.as_ref().map(|(_, _, order)| order.as_slice()))
-            .flatten()
-    })
+    filter::order_in(tab, sorted_slot, filtered, slot)
+        .or_else(|| local_sort(tab, sorted_slot, slot).map(|(_, _, order)| order.as_slice()))
+}
+
+/// The local sort of `tab`: column, direction and permutation, and only while it was computed for
+/// the set in `slot`.
+pub(super) fn local_sort(
+    tab: &Tab,
+    sorted_slot: Option<(u64, ResultsTab)>,
+    slot: ResultsTab,
+) -> Option<&(usize, bool, Vec<u32>)> {
+    (sorted_slot == Some((tab.id, slot)))
+        .then_some(tab.order.as_ref())
+        .flatten()
 }
 
 /// The row of the set behind display row `row`; None when the order does not reach that row.

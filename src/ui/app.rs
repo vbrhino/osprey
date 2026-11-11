@@ -262,12 +262,18 @@ pub struct App {
     /// Which set the row order of a tab belongs to: the tab that was sorted and the result tab it
     /// was sorted in. A tab keeps one order, so its other sets are drawn as they came.
     sorted_slot: Option<(u64, ResultsTab)>,
-    /// The local filter box of the results area, open or not.
+    /// The local filter box of the results area, open or not. It belongs to the window, not to a tab:
+    /// its text filters whichever result set is on screen, and the box stays open as the user moves
+    /// between tabs.
     filter_box: Option<filter::FilterBox>,
     /// The filter the app waits on, the rows the last one kept, and the channel its thread reports
     /// back on.
     filtering: Option<filter::Asking>,
     filtered: Option<filter::Answer>,
+    /// The filter the box asks for and when it first did, kept until the text has stood still, and
+    /// the flag that stops the thread of the filter it replaces.
+    filter_wait: Option<(filter::Asking, Instant)>,
+    filter_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     filter_tx: Sender<filter::Answer>,
     filter_rx: Receiver<filter::Answer>,
     /// How many filter answers the app took in.
@@ -419,6 +425,8 @@ impl App {
             filter_box: None,
             filtering: None,
             filtered: None,
+            filter_wait: None,
+            filter_cancel: std::sync::Arc::default(),
             filter_tx,
             filter_rx,
             filter_serial: 0,

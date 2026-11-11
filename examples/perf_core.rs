@@ -10,6 +10,7 @@ use std::error::Error;
 use std::fs::OpenOptions;
 use std::hint::black_box;
 use std::io::Write;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use mssql_ui::db::protocol::Batcher;
@@ -225,7 +226,19 @@ fn run(
             })?
             .0
         }
-        "filter_text_1m" => measure(runs, || Ok(filter_rows(rs, None, FILTER_NEEDLE)))?.0,
+        "filter_text_1m" => {
+            let never = AtomicBool::new(false);
+            let (timings, kept) =
+                measure(runs, || Ok(filter_rows(rs, None, FILTER_NEEDLE, &never)))?;
+            if kept.is_empty() || kept.len() == ROWS {
+                return Err(format!(
+                    "the filter scenario keeps {} of {ROWS} rows: it measures nothing",
+                    kept.len()
+                )
+                .into());
+            }
+            timings
+        }
         "export_csv_1m" => {
             measure(runs, || {
                 let mut out = Vec::new();

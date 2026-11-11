@@ -20,7 +20,7 @@ use crate::ui::theme;
 
 use super::now_ms;
 use super::run::TAB_GONE;
-use super::sort::order_of;
+use super::sort::{local_sort, order_of};
 use super::{App, Asked, ResultsTab, Side, link_id, set_of, slot_count, slot_index};
 
 /// Rows of a result set sampled once for its column widths.
@@ -577,13 +577,8 @@ impl App {
         // the arrow in a header marks the order these rows are drawn in: a table or index tab's
         // comes from its query, a free query tab's from the order this set was sorted into.
         let order = order_of(tab, self.sorted_slot, self.filtered.as_ref(), slot);
-        let local = (self.sorted_slot == Some((tab.id, slot)))
-            .then(|| {
-                tab.order
-                    .as_ref()
-                    .map(|&(column, descending, _)| (column, descending))
-            })
-            .flatten();
+        let local = local_sort(tab, self.sorted_slot, slot)
+            .map(|&(column, descending, _)| (column, descending));
         let sorted = local.or_else(|| {
             tab.table
                 .as_ref()
