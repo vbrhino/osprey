@@ -41,3 +41,4 @@ As a developer, I want to find every proc, view or column that mentions a word, 
 - 2026-11-11 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-12 00:22 kanban-flow: implement on sonnet
+- 2026-11-12 00:35 kanban-flow: facets accept after 3 round(s) on opus; merged; functional review: overseer
