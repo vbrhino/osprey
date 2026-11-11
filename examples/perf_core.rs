@@ -10,12 +10,14 @@ use std::error::Error;
 use std::fs::OpenOptions;
 use std::hint::black_box;
 use std::io::Write;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use mssql_ui::db::protocol::Batcher;
 use mssql_ui::kv::reply::shape;
 use mssql_ui::model::cell::write_cell;
 use mssql_ui::model::export::{Format, export};
+use mssql_ui::model::filter::filter_rows;
 use mssql_ui::model::result::{ColumnMeta, ResultSet};
 use mssql_ui::model::sort::{ValueKind, sort_order};
 use redis::Value;
@@ -58,6 +60,8 @@ const SCHEMA: [(&str, &str); COLUMNS] = [
 ];
 /// Column the number sort uses.
 const NUMBER_COL: usize = 0;
+/// Text the filter scenario looks for: a word part with a non-ASCII letter, so the slow path runs.
+const FILTER_NEEDLE: &str = "éa";
 /// Column the text sort uses.
 const TEXT_COL: usize = 5;
 
@@ -70,7 +74,7 @@ struct Scenario {
 }
 
 /// Every scenario, in run order; `ingest_1m` first, because it builds the set the others reuse.
-const SCENARIOS: [Scenario; 6] = [
+const SCENARIOS: [Scenario; 7] = [
     Scenario {
         name: "ingest_1m",
         n: ROWS,
@@ -85,6 +89,12 @@ const SCENARIOS: [Scenario; 6] = [
     },
     Scenario {
         name: "sort_text_1m",
+        n: ROWS,
+        budget_ms: 1_000.0,
+        big: true,
+    },
+    Scenario {
+        name: "filter_text_1m",
         n: ROWS,
         budget_ms: 1_000.0,
         big: true,
@@ -215,6 +225,19 @@ fn run(
                 Ok(sort_order(rs, TEXT_COL, ValueKind::Text, false))
             })?
             .0
+        }
+        "filter_text_1m" => {
+            let never = AtomicBool::new(false);
+            let (timings, kept) =
+                measure(runs, || Ok(filter_rows(rs, None, FILTER_NEEDLE, &never)))?;
+            if kept.is_empty() || kept.len() == ROWS {
+                return Err(format!(
+                    "the filter scenario keeps {} of {ROWS} rows: it measures nothing",
+                    kept.len()
+                )
+                .into());
+            }
+            timings
         }
         "export_csv_1m" => {
             measure(runs, || {
@@ -445,7 +468,7 @@ mod tests {
             p95_ms: 2.0,
             max_ms: 3.0,
         };
-        let line = json_line(&SCENARIOS[5], &stats, true);
+        let line = json_line(&SCENARIOS[6], &stats, true);
         let value: serde_json::Value = serde_json::from_str(&line).unwrap();
         let object = value.as_object().unwrap();
         let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
@@ -470,19 +493,19 @@ mod tests {
     #[test]
     fn runs_follow_the_override_and_over_means_strictly_above_budget() {
         assert_eq!(runs_for(&SCENARIOS[0], None), BIG_RUNS);
-        assert_eq!(runs_for(&SCENARIOS[5], None), SMALL_RUNS);
+        assert_eq!(runs_for(&SCENARIOS[6], None), SMALL_RUNS);
         assert_eq!(runs_for(&SCENARIOS[0], Some(2)), 2);
         let at_budget = Stats {
             median_ms: 100.0,
             p95_ms: 0.0,
             max_ms: 0.0,
         };
-        assert!(!is_over(&at_budget, &SCENARIOS[5]));
+        assert!(!is_over(&at_budget, &SCENARIOS[6]));
         let above = Stats {
             median_ms: 100.5,
             p95_ms: 0.0,
             max_ms: 0.0,
         };
-        assert!(is_over(&above, &SCENARIOS[5]));
+        assert!(is_over(&above, &SCENARIOS[6]));
     }
 }

@@ -4,6 +4,7 @@ pub mod aggregate;
 pub mod cell;
 pub mod copy_as;
 pub mod export;
+pub mod filter;
 pub mod plan;
 pub mod result;
 pub mod sort;

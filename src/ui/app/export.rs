@@ -140,7 +140,8 @@ impl App {
         let Some(set) = set_of(tab, self.tab).cloned() else {
             return;
         };
-        let order = order_of(tab, self.sorted_slot, self.tab).map(<[u32]>::to_vec);
+        let order =
+            order_of(tab, self.sorted_slot, self.filtered.as_ref(), self.tab).map(<[u32]>::to_vec);
         let table = insert_table(self.query_sql.as_deref().unwrap_or_default());
         let sender = self.export_tx.clone();
         let ctx = ctx.clone();
@@ -185,7 +186,7 @@ impl App {
         let Some(set) = set_of(tab, self.tab) else {
             return;
         };
-        let order = order_of(tab, self.sorted_slot, self.tab);
+        let order = order_of(tab, self.sorted_slot, self.filtered.as_ref(), self.tab);
         let rows = display_rows(set, order);
         if rows > COPY_MAX_ROWS {
             self.copy_error = Some(format!(
@@ -216,7 +217,10 @@ impl App {
         let Some(set) = set_of(tab, self.tab) else {
             return;
         };
-        let Some(row) = source_row(order_of(tab, self.sorted_slot, self.tab), cell.row) else {
+        let Some(row) = source_row(
+            order_of(tab, self.sorted_slot, self.filtered.as_ref(), self.tab),
+            cell.row,
+        ) else {
             self.cell[index] = None;
             return;
         };

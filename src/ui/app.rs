@@ -266,6 +266,22 @@ pub struct App {
     /// Which set the row order of a tab belongs to: the tab that was sorted and the result tab it
     /// was sorted in. A tab keeps one order, so its other sets are drawn as they came.
     sorted_slot: Option<(u64, ResultsTab)>,
+    /// The local filter box of the results area, open or not. It belongs to the window, not to a tab:
+    /// its text filters whichever result set is on screen, and the box stays open as the user moves
+    /// between tabs.
+    filter_box: Option<filter::FilterBox>,
+    /// The filter the app waits on, the rows the last one kept, and the channel its thread reports
+    /// back on.
+    filtering: Option<filter::Asking>,
+    filtered: Option<filter::Answer>,
+    /// The filter the box asks for and when it first did, kept until the text has stood still, and
+    /// the flag that stops the thread of the filter it replaces.
+    filter_wait: Option<(filter::Asking, Instant)>,
+    filter_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    filter_tx: Sender<filter::Answer>,
+    filter_rx: Receiver<filter::Answer>,
+    /// How many filter answers the app took in.
+    filter_serial: u64,
     /// Where the app asks for the file an export writes to.
     dialog: export::Dialog,
     /// Why a copy did not put the set on the clipboard.
@@ -340,6 +356,7 @@ impl App {
     ) -> Self {
         let (export_tx, export_rx) = std::sync::mpsc::channel();
         let (sort_tx, sort_rx) = std::sync::mpsc::channel();
+        let (filter_tx, filter_rx) = std::sync::mpsc::channel();
         let (aggregate_tx, aggregate_rx) = std::sync::mpsc::channel();
         let (mut tabs, tabs_error) = open_tabs(store.as_ref());
         let (ai_providers, ai_error) = open_ai_providers(store.as_ref());
@@ -411,6 +428,14 @@ impl App {
             sort_tx,
             sort_rx,
             sorted_slot: None,
+            filter_box: None,
+            filtering: None,
+            filtered: None,
+            filter_wait: None,
+            filter_cancel: std::sync::Arc::default(),
+            filter_tx,
+            filter_rx,
+            filter_serial: 0,
             extent: Vec::new(),
             aggregate: None,
             aggregate_tx,
@@ -1061,6 +1086,7 @@ impl eframe::App for App {
         self.drain_ai_events();
         self.drain_exports();
         self.drain_sorts();
+        self.drain_filters();
         self.drain_aggregates();
         self.save_tabs_when_due();
         self.tick_health(ui.ctx());
@@ -1110,6 +1136,7 @@ mod ai;
 mod connection;
 mod diag;
 mod export;
+mod filter;
 mod health;
 mod panels;
 mod plan_compare;

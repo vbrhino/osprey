@@ -99,7 +99,7 @@ fn results_at(app: &mut App, ctx: &egui::Context, wanted: &str) -> egui::Pos2 {
 }
 
 /// One frame of the results area with a click on `wanted` in it.
-fn click_in_results(app: &mut App, ctx: &egui::Context, wanted: &str) {
+pub(super) fn click_in_results(app: &mut App, ctx: &egui::Context, wanted: &str) {
     let at = text_center(ctx, |ui| app.show_results(ui), wanted);
     frame_of(|ui| app.show_results(ui), ctx, click_in(at));
 }
@@ -139,7 +139,7 @@ fn copied(mut output: egui::FullOutput) -> String {
 }
 
 /// The text the copy menu puts on the clipboard for the set on screen.
-fn copy_of(app: &mut App, format: Format) -> String {
+pub(super) fn copy_of(app: &mut App, format: Format) -> String {
     let ctx = egui::Context::default();
     copied(ctx.run_ui(window_input(Vec::new()), |ui| {
         app.copy_set(ui.ctx(), format);
@@ -152,7 +152,7 @@ fn temp_file(name: &str) -> PathBuf {
 }
 
 /// Waits for the export thread to answer, and returns the file it wrote.
-fn export_of(app: &mut App, format: Format, name: &str) -> (String, usize) {
+pub(super) fn export_of(app: &mut App, format: Format, name: &str) -> (String, usize) {
     let path = temp_file(name);
     app.write_export(&egui::Context::default(), format, path.clone());
     let deadline = Instant::now() + Duration::from_secs(10);
