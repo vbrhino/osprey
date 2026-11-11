@@ -2,6 +2,9 @@ use super::*;
 use crate::ui::app::ai::NO_AI_FOR_REDIS;
 use crate::ui::app::run::NO_PLAN_FOR_REDIS;
 
+/// What the quick search box hints, drawn only while the search is open.
+const PALETTE_HINT: &str = "table, view, procedure…";
+
 /// The Redis profile a test connects: `database` is its index, `read_only` as given.
 fn redis_profile(id: i64, read_only: bool, database: &str) -> Profile {
     Profile {
@@ -40,7 +43,7 @@ fn open_redis(app: &mut App, workers: &KvWorkers, profile: Profile) -> KvEnds {
     let database = profile.cfg.database.clone().unwrap_or_default();
     save_profile(app, &profile);
     app.connect(profile);
-    let (sent, events) = workers
+    let (sent, events, cancel) = workers
         .last()
         .expect("the Redis thread of the new connection");
     sent.try_iter().for_each(drop);
@@ -53,7 +56,7 @@ fn open_redis(app: &mut App, workers: &KvWorkers, profile: Profile) -> KvEnds {
         .send(Event::ContextChanged(redis_key(&database)))
         .expect("the context answer");
     app.drain_events();
-    (sent, events)
+    (sent, events, cancel)
 }
 
 /// The `Execute` the app sent to its Redis thread: its script and whether it may write.
@@ -104,7 +107,7 @@ fn a_redis_profile_opens_on_a_redis_thread_with_its_settings() {
     save_profile(&mut app, &profile);
     app.connect(profile);
 
-    let (sent, _events) = workers
+    let (sent, _events, _cancel) = workers
         .last()
         .expect("a Redis thread for the Redis profile");
     match sent.try_recv().expect("the connect command") {
@@ -150,7 +153,7 @@ fn a_bad_database_index_is_said_in_the_tree() {
 #[test]
 fn a_redis_run_goes_to_the_redis_thread_and_into_the_log() {
     let (mut app, workers) = app_on_kv_workers();
-    let (sent, _events) = open_redis(&mut app, &workers, redis_profile(7, true, "0"));
+    let (sent, _events, _cancel) = open_redis(&mut app, &workers, redis_profile(7, true, "0"));
 
     app.run("GET a".to_owned());
 
@@ -172,7 +175,7 @@ fn a_redis_run_goes_to_the_redis_thread_and_into_the_log() {
 #[test]
 fn a_redis_write_on_a_read_only_connection_asks_before_the_override() {
     let (mut app, workers) = app_on_kv_workers();
-    let (sent, _events) = open_redis(&mut app, &workers, redis_profile(7, true, "0"));
+    let (sent, _events, _cancel) = open_redis(&mut app, &workers, redis_profile(7, true, "0"));
     link_mut(&mut app).override_on = true;
 
     app.run("SET a 1".to_owned());
@@ -200,7 +203,7 @@ fn a_redis_write_on_a_read_only_connection_asks_before_the_override() {
 #[test]
 fn a_redis_write_on_a_confirming_database_asks() {
     let (mut app, workers) = app_on_kv_workers();
-    let (sent, _events) = open_redis(&mut app, &workers, redis_profile(7, false, "0"));
+    let (sent, _events, _cancel) = open_redis(&mut app, &workers, redis_profile(7, false, "0"));
     store(&app)
         .set_confirm_writes(&redis_key("0"), true)
         .expect("confirm writes on");
@@ -225,7 +228,7 @@ fn a_redis_write_on_a_confirming_database_asks() {
 #[test]
 fn the_key_tree_lists_keys_and_a_click_opens_one_with_its_command() {
     let (mut app, workers) = app_on_kv_workers();
-    let (sent, events) = open_redis(&mut app, &workers, redis_profile(7, true, "0"));
+    let (sent, events, _cancel) = open_redis(&mut app, &workers, redis_profile(7, true, "0"));
     let ctx = egui::Context::default();
     frame(&mut app, &ctx, Vec::new());
     match sent
@@ -277,7 +280,7 @@ fn the_key_tree_lists_keys_and_a_click_opens_one_with_its_command() {
 #[test]
 fn explain_the_ai_and_the_search_are_off_for_a_redis_tab() {
     let (mut app, workers) = app_on_kv_workers();
-    let (sent, _events) = open_redis(&mut app, &workers, redis_profile(7, true, "0"));
+    let (sent, _events, _cancel) = open_redis(&mut app, &workers, redis_profile(7, true, "0"));
 
     app.explain("GET a".to_owned(), false);
     assert!(
@@ -296,25 +299,108 @@ fn explain_the_ai_and_the_search_are_off_for_a_redis_tab() {
     );
 
     let ctx = egui::Context::default();
-    let ctrl_p = vec![
-        egui::Event::Key {
-            key: egui::Key::P,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::CTRL,
-        },
-        egui::Event::Key {
-            key: egui::Key::P,
-            physical_key: None,
-            pressed: false,
-            repeat: false,
-            modifiers: egui::Modifiers::CTRL,
-        },
-    ];
-    let drawn = frame_of(|ui| app.show_search(ui), &ctx, ctrl_p);
+    let drawn = pressed_ctrl_p(&ctx, &mut app);
     assert!(
-        !drawn.iter().any(|shown| shown == "table, view, procedure…"),
+        !drawn.iter().any(|shown| shown == PALETTE_HINT),
         "Ctrl+P opens no object search over a Redis tab: {drawn:?}"
+    );
+}
+
+/// The text the quick search draws after Ctrl+P: the frame that carries the key, then the frame
+/// that draws the window, because egui paints a fresh window one frame late.
+fn pressed_ctrl_p(ctx: &egui::Context, app: &mut App) -> Vec<String> {
+    let key = |pressed: bool| egui::Event::Key {
+        key: egui::Key::P,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: egui::Modifiers::CTRL,
+    };
+    frame_of(|ui| app.show_search(ui), ctx, vec![key(true), key(false)]);
+    frame_of(|ui| app.show_search(ui), ctx, Vec::new())
+}
+
+// The same two frames over a SQL tab do draw the search box: without that half, the Redis half
+// above would pass on an app that never draws anything.
+#[test]
+fn ctrl_p_still_opens_the_search_on_a_sql_tab() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    let drawn = pressed_ctrl_p(&egui::Context::default(), &mut app);
+    assert!(
+        drawn.iter().any(|shown| shown == PALETTE_HINT),
+        "the search opens over a SQL tab: {drawn:?}"
+    );
+}
+
+// A Redis connection is closed on its own thread: routed through the SQL path the command is
+// dropped, and the window would say "not connected" over a Redis server that is still open.
+#[test]
+fn disconnecting_a_redis_connection_sends_its_own_disconnect() {
+    let (mut app, workers) = app_on_kv_workers();
+    let (sent, _events, _cancel) = open_redis(&mut app, &workers, redis_profile(7, true, "0"));
+
+    app.disconnect_link(7);
+
+    assert!(
+        sent.try_iter()
+            .any(|command| matches!(command, KvCommand::Disconnect)),
+        "the Redis thread is asked to hang up"
+    );
+    assert!(app.link_index(7).is_none(), "the link is gone");
+}
+
+// Cancel reaches the flag of the Redis thread: a cancel that raised a DB handle's flag would leave
+// the Redis command running while the window says it stopped.
+#[test]
+fn cancelling_a_redis_query_raises_the_redis_threads_flag() {
+    let (mut app, workers) = app_on_kv_workers();
+    let (_sent, _events, cancel) = open_redis(&mut app, &workers, redis_profile(7, true, "0"));
+
+    app.run("GET a".to_owned());
+    app.request_cancel();
+
+    assert!(
+        cancel.load(Ordering::Relaxed),
+        "the Redis thread is asked to stop its query"
+    );
+}
+
+// A key the tree never reported a kind for is opened with TYPE: guessing a command for an unknown
+// kind gets a WRONGTYPE error and an empty grid, and the kinds are cleared when a connection
+// closes, so this is what a key of a reopened connection looks like before its next scan.
+#[test]
+fn a_key_of_unknown_kind_is_opened_with_type() {
+    let (mut app, workers) = app_on_kv_workers();
+    let (sent, _events, _cancel) = open_redis(&mut app, &workers, redis_profile(7, true, "0"));
+
+    app.apply_tree_action(TreeAction::OpenKey {
+        profile_id: 7,
+        key: "mystery".to_owned(),
+    });
+
+    let (script, _) = sent_kv_execute(&sent);
+    assert_eq!(
+        script, "TYPE mystery",
+        "an unknown kind is asked for by TYPE"
+    );
+}
+
+// Why a profile could not open is said under its row, and stops being said once the fixed profile
+// opens: a line that outlives its failure tells the user about a connection they no longer have.
+#[test]
+fn a_fixed_profile_stops_complaining_in_the_tree() {
+    let (mut app, workers) = app_on_kv_workers();
+    save_profile(&mut app, &redis_profile(7, true, "99"));
+    app.connect(redis_profile(7, true, "99"));
+    assert!(
+        tree_says(&mut app, "database must be a number from 0 to 15"),
+        "the bad index is said under the profile"
+    );
+
+    open_redis(&mut app, &workers, redis_profile(7, true, "1"));
+
+    assert!(
+        !tree_says(&mut app, "database must be a number from 0 to 15"),
+        "the line is gone once that profile connects"
     );
 }

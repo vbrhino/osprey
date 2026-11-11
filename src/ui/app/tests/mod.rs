@@ -128,8 +128,9 @@ fn seed_password(id: i64, password: &str) {
 /// What a fake worker answers with: the commands it was sent, and the channel to answer on.
 type WorkerEnds = (Receiver<Command>, Sender<Event>);
 
-/// What a fake Redis worker answers with: the commands it was sent, and the channel to answer on.
-type KvEnds = (Receiver<KvCommand>, Sender<Event>);
+/// What a fake Redis worker answers with: the commands it was sent, the channel to answer on, and
+/// the flag its thread watches for a cancel.
+type KvEnds = (Receiver<KvCommand>, Sender<Event>, Arc<AtomicBool>);
 
 /// The fake workers an app spawns: it hands a new one to every connection the app opens, so a test
 /// can watch two connections run side by side.
@@ -203,14 +204,15 @@ fn queued_kv_spawner(workers: &KvWorkers) -> Box<dyn FnMut() -> KvHandle> {
     Box::new(move || {
         let (commands, sent) = mpsc::channel();
         let (events, received) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
         queue
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push_back((sent, events));
+            .push_back((sent, events, Arc::clone(&cancel)));
         KvHandle {
             commands,
             events: received,
-            cancel: Arc::new(AtomicBool::new(false)),
+            cancel,
         }
     })
 }
