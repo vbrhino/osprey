@@ -433,6 +433,7 @@ fn new_link(handle: WorkerHandle, profile: Profile) -> Link {
         cancelling: false,
         health: None,
         health_poll: HealthPoll::default(),
+        session_set: Default::default(),
     }
 }
 

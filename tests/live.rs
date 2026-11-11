@@ -1409,6 +1409,106 @@ fn the_databases_node_lists_master() {
     assert!(names.contains(&"master"), "master missing from {names:?}");
 }
 
+// `SET ROWCOUNT 2` stays on the user's session: the explorer read the databases through it and listed
+// 2 of them, so a tree must not take the session's row limit.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn the_explorer_lists_every_database_under_a_session_rowcount() {
+    let worker = connected_worker();
+    let node = Node::Databases;
+    let all = names_of(&explore(&worker, 1, &node), 1, &node).len();
+    assert!(all > 2, "the server needs more than 2 databases, has {all}");
+
+    run_query(&worker, "SET ROWCOUNT 2");
+    let event = explore(&worker, 2, &node);
+    assert_eq!(names_of(&event, 2, &node).len(), all);
+}
+
+// `SET SHOWPLAN_XML ON` stays on the user's session: the explorer got a plan instead of rows and
+// listed nothing, and the SET itself must still reach the server.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn the_explorer_lists_every_database_under_a_session_showplan() {
+    let worker = connected_worker();
+    let node = Node::Databases;
+    let all = names_of(&explore(&worker, 1, &node), 1, &node).len();
+
+    run_query(&worker, "SET SHOWPLAN_XML ON");
+    let event = explore(&worker, 2, &node);
+    assert_eq!(names_of(&event, 2, &node).len(), all);
+}
+
+// The explorer's fix must not eat the user's SET: if the SET never reaches the main session, the
+// chip lies and the editor runs unlimited.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn a_showplan_set_stays_on_the_main_session_after_the_explorer_read() {
+    let worker = connected_worker();
+    run_query(&worker, "SET SHOWPLAN_XML ON");
+    explore(&worker, 1, &Node::Databases);
+
+    let events = run_query(&worker, "SELECT 1 AS one");
+    let plan_column = events.iter().any(|event| {
+        matches!(event, Event::ResultStarted { columns, .. }
+            if columns.iter().any(|column| column.name.contains("Showplan")))
+    });
+    assert!(plan_column, "the session lost its SHOWPLAN: {events:?}");
+}
+
+// Completion reads the catalog and the definition pane the source: ROWCOUNT cut the catalog, TEXTSIZE
+// the source, when they ran on the user's session.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn catalog_and_definition_are_whole_under_session_rowcount_and_textsize() {
+    let worker = connected_worker();
+    create_live_database(&worker);
+    create_live_view(&worker);
+    create_live_reordered_objects(&worker);
+    let whole = objects_of(&load_catalog(&worker, LIVE_DATABASE), LIVE_DATABASE).len();
+    assert!(whole > 1, "the database needs more than one catalog row");
+
+    run_query(&worker, "SET ROWCOUNT 1");
+    run_query(&worker, "SET TEXTSIZE 10");
+    let event = load_catalog(&worker, LIVE_DATABASE);
+    assert_eq!(objects_of(&event, LIVE_DATABASE).len(), whole);
+
+    let event = definition(&worker, 3, LIVE_DATABASE, "dbo", "v");
+    assert!(
+        definition_text(&event, 3).contains("FROM dbo.t"),
+        "the source was cut short: {event:?}"
+    );
+}
+
+// Health follows the main connection's database: a reader that stayed in the first database would
+// report the figures of the wrong one, and a session ROWCOUNT would cut them.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn health_follows_the_database_under_a_session_rowcount() {
+    let worker = connected_worker();
+    create_live_database(&worker);
+    run_query(&worker, "SET ROWCOUNT 1");
+
+    let figures = |worker: &WorkerHandle, database: &str| {
+        assert!(matches!(
+            use_database(worker, database),
+            Event::ContextChanged(_)
+        ));
+        match health(worker) {
+            Event::Health(health) => health
+                .items
+                .into_iter()
+                .filter(|item| item.label != "Uptime" && item.label != "Memory")
+                .map(|item| (item.label, item.value))
+                .collect::<Vec<_>>(),
+            other => panic!("expected Health: {other:?}"),
+        }
+    };
+    let master = figures(&worker, "master");
+    let user = figures(&worker, LIVE_DATABASE);
+    assert!(!master.is_empty() && !user.is_empty());
+    assert_ne!(master, user, "both reads answered for the same database");
+}
+
 // A node the server cannot read has to come back as ExploreFailed with the server's own words: an
 // empty Explored tells the user the branch holds nothing, and a fixed message tells him nothing.
 #[test]

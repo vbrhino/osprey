@@ -173,6 +173,15 @@ struct Connection {
     config: ConnConfig,
     /// `None` until the server has answered the context query on this connection.
     context: Option<DbKey>,
+    /// The second connection the fixed reads of the explorer, the catalog and the health report run
+    /// on, so a session option the user set (`ROWCOUNT`, `SHOWPLAN_*`, `TEXTSIZE`) cannot bend them.
+    reader: Option<Reader>,
+}
+
+/// The connection of the fixed reads and the database it last switched into.
+struct Reader {
+    client: Client<Compat<TcpStream>>,
+    database: Option<String>,
 }
 
 /// What the DB thread holds between two commands.
@@ -311,6 +320,41 @@ async fn checked(slot: &mut Slot, message: String) -> String {
     }
 }
 
+/// The connection of the fixed reads, opened on first use and moved into the database the main
+/// connection is in, so reads that follow the current database see what the user sees.
+async fn reader(connection: &mut Connection) -> Result<&mut Client<Compat<TcpStream>>, String> {
+    if connection.reader.is_none() {
+        let (client, _) = connect(&connection.config)
+            .await
+            .map_err(|error| error.to_string())?;
+        connection.reader = Some(Reader {
+            client,
+            database: None,
+        });
+    }
+    let wanted = connection.context.as_ref().map(|key| key.database.as_str());
+    let Some(reader) = connection.reader.as_mut() else {
+        return Err("the reading connection is not open".to_owned());
+    };
+    if let Some(database) = wanted
+        && reader.database.as_deref() != Some(database)
+    {
+        let batch = format!("USE {}", quote_ident(database));
+        drain(&mut reader.client, &batch)
+            .await
+            .map_err(|error| error.to_string())?;
+        reader.database = Some(database.to_owned());
+    }
+    Ok(&mut reader.client)
+}
+
+/// Drops the reading connection after a failed read, so the next read opens a fresh one.
+fn forget_failed_reader<T>(connection: &mut Connection, read: &Result<T, String>) {
+    if read.is_err() {
+        connection.reader = None;
+    }
+}
+
 /// Opens a connection with `config` and `USE`s into `database`; the server's version line comes
 /// with it. A database it cannot open is no failure of the connection: the context query that
 /// follows names the one it landed in.
@@ -328,6 +372,7 @@ async fn reopen(
         client,
         config,
         context: None,
+        reader: None,
     };
     if let Some(database) = database {
         let _ = use_database(&mut connection, database).await;
@@ -367,6 +412,7 @@ async fn handle(
                         client,
                         config: cfg,
                         context: None,
+                        reader: None,
                     };
                     let kept = report_context(&mut opened, uplink).await;
                     *slot = Slot::Open(Box::new(opened));
@@ -426,7 +472,12 @@ async fn handle(
                 message: "not connected".to_owned(),
             }),
             Some(connection) => {
-                let answer = match catalog::children(&mut connection.client, &node).await {
+                let listed = match reader(connection).await {
+                    Ok(client) => catalog::children(client, &node).await,
+                    Err(message) => Err(message),
+                };
+                forget_failed_reader(connection, &listed);
+                let answer = match listed {
                     Ok(items) => Event::Explored {
                         request_id,
                         node,
@@ -481,16 +532,18 @@ async fn handle(
                 message: "not connected".to_owned(),
             }),
             Some(connection) => {
-                let answer =
-                    match catalog::definition(&mut connection.client, &database, &schema, &object)
-                        .await
-                    {
-                        Ok(text) => Event::Definition { request_id, text },
-                        Err(message) => Event::DefinitionFailed {
-                            request_id,
-                            message: checked(slot, message).await,
-                        },
-                    };
+                let read = match reader(connection).await {
+                    Ok(client) => catalog::definition(client, &database, &schema, &object).await,
+                    Err(message) => Err(message),
+                };
+                forget_failed_reader(connection, &read);
+                let answer = match read {
+                    Ok(text) => Event::Definition { request_id, text },
+                    Err(message) => Event::DefinitionFailed {
+                        request_id,
+                        message: checked(slot, message).await,
+                    },
+                };
                 uplink.send(answer)
             }
         },
@@ -501,20 +554,32 @@ async fn handle(
                 database,
                 message: "not connected".to_owned(),
             }),
-            Some(connection) => match catalog::catalog(&mut connection.client, &database).await {
-                Ok(objects) => uplink.send(Event::Catalog { database, objects }),
-                Err(message) => {
-                    let message = checked(slot, message).await;
-                    uplink.send(Event::UseFailed { database, message })
+            Some(connection) => {
+                let read = match reader(connection).await {
+                    Ok(client) => catalog::catalog(client, &database).await,
+                    Err(message) => Err(message),
+                };
+                forget_failed_reader(connection, &read);
+                match read {
+                    Ok(objects) => uplink.send(Event::Catalog { database, objects }),
+                    Err(message) => {
+                        let message = checked(slot, message).await;
+                        uplink.send(Event::UseFailed { database, message })
+                    }
                 }
-            },
+            }
         },
         // Fixed reads like the catalog queries: outside the read-only gate, no context query after.
         Command::Health => match slot {
             Slot::Closed => uplink.send(Event::HealthFailed("not connected".to_owned())),
             Slot::Lost { .. } => uplink.send(Event::HealthFailed(HEALTH_LOST.to_owned())),
             Slot::Open(connection) => {
-                uplink.send(match health::read(&mut connection.client).await {
+                let read = match reader(connection).await {
+                    Ok(client) => health::read(client).await,
+                    Err(message) => Err(message),
+                };
+                forget_failed_reader(connection, &read);
+                uplink.send(match read {
                     Ok(health) => Event::Health(health),
                     Err(message) => Event::HealthFailed(checked(slot, message).await),
                 })

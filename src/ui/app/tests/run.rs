@@ -559,3 +559,49 @@ fn on_exit_ends_every_db_thread() {
         }
     }
 }
+
+// The chip is only worth what a run feeds it: a run that never reaches `session_set` leaves a
+// limited session looking default.
+#[test]
+fn a_run_that_sets_rowcount_shows_the_chip_until_the_connection_is_reopened() {
+    let (mut app, _sent, events) = app_on_test_channels();
+    connect_as(&mut app, Environment::Local, false, "reporting");
+    assert_eq!(link(&app).session_set.chip(), None);
+
+    app.run("SET ROWCOUNT 2".to_owned());
+    assert_eq!(link(&app).session_set.chip().as_deref(), Some("ROWCOUNT 2"));
+    finish_query(&mut app, &events);
+
+    events
+        .send(Event::Connected {
+            server: SERVER.to_owned(),
+        })
+        .unwrap();
+    app.drain_events();
+    assert_eq!(
+        link(&app).session_set.chip(),
+        None,
+        "a fresh server session has no options set"
+    );
+}
+
+// A cancel makes the worker open a fresh server session: a chip that survives it names options the
+// server no longer has.
+#[test]
+fn a_cancelled_run_clears_the_chip() {
+    let (mut app, _sent, events) = app_on_test_channels();
+    connect_as(&mut app, Environment::Local, false, "reporting");
+    app.run("SET SHOWPLAN_XML ON".to_owned());
+    finish_query(&mut app, &events);
+    app.run("SELECT 1".to_owned());
+    app.request_cancel();
+
+    events
+        .send(Event::QueryFailed {
+            query_id: link_mut(&mut app).session.query_id,
+            message: "cancelled".to_owned(),
+        })
+        .unwrap();
+    app.drain_events();
+    assert_eq!(link(&app).session_set.chip(), None);
+}
