@@ -224,18 +224,19 @@ impl Explorer {
             frame.actions.push(ExplorerAction::Send(command));
         }
 
-        let mut ready = None;
-        match self.loaded.get_mut(node) {
-            Some(Loaded::Ready(items)) => ready = Some(std::mem::take(items)),
+        let ready = match self.loaded.get_mut(node) {
+            Some(Loaded::Ready(items)) => Some(std::mem::take(items)),
             Some(Loaded::Loading(_)) => {
                 ui.weak("loading…");
+                None
             }
             Some(Loaded::Failed(message)) => {
                 let color = ui.visuals().error_fg_color;
                 ui.colored_label(color, message);
+                None
             }
-            None => {}
-        }
+            None => None,
+        };
 
         if let Some(items) = ready {
             self.show_children_rows(ui, node, &items, frame);
@@ -254,7 +255,6 @@ impl Explorer {
         items: &[Item],
         frame: &mut Frame<'_>,
     ) {
-        let row_height = tree_row_height(ui);
         match node {
             Node::Databases => {
                 for database in items {
@@ -271,17 +271,14 @@ impl Explorer {
                 schema,
                 kind,
             } => {
-                let objects: Vec<&Item> = items
-                    .iter()
-                    .filter(|item| self.matches(&item.name))
-                    .collect();
-                show_rows(ui, row_height, objects.len(), |ui, row| {
-                    let object = objects[row];
+                let (rows, kept) = self.picked(items, |item| item.name.as_str());
+                show_rows(ui, tree_row_height(ui), rows, |ui, row| {
+                    let object = row_at(items, &kept, row);
                     self.show_object(ui, database, schema, *kind, &object.name, frame);
                 });
             }
             Node::Columns { .. } => {
-                show_rows(ui, row_height, items.len(), |ui, row| {
+                show_rows(ui, tree_row_height(ui), items.len(), |ui, row| {
                     let column = &items[row];
                     ui.horizontal(|ui| {
                         ui.label(&column.name);
@@ -347,12 +344,9 @@ impl Explorer {
         egui::CollapsingHeader::new(format!("{} {FAVORITES}", icons::STAR))
             .id_salt(("favorites", database))
             .show(ui, |ui| {
-                let tables: Vec<&TableRef> = starred
-                    .iter()
-                    .filter(|table| self.matches(&table.name))
-                    .collect();
-                show_rows(ui, tree_row_height(ui), tables.len(), |ui, row| {
-                    let table = tables[row];
+                let (rows, kept) = self.picked(starred, |table| table.name.as_str());
+                show_rows(ui, tree_row_height(ui), rows, |ui, row| {
+                    let table = row_at(starred, &kept, row);
                     show_row(ui, database, &table.schema, &table.name, true, frame);
                 });
             });
@@ -394,9 +388,6 @@ impl Explorer {
         name: &str,
         frame: &mut Frame<'_>,
     ) {
-        if !self.matches(name) {
-            return;
-        }
         match kind {
             ObjectKind::Table | ObjectKind::View => {
                 let starred = is_favorite(frame.favorites, database, schema, name);
@@ -451,6 +442,22 @@ impl Explorer {
     fn matches(&self, name: &str) -> bool {
         self.filter.is_empty() || contains_ignore_case(name, &self.filter)
     }
+
+    /// How many rows of `rows` the filter lets through, and the indices it keeps: no indices when
+    /// the filter is empty, so a list without a filter costs no pass over its rows and no
+    /// allocation per frame.
+    fn picked<T>(&self, rows: &[T], name: impl Fn(&T) -> &str) -> (usize, Option<Vec<usize>>) {
+        if self.filter.is_empty() {
+            return (rows.len(), None);
+        }
+        let kept: Vec<usize> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| self.matches(name(row)))
+            .map(|(row, _)| row)
+            .collect();
+        (kept.len(), Some(kept))
+    }
 }
 
 impl Default for Explorer {
@@ -468,6 +475,11 @@ fn database_label(name: &str, current: bool) -> egui::RichText {
 /// The height of one tree row: a line of body text and the space between the rows.
 fn tree_row_height(ui: &egui::Ui) -> f32 {
     ui.text_style_height(&egui::TextStyle::Body) + ui.spacing().item_spacing.y
+}
+
+/// The row `row` of `rows`, through the indices the filter kept.
+fn row_at<'a, T>(rows: &'a [T], kept: &Option<Vec<usize>>, row: usize) -> &'a T {
+    kept.as_ref().map_or(&rows[row], |kept| &rows[kept[row]])
 }
 
 /// Draws `total` rows of the same height in the scroll area the tree lives in: the rows the
