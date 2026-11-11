@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [R-07]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -25,10 +25,10 @@ As a user of databases with thousands of tables, I want the object tree to stay 
 
 ## Acceptance criteria
 
-- [ ] `show` no longer clones nodes or removes and re-inserts map entries per frame (borrow instead; `src/ui/explorer.rs` ~224-231)
-- [ ] a long object list under one node is drawn with `ScrollArea::show_rows` (or an equivalent that lays out only visible rows)
-- [ ] all existing explorer tests pass unchanged
-- [ ] `explorer_10k` p95 ≤ 4 ms (baseline 20,5 ms); report before/after
+- [x] `show` no longer clones nodes or removes and re-inserts map entries per frame (borrow instead; `src/ui/explorer.rs` ~224-231)
+- [x] a long object list under one node is drawn with `ScrollArea::show_rows` (or an equivalent that lays out only visible rows)
+- [x] all existing explorer tests pass unchanged
+- [x] `explorer_10k` p95 ≤ 4 ms (baseline 20,5 ms); report before/after
 
 ## Artifacts
 
@@ -47,3 +47,4 @@ As a user of databases with thousands of tables, I want the object tree to stay 
 - 2026-11-11 overseer: local session never started (rc=1); back to implement (this run on sonnet).
 - 2026-11-11 14:50 kanban-flow: implement on sonnet
 - 2026-11-11 14:59 kanban-flow: facets accept after 2 round(s) on sonnet; merged; functional review: overseer
+- 2026-11-11 15:30 overseer: functional accept — explorer_10k p95 20,5 → 0,2 ms → 6-done
