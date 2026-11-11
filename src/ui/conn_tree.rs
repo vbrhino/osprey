@@ -185,7 +185,7 @@ fn show_profile(
         };
         let width = ui.available_width();
         ui.allocate_ui(egui::vec2(width, TREE_HEIGHT), |ui| {
-            if link.is_kv() {
+            if !link.kind().caps().catalog {
                 let asked = link.keys.show(ui);
                 actions.extend(asked.into_iter().map(|action| match action {
                     KeyTreeAction::Send(command) => TreeAction::Kv {

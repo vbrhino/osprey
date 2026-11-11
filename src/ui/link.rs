@@ -10,6 +10,7 @@ use crate::conn::config::DbKey;
 use crate::db::catalog::CatalogObject;
 use crate::db::protocol::Event;
 use crate::db::worker::WorkerHandle;
+use crate::engine::Kind;
 use crate::kv::worker::KvHandle;
 use crate::store::favorites::TableRef;
 use crate::store::profiles::Profile;
@@ -71,8 +72,12 @@ impl Link {
         }
     }
 
-    /// Whether this connection runs Redis commands rather than SQL.
-    pub fn is_kv(&self) -> bool {
-        matches!(self.backend, Backend::Kv(_))
+    /// The engine this connection runs on, as its thread says: every feature question is asked of
+    /// that engine's caps, every engine-specific command is picked from this.
+    pub fn kind(&self) -> Kind {
+        match &self.backend {
+            Backend::Sql(_) => Kind::Mssql,
+            Backend::Kv(_) => Kind::Redis,
+        }
     }
 }
