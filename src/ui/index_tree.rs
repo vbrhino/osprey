@@ -660,21 +660,139 @@ mod tests {
         assert_eq!(drawn.opened(), ["logs"]);
     }
 
-    // a new connection must not show the old cluster's indices or fields, and must list its own.
+    // a new connection must start collapsed, unfiltered and with its own fields: a reset that
+    // keeps the open set, the fields or the filter shows the old cluster's state on the new one.
     #[test]
-    fn reset_forgets_the_listing_the_fields_and_the_filter() {
-        let (mut tree, ctx, drawn) = listed(&[item("a", "index")]);
+    fn reset_forgets_the_open_rows_the_fields_and_the_filter() {
+        let (mut tree, ctx, drawn) = listed(&[item("a", "index"), item("b", "index")]);
         frame(&mut tree, &ctx, click_at(drawn.center(icons::CARET_RIGHT)));
-        tree.reset();
-        assert!(tree.request().is_some(), "listed again");
         let drawn = frame(&mut tree, &ctx, Vec::new());
-        assert!(drawn.texts().contains(&LOADING), "{:?}", drawn.texts());
+        frame(&mut tree, &ctx, click_at(drawn.center(FILTER)));
+        frame(&mut tree, &ctx, typed("a"));
+
+        tree.reset();
+        let id = list_id(tree.request());
+        assert!(tree.apply(&indices_answer(
+            id,
+            &[item("a", "index"), item("b", "index")]
+        )));
+        let drawn = frame(&mut tree, &ctx, Vec::new());
         assert!(
-            !drawn
+            drawn
                 .texts()
-                .iter()
-                .any(|text| text.contains('a') && text.contains(icons::TABLE))
+                .contains(&format!("{} b", icons::TABLE).as_str()),
+            "the filter is gone: {:?}",
+            drawn.texts()
         );
+        let opened = frame(
+            &mut tree,
+            &ctx,
+            click_at(drawn.centers(icons::CARET_RIGHT)[0]),
+        );
+        assert_eq!(
+            opened.field_requests().len(),
+            1,
+            "a was collapsed and its fields forgotten"
+        );
+    }
+
+    // one pending id per index: a shared id, or an answer stored under the wrong index, shows
+    // one index's fields under another; an answer nobody awaits is not stored.
+    #[test]
+    fn field_answers_count_only_for_the_request_pending_for_their_index() {
+        let (mut tree, ctx, drawn) = listed(&[item("a", "index"), item("b", "index")]);
+        let first = frame(
+            &mut tree,
+            &ctx,
+            click_at(drawn.centers(icons::CARET_RIGHT)[0]),
+        );
+        let drawn = frame(&mut tree, &ctx, Vec::new());
+        let second = frame(
+            &mut tree,
+            &ctx,
+            click_at(drawn.centers(icons::CARET_RIGHT)[0]),
+        );
+        let (id_a, id_b) = (first.field_requests()[0].0, second.field_requests()[0].0);
+        assert_ne!(id_a, id_b);
+
+        let fields = |request_id, index: &str| Event::EsListed {
+            request_id,
+            index: Some(index.to_owned()),
+            items: vec![item("field", "keyword")],
+        };
+        assert!(!tree.apply(&fields(id_b, "a")), "b's id is not a's");
+        assert!(!tree.apply(&fields(id_a + 100, "a")), "an id nobody awaits");
+        assert!(!tree.apply(&fields(id_a, "c")), "an index never requested");
+        assert!(!tree.apply(&Event::EsListFailed {
+            request_id: id_b,
+            index: Some("a".to_owned()),
+            message: "wrong".to_owned(),
+        }));
+        assert!(!tree.apply(&Event::EsListFailed {
+            request_id: 99,
+            index: None,
+            message: "wrong".to_owned(),
+        }));
+
+        assert!(tree.apply(&fields(id_a, "a")));
+        let drawn = frame(&mut tree, &ctx, Vec::new());
+        let fields_drawn = drawn
+            .texts()
+            .iter()
+            .filter(|text| **text == "field")
+            .count();
+        assert_eq!(fields_drawn, 1, "only a is answered: {:?}", drawn.texts());
+        assert!(drawn.texts().contains(&LOADING), "b still loads");
+    }
+
+    // a stale failure must not replace a stored listing, and a failed listing shows its message
+    // instead of the list.
+    #[test]
+    fn a_failed_listing_shows_its_message_and_a_stale_failure_changes_nothing() {
+        let ctx = ctx_without_animation();
+        let mut tree = IndexTree::new();
+        let id = list_id(tree.request());
+        let failure = |request_id| Event::EsListFailed {
+            request_id,
+            index: None,
+            message: "connection refused".to_owned(),
+        };
+        assert!(!tree.apply(&failure(id + 1)));
+        assert!(tree.apply(&failure(id)));
+        let drawn = frame(&mut tree, &ctx, Vec::new());
+        assert!(
+            drawn.texts().contains(&"connection refused"),
+            "{:?}",
+            drawn.texts()
+        );
+
+        let id = list_id(tree.request());
+        assert!(tree.apply(&indices_answer(id, &[item("a", "index")])));
+        assert!(
+            !tree.apply(&failure(id)),
+            "a stored listing is not failed afterwards"
+        );
+        let drawn = frame(&mut tree, &ctx, Vec::new());
+        assert!(
+            drawn
+                .texts()
+                .contains(&format!("{} a", icons::TABLE).as_str())
+        );
+    }
+
+    // an index without fields must say so: an empty expanded row looks like a hang.
+    #[test]
+    fn an_index_without_fields_says_so() {
+        let (mut tree, ctx, drawn) = listed(&[item("a", "index")]);
+        let opened = frame(&mut tree, &ctx, click_at(drawn.center(icons::CARET_RIGHT)));
+        assert!(tree.apply(&Event::EsListed {
+            request_id: opened.field_requests()[0].0,
+            index: Some("a".to_owned()),
+            items: Vec::new(),
+        }));
+        let drawn = frame(&mut tree, &ctx, Vec::new());
+        assert!(drawn.texts().contains(&NO_FIELDS), "{:?}", drawn.texts());
+        assert!(!drawn.texts().contains(&LOADING));
     }
 
     /// A mouse wheel over the tree.
