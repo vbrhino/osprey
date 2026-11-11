@@ -35,30 +35,30 @@ const SEED_CANCEL: usize = 5_000;
 /// Query ids: every query of this suite gets its own, so an event can be traced back to its query.
 static QUERY_ID: AtomicU64 = AtomicU64::new(1);
 
-/// The server these tests run against, named by the environment; None when they were not told which.
-fn live_server() -> Option<KvConfig> {
-    let Ok(port) = std::env::var("REDIS_TEST_PORT") else {
-        eprintln!("REDIS_TEST_PORT names no scratch Redis server: skipping");
-        return None;
-    };
-    let port = port.parse::<u16>().expect("REDIS_TEST_PORT is not a port");
+/// The server these tests run against, named entirely by the environment: without one there is
+/// nothing to test, and a suite that skipped everything would read as one that passed.
+fn live_server() -> KvConfig {
+    let port = std::env::var("REDIS_TEST_PORT")
+        .expect("REDIS_TEST_PORT names the scratch Redis server these tests run against")
+        .parse::<u16>()
+        .expect("REDIS_TEST_PORT is not a port");
     assert_ne!(
         port, DEFAULT_PORT,
         "REDIS_TEST_PORT names the default Redis port, which is not a scratch server"
     );
-    Some(KvConfig {
+    KvConfig {
         host: std::env::var("REDIS_TEST_HOST").unwrap_or_else(|_| "127.0.0.1".to_owned()),
         port,
         password: std::env::var("REDIS_TEST_PASSWORD")
             .expect("REDIS_TEST_PASSWORD names the password of the scratch server"),
         ..KvConfig::default()
-    })
+    }
 }
 
 /// A Redis thread with a live connection, set up as asked; None when no server was named. A connect
 /// that fails is a failing test: the server was named.
-fn connected(setup: impl FnOnce(&mut KvConfig)) -> Option<KvHandle> {
-    let mut cfg = live_server()?;
+fn connected(setup: impl FnOnce(&mut KvConfig)) -> KvHandle {
+    let mut cfg = live_server();
     setup(&mut cfg);
     let worker = spawn(|| {});
     worker.commands.send(KvCommand::Connect(cfg)).unwrap();
@@ -73,7 +73,7 @@ fn connected(setup: impl FnOnce(&mut KvConfig)) -> Option<KvHandle> {
         }
     }
     assert!(connected, "the connect never reached the server");
-    Some(worker)
+    worker
 }
 
 /// Runs `script` as one query and returns its events, which end in `QueryDone` or `QueryFailed`.
@@ -236,7 +236,7 @@ fn scan(worker: &KvHandle, prefix: &str) -> (Vec<Item>, bool) {
 #[test]
 #[ignore]
 fn connect_names_the_server_and_the_database_it_opened() {
-    let Some(cfg) = live_server() else { return };
+    let cfg = live_server();
     let cfg = KvConfig { db: 2, ..cfg };
     let worker = spawn(|| {});
     worker
@@ -291,7 +291,7 @@ fn info_server(cfg: &KvConfig) -> String {
 #[test]
 #[ignore]
 fn a_wrong_password_ends_the_connect() {
-    let Some(cfg) = live_server() else { return };
+    let cfg = live_server();
     let worker = spawn(|| {});
     worker
         .commands
@@ -312,14 +312,61 @@ fn a_wrong_password_ends_the_connect() {
     );
 }
 
+// `INFO` sits in the ACL categories `@slow` and `@dangerous`, so the natural account for a read-only
+// profile — `+@read` — is refused it. That may not cost the connection: every read command works,
+// only the version the status bar shows is missing.
+#[test]
+#[ignore]
+fn an_account_that_may_not_run_info_still_connects() {
+    let admin = connected(|_| {});
+    let reader = "mssql-ui-test-reader";
+    let key = "mssql-ui-test:info-not-allowed:key";
+
+    run(
+        &admin,
+        &format!("SET {key} readable\nACL SETUSER {reader} on >secret ~* -@all +@read"),
+        true,
+    );
+
+    let worker = spawn(|| {});
+    worker
+        .commands
+        .send(KvCommand::Connect(KvConfig {
+            user: reader.to_owned(),
+            password: "secret".to_owned(),
+            ..live_server()
+        }))
+        .unwrap();
+    let mut server = None;
+    while let Ok(event) = worker.events.recv_timeout(QUERY_WITHIN) {
+        match event {
+            Event::Connected { server: name } => server = Some(name),
+            Event::ContextChanged(_) if server.is_some() => break,
+            Event::ConnectFailed { message } => panic!("the reader was refused: {message}"),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        server.as_deref(),
+        Some("Redis"),
+        "INFO is not part of +@read, so there is no version to show"
+    );
+    assert_eq!(
+        outline(&run(&worker, &format!("GET {key}"), false)),
+        ["set 0 value:", "rows 0 readable", "done 1"],
+        "the account that may read everything cannot read"
+    );
+
+    run(&admin, &format!("ACL DELUSER {reader}"), true);
+    clear(&admin, &[key]);
+}
+
 // A GET and an HGETALL in one script are two sets, announced before their rows and numbered in order;
 // a blank line is no command, so it opens no set and costs the numbering nothing.
 #[test]
 #[ignore]
 fn get_and_hgetall_come_back_as_their_own_tables() {
-    let Some(worker) = connected(|_| {}) else {
-        return;
-    };
+    let worker = connected(|_| {});
     let key = "mssql-ui-test:get-and-hgetall:name";
     let hash = "mssql-ui-test:get-and-hgetall:row";
 
@@ -351,9 +398,7 @@ fn get_and_hgetall_come_back_as_their_own_tables() {
 #[test]
 #[ignore]
 fn a_parse_error_ends_the_query_and_skips_the_rest_of_the_script() {
-    let Some(worker) = connected(|_| {}) else {
-        return;
-    };
+    let worker = connected(|_| {});
     let key = "mssql-ui-test:parse-error:key";
 
     let lines = outline(&run(
@@ -382,15 +427,11 @@ fn a_parse_error_ends_the_query_and_skips_the_rest_of_the_script() {
 #[test]
 #[ignore]
 fn a_read_only_refusal_skips_the_rest_of_the_script() {
-    let Some(worker) = connected(|_| {}) else {
-        return;
-    };
+    let worker = connected(|_| {});
     let key = "mssql-ui-test:read-only-refuses:key";
     run(&worker, &format!("SET {key} before"), true);
 
-    let Some(guarded) = connected(|cfg| cfg.read_only = true) else {
-        return;
-    };
+    let guarded = connected(|cfg| cfg.read_only = true);
     let lines = outline(&run(
         &guarded,
         &format!("GET {key}\nSET {key} after\nGET {key}"),
@@ -417,9 +458,7 @@ fn a_read_only_refusal_skips_the_rest_of_the_script() {
 #[test]
 #[ignore]
 fn a_server_error_skips_the_rest_of_the_script() {
-    let Some(worker) = connected(|_| {}) else {
-        return;
-    };
+    let worker = connected(|_| {});
     let key = "mssql-ui-test:server-error:key";
 
     let lines = outline(&run(
@@ -448,9 +487,7 @@ fn a_server_error_skips_the_rest_of_the_script() {
 #[test]
 #[ignore]
 fn the_write_override_lets_one_set_through() {
-    let Some(worker) = connected(|cfg| cfg.read_only = true) else {
-        return;
-    };
+    let worker = connected(|cfg| cfg.read_only = true);
     let key = "mssql-ui-test:write-override:key";
 
     assert_eq!(
@@ -472,9 +509,7 @@ fn the_write_override_lets_one_set_through() {
 #[test]
 #[ignore]
 fn select_moves_the_session_and_the_context_the_ui_shows() {
-    let Some(worker) = connected(|_| {}) else {
-        return;
-    };
+    let worker = connected(|_| {});
     let key = "mssql-ui-test:select:key";
 
     let lines = outline(&run_moved(
@@ -514,9 +549,7 @@ fn select_moves_the_session_and_the_context_the_ui_shows() {
 #[test]
 #[ignore]
 fn a_failing_line_after_a_select_still_reports_the_database() {
-    let Some(worker) = connected(|_| {}) else {
-        return;
-    };
+    let worker = connected(|_| {});
     let lines = outline(&run_moved(&worker, "SELECT 1\nNOSUCHCMD", false));
 
     assert!(
@@ -539,9 +572,7 @@ fn a_failing_line_after_a_select_still_reports_the_database() {
 #[test]
 #[ignore]
 fn a_cancelled_script_stops_at_the_line_it_reached() {
-    let Some(worker) = connected(|_| {}) else {
-        return;
-    };
+    let worker = connected(|_| {});
     worker
         .commands
         .send(KvCommand::Execute {
@@ -586,9 +617,7 @@ fn a_cancelled_script_stops_at_the_line_it_reached() {
 #[test]
 #[ignore]
 fn a_cancelled_scan_reports_scan_failed() {
-    let Some(worker) = connected(|_| {}) else {
-        return;
-    };
+    let worker = connected(|_| {});
     let prefix = "mssql-ui-test:cancelled-scan:";
     seed(&worker, prefix, SEED_CANCEL);
 
@@ -635,9 +664,7 @@ fn a_cancelled_scan_reports_scan_failed() {
 #[test]
 #[ignore]
 fn scan_lists_a_prefix_with_the_type_of_every_key() {
-    let Some(worker) = connected(|_| {}) else {
-        return;
-    };
+    let worker = connected(|_| {});
     let prefix = "mssql-ui-test:scan-of-a-prefix:";
     let hash = format!("{prefix}b-hash");
     let string = format!("{prefix}a-string");
@@ -680,9 +707,7 @@ fn scan_lists_a_prefix_with_the_type_of_every_key() {
 #[test]
 #[ignore]
 fn a_prefix_holding_a_glob_character_is_matched_literally() {
-    let Some(worker) = connected(|_| {}) else {
-        return;
-    };
+    let worker = connected(|_| {});
     let prefix = r"mssql-ui-test:glob-escape:a*:";
     let inside = format!("{prefix}x");
     let neighbour = "mssql-ui-test:glob-escape:ab:x";
@@ -711,9 +736,7 @@ fn a_prefix_holding_a_glob_character_is_matched_literally() {
 #[test]
 #[ignore]
 fn a_scan_that_reaches_the_limit_reports_an_incomplete_folder() {
-    let Some(worker) = connected(|_| {}) else {
-        return;
-    };
+    let worker = connected(|_| {});
     let prefix = "mssql-ui-test:scan-at-the-limit:";
     seed(&worker, prefix, SEED_LIMIT);
 

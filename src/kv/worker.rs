@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
-use redis::{RedisError, Value};
+use redis::{ErrorKind, RedisError, Value};
 
 use crate::conn::config::DbKey;
 use crate::db::catalog::Item;
@@ -25,6 +25,8 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const CANCELLED: &str = "cancelled";
 /// What the UI is told about a command with no connection to run on.
 const NOT_CONNECTED: &str = "not connected";
+/// What the status bar shows for a server that will not name its version.
+const UNVERSIONED: &str = "Redis";
 /// Keys one scan collects before it stops, wherever the cursor stands then.
 const SCAN_LIMIT: usize = 10_000;
 /// How many keys one `SCAN` round is asked to look at.
@@ -191,20 +193,27 @@ fn connect(cfg: &KvConfig) -> Result<(redis::Connection, String), String> {
     Ok((con, server))
 }
 
-/// `Redis <version>` from `INFO server`. This is also the first command the connection sends: a
-/// server that answers it with an error — no password, a wrong password, an account that may not
-/// read — is not a connection the UI can run anything on, so its words end the connect attempt.
-/// A server that answers but names no version is still a connection: the version only fills the
-/// status bar.
+/// `Redis <version>` from `INFO server`. This is the first command the connection sends, and the
+/// only one that can tell a refused login from a usable connection: with `NOAUTH` or `WRONGPASS`
+/// nothing this connection sends will work, so the server's words end the connect attempt.
+/// `INFO` itself sits in the ACL categories `@slow` and `@dangerous`, so an account that may read
+/// every key is refused it — that is no reason to refuse the connection, and a server that says
+/// nothing about its version is still a connection: the version only fills the status bar.
 fn server_version(con: &mut redis::Connection) -> Result<String, String> {
-    let info = redis::cmd("INFO")
-        .arg("server")
-        .query::<String>(con)
-        .map_err(|error| error_text(&error))?;
-    Ok(match redis_version(&info) {
-        Some(version) => format!("Redis {version}"),
-        None => "Redis".to_owned(),
-    })
+    match redis::cmd("INFO").arg("server").query::<String>(con) {
+        Ok(info) => Ok(match redis_version(&info) {
+            Some(version) => format!("Redis {version}"),
+            None => UNVERSIONED.to_owned(),
+        }),
+        Err(error) if refused_login(&error) => Err(error_text(&error)),
+        Err(_) => Ok(UNVERSIONED.to_owned()),
+    }
+}
+
+/// True when the server refused the login itself, rather than one command this account may not run.
+fn refused_login(error: &RedisError) -> bool {
+    error.kind() == ErrorKind::AuthenticationFailed
+        || matches!(error.code(), Some("NOAUTH") | Some("WRONGPASS"))
 }
 
 /// The version on the `redis_version:` line of an `INFO server` reply.
