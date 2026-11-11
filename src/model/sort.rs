@@ -31,14 +31,13 @@ pub fn value_kind(type_name: &str) -> ValueKind {
         .to_ascii_lowercase();
     match name.as_str() {
         "int" | "bigint" | "smallint" | "tinyint" | "decimal" | "numeric" | "float" | "real"
-        | "money" | "smallmoney" => ValueKind::Number,
-        "char" | "varchar" | "nchar" | "nvarchar" | "text" | "ntext" | "xml" | "sysname" => {
-            ValueKind::Text
-        }
-        "date" | "datetime" | "datetime2" | "smalldatetime" | "time" | "datetimeoffset" => {
-            ValueKind::Date
-        }
-        "bit" => ValueKind::Bit,
+        | "money" | "smallmoney" | "long" | "integer" | "short" | "byte" | "double"
+        | "half_float" | "scaled_float" | "unsigned_long" => ValueKind::Number,
+        "char" | "varchar" | "nchar" | "nvarchar" | "text" | "ntext" | "xml" | "sysname"
+        | "keyword" | "wildcard" | "constant_keyword" | "match_only_text" => ValueKind::Text,
+        "date" | "datetime" | "datetime2" | "smalldatetime" | "time" | "datetimeoffset"
+        | "date_nanos" => ValueKind::Date,
+        "bit" | "boolean" => ValueKind::Bit,
         _ => ValueKind::Other,
     }
 }
@@ -183,7 +182,26 @@ mod tests {
         ] {
             assert_eq!(value_kind(type_name), ValueKind::Date, "{type_name}");
         }
-        assert_eq!(value_kind("bit"), ValueKind::Bit);
+        for type_name in ["bit", "boolean"] {
+            assert_eq!(value_kind(type_name), ValueKind::Bit, "{type_name}");
+        }
+        // Elasticsearch answers sort by the type name its own columns carry.
+        for type_name in [
+            "long",
+            "integer",
+            "short",
+            "byte",
+            "double",
+            "half_float",
+            "scaled_float",
+            "unsigned_long",
+        ] {
+            assert_eq!(value_kind(type_name), ValueKind::Number, "{type_name}");
+        }
+        for type_name in ["keyword", "wildcard", "constant_keyword", "match_only_text"] {
+            assert_eq!(value_kind(type_name), ValueKind::Text, "{type_name}");
+        }
+        assert_eq!(value_kind("date_nanos"), ValueKind::Date);
         for type_name in ["uniqueidentifier", "varbinary", "VARBINARY(50)", "image"] {
             assert_eq!(value_kind(type_name), ValueKind::Other, "{type_name}");
         }
