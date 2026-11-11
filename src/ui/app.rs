@@ -525,7 +525,7 @@ impl App {
             }
             // The plans belong to the tab that asked for them: one of a query the user replaced
             // would take the results of the tab now on screen.
-            Event::Plan { query_id, ref xml } => {
+            Event::Plan { query_id, xml } => {
                 self.show_plans(profile_id, query_id, xml);
                 return;
             }
@@ -761,7 +761,7 @@ impl App {
     /// Files the plans a query reported in the tab that asked for them: every showplan document
     /// through the parser, one entry per statement. The first document the parser refuses says so
     /// in the status line, and the plans that did parse stay on screen.
-    fn show_plans(&mut self, profile_id: i64, query_id: u64, xml: &[String]) {
+    fn show_plans(&mut self, profile_id: i64, query_id: u64, xml: Vec<String>) {
         let active = self.tabs.active().id;
         let Some(tab) = self.tabs.running(profile_id, query_id) else {
             return;
@@ -769,7 +769,7 @@ impl App {
         let on_screen = tab.id == active;
         let mut parsed = Vec::new();
         let mut refused: Option<String> = None;
-        for document in xml {
+        for document in &xml {
             match parse_showplan(document) {
                 Ok(plans) => parsed.extend(plans),
                 Err(message) => {
@@ -781,12 +781,8 @@ impl App {
         }
         tab.plans = parsed;
         let id = tab.id;
-        self.plan_files.keep(
-            id,
-            xml.iter()
-                .map(|document| document.as_bytes().to_vec())
-                .collect(),
-        );
+        self.plan_files
+            .keep(id, xml.into_iter().map(String::into_bytes).collect());
         if !on_screen {
             return;
         }
@@ -1053,6 +1049,7 @@ impl eframe::App for App {
         self.tick_health(ui.ctx());
 
         self.open_dropped_plans(ui.ctx());
+        self.forget_closed_plans();
         egui::Panel::top("menu").show(ui, |ui| self.show_menu(ui));
         egui::Panel::top("connection").show(ui, |ui| self.show_connection(ui));
         egui::Panel::bottom("status").show(ui, |ui| self.show_status(ui));

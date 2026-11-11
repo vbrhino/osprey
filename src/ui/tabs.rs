@@ -132,6 +132,11 @@ impl Tabs {
         tabs
     }
 
+    /// The ids of the open tabs.
+    pub fn ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.tabs.iter().map(|tab| tab.id)
+    }
+
     /// The tab whose editor and results the app shows.
     pub fn active(&mut self) -> &mut Tab {
         &mut self.tabs[self.active]

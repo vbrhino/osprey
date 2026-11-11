@@ -159,6 +159,7 @@ impl App {
             MAX_SAMPLED_WIDTH,
         );
     }
+
     /// The menu bar: File, with the entry that opens a plan file.
     pub(super) fn show_menu(&mut self, ui: &mut egui::Ui) {
         egui::MenuBar::new().ui(ui, |ui| {

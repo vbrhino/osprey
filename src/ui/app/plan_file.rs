@@ -1,6 +1,7 @@
 //! Plans in `.sqlplan` files: saving the showplan XML a tab holds as it was received, and opening a
 //! file as a plan tab, with no connection involved.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -17,7 +18,7 @@ pub(super) const OPEN_PLAN: &str = "Open plan…";
 /// Button above the plans that saves them to a file.
 pub(super) const SAVE_PLAN: &str = "Save plan…";
 
-/// The file dialogs of the plan files; a test replaces them.
+/// The file dialogs of the plan files; the app tests replace them with fixed answers.
 pub(super) struct Dialog {
     /// The open dialog: None when the user closes it.
     pub(super) open_file: fn() -> Option<PathBuf>,
@@ -49,7 +50,7 @@ impl Default for Dialog {
 #[derive(Default)]
 pub(super) struct PlanFiles {
     /// The documents behind the plans of a tab, by tab id.
-    documents: HashMap<u64, Vec<Vec<u8>>>,
+    pub(super) documents: HashMap<u64, Vec<Vec<u8>>>,
     /// Where the app asks for a file.
     pub(super) dialog: Dialog,
 }
@@ -62,6 +63,12 @@ impl PlanFiles {
 }
 
 impl App {
+    /// Drops the documents of tabs that are closed.
+    pub(super) fn forget_closed_plans(&mut self) {
+        let open: Vec<u64> = self.tabs.ids().collect();
+        self.plan_files.documents.retain(|id, _| open.contains(id));
+    }
+
     /// Asks for a plan file and opens it.
     pub(super) fn open_plan_dialog(&mut self) {
         if let Some(path) = (self.plan_files.dialog.open_file)() {
@@ -142,23 +149,25 @@ impl App {
     /// status line.
     pub(super) fn save_plan_to(&mut self, path: &Path) {
         let id = self.tabs.active().id;
-        let documents = self
+        let mut failure = None;
+        for (index, bytes) in self
             .plan_files
             .documents
             .get(&id)
-            .cloned()
-            .unwrap_or_default();
-        for (index, bytes) in documents.iter().enumerate() {
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
             let target = numbered(path, index);
             if let Err(error) = std::fs::write(&target, bytes) {
-                self.plan_error = Some(format!(
+                failure = Some(format!(
                     "saving the plan to {} failed: {error}",
                     target.display()
                 ));
-                return;
+                break;
             }
         }
-        self.plan_error = None;
+        self.plan_error = failure;
     }
 }
 
@@ -184,9 +193,18 @@ fn numbered(path: &Path, index: usize) -> PathBuf {
 }
 
 /// The text of a plan file: UTF-8, or UTF-16 as SSMS writes it, with or without a byte order mark.
-fn decode(bytes: &[u8]) -> Result<String, String> {
+fn decode(bytes: &[u8]) -> Result<Cow<'_, str>, String> {
+    let utf8 = |rest| {
+        std::str::from_utf8(rest)
+            .map(Cow::Borrowed)
+            .map_err(|e| e.to_string())
+    };
     let utf16 = |rest: &[u8], big_endian: bool| {
-        let units = rest.as_chunks::<2>().0.iter().map(|pair| {
+        let (units, odd) = rest.as_chunks::<2>();
+        if !odd.is_empty() {
+            return Err("UTF-16 text ends in half a character".to_owned());
+        }
+        let units = units.iter().map(|pair| {
             if big_endian {
                 u16::from_be_bytes(*pair)
             } else {
@@ -195,14 +213,13 @@ fn decode(bytes: &[u8]) -> Result<String, String> {
         });
         char::decode_utf16(units)
             .collect::<Result<String, _>>()
+            .map(Cow::Owned)
             .map_err(|error| error.to_string())
     };
     match bytes {
         [0xFF, 0xFE, rest @ ..] => utf16(rest, false),
         [0xFE, 0xFF, rest @ ..] => utf16(rest, true),
-        [0xEF, 0xBB, 0xBF, rest @ ..] => {
-            String::from_utf8(rest.to_vec()).map_err(|error| error.to_string())
-        }
-        _ => String::from_utf8(bytes.to_vec()).map_err(|error| error.to_string()),
+        [0xEF, 0xBB, 0xBF, rest @ ..] => utf8(rest),
+        _ => utf8(bytes),
     }
 }
