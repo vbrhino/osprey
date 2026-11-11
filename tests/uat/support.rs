@@ -1,0 +1,233 @@
+//! The harness every scenario drives: the app on a temporary store and a keychain stand-in.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use egui_kittest::Harness;
+use egui_kittest::kittest::{NodeT, Queryable};
+use mssql_ui::conn::config::ConnConfig;
+use mssql_ui::store::db::Store;
+use mssql_ui::store::profiles::{Kind, Profile};
+use mssql_ui::store::secrets::SecretError;
+use mssql_ui::ui::app::{App, Keychain};
+
+/// The port of a SQL Server tunnel to a real server: no scenario connects to it.
+const FORBIDDEN_PORT: u16 = 1433;
+/// The window every scenario runs in: large enough for the tree, the editor and the grid.
+const WINDOW: egui::Vec2 = egui::vec2(1400.0, 900.0);
+/// How long a click waits for its widget to be drawn.
+const FIND: Duration = Duration::from_secs(10);
+/// The pause between two frames while the app waits for its threads.
+const TICK: Duration = Duration::from_millis(20);
+
+/// Passwords of the profiles of the running scenario, by profile id: what the keychain stand-in reads.
+static PASSWORDS: Mutex<Option<HashMap<i64, String>>> = Mutex::new(None);
+
+/// The keychain stand-in's read: the password `start` put in the map.
+fn password(profile_id: i64) -> Result<Option<String>, SecretError> {
+    let passwords = PASSWORDS
+        .lock()
+        .map_err(|_| SecretError("the password map is poisoned".to_owned()))?;
+    Ok(passwords
+        .as_ref()
+        .and_then(|map| map.get(&profile_id).cloned()))
+}
+
+/// The keychain stand-in's write: a scenario never saves a password.
+fn set_password(_: i64, _: &str) -> Result<(), SecretError> {
+    Ok(())
+}
+
+/// The keychain stand-in's delete: a scenario never deletes a password.
+fn delete_password(_: i64) -> Result<(), SecretError> {
+    Ok(())
+}
+
+/// The SQL Server test login named by `MSSQL_TEST_*`, None when `MSSQL_TEST_PORT` is unset: the
+/// scenario then has nothing to run against. Panics on port 1433.
+pub fn mssql_server() -> Option<ConnConfig> {
+    let port: u16 = std::env::var("MSSQL_TEST_PORT").ok()?.parse().ok()?;
+    assert_ne!(
+        port, FORBIDDEN_PORT,
+        "port {FORBIDDEN_PORT} is a tunnel to a real server: UAT refuses it"
+    );
+    Some(ConnConfig {
+        host: std::env::var("MSSQL_TEST_HOST").unwrap_or_else(|_| "127.0.0.1".to_owned()),
+        port,
+        user: "sa".to_owned(),
+        trust_cert: true,
+        ..ConnConfig::default()
+    })
+}
+
+/// The password of the test server of `kind`, from its `<ENGINE>_TEST_PASSWORD`.
+fn test_password(kind: Kind) -> String {
+    let variable = match kind {
+        Kind::Mssql => "MSSQL_TEST_PASSWORD",
+        Kind::Redis => "REDIS_TEST_PASSWORD",
+    };
+    std::env::var(variable).unwrap_or_default()
+}
+
+/// A unique directory under the system temp dir, removed on drop.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(scenario: &str) -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or_default();
+        let path = std::env::temp_dir().join(format!(
+            "mssql-ui-uat-{scenario}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).expect("a temporary store directory");
+        Self(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// One scenario: the app in a test window, its screenshots, and the store it runs on.
+pub struct Uat {
+    harness: Harness<'static, App>,
+    scenario: String,
+    shots: usize,
+    _store_dir: TempDir,
+}
+
+impl Uat {
+    /// The app on a fresh store holding `profiles`, their passwords served from the test env.
+    pub fn start(scenario: &str, profiles: &[Profile]) -> Self {
+        let store_dir = TempDir::new(scenario);
+        let store = Store::open(&store_dir.0.join("store.sqlite")).expect("a temporary store");
+        let mut passwords = HashMap::new();
+        for profile in profiles {
+            let id = store.save_profile(profile).expect("a saved profile");
+            passwords.insert(id, test_password(profile.kind));
+        }
+        *PASSWORDS.lock().expect("the password map") = Some(passwords);
+        let keychain = Keychain {
+            password,
+            set_password,
+            delete_password,
+        };
+        let harness = Harness::builder()
+            .with_size(WINDOW)
+            .build_eframe(move |cc| App::with_env(&cc.egui_ctx, store, keychain));
+        let mut uat = Self {
+            harness,
+            scenario: scenario.to_owned(),
+            shots: 0,
+            _store_dir: store_dir,
+        };
+        uat.harness.run_steps(3);
+        uat
+    }
+
+    /// Clicks the widget labelled `label`, once it is drawn.
+    pub fn click(&mut self, label: &str) {
+        self.until_labelled(label);
+        self.harness.get_by_label(label).click();
+        self.harness.run_steps(2);
+    }
+
+    /// Right-clicks the widget labelled `label`, once it is drawn: what opens its context menu.
+    pub fn right_click(&mut self, label: &str) {
+        self.until_labelled(label);
+        self.harness.get_by_label(label).click_secondary();
+        self.harness.run_steps(2);
+    }
+
+    /// Steps the app until a widget is labelled exactly `label`, for at most `FIND`: a value of the
+    /// same text elsewhere (the database picker) does not count.
+    fn until_labelled(&mut self, label: &str) {
+        let deadline = Instant::now() + FIND;
+        while self.harness.query_by_label(label).is_none() && Instant::now() < deadline {
+            self.harness.step();
+            std::thread::sleep(TICK);
+        }
+    }
+
+    /// Clicks into the query editor of the open tab: the only multi-line text box of the window,
+    /// which carries no label.
+    pub fn click_editor(&mut self) {
+        self.harness
+            .get_by_role(egui::accesskit::Role::MultilineTextInput)
+            .click();
+        self.harness.run_steps(2);
+    }
+
+    /// Types `text` into the focused widget.
+    pub fn type_text(&mut self, text: &str) {
+        self.harness.event(egui::Event::Text(text.to_owned()));
+        self.harness.run_steps(2);
+    }
+
+    /// Presses and releases `key`.
+    pub fn key(&mut self, key: egui::Key) {
+        self.harness.key_press(key);
+        self.harness.run_steps(2);
+    }
+
+    /// Steps the app until some node's label or value contains `text`; panics with every visible
+    /// text when `timeout` passes first.
+    pub fn wait_for(&mut self, text: &str, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while !self.sees(text) {
+            if Instant::now() > deadline {
+                panic!(
+                    "{}: no `{text}` within {timeout:?}; visible: {:#?}",
+                    self.scenario,
+                    self.texts()
+                );
+            }
+            self.harness.step();
+            std::thread::sleep(TICK);
+        }
+    }
+
+    /// Whether some node's label or value contains `text`.
+    pub fn sees(&self, text: &str) -> bool {
+        self.texts().iter().any(|shown| shown.contains(text))
+    }
+
+    /// Whether some node's label or value is exactly `text`: a grid cell rather than a word in a
+    /// status line.
+    pub fn sees_exactly(&self, text: &str) -> bool {
+        self.texts().iter().any(|shown| shown == text)
+    }
+
+    /// Every label and value of the window's accessibility tree.
+    fn texts(&self) -> Vec<String> {
+        self.harness
+            .root()
+            .children_recursive()
+            .flat_map(|node| {
+                let node = node.accesskit_node();
+                [node.label(), node.value()]
+            })
+            .flatten()
+            .filter(|text| !text.is_empty())
+            .collect()
+    }
+
+    /// Renders the window to `target/uat/<scenario>/<nn>-<step>.png`.
+    pub fn shot(&mut self, step: &str) {
+        self.shots += 1;
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/uat")
+            .join(&self.scenario);
+        std::fs::create_dir_all(&dir).expect("the screenshot directory");
+        let path = dir.join(format!("{:02}-{step}.png", self.shots));
+        let image = self.harness.render().expect("a rendered window");
+        image.save(&path).expect("a saved screenshot");
+    }
+}
