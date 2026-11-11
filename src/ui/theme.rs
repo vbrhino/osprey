@@ -12,7 +12,7 @@ use egui::{
 const INTER: &[u8] = include_bytes!("../../assets/fonts/Inter-Regular.ttf");
 /// The editor, the grid and anything that has to line up.
 const JETBRAINS_MONO: &[u8] = include_bytes!("../../assets/fonts/JetBrainsMono-Regular.ttf");
-/// The glyphs of [`crate::ui::icons`], behind both families.
+/// The glyphs of [`crate::ui::icons`], in front of both families.
 const PHOSPHOR: &[u8] = include_bytes!("../../assets/fonts/Phosphor.ttf");
 
 /// Selection, focus and links.
@@ -48,7 +48,8 @@ const SELECTION_ALPHA: u8 = 115;
 const PILL_PADDING_X: f32 = 8.0;
 const PILL_PADDING_Y: f32 = 3.0;
 
-/// The fonts of the app: Inter and JetBrains Mono, each with Phosphor behind it for the icons.
+/// The fonts of the app: Phosphor first in both families for the icons, then Inter (proportional)
+/// and JetBrains Mono (monospace) for the text.
 pub fn fonts() -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
     for (name, bytes) in [
@@ -65,8 +66,8 @@ pub fn fonts() -> FontDefinitions {
         (FontFamily::Monospace, "jetbrains-mono"),
     ] {
         let chain = fonts.families.entry(family).or_default();
-        chain.insert(0, "phosphor".to_owned());
         chain.insert(0, body.to_owned());
+        chain.insert(0, "phosphor".to_owned());
     }
     fonts
 }
@@ -244,19 +245,87 @@ mod tests {
         }
     }
 
-    // A body font that is appended instead of prepended never gets the pen: egui keeps drawing in
-    // its own fonts and the icons fall behind them.
+    // Where each character of `text` lands when laid out in `definitions`: enough of the layout to
+    // tell which face drew it.
+    fn glyph_trace(
+        definitions: FontDefinitions,
+        family: &FontFamily,
+        text: &str,
+    ) -> Vec<(char, f32, f32, f32)> {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(definitions);
+        empty_frame(&ctx, 0.0);
+        let galley = ctx.fonts_mut(|fonts| {
+            fonts.layout_no_wrap(
+                text.to_owned(),
+                FontId::new(13.0, family.clone()),
+                Color32::PLACEHOLDER,
+            )
+        });
+        galley
+            .rows
+            .iter()
+            .flat_map(|row| {
+                row.glyphs.iter().map(|glyph| {
+                    (
+                        glyph.chr,
+                        glyph.pos.x,
+                        glyph.advance_width,
+                        glyph.font_face_height,
+                    )
+                })
+            })
+            .collect()
+    }
+
+    // Inter fills part of the private-use range with its own glyphs: with a body font in front of
+    // Phosphor, those icons draw an Inter letter and the gear draws "ÿ".
     #[test]
-    fn each_family_leads_with_its_body_font_then_phosphor() {
-        let fonts = fonts();
+    fn each_icon_glyph_is_drawn_from_phosphor() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(fonts());
+        empty_frame(&ctx, 0.0);
+        for family in [FontFamily::Proportional, FontFamily::Monospace] {
+            let first_face = ctx.fonts_mut(|fonts| {
+                let characters = fonts.characters(&family);
+                icons::ALL
+                    .iter()
+                    .map(|icon| {
+                        let glyph = icon.chars().next().expect("an icon is one character");
+                        (
+                            glyph,
+                            characters
+                                .get(&glyph)
+                                .and_then(|faces| faces.first())
+                                .cloned(),
+                        )
+                    })
+                    .collect::<Vec<(char, Option<String>)>>()
+            });
+            for (glyph, face) in first_face {
+                assert_eq!(face.as_deref(), Some("phosphor"), "{glyph:?} in {family:?}");
+            }
+        }
+    }
+
+    // A Phosphor that also maps text characters takes the pen from the body font: "Run" would then
+    // be set from Phosphor's ligature glyphs instead of Inter's or JetBrains Mono's.
+    #[test]
+    fn text_lays_out_in_the_body_font() {
         for (family, body) in [
             (FontFamily::Proportional, "inter"),
             (FontFamily::Monospace, "jetbrains-mono"),
         ] {
-            let chain = &fonts.families[&family];
-            assert_eq!(chain[0], body, "{chain:?}");
-            assert_eq!(chain[1], "phosphor", "{chain:?}");
-            assert!(chain.contains(&"Ubuntu-Light".to_owned()), "{chain:?}");
+            let shipped = glyph_trace(fonts(), &family, "Run");
+            let mut body_only = fonts();
+            body_only
+                .families
+                .insert(family.clone(), vec![body.to_owned()]);
+            assert_eq!(
+                glyph_trace(body_only, &family, "Run"),
+                shipped,
+                "{family:?}"
+            );
         }
     }
 
