@@ -6,8 +6,6 @@ use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveDateTime, NaiveTim
 use tiberius::numeric::Numeric;
 use tiberius::{ColumnData, FromSql, time};
 
-/// A binary cell is rendered as at most this many bytes, then `…`.
-const MAX_BINARY_BYTES: usize = 1024;
 /// Hex digits, uppercase, the way SSMS prints `varbinary`.
 const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
 
@@ -22,8 +20,8 @@ pub fn write_cell(data: &ColumnData<'_>, out: &mut String) -> bool {
         ColumnData::I16(value) => write_displayed(out, *value),
         ColumnData::I32(value) => write_displayed(out, *value),
         ColumnData::I64(value) => write_displayed(out, *value),
-        ColumnData::F32(value) => write_displayed(out, *value),
-        ColumnData::F64(value) => write_displayed(out, *value),
+        ColumnData::F32(value) => write_float(out, *value),
+        ColumnData::F64(value) => write_float(out, *value),
         ColumnData::Bit(value) => write_displayed(out, value.map(u8::from)),
         ColumnData::String(value) => write_displayed(out, value.as_deref()),
         ColumnData::Guid(value) => write_guid(out, *value),
@@ -50,6 +48,18 @@ fn write_displayed<T: std::fmt::Display>(out: &mut String, value: Option<T>) -> 
     }
 }
 
+/// Appends a float in its shortest round-trip form: an exponent past 1e16 or below 1e-5
+/// (`1e300`, not 301 digits), no `.0` on a whole number; false for SQL NULL.
+fn write_float<T: std::fmt::Debug>(out: &mut String, value: Option<T>) -> bool {
+    let Some(value) = value else { return false };
+    let start = out.len();
+    let _ = write!(out, "{value:?}");
+    if out.ends_with(".0") && out.len() > start + 2 {
+        out.truncate(out.len() - 2);
+    }
+    true
+}
+
 /// Appends a Guid uppercase and hyphenated, the way SSMS prints `uniqueidentifier`.
 fn write_guid(out: &mut String, value: Option<tiberius::Uuid>) -> bool {
     match value {
@@ -61,16 +71,13 @@ fn write_guid(out: &mut String, value: Option<tiberius::Uuid>) -> bool {
     }
 }
 
-/// Appends `0x` and uppercase hex, at most [`MAX_BINARY_BYTES`] bytes, then `…` when there are more.
+/// Appends `0x` and every byte as uppercase hex.
 fn write_binary(out: &mut String, value: Option<&[u8]>) -> bool {
     let Some(bytes) = value else { return false };
     out.push_str("0x");
-    for byte in bytes.iter().take(MAX_BINARY_BYTES) {
+    for byte in bytes {
         out.push(HEX_DIGITS[usize::from(byte >> 4)] as char);
         out.push(HEX_DIGITS[usize::from(byte & 0x0f)] as char);
-    }
-    if bytes.len() > MAX_BINARY_BYTES {
-        out.push('…');
     }
     true
 }
@@ -236,7 +243,7 @@ fn write_offset(out: &mut String, offset: FixedOffset) {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_BINARY_BYTES, write_cell};
+    use super::write_cell;
     use tiberius::ColumnData;
     use tiberius::numeric::Numeric;
     use tiberius::time::{Date, DateTime, DateTime2, DateTimeOffset, SmallDateTime, Time};
@@ -349,9 +356,9 @@ mod tests {
         assert_eq!(out, "it's a \"test\" ✓");
     }
 
-    // varbinary is uppercase hex, and only a value longer than 1024 bytes is cut and marked.
+    // varbinary is uppercase hex and is never cut: an export of 3 000 bytes holds all 3 000.
     #[test]
-    fn binary_prints_uppercase_hex_cut_at_1024_bytes() {
+    fn binary_prints_uppercase_hex_in_full() {
         let mut out = String::new();
         assert!(write_cell(
             &ColumnData::Binary(Some((&[0x0A, 0xBC][..]).into())),
@@ -359,24 +366,44 @@ mod tests {
         ));
         assert_eq!(out, "0x0ABC");
 
-        let bytes: Vec<u8> = (0..=255).cycle().take(MAX_BINARY_BYTES).collect();
+        let bytes: Vec<u8> = (0..=255).cycle().take(3000).collect();
         let mut out = String::new();
         assert!(write_cell(
             &ColumnData::Binary(Some((&bytes[..]).into())),
             &mut out
         ));
-        assert_eq!(out.len(), 2 + 2 * MAX_BINARY_BYTES);
+        assert_eq!(out.len(), 2 + 2 * 3000);
         assert!(out.starts_with("0x00010203"));
-        assert!(out.ends_with("FF"));
+        assert!(!out.contains('…'));
+    }
 
-        let longer: Vec<u8> = (0..=255).cycle().take(MAX_BINARY_BYTES + 1).collect();
+    // An f64 with a huge or tiny exponent is shown with an exponent, not as 301 digits; whole
+    // floats lose the `.0` Rust's Debug adds.
+    #[test]
+    fn floats_use_an_exponent_when_extreme() {
+        let cells = [
+            (ColumnData::F64(Some(1e300)), "1e300"),
+            (ColumnData::F64(Some(1e-300)), "1e-300"),
+            (ColumnData::F64(Some(100.0)), "100"),
+            (ColumnData::F64(Some(0.1)), "0.1"),
+            (ColumnData::F32(Some(3.0)), "3"),
+        ];
+        for (data, expected) in &cells {
+            let mut out = String::new();
+            assert!(write_cell(data, &mut out));
+            assert_eq!(out, *expected, "{data:?}");
+        }
+    }
+
+    // A numeric at money's extreme keeps all four decimals: no detour through f64.
+    #[test]
+    fn numeric_at_money_maximum_is_exact() {
         let mut out = String::new();
         assert!(write_cell(
-            &ColumnData::Binary(Some((&longer[..]).into())),
+            &ColumnData::Numeric(Some(Numeric::new_with_scale(i64::MAX as i128, 4))),
             &mut out
         ));
-        assert_eq!(out.len(), 2 + 2 * MAX_BINARY_BYTES + '…'.len_utf8());
-        assert!(out.ends_with("FF…"));
+        assert_eq!(out, "922337203685477.5807");
     }
 
     // `datetime` stores 1/300 seconds and is shown with exactly three fraction digits, rounded the
