@@ -75,11 +75,9 @@ impl App {
             )
         });
         let stored = self.store.as_ref().map(|store| store.confirm_writes(key));
+        let mut failed: Option<String> = None;
         let on = match stored {
-            Some(Ok(Some(on))) => {
-                self.settings_error = None;
-                on
-            }
+            Some(Ok(Some(on))) => on,
             // A database reached through a sensitive environment is asked about before it writes;
             // the default is stored so the tree shows the check that goes with it.
             Some(Ok(None)) if sensitive => {
@@ -88,25 +86,19 @@ impl App {
                     .as_ref()
                     .map(|store| store.set_confirm_writes(key, true))
                 {
-                    Some(Ok(())) => {
-                        self.settings_error = None;
-                        true
-                    }
+                    Some(Ok(())) => true,
                     Some(Err(error)) => {
-                        self.settings_error = Some(format!("confirm writes is not saved: {error}"));
+                        failed = Some(format!("confirm writes is not saved: {error}"));
                         false
                     }
                     None => false,
                 }
             }
-            Some(Ok(None)) => {
-                self.settings_error = None;
-                false
-            }
+            Some(Ok(None)) => false,
             // A setting that cannot be read is unknown, and an unknown database of a sensitive
             // environment is asked about rather than trusted.
             Some(Err(error)) => {
-                self.settings_error = Some(format!("confirm writes is not shown: {error}"));
+                failed = Some(format!("confirm writes is not shown: {error}"));
                 sensitive
             }
             // Without a store there is nothing to keep, and the gate itself still refuses what it
@@ -115,6 +107,11 @@ impl App {
         };
         if let Some(link) = self.link_mut(profile_id) {
             link.confirm_writes.insert(key.database.clone(), on);
+        }
+        // The setting of a connection running in the background is its own; a failure to read it is
+        // nothing the window has to say about the connection on screen.
+        if self.is_active(profile_id) {
+            self.settings_error = failed;
         }
     }
     /// Turns confirm-before-write for the database the tab on screen runs in over in the store, and
@@ -531,7 +528,9 @@ impl App {
                     }
                 }
                 Err(error) => {
-                    self.settings_error = Some(format!("confirm writes is not shown: {error}"));
+                    if self.is_active(profile_id) {
+                        self.settings_error = Some(format!("confirm writes is not shown: {error}"));
+                    }
                 }
             }
         }

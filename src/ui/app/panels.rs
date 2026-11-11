@@ -52,7 +52,7 @@ impl App {
         self.set_history(loaded);
     }
     /// Reads the starred tables of `server_name` back into the cache of `profile_id`, the tree of
-    /// which draws from them.
+    /// which draws from them; a read that fails is only said of the connection on screen.
     pub(super) fn reload_favorites(&mut self, profile_id: i64, server_name: &str) {
         let read = self
             .store
@@ -63,12 +63,14 @@ impl App {
                 if let Some(link) = self.link_mut(profile_id) {
                     link.favorites = favorites;
                 }
-                self.favorites_error = None;
+                if self.is_active(profile_id) {
+                    self.favorites_error = None;
+                }
             }
-            Some(Err(error)) => {
+            Some(Err(error)) if self.is_active(profile_id) => {
                 self.favorites_error = Some(format!("favorites are not shown: {error}"));
             }
-            None => {}
+            _ => {}
         }
     }
     /// Carries out what the tree of the connection on screen asked for: its catalog queries, its
