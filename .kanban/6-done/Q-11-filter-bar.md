@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [Q-08]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -25,10 +25,10 @@ As a user, I want my table filters as chips above the grid that I can edit, remo
 
 ## Acceptance criteria
 
-- [ ] one chip per filter: column name, an operator combo (only the operators valid for its kind: Text Like/Equals/NotEquals/IsNull/IsNotNull; Number and Date Equals/NotEquals/AtLeast/AtMost/IsNull/IsNotNull; Bit and Other Equals/NotEquals/IsNull/IsNotNull), a value box (hidden for IsNull/IsNotNull), and an X button
-- [ ] Enter in a value box or the Apply button returns `Apply`; X returns `Remove(i)`; Clear returns `Clear`
-- [ ] `focus = Some(i)` gives chip `i`'s value box the keyboard focus that frame
-- [ ] the operator list per kind is a pure function, tested; drawing is exempt
+- [x] one chip per filter: column name, an operator combo (only the operators valid for its kind: Text Like/Equals/NotEquals/IsNull/IsNotNull; Number and Date Equals/NotEquals/AtLeast/AtMost/IsNull/IsNotNull; Bit and Other Equals/NotEquals/IsNull/IsNotNull), a value box (hidden for IsNull/IsNotNull), and an X button
+- [x] Enter in a value box or the Apply button returns `Apply`; X returns `Remove(i)`; Clear returns `Clear`
+- [x] `focus = Some(i)` gives chip `i`'s value box the keyboard focus that frame
+- [x] the operator list per kind is a pure function, tested; drawing is exempt
 
 ## Artifacts
 
@@ -43,3 +43,4 @@ As a user, I want my table filters as chips above the grid that I can edit, remo
 - 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-11 00:30 kanban-flow: implement on local
 - 2026-11-11 00:54 kanban-flow: facets accept after 1 round(s) on local; merged; functional review: overseer
+- 2026-11-11 03:42 overseer: functional accept — chips, per-kind operators pure + tested, focus, apply/remove/clear → 6-done
