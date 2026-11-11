@@ -34,7 +34,7 @@ fn object_sets(body: &Value, fields: &Map<String, Value>) -> Vec<ResultSet> {
         sets.push(set);
     }
     if let Some(aggregations) = fields.get("aggregations").and_then(Value::as_object) {
-        sets.extend(aggregations.values().filter_map(aggregation_set));
+        sets.extend(aggregations.values().map(aggregation_set));
     }
     if sets.is_empty() {
         sets.push(leaf_set(body));
@@ -127,17 +127,19 @@ fn record(names: &mut Vec<String>, kinds: &mut Vec<JsonKind>, name: &str, value:
 }
 
 /// The table one aggregation becomes: one row per bucket, or one row of the numbers it answers with.
-fn aggregation_set(agg: &Value) -> Option<ResultSet> {
-    let fields = agg.as_object()?;
+fn aggregation_set(agg: &Value) -> ResultSet {
+    let Some(fields) = agg.as_object() else {
+        return leaf_set(agg);
+    };
     if let Some(buckets) = fields.get("buckets").and_then(Value::as_array) {
-        return Some(bucket_set(buckets));
+        return bucket_set(buckets);
     }
     let numbers: Vec<(&String, &Value)> = fields
         .iter()
         .filter(|(_, value)| value.is_number())
         .collect();
     if numbers.is_empty() {
-        return Some(leaf_set(agg));
+        return leaf_set(agg);
     }
     let mut set = ResultSet::new(
         numbers
@@ -148,7 +150,7 @@ fn aggregation_set(agg: &Value) -> Option<ResultSet> {
     for (_, value) in &numbers {
         push_cell(&mut set, Some(value));
     }
-    Some(set)
+    set
 }
 
 /// One row per bucket: `key` (`key_as_string` when present), `doc_count`, then each sub-aggregation.
@@ -247,7 +249,7 @@ fn leaf_set(value: &Value) -> ResultSet {
     set
 }
 
-/// One row per object of a top-level array, its columns in first-seen order over the objects.
+/// One row per object of a top-level array (other items are skipped), its columns in first-seen order over the objects.
 fn object_rows(items: &[Value]) -> ResultSet {
     let mut names: Vec<String> = Vec::new();
     let mut kinds: Vec<JsonKind> = Vec::new();
@@ -473,5 +475,104 @@ mod tests {
         assert_eq!(sets[0].row_count(), 2);
         assert_eq!(sets[0].cell(1, 0), Some("version.number"));
         assert_eq!(sets[0].cell(1, 1), Some("8.0"));
+    }
+
+    // An all-integer column is `long`, and a column mixing kinds is `keyword`, not `double`.
+    #[test]
+    fn column_types_follow_all_values() {
+        let sets = shaped(json!({"hits": {"hits": [
+            {"_index": "i", "_id": "1", "_score": 1.0, "_source": {"n": 1, "m": 1, "b": true}},
+            {"_index": "i", "_id": "2", "_score": 1.0, "_source": {"n": 2, "m": "x", "b": 1}},
+            {"_index": "i", "_id": "3", "_score": 1.0}
+        ]}}));
+        assert_eq!(
+            names(&sets[0])[3..],
+            [("b", "keyword"), ("m", "keyword"), ("n", "long")]
+        );
+        assert_eq!(sets[0].row_count(), 3);
+        assert_eq!(sets[0].cell(2, 5), None);
+    }
+
+    // Hits without aggregations stay a (possibly empty) set; with aggregations they come first.
+    #[test]
+    fn hits_set_is_kept_unless_empty_beside_aggregations() {
+        let empty = shaped(json!({"hits": {"hits": []}}));
+        assert_eq!(empty.len(), 1);
+        assert_eq!(empty[0].columns().len(), 3);
+        assert_eq!(empty[0].row_count(), 0);
+
+        let both = shaped(json!({"hits": {"hits": [{"_index": "i", "_id": "1"}]},
+            "aggregations": {"a": {"value": 1}}}));
+        assert_eq!(both.len(), 2);
+        assert_eq!(names(&both[0])[0].0, "_index");
+        assert_eq!(names(&both[1]), [("value", "long")]);
+    }
+
+    // A numeric bucket key without key_as_string is shown as its number; a bucket lacking a
+    // sub-aggregation or doc_count gets NULL; a sub-aggregation without `value` is no column.
+    // Aggregation sets follow the (sorted) key order of the response object.
+    #[test]
+    fn bucket_edge_cases() {
+        let sets = shaped(json!({"aggregations": {
+            "b_terms": {"buckets": [
+                {"key": 7, "doc_count": 2, "avg": {"value": 1.5}, "st": {"min": 1}},
+                {"key": 8}
+            ]},
+            "a_max": {"value": 3}
+        }}));
+        assert_eq!(names(&sets[0]), [("value", "long")]);
+        let terms = &sets[1];
+        assert_eq!(
+            names(terms),
+            [("key", "long"), ("doc_count", "long"), ("avg", "double")]
+        );
+        assert_eq!(terms.cell(0, 0), Some("7"));
+        assert_eq!(terms.cell(1, 1), None);
+        assert_eq!(terms.cell(1, 2), None);
+    }
+
+    // An aggregation with no buckets array and no number falls back to path/value leaves.
+    #[test]
+    fn aggregation_without_numbers_lists_leaves() {
+        let sets = shaped(json!({"aggregations": {"k": {"buckets": {"x": {"doc_count": 1}}}}}));
+        assert_eq!(names(&sets[0]), [("path", "keyword"), ("value", "long")]);
+        assert_eq!(sets[0].cell(0, 0), Some("buckets.x.doc_count"));
+    }
+
+    // A row shorter than the columns pads with NULL instead of panicking.
+    #[test]
+    fn short_columnar_row_is_null_padded() {
+        let sets = shaped(json!({
+            "columns": [{"name": "a"}, {"name": "b"}],
+            "rows": [[1], 5]
+        }));
+        assert_eq!(names(&sets[0]), [("a", ""), ("b", "")]);
+        assert_eq!(sets[0].cell(0, 0), Some("1"));
+        assert_eq!(sets[0].cell(0, 1), None);
+        assert_eq!(sets[0].cell(1, 0), None);
+    }
+
+    // Scalars, null, scalar arrays and empty containers do not panic; null has no rows to show.
+    #[test]
+    fn non_object_bodies_become_leaves() {
+        assert!(shaped(Value::Null).is_empty());
+        let number = shaped(json!(4.5));
+        assert_eq!(
+            names(&number[0]),
+            [("path", "keyword"), ("value", "double")]
+        );
+        assert_eq!(number[0].cell(0, 1), Some("4.5"));
+        let strings = shaped(json!(["a", "b"]));
+        assert_eq!(strings[0].row_count(), 1);
+        assert_eq!(strings[0].cell(0, 1), Some(r#"["a","b"]"#));
+    }
+
+    // Scalars among the objects of a top-level array are skipped and nested values stay JSON text.
+    #[test]
+    fn mixed_array_skips_scalars() {
+        let sets = shaped(json!([{"a": 1, "o": {"k": [1]}}, "x"]));
+        assert_eq!(names(&sets[0]), [("a", "long"), ("o", "keyword")]);
+        assert_eq!(sets[0].cell(0, 1), Some(r#"{"k":[1]}"#));
+        assert_eq!(sets[0].cell(1, 0), None);
     }
 }
