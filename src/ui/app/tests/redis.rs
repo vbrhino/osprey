@@ -308,6 +308,32 @@ fn the_key_tree_lists_keys_and_a_click_opens_one_with_its_command() {
     );
 }
 
+// A lost Redis connection reopens with `Connected` on the same link: a key tree that kept its scans
+// lists the keys of the dropped session and never asks the reopened one.
+#[test]
+fn a_reopened_redis_connection_scans_its_key_tree_again() {
+    let (mut app, workers) = app_on_kv_workers();
+    let (sent, events, _cancel) = open_redis(&mut app, &workers, redis_profile(7, true, "0"));
+    answer_first_scan(&mut app, &sent, &events, "stale", "string");
+
+    events
+        .send(Event::Connected {
+            server: "Redis 7.2".to_owned(),
+        })
+        .expect("the reopen");
+    events
+        .send(Event::ContextChanged(redis_key("0")))
+        .expect("the context of the reopen");
+    app.drain_events();
+    answer_first_scan(&mut app, &sent, &events, "fresh", "string");
+
+    let drawn = texts(|ui| app.show_panels(ui));
+    assert!(
+        drawn.iter().any(|shown| shown == "fresh") && !drawn.iter().any(|shown| shown == "stale"),
+        "the tree lists the keys of the reopened connection only: {drawn:?}"
+    );
+}
+
 // The kinds a scan reported belong to the connection that scanned them: kept past its close, a
 // reopened connection would answer a key with the kind of the server it replaced.
 #[test]
