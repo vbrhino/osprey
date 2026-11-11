@@ -17,6 +17,7 @@ use crate::ui::explorer::Explorer;
 use crate::ui::index_tree::IndexTree;
 use crate::ui::key_tree::KeyTree;
 use crate::ui::link::{Backend, HealthPoll, Link, Unsupported};
+use crate::ui::password_prompt::{PasswordPrompt, PromptAction};
 use crate::ui::profiles::{FormAction, ProfileForm};
 use crate::ui::session::{Session, Status};
 
@@ -26,6 +27,9 @@ use super::{NO_PROFILE, link_id};
 /// its profiles from 1 again, and the keychain account of id 1 belongs to the store on disk.
 pub(super) const PASSWORD_NOT_TOUCHED: &str =
     "the password is not touched: the store is not the file on disk";
+
+/// Said when a typed password could not go to the keychain.
+const PASSWORD_NOT_STORED: &str = "Password not stored: no keychain on this system";
 
 /// The port a new profile starts on, before the user says what it points at; the same the profile
 /// form pre-fills for a SQL Server connection.
@@ -160,12 +164,16 @@ impl App {
     fn open_connection(&mut self, profile: Profile) -> bool {
         let profile_id = profile.id.unwrap_or(NO_PROFILE);
         let password = match profile.id {
-            Some(id) => match (self.keychain.password)(id) {
-                Ok(password) => password.unwrap_or_default(),
-                Err(error) => {
-                    self.profile_error = Some(error.to_string());
-                    return false;
-                }
+            Some(id) => match self.session_passwords.get(&id) {
+                Some(typed) => typed.clone(),
+                None => match (self.keychain.password)(id) {
+                    Ok(password) => password.unwrap_or_default(),
+                    Err(error) => {
+                        self.profile_error = Some(error.to_string());
+                        self.password_prompt = Some(PasswordPrompt::new(profile));
+                        return false;
+                    }
+                },
             },
             // A profile that was never saved has no id, so no keychain entry to read.
             None => String::new(),
@@ -382,7 +390,7 @@ impl App {
         let keychain = match (password, self.store_error.is_none()) {
             (Some(password), true) => (self.keychain.set_password)(id, &password)
                 .err()
-                .map(|error| error.to_string()),
+                .map(|_| PASSWORD_NOT_STORED.to_owned()),
             (Some(_), false) => Some(PASSWORD_NOT_TOUCHED.to_owned()),
             (None, _) => None,
         };
@@ -403,6 +411,7 @@ impl App {
             return;
         }
         self.close_link(id);
+        self.session_passwords.remove(&id);
         let keychain = if self.store_error.is_none() {
             (self.keychain.delete_password)(id)
                 .err()
@@ -494,6 +503,28 @@ impl App {
             }
             Some(FormAction::Cancel) => self.profile_form = None,
             None => {}
+        }
+    }
+    /// The password question of a profile the keychain could not serve: Enter keeps the typed
+    /// password for this run and connects, Esc leaves the profile unconnected.
+    pub(super) fn show_password_prompt(&mut self, ctx: &egui::Context) {
+        let Some(prompt) = self.password_prompt.as_mut() else {
+            return;
+        };
+        if let Some(answer) = prompt.show(ctx) {
+            self.answer_password(answer);
+        }
+    }
+    /// Carries out the answer to the password question.
+    pub(super) fn answer_password(&mut self, answer: PromptAction) {
+        let Some(prompt) = self.password_prompt.take() else {
+            return;
+        };
+        if let PromptAction::Connect(password) = answer
+            && let Some(id) = prompt.profile.id
+        {
+            self.session_passwords.insert(id, password);
+            self.connect(prompt.profile);
         }
     }
     /// The question before a profile is removed: its name and two answers. Removing it takes its
