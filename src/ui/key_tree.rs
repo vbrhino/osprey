@@ -326,3 +326,360 @@ fn folder_label(ui: &egui::Ui, name: &str, count: usize) -> egui::WidgetText {
     );
     job.into()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A key with the type the server reported for it.
+    fn key(name: &str, kind: &str) -> Item {
+        Item {
+            name: name.to_owned(),
+            detail: kind.to_owned(),
+        }
+    }
+
+    /// The `Scan` of a `request`, as its request id and prefix.
+    fn scan(command: Option<KvCommand>) -> (u64, String) {
+        let Some(KvCommand::Scan { request_id, prefix }) = command else {
+            panic!("request sends KvCommand::Scan");
+        };
+        (request_id, prefix)
+    }
+
+    /// The keys stored for `prefix`, once its scan has come back.
+    fn scanned(tree: &KeyTree, prefix: &str) -> Option<Vec<Item>> {
+        match tree.scans.get(prefix) {
+            Some(Loaded::Ready { keys, .. }) => Some(keys.clone()),
+            _ => None,
+        }
+    }
+
+    /// What one frame of the tree did: the actions it set off, and the text it painted where.
+    struct Drawn {
+        actions: Vec<KeyTreeAction>,
+        painted: Vec<(String, egui::Rect)>,
+    }
+
+    impl Drawn {
+        /// The text the tree painted this frame, in the order it painted it.
+        fn texts(&self) -> Vec<&str> {
+            self.painted.iter().map(|(text, _)| text.as_str()).collect()
+        }
+
+        /// The centre of the `wanted` text: the point to click to hit it.
+        fn center(&self, wanted: &str) -> egui::Pos2 {
+            self.painted
+                .iter()
+                .find(|(text, _)| text == wanted)
+                .map(|(_, rect)| rect.center())
+                .unwrap_or_else(|| panic!("{wanted} is drawn: {:?}", self.texts()))
+        }
+
+        /// The prefixes this frame asked the Redis thread to scan.
+        fn asked(&self) -> Vec<&str> {
+            self.scans()
+                .iter()
+                .map(|(_, prefix)| prefix.as_str())
+                .collect()
+        }
+
+        /// The scans this frame asked for, as request id and prefix.
+        fn scans(&self) -> Vec<(u64, String)> {
+            self.actions
+                .iter()
+                .filter_map(|action| match action {
+                    KeyTreeAction::Send(KvCommand::Scan { request_id, prefix }) => {
+                        Some((*request_id, prefix.clone()))
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// The keys this frame asked the app to open.
+        fn opened(&self) -> Vec<&str> {
+            self.actions
+                .iter()
+                .filter_map(|action| match action {
+                    KeyTreeAction::Open(key) => Some(key.as_str()),
+                    KeyTreeAction::Send(_) => None,
+                })
+                .collect()
+        }
+    }
+
+    /// One frame of the tree in `ctx`, with `events` as its only input.
+    fn frame(tree: &mut KeyTree, ctx: &egui::Context, events: Vec<egui::Event>) -> Drawn {
+        let mut actions = Vec::new();
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 400.0),
+                )),
+                focused: true,
+                events,
+                ..Default::default()
+            },
+            |ui| actions = tree.show(ui),
+        );
+        let painted = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some((
+                    text.galley.text().to_owned(),
+                    clipped.shape.visual_bounding_rect(),
+                )),
+                _ => None,
+            })
+            .collect();
+        output.drop_without_applying_deltas();
+        Drawn { actions, painted }
+    }
+
+    /// Answers every scan `drawn` asked for with `keys`, walked to the end of the keyspace.
+    fn answer(tree: &mut KeyTree, drawn: &Drawn, keys: &[Item]) {
+        for (request_id, prefix) in drawn.scans() {
+            let event = Event::KeysScanned {
+                request_id,
+                prefix,
+                keys: keys.to_vec(),
+                complete: true,
+            };
+            tree.apply(&event);
+        }
+    }
+
+    /// A context that draws a branch open the frame it is opened: egui tweens a branch open over
+    /// `animation_time`, so a test would have to run frames of advancing time before the row it
+    /// wants to click is on screen.
+    fn ctx_without_animation() -> egui::Context {
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|style| style.animation_time = 0.0);
+        ctx
+    }
+
+    /// A press and a release of the primary button at `pos`.
+    fn click_at(pos: egui::Pos2) -> Vec<egui::Event> {
+        let pressed = |pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        vec![pressed(true), pressed(false)]
+    }
+
+    /// A key press.
+    fn press(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    /// Types `text` one character at a time, the way a keyboard does.
+    fn typed(text: &str) -> Vec<egui::Event> {
+        text.chars()
+            .map(|letter| egui::Event::Text(letter.to_string()))
+            .collect()
+    }
+
+    /// The tree with its root scanned and answered with `keys`, as the frame that lists them.
+    fn root_scanned(tree: &mut KeyTree, ctx: &egui::Context, keys: &[Item]) -> Drawn {
+        let drawn = frame(tree, ctx, Vec::new());
+        answer(tree, &drawn, keys);
+        frame(tree, ctx, Vec::new())
+    }
+
+    // a part of a key before a ':' is a branch, not a leaf: listing it as a key hides every key
+    // under it, and a folder that counts wrong tells the user the wrong number of keys.
+    #[test]
+    fn children_groups_on_the_colon_with_folders_first() {
+        let keys = [
+            key("user:2:cart", "hash"),
+            key("user:1", "string"),
+            key("user:2:prefs", "hash"),
+            key("user:3:a", "string"),
+            key("user:9", "string"),
+            key("order:9", "string"),
+        ];
+        assert_eq!(
+            children(&keys, "user:"),
+            vec![
+                KeyNode::Folder {
+                    name: "2".to_owned(),
+                    prefix: "user:2:".to_owned(),
+                    count: 2,
+                },
+                KeyNode::Folder {
+                    name: "3".to_owned(),
+                    prefix: "user:3:".to_owned(),
+                    count: 1,
+                },
+                KeyNode::Key {
+                    name: "1".to_owned(),
+                    key: "user:1".to_owned(),
+                    kind: "string".to_owned(),
+                },
+                KeyNode::Key {
+                    name: "9".to_owned(),
+                    key: "user:9".to_owned(),
+                    kind: "string".to_owned(),
+                },
+            ]
+        );
+    }
+
+    // asking again for a prefix that is on its way or already scanned queues a scan per frame and
+    // makes the tree flicker as the answers arrive.
+    #[test]
+    fn a_prefix_is_scanned_once_until_it_is_answered() {
+        let mut tree = KeyTree::new();
+        let (first, prefix) = scan(tree.request("user:"));
+        assert_eq!(prefix, "user:");
+        assert!(
+            tree.request("user:").is_none(),
+            "pending: nothing to ask for again"
+        );
+
+        let (second, _) = scan(tree.request("order:"));
+        assert_ne!(first, second, "every scan answers under its own id");
+
+        let answer = Event::KeysScanned {
+            request_id: first,
+            prefix: "user:".to_owned(),
+            keys: vec![key("user:1", "string")],
+            complete: true,
+        };
+        assert!(tree.apply(&answer));
+        assert_eq!(
+            scanned(&tree, "user:"),
+            Some(vec![key("user:1", "string")]),
+            "the answer's own keys are stored"
+        );
+        assert!(
+            tree.request("user:").is_none(),
+            "scanned: nothing to ask for"
+        );
+    }
+
+    // an answer under an id the tree does not await for that prefix comes from a dropped request,
+    // or is meant for another folder: storing it shows keys under the wrong branch.
+    #[test]
+    fn an_answer_counts_only_for_the_request_pending_for_that_prefix() {
+        let mut tree = KeyTree::new();
+        let (request_id, _) = scan(tree.request("user:"));
+
+        let unknown_id = Event::KeysScanned {
+            request_id: request_id + 1,
+            prefix: "user:".to_owned(),
+            keys: vec![key("user:1", "string")],
+            complete: true,
+        };
+        assert!(!tree.apply(&unknown_id));
+
+        let other_prefix = Event::KeysScanned {
+            request_id,
+            prefix: "order:".to_owned(),
+            keys: vec![key("order:9", "string")],
+            complete: true,
+        };
+        assert!(!tree.apply(&other_prefix));
+
+        assert!(
+            !tree.apply(&Event::Disconnected),
+            "not an answer at all"
+        );
+        assert_eq!(scanned(&tree, "user:"), None, "a refused answer stores nothing");
+        assert_eq!(scanned(&tree, "order:"), None);
+
+        let failure = Event::ScanFailed {
+            request_id,
+            prefix: "user:".to_owned(),
+            message: "READONLY You can't read against a replica.".to_owned(),
+        };
+        assert!(tree.apply(&failure));
+        let (retry, _) = scan(tree.request("user:"));
+        assert_ne!(retry, request_id, "a failed prefix is asked for again");
+    }
+
+    // a complete scan of a parent already holds every key under its children: scanning the child
+    // as well costs a round trip per folder and can list a different set of keys per level.
+    #[test]
+    fn a_folder_inside_a_complete_scan_expands_without_a_scan() {
+        let ctx = ctx_without_animation();
+        let mut tree = KeyTree::new();
+        let keys = [key("user:1", "string"), key("user:2:cart", "hash")];
+        let drawn = root_scanned(&mut tree, &ctx, &keys);
+        assert_eq!(drawn.asked(), Vec::<&str>::new(), "the root lists what it has");
+        assert!(drawn.texts().contains(&"user 2"), "{:?}", drawn.texts());
+
+        let drawn = frame(&mut tree, &ctx, click_at(drawn.center("user 2")));
+        assert_eq!(drawn.asked(), Vec::<&str>::new(), "opening costs no scan");
+        assert!(drawn.texts().contains(&"2 1"), "{:?}", drawn.texts());
+    }
+
+    // a scan that stopped at its key limit looks like the whole keyspace: without the note the
+    // user concludes a key does not exist, and a folder under such a scan has to be scanned.
+    #[test]
+    fn an_incomplete_scan_says_more_keys_exist() {
+        let ctx = ctx_without_animation();
+        let mut tree = KeyTree::new();
+        let drawn = frame(&mut tree, &ctx, Vec::new());
+        for (request_id, prefix) in drawn.scans() {
+            tree.apply(&Event::KeysScanned {
+                request_id,
+                prefix,
+                keys: vec![key("user:1", "string")],
+                complete: false,
+            });
+        }
+
+        let drawn = frame(&mut tree, &ctx, Vec::new());
+        assert!(drawn.texts().contains(&INCOMPLETE), "{:?}", drawn.texts());
+
+        let drawn = frame(&mut tree, &ctx, click_at(drawn.center("user 1")));
+        assert_eq!(
+            drawn.asked(),
+            ["user:"],
+            "a folder not covered by a complete scan scans its own prefix"
+        );
+    }
+
+    // a key row that opens nothing, or opens a truncated name, makes the tree useless: clicking a
+    // key is how a key tab starts.
+    #[test]
+    fn clicking_a_key_opens_it_and_its_type_shows_beside_it() {
+        let ctx = egui::Context::default();
+        let mut tree = KeyTree::new();
+        let drawn = root_scanned(&mut tree, &ctx, &[key("healthbeat", "string")]);
+        assert!(drawn.texts().contains(&"string"), "{:?}", drawn.texts());
+
+        let drawn = frame(&mut tree, &ctx, click_at(drawn.center("healthbeat")));
+        assert_eq!(drawn.opened(), ["healthbeat"]);
+    }
+
+    // Enter in the box has to scan what was typed: without it a user with 100 000 keys still has
+    // to walk the tree folder by folder.
+    #[test]
+    fn enter_in_the_filter_box_scans_what_is_typed() {
+        let ctx = egui::Context::default();
+        let mut tree = KeyTree::new();
+        let drawn = frame(&mut tree, &ctx, Vec::new());
+        assert_eq!(drawn.asked(), [""], "the root is scanned at first");
+
+        let drawn = frame(&mut tree, &ctx, click_at(drawn.center(NARROW)));
+        assert_eq!(drawn.asked(), Vec::<&str>::new(), "a click is not a request");
+
+        let mut events = typed("user:");
+        events.push(press(egui::Key::Enter));
+        let drawn = frame(&mut tree, &ctx, events);
+        assert_eq!(drawn.asked(), ["user:"]);
+    }
+}
