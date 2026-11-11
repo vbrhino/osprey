@@ -11,6 +11,7 @@ use crate::conn::config::DbKey;
 use crate::db::catalog::{CatalogObject, Item, Node};
 use crate::db::protocol::Event;
 use crate::db::worker::{self, WorkerHandle};
+use crate::es::worker::EsHandle;
 use crate::kv::worker::KvHandle;
 use crate::model::plan::parse_showplan;
 use crate::model::result::{CapacityError, ColumnMeta, ResultSet};
@@ -124,6 +125,8 @@ pub struct App {
     spawn_worker: Box<dyn FnMut() -> WorkerHandle>,
     /// Starts the Redis thread of a Redis connection the app opens, one per link.
     spawn_kv: Box<dyn FnMut() -> KvHandle>,
+    /// Starts the Elasticsearch thread of an Elasticsearch connection the app opens, one per link.
+    spawn_es: Box<dyn FnMut() -> EsHandle>,
     /// The AI thread: the commands it takes and the answers streaming back.
     ai: AiHandle,
     /// The editor tabs: each holds its own buffer, result sets, plans and pinned sets, and is
@@ -271,6 +274,7 @@ impl App {
         theme::install(ctx);
         let worker_ctx = ctx.clone();
         let kv_ctx = ctx.clone();
+        let es_ctx = ctx.clone();
         let ai_ctx = ctx.clone();
         Self::with_worker(
             Box::new(move || {
@@ -285,6 +289,12 @@ impl App {
                     move || ctx.request_repaint()
                 })
             }),
+            Box::new(move || {
+                crate::es::worker::spawn({
+                    let ctx = es_ctx.clone();
+                    move || ctx.request_repaint()
+                })
+            }),
             runner::spawn(move || ai_ctx.request_repaint()),
             store,
             store_error,
@@ -293,12 +303,12 @@ impl App {
     }
 
     /// The app around the `ai` thread, on `store` and the reason it is not the file, spawning every
-    /// connection it opens on a DB thread of its own, or on a Redis thread when its profile is a
-    /// Redis profile. Its tabs and providers are the ones the store saved; none of its connections
+    /// connection it opens on a thread of its own for its profile's engine. Its tabs and providers are the ones the store saved; none of its connections
     /// is open yet.
     fn with_worker(
         spawn_worker: Box<dyn FnMut() -> WorkerHandle>,
         spawn_kv: Box<dyn FnMut() -> KvHandle>,
+        spawn_es: Box<dyn FnMut() -> EsHandle>,
         ai: AiHandle,
         store: Option<Store>,
         store_error: Option<String>,
@@ -314,6 +324,7 @@ impl App {
             links: Vec::new(),
             spawn_worker,
             spawn_kv,
+            spawn_es,
             ai,
             tabs,
             store,

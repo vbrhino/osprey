@@ -3,6 +3,7 @@
 use std::ops::Range;
 
 use crate::db::catalog::CatalogObject;
+use crate::engine::Kind;
 use crate::ui::complete::{Candidate, complete, identifier_at};
 
 /// The SQL to run: the selected text if the selection is non-empty, else the whole buffer, trimmed.
@@ -51,6 +52,9 @@ pub enum EditorAction {
 
 /// Shown in an empty editor.
 const HINT: &str = "SQL — Ctrl+Enter or Run";
+
+/// Shown in an empty editor of an Elasticsearch tab.
+const ES_HINT: &str = "GET /index/_search — Ctrl+Enter or Run";
 
 /// Stable id of the `TextEdit`, so its cursor can be dropped when the buffer is loaded.
 const TEXT_ID: &str = "sql-editor";
@@ -105,6 +109,8 @@ pub struct Editor {
     stale_cursor: bool,
     /// The completion popup, while it is open.
     completion: Option<Completion>,
+    /// What the empty buffer says, in the language of the engine the tab runs on.
+    hint: &'static str,
 }
 
 impl Editor {
@@ -115,7 +121,16 @@ impl Editor {
             selection: None,
             stale_cursor: false,
             completion: None,
+            hint: HINT,
         }
+    }
+
+    /// Lets the empty buffer say what `kind` runs, so a tab on another engine does not ask for SQL.
+    pub(crate) fn set_engine(&mut self, kind: Kind) {
+        self.hint = match kind {
+            Kind::Mssql | Kind::Redis => HINT,
+            Kind::Elastic => ES_HINT,
+        };
     }
 
     /// Replace the buffer and forget the selection, so the next run sends the whole new text.
@@ -156,7 +171,7 @@ impl Editor {
             .code_editor()
             .desired_width(f32::INFINITY)
             .desired_rows(12)
-            .hint_text(HINT)
+            .hint_text(self.hint)
             .show(ui);
 
         let cursor = output.cursor_range.map_or(0, |range| range.primary.index.0);
@@ -844,6 +859,15 @@ mod tests {
         let mut editor = Editor::new();
         let (_, shapes) = show(&mut editor, &egui::Context::default(), &[], []);
         assert!(drew(&shapes, "SQL — Ctrl+Enter or Run"));
+    }
+
+    // an Elasticsearch tab hinted for SQL sends the user typing a SELECT the cluster cannot run.
+    #[test]
+    fn an_empty_elasticsearch_editor_hints_a_console_request() {
+        let mut editor = Editor::new();
+        editor.set_engine(Kind::Elastic);
+        let (_, shapes) = show(&mut editor, &egui::Context::default(), &[], []);
+        assert!(drew(&shapes, "GET /index/_search — Ctrl+Enter or Run"));
     }
 
     // Ctrl+Shift+L must be matched before Ctrl+L, or the actual plan asks for the estimate.

@@ -85,6 +85,7 @@ fn test_password(kind: Kind) -> String {
     let variable = match kind {
         Kind::Mssql => "MSSQL_TEST_PASSWORD",
         Kind::Redis => "REDIS_TEST_PASSWORD",
+        Kind::Elastic => "ES_TEST_PASSWORD",
     };
     std::env::var(variable).unwrap_or_default()
 }

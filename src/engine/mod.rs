@@ -1,5 +1,7 @@
 //! The engines: every difference the app asks about an engine is a method on its kind.
 
+use crate::es::console::parse_console;
+use crate::es::readonly::check_read_only as check_es_request;
 use crate::kv::command::parse_line;
 use crate::kv::readonly::check_read_only as check_kv_command;
 use crate::sql::readonly::{Refused, check_read_only as check_sql_script};
@@ -12,6 +14,8 @@ pub enum Kind {
     Mssql,
     /// A Redis server.
     Redis,
+    /// An Elasticsearch cluster.
+    Elastic,
 }
 
 /// What an engine answers yes to: a cap that is off is a question the app never asks it.
@@ -35,13 +39,14 @@ pub struct Caps {
 
 impl Kind {
     /// Every kind this build knows.
-    pub const ALL: [Kind; 2] = [Kind::Mssql, Kind::Redis];
+    pub const ALL: [Kind; 3] = [Kind::Mssql, Kind::Redis, Kind::Elastic];
 
     /// The label the kind is stored and shown under.
     pub fn label(self) -> &'static str {
         match self {
             Kind::Mssql => "mssql",
             Kind::Redis => "redis",
+            Kind::Elastic => "elasticsearch",
         }
     }
 
@@ -55,6 +60,7 @@ impl Kind {
         match self {
             Kind::Mssql => "SQL Server",
             Kind::Redis => "Redis",
+            Kind::Elastic => "Elasticsearch",
         }
     }
 
@@ -70,7 +76,7 @@ impl Kind {
                 catalog: true,
                 table_tabs: true,
             },
-            Kind::Redis => Caps {
+            Kind::Redis | Kind::Elastic => Caps {
                 explain: false,
                 ai: false,
                 completion: false,
@@ -87,14 +93,16 @@ impl Kind {
         match self {
             Kind::Mssql => 1433,
             Kind::Redis => 6379,
+            Kind::Elastic => 9200,
         }
     }
 
-    /// Ok when every statement / command of `script` only reads (the run gate's classifier).
+    /// Ok when every statement / command / request of `script` only reads (the run gate's classifier).
     pub fn check_read_only(self, script: &str) -> Result<(), Refused> {
         match self {
             Kind::Mssql => check_sql_script(script),
             Kind::Redis => check_kv_script(script),
+            Kind::Elastic => check_es_script(script),
         }
     }
 }
@@ -112,6 +120,15 @@ fn check_kv_script(script: &str) -> Result<(), Refused> {
         }
     }
     Ok(())
+}
+
+/// Ok when every console request of `script` only reads; text that does not parse counts as a
+/// write, as the Elasticsearch thread would refuse to run it.
+fn check_es_script(script: &str) -> Result<(), Refused> {
+    parse_console(script)
+        .map_err(Refused)?
+        .iter()
+        .try_for_each(check_es_request)
 }
 
 #[cfg(test)]

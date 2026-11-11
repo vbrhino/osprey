@@ -18,6 +18,7 @@ use crate::ai::tasks::Task;
 use crate::conn::config::{ConnConfig, DbKey};
 use crate::db::catalog::{Item, Node, ObjectKind};
 use crate::db::protocol::Command;
+use crate::es::worker::EsHandle;
 use crate::kv::protocol::KvCommand;
 use crate::kv::worker::KvHandle;
 use crate::model::result::{ColumnMeta, ResultSet};
@@ -178,6 +179,7 @@ fn app_on_workers(store: Option<Store>, store_error: Option<String>) -> (App, Wo
     let app = App::with_worker(
         queued_spawner(&workers),
         dead_kv_spawner(),
+        dead_es_spawner(),
         ai_without_a_thread(),
         store,
         store_error,
@@ -233,6 +235,20 @@ fn dead_kv_spawner() -> Box<dyn FnMut() -> KvHandle> {
     })
 }
 
+/// A spawner whose Elasticsearch thread is not there: its commands go nowhere.
+fn dead_es_spawner() -> Box<dyn FnMut() -> EsHandle> {
+    Box::new(|| {
+        let (commands, sent) = mpsc::channel();
+        let (events, received) = mpsc::channel();
+        drop((sent, events));
+        EsHandle {
+            commands,
+            events: received,
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    })
+}
+
 /// An app that opens every Redis connection it makes on a fake Redis thread of its own, on a store
 /// of its own.
 fn app_on_kv_workers() -> (App, KvWorkers) {
@@ -251,6 +267,7 @@ fn app_on_kv_worker_store(store: Option<Store>, store_error: Option<String>) -> 
     let app = App::with_worker(
         dead_spawner(),
         queued_kv_spawner(&workers),
+        dead_es_spawner(),
         ai_without_a_thread(),
         store,
         store_error,
