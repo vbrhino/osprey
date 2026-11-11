@@ -47,3 +47,4 @@ As a user, I want to keep several connections open and switch between them by sw
 - 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-11 02:45 kanban-flow: implement on local
 - 2026-11-11 03:10 kanban-flow: STOPPED for the overseer: implement ended rc=3 (no report)
+- 2026-11-11 overseer: steered back to 4-implement; implementation committed, 5 tests and 4 clippy findings open (see brief, round 2).
