@@ -82,6 +82,17 @@ impl App {
         self.cell.clear();
         self.query_sql = None;
         self.plan_error = None;
+        self.editor_text.clone_from(&self.tabs.active().editor.text);
+    }
+    /// A buffer the user changed since the last frame is a hand edit: the tab stops browsing its
+    /// table, because its filters and its order would overwrite what was typed. A buffer that did
+    /// not change is left alone, so a chip can hold a value the editor has not taken yet.
+    fn sync_table_tab(&mut self) {
+        let tab = self.tabs.active();
+        if tab.editor.text != self.editor_text {
+            tab.sync_table();
+        }
+        self.editor_text.clone_from(&tab.editor.text);
     }
     /// The slots of the results area of the tab on screen, in the order they are drawn: its own
     /// result sets, the sets it pinned, and its plans when its query had any.
@@ -315,8 +326,7 @@ impl App {
     /// below them the grid or the plans that are selected.
     pub(super) fn show_results(&mut self, ui: &mut egui::Ui) {
         self.show_tab_results();
-        // a tab whose editor no longer holds the SQL of its table is a free query tab from here on
-        self.tabs.active().sync_table();
+        self.sync_table_tab();
         self.show_table_filter_bar(ui);
         let slots = self.result_slots();
         if slots.is_empty() {
@@ -459,9 +469,9 @@ impl App {
             self.apply_grid_action(slot, asked);
         }
     }
-    /// What a click in the grid asks for. On a table tab a header cycles its query's order and
-    /// runs it again, and the menus add a filter chip; a tab whose SQL is typed by hand offers no
-    /// menus and sorts its loaded rows instead.
+    /// What a click in the grid asks for: on a table tab a header cycles its query's order and
+    /// runs it again, and the menus add a filter chip. A tab whose SQL is typed by hand is drawn
+    /// without those menus and has no query order to cycle.
     fn apply_grid_action(&mut self, slot: ResultsTab, action: GridAction) {
         match action {
             GridAction::Sort(col) => {
@@ -486,9 +496,8 @@ impl App {
         let column = set_of(self.tabs.active(), slot)?
             .columns()
             .get(col)
-            .cloned()
-            .map(|column| (column.name, column.type_name))?;
-        Some(column)
+            .cloned()?;
+        Some((column.name, column.type_name))
     }
     /// The column name, server type and value of one cell of the set the results area draws; a
     /// NULL cell has no value.

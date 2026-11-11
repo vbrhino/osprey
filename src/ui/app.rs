@@ -189,6 +189,9 @@ pub struct App {
     /// The chip of a table tab's filter bar whose value box takes the keyboard: set by a header's
     /// `Filter on column`, spent by the next frame that draws the bar.
     filter_focus: Option<usize>,
+    /// The buffer of the tab on screen as of the last frame: what changes it is the user typing,
+    /// which is the one thing that turns a table tab into a free query tab.
+    editor_text: String,
     /// When the open tabs were last compared with the store, and what the store holds.
     tabs_saved: Instant,
     saved_tabs: Vec<SavedTab>,
@@ -277,6 +280,7 @@ impl App {
             query_sql: None,
             cell: Vec::new(),
             filter_focus: None,
+            editor_text: String::new(),
             tabs_saved: Instant::now(),
             saved_tabs,
             export: None,

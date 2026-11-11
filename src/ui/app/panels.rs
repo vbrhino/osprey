@@ -2,10 +2,10 @@
 
 use super::App;
 use crate::conn::config::DbKey;
+use crate::sql::table_query::TableQuery;
 use crate::store::db::StoreError;
 use crate::store::favorites::TableRef;
 use crate::store::history::HistoryEntry;
-use crate::sql::table_query::TableQuery;
 use crate::ui::explorer::ExplorerAction;
 use crate::ui::history::HistoryAction;
 

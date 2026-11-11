@@ -253,7 +253,7 @@ impl App {
     }
     /// A click on a column header of a table tab: the order cycles in its query and the tab runs
     /// again, because sorting the rows the server already trimmed would lie about the rest. A tab
-    /// whose SQL is typed by hand sorts its loaded rows instead.
+    /// with no table has no query to order and sends nothing.
     pub(super) fn sort_table_tab(&mut self, column: &str) {
         let Some(mut table) = self.tabs.active().table.clone() else {
             return;
@@ -284,7 +284,9 @@ impl App {
         let Some(table) = self.tabs.active().table.as_mut() else {
             return;
         };
-        table.filters.push(Filter::on_value(column, type_name, value, exclude));
+        table
+            .filters
+            .push(Filter::on_value(column, type_name, value, exclude));
         self.run_table_query();
     }
     /// Files `sql` under the database it runs in and shows it in the log; a query with no database
