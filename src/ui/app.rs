@@ -186,6 +186,9 @@ pub struct App {
     query_sql: Option<String>,
     /// The cell the viewer shows, per slot of the tab on screen.
     cell: Vec<Option<Selection>>,
+    /// The chip of a table tab's filter bar whose value box takes the keyboard: set by a header's
+    /// `Filter on column`, spent by the next frame that draws the bar.
+    filter_focus: Option<usize>,
     /// When the open tabs were last compared with the store, and what the store holds.
     tabs_saved: Instant,
     saved_tabs: Vec<SavedTab>,
@@ -273,6 +276,7 @@ impl App {
             plan_error: None,
             query_sql: None,
             cell: Vec::new(),
+            filter_focus: None,
             tabs_saved: Instant::now(),
             saved_tabs,
             export: None,

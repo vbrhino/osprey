@@ -4,12 +4,14 @@ use egui::RichText;
 
 use crate::db::protocol::Command;
 use crate::store::profiles::{Environment, Profile};
-use crate::ui::grid::{GridView, column_widths, show_grid};
+use crate::ui::filter_bar::{FilterBarAction, show_filter_bar};
+use crate::ui::grid::{GridAction, GridView, column_widths, show_grid};
 use crate::ui::icons;
 use crate::ui::plan_view::show_plan;
 use crate::ui::profiles::profile_color;
 use crate::ui::run_gate::ConfirmKind;
 use crate::ui::session::Status;
+use crate::ui::tabs::Tab;
 use crate::ui::theme;
 
 use super::now_ms;
@@ -313,6 +315,9 @@ impl App {
     /// below them the grid or the plans that are selected.
     pub(super) fn show_results(&mut self, ui: &mut egui::Ui) {
         self.show_tab_results();
+        // a tab whose editor no longer holds the SQL of its table is a free query tab from here on
+        self.tabs.active().sync_table();
+        self.show_table_filter_bar(ui);
         let slots = self.result_slots();
         if slots.is_empty() {
             return;
@@ -373,6 +378,33 @@ impl App {
             ResultsTab::Set(_) | ResultsTab::Pinned(_) => self.show_slot(ui, self.tab),
         }
     }
+    /// The chips above the grid of a table tab, and Apply and Clear beside them: what the bar asks
+    /// for changes the tab's filters and runs its query again. A tab whose SQL is typed by hand
+    /// has no filters to show.
+    fn show_table_filter_bar(&mut self, ui: &mut egui::Ui) {
+        let focus = self.filter_focus.take();
+        let Some(table) = self.tabs.active().table.as_mut() else {
+            return;
+        };
+        match show_filter_bar(ui, &mut table.filters, focus) {
+            None => {}
+            Some(FilterBarAction::Apply) => self.run_table_query(),
+            Some(FilterBarAction::Remove(index)) => {
+                if let Some(table) = self.tabs.active().table.as_mut()
+                    && index < table.filters.len()
+                {
+                    table.filters.remove(index);
+                }
+                self.run_table_query();
+            }
+            Some(FilterBarAction::Clear) => {
+                if let Some(table) = self.tabs.active().table.as_mut() {
+                    table.filters.clear();
+                }
+                self.run_table_query();
+            }
+        }
+    }
     /// The grid of the set the results area draws: its widths sampled once, and the cell the
     /// viewer shows.
     fn show_slot(&mut self, ui: &mut egui::Ui, slot: ResultsTab) {
@@ -383,7 +415,8 @@ impl App {
         let slots = slot_count(self.tabs.active());
         self.cell.resize(slots, None);
 
-        let Some(set) = set_of(self.tabs.active(), slot) else {
+        let tab: &Tab = self.tabs.active();
+        let Some(set) = set_of(tab, slot) else {
             return;
         };
         // a grid cell is clicked to be looked at, not selected as text: a selectable label would
@@ -398,18 +431,78 @@ impl App {
         } else {
             &self.widths[index]
         };
-        let (cell, _asked) = show_grid(
+        // the arrow in a header is the table query's order, not a state of the grid: the server
+        // sorted these rows, and only its query knows which column that was.
+        let sorted = tab
+            .table
+            .as_ref()
+            .and_then(|table| table.order.as_ref())
+            .and_then(|(column, descending)| {
+                set.columns()
+                    .iter()
+                    .position(|held| held.name.eq_ignore_ascii_case(column))
+                    .map(|column| (column, *descending))
+            });
+        let (cell, asked) = show_grid(
             ui,
             set,
             widths,
             self.cell[index],
             &GridView {
                 order: None,
-                sorted: None,
-                filterable: false,
+                sorted,
+                filterable: tab.table.is_some(),
             },
         );
         self.cell[index] = cell;
+        if let Some(asked) = asked {
+            self.apply_grid_action(slot, asked);
+        }
+    }
+    /// What a click in the grid asks for. On a table tab a header cycles its query's order and
+    /// runs it again, and the menus add a filter chip; a tab whose SQL is typed by hand offers no
+    /// menus and sorts its loaded rows instead.
+    fn apply_grid_action(&mut self, slot: ResultsTab, action: GridAction) {
+        match action {
+            GridAction::Sort(col) => {
+                if let Some((column, _)) = self.column_of(slot, col) {
+                    self.sort_table_tab(&column);
+                }
+            }
+            GridAction::FilterColumn(col) => {
+                if let Some((column, type_name)) = self.column_of(slot, col) {
+                    self.add_column_filter(&column, &type_name);
+                }
+            }
+            GridAction::FilterValue { col, row, exclude } => {
+                if let Some((column, type_name, value)) = self.cell_of(slot, row, col) {
+                    self.add_value_filter(&column, &type_name, value.as_deref(), exclude);
+                }
+            }
+        }
+    }
+    /// The name and server type of column `col` of the set the results area draws.
+    fn column_of(&mut self, slot: ResultsTab, col: usize) -> Option<(String, String)> {
+        let column = set_of(self.tabs.active(), slot)?
+            .columns()
+            .get(col)
+            .cloned()
+            .map(|column| (column.name, column.type_name))?;
+        Some(column)
+    }
+    /// The column name, server type and value of one cell of the set the results area draws; a
+    /// NULL cell has no value.
+    fn cell_of(
+        &mut self,
+        slot: ResultsTab,
+        row: usize,
+        col: usize,
+    ) -> Option<(String, String, Option<String>)> {
+        let (name, type_name) = self.column_of(slot, col)?;
+        let value = set_of(self.tabs.active(), slot)?
+            .cell(row, col)
+            .map(str::to_owned);
+        Some((name, type_name, value))
     }
     /// What the query on screen is doing: the tab that runs it says, whichever tab the user is
     /// looking at; once none runs, the session says what its last query did.

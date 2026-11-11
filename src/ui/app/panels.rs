@@ -5,7 +5,8 @@ use crate::conn::config::DbKey;
 use crate::store::db::StoreError;
 use crate::store::favorites::TableRef;
 use crate::store::history::HistoryEntry;
-use crate::ui::explorer::{ExplorerAction, select_top_sql};
+use crate::sql::table_query::TableQuery;
+use crate::ui::explorer::ExplorerAction;
 use crate::ui::history::HistoryAction;
 
 /// Queries the history panel asks the store for; the list is scrolled, never searched.
@@ -71,15 +72,7 @@ impl App {
                 database,
                 schema,
                 name,
-            } => {
-                // The rows of a table become a tab of their own later; until then the SELECT the
-                // tree would run is what reaches the editor.
-                let table = TableRef { schema, name };
-                self.tabs
-                    .active()
-                    .editor
-                    .set_text(select_top_sql(&database, &table));
-            }
+            } => self.open_table_tab(&database, &schema, &name),
             ExplorerAction::ToggleFavorite { database, table } => {
                 self.toggle_favorite(&database, &table);
             }
@@ -92,6 +85,15 @@ impl App {
                 self.set_confirm_writes(&database, on);
             }
         }
+    }
+    /// A click on a table name: its rows get a tab of their own, and the query that tab generates
+    /// goes through the same gate as SQL the user typed. Clicking the table again focuses the tab
+    /// it already has, filters and all.
+    fn open_table_tab(&mut self, database: &str, schema: &str, name: &str) {
+        let profile_id = self.tab_profile_id();
+        self.tabs
+            .open_table(profile_id, TableQuery::new(database, schema, name));
+        self.run_table_query();
     }
     /// Stars or un-stars `table` in `database` of the connected server, then reads the stars back
     /// so the tree shows what the store now holds; the tree names the database, which need not be
