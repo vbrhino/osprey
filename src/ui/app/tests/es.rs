@@ -370,7 +370,8 @@ fn a_new_connection_resets_the_index_tree() {
     );
 }
 
-// A picker on an engine without databases opens an empty list; the default index is only a name.
+// A picker on an engine without databases opens an empty list; the default index is only a name,
+// in weak text.
 #[test]
 fn the_es_bar_names_the_default_index_without_a_database_picker() {
     let (mut app, workers) = app_on_es_workers();
@@ -378,6 +379,15 @@ fn the_es_bar_names_the_default_index_without_a_database_picker() {
     app.databases.insert(31, vec!["other".to_owned()]);
 
     let ctx = egui::Context::default();
+    let output = ctx.run_ui(window_input(Vec::new()), |ui| app.show_connection(ui));
+    let weak = ctx.global_style().visuals.weak_text_color();
+    let index_is_weak = output.shapes.iter().any(|clipped| {
+        matches!(&clipped.shape, egui::Shape::Text(text)
+            if text.galley.text() == "orders"
+                && text.galley.job.sections.iter().all(|s| s.format.color == weak))
+    });
+    output.drop_without_applying_deltas();
+    assert!(index_is_weak, "the default index is weak text");
     let index = text_center(&ctx, |ui| app.show_connection(ui), "orders");
     frame_of(|ui| app.show_connection(ui), &ctx, click_in(index));
     let drawn = frame_of(|ui| app.show_connection(ui), &ctx, Vec::new());

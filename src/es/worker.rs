@@ -971,11 +971,12 @@ mod tests {
     // the Lucene count of `_cat/indices` that includes nested documents (36).
     #[test]
     fn list_indices_hides_dot_names_and_groups_aliases() {
-        let (worker, _seen) = connected(vec![
+        let (worker, seen) = connected(vec![
             (
                 200,
                 r#"[{"index":".security","health":"green","docs.count":"9"},
-                    {"index":"orders-1","health":"yellow","docs.count":"36"}]"#,
+                    {"index":"orders-1","health":"yellow","docs.count":"36"},
+                    {"index":"orders-2","health":"green","docs.count":"8"}]"#,
             ),
             (
                 200,
@@ -987,6 +988,7 @@ mod tests {
                 200,
                 r#"[{"epoch":"1","timestamp":"10:00:00","count":"12"}]"#,
             ),
+            (200, r#"[{"epoch":"1","timestamp":"10:00:00","count":"4"}]"#),
         ]);
         worker
             .commands
@@ -1009,11 +1011,50 @@ mod tests {
                     detail: "index · 12 docs · yellow".to_owned()
                 },
                 Item {
+                    name: "orders-2".to_owned(),
+                    detail: "index · 4 docs · green".to_owned()
+                },
+                Item {
                     name: "orders".to_owned(),
                     detail: "alias → orders-1, orders-2".to_owned()
                 },
             ]
         );
+        let counts: Vec<String> = seen
+            .try_iter()
+            .filter(|request| request.contains("/_cat/count/"))
+            .map(|request| request.lines().next().unwrap_or_default().to_owned())
+            .collect();
+        assert_eq!(
+            counts,
+            [
+                "GET /_cat/count/orders-1?format=json&h=count HTTP/1.1",
+                "GET /_cat/count/orders-2?format=json&h=count HTTP/1.1",
+            ],
+            "one count per listed index, never for the cluster's own"
+        );
+    }
+
+    // A count the cluster refuses must not fail the listing: the Lucene count stays.
+    #[test]
+    fn list_indices_keeps_the_lucene_count_when_the_count_fails() {
+        let (worker, _seen) = connected(vec![
+            (
+                200,
+                r#"[{"index":"orders-1","health":"green","docs.count":"36"}]"#,
+            ),
+            (200, "[]"),
+            (500, r#"{"error":"boom"}"#),
+        ]);
+        worker
+            .commands
+            .send(EsCommand::ListIndices { request_id: 9 })
+            .unwrap();
+        let event = worker.events.recv_timeout(ANSWER_WITHIN).unwrap();
+        let Event::EsListed { items, .. } = event else {
+            panic!("expected EsListed, got {event:?}");
+        };
+        assert_eq!(items[0].detail, "index · 36 docs · green");
     }
 
     // Fields come by dotted path through objects and multi-fields, typed, once each even when an alias

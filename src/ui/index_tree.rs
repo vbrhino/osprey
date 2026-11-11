@@ -491,40 +491,25 @@ mod tests {
         (tree, ctx, drawn)
     }
 
-    // a name cut to its share of the row must stay readable: hover and screen readers get all of it, even in a row too narrow for it.
+    // a name cut to its share of the row is readable only through its hover text: it must be the
+    // bare name, without the row's icon.
     #[test]
-    fn a_row_is_labelled_with_the_full_name() {
-        let ctx = ctx_without_animation();
-        ctx.enable_accesskit();
-        let mut tree = IndexTree::new();
-        let id = list_id(tree.request());
-        assert!(tree.apply(&indices_answer(
-            id,
-            &[item("shop-orders-2026", "index · 12 docs · green")]
-        )));
-        let output = ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(60.0, 400.0),
-                )),
-                ..Default::default()
-            },
-            |ui| {
-                tree.show(ui);
-            },
-        );
-        let update = output
-            .platform_output
-            .accesskit_update
-            .clone()
-            .expect("an accessibility update");
-        output.drop_without_applying_deltas();
+    fn hovering_a_row_shows_the_full_name() {
+        let (mut tree, ctx, drawn) = listed(&[item("shop-orders-2026", "index · 12 docs · green")]);
+        ctx.global_style_mut(|style| style.interaction.tooltip_delay = 0.0);
+        let name = drawn
+            .painted
+            .iter()
+            .find(|(text, _)| text.ends_with("shop-orders-2026"))
+            .map(|(_, rect)| rect.center())
+            .expect("the row is drawn");
+        let hover = vec![egui::Event::PointerMoved(name)];
+        frame(&mut tree, &ctx, hover.clone());
+        let hovered = frame(&mut tree, &ctx, hover);
         assert!(
-            update.nodes.iter().any(|(_, node)| node
-                .value()
-                .is_some_and(|value| value.contains("shop-orders-2026"))),
-            "no node carries the full name"
+            hovered.texts().contains(&"shop-orders-2026"),
+            "tooltip: {:?}",
+            hovered.texts()
         );
     }
 

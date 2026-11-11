@@ -878,15 +878,21 @@ mod tests {
         assert!(drew(&shapes, "GET /index/_search — Ctrl+Enter or Run"));
     }
 
-    // an Explain button on a tab whose engine has no plan offers a click that can only fail.
+    // an Explain button on a tab whose engine has no plan offers a click that can only fail, and one
+    // missing on SQL Server (also after another engine) takes the plan away.
     #[test]
-    fn an_elasticsearch_editor_has_no_explain_button() {
+    fn the_explain_button_follows_the_capability_of_the_engine() {
         let ctx = egui::Context::default();
         let mut editor = Editor::new();
-        editor.set_engine(Kind::Elastic);
-        let shapes = settle(&mut editor, &ctx, &[]);
-        assert!(rect_of(&shapes, "Run").is_some());
-        assert!(rect_of(&shapes, "Explain").is_none());
+        for kind in [Kind::Elastic, Kind::Redis, Kind::Mssql] {
+            editor.set_engine(kind);
+            let shapes = settle(&mut editor, &ctx, &[]);
+            assert_eq!(
+                rect_of(&shapes, "Explain").is_some(),
+                kind.caps().explain,
+                "{kind:?}"
+            );
+        }
     }
 
     // Ctrl+Shift+L must be matched before Ctrl+L, or the actual plan asks for the estimate.
