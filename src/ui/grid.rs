@@ -15,6 +15,9 @@ const MIN_COLUMN_WIDTH: f32 = 32.0;
 /// Width of the row-number column.
 const ROW_NUMBER_WIDTH: f32 = 48.0;
 
+/// Longest text a cell draws, in characters; the rest stays in the set for copy, viewer and export.
+const DISPLAY_CHARS: usize = 256;
+
 /// What a caller that passes `None` keeps its selection in between frames.
 const SELECTION_ID: &str = "result grid selection";
 
@@ -187,6 +190,10 @@ pub fn show_grid(
                     };
                     let mut header_cell = None;
                     header.col(|ui| {
+                        if !ui.is_rect_visible(ui.max_rect()) {
+                            ui.allocate_space(ui.available_size());
+                            return;
+                        }
                         header_cell = Some(
                             ui.add(
                                 egui::Button::new(label)
@@ -223,12 +230,19 @@ pub fn show_grid(
                     for col in 0..cols {
                         let cell = Selection { row: display, col };
                         row.set_selected(selection == Some(cell));
-                        let (_, response) = row.col(|ui| match rs.cell(source, col) {
-                            Some(text) => {
-                                ui.add(egui::Label::new(text).truncate());
+                        let (_, response) = row.col(|ui| {
+                            // a column scrolled out of sight keeps its width but is not laid out.
+                            if !ui.is_rect_visible(ui.max_rect()) {
+                                ui.allocate_space(ui.available_size());
+                                return;
                             }
-                            None => {
-                                ui.weak(NULL_TEXT);
+                            match rs.cell(source, col) {
+                                Some(text) => {
+                                    ui.add(egui::Label::new(display_text(text)).truncate());
+                                }
+                                None => {
+                                    ui.weak(NULL_TEXT);
+                                }
                             }
                         });
                         if response.clicked() {
@@ -271,6 +285,21 @@ pub fn show_grid(
             .data_mut(|data| data.insert_temp(state_id, selection));
     }
     (selection, asked)
+}
+
+/// What a cell shows: its first line, cut to [`DISPLAY_CHARS`] characters, with `…` where it was cut.
+fn display_text(text: &str) -> std::borrow::Cow<'_, str> {
+    // look for a line break only inside the first characters: a megabyte cell is never scanned whole.
+    let head_end = text
+        .char_indices()
+        .nth(DISPLAY_CHARS)
+        .map_or(text.len(), |(end, _)| end);
+    let cut = text[..head_end].find(['\n', '\r']).unwrap_or(head_end);
+    if cut == text.len() {
+        std::borrow::Cow::Borrowed(text)
+    } else {
+        std::borrow::Cow::Owned(format!("{}…", &text[..cut]))
+    }
 }
 
 /// The rows the grid draws: the rows of the set, or as many as `order` permutes.
@@ -594,6 +623,49 @@ mod tests {
         )
         .copied;
         assert_eq!(copied, "");
+    }
+
+    // a big cell draws only its first line, cut on a character boundary with an ellipsis, while copy
+    // and the row export still hand over the whole value: cutting the stored text loses data.
+    #[test]
+    fn a_long_cell_is_cut_for_display_and_whole_for_copy() {
+        let ctx = egui::Context::default();
+        let long = format!("{}\nsecond line", "é".repeat(300));
+        let rs = table(&["a", "b"], &[Some(long.as_str()), Some("short\nline")]);
+        let widths = vec![200.0, 200.0];
+        let events = [hover(), egui::Event::Copy];
+
+        let drawn = frame(
+            &ctx,
+            &rs,
+            &widths,
+            Some(Selection { row: 0, col: 0 }),
+            &events,
+        );
+        let cut = format!("{}…", "é".repeat(256));
+        assert!(drawn.texts().contains(&cut.as_str()));
+        assert!(drawn.texts().contains(&"short…"));
+        assert_eq!(drawn.copied, long);
+        assert!(row_tsv(&rs, 0).starts_with(&"é".repeat(300)));
+    }
+
+    // a column scrolled out of the view is not laid out: drawing all 200 columns of a wide set is
+    // what made every frame slow.
+    #[test]
+    fn columns_outside_the_view_draw_no_text() {
+        let ctx = egui::Context::default();
+        let names: Vec<String> = (0..60).map(|col| format!("c{col}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let cells: Vec<Option<&str>> = (0..60).map(|_| Some("cell")).collect();
+        let rs = table(&names, &cells);
+        let widths = vec![100.0; 60];
+
+        let drawn = frame(&ctx, &rs, &widths, None, &[]);
+        assert!(drawn.texts().contains(&"cell"));
+        assert!(
+            drawn.texts().iter().filter(|text| **text == "cell").count() < 20,
+            "only the columns inside the 1200 point view are drawn"
+        );
     }
 
     // Ctrl+Shift+C shares the C key with Ctrl+C and egui matches an extra Shift loosely, so the row
