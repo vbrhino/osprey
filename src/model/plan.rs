@@ -28,6 +28,64 @@ pub struct PlanNode {
     pub children: Vec<PlanNode>,
 }
 
+/// An index the optimiser asked for, from one `MissingIndexGroup`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MissingIndex {
+    /// Estimated improvement of the statement in percent, as the optimiser gives it.
+    pub impact: f64,
+    /// The table as `[Schema].[Table]`, absent parts left out.
+    pub table: String,
+    /// Columns compared with `=`, in the order the optimiser lists them.
+    pub equality: Vec<String>,
+    /// Columns compared with `<`, `>` or a range.
+    pub inequality: Vec<String>,
+    /// Columns only read, stored in the leaf level.
+    pub include: Vec<String>,
+}
+
+impl MissingIndex {
+    /// A `CREATE INDEX` statement with the equality columns first, then the inequality columns, then `INCLUDE`.
+    pub fn ddl(&self) -> String {
+        let keys: Vec<&str> = self
+            .equality
+            .iter()
+            .chain(&self.inequality)
+            .map(String::as_str)
+            .collect();
+        let mut ddl = format!(
+            "CREATE NONCLUSTERED INDEX [{}] ON {} ({})",
+            self.index_name(&keys),
+            self.table,
+            keys.join(", ")
+        );
+        if !self.include.is_empty() {
+            ddl.push_str(&format!(" INCLUDE ({})", self.include.join(", ")));
+        }
+        ddl
+    }
+
+    /// `IX_<table>_<key columns>` with brackets dropped and everything but letters and digits turned into `_`, at most 128 characters.
+    fn index_name(&self, keys: &[&str]) -> String {
+        let table = self.table.rsplit('.').next().unwrap_or_default();
+        std::iter::once("IX")
+            .chain(std::iter::once(table))
+            .chain(keys.iter().copied())
+            .collect::<Vec<_>>()
+            .join("_")
+            .chars()
+            .filter(|c| !matches!(c, '[' | ']'))
+            .map(|c| {
+                if c.is_alphanumeric() || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .take(128)
+            .collect()
+    }
+}
+
 /// One statement of a showplan document: its text and the operator tree the optimiser chose.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Plan {
@@ -37,6 +95,8 @@ pub struct Plan {
     pub total_cost: f64,
     /// The operators at the top of the tree.
     pub roots: Vec<PlanNode>,
+    /// The indexes the optimiser asked for, one per `MissingIndexGroup`.
+    pub missing_indexes: Vec<MissingIndex>,
 }
 
 /// Parses showplan XML into one [`Plan`] per `StmtSimple`; invalid XML is an `Err`.
@@ -54,8 +114,45 @@ pub fn parse_showplan(xml: &str) -> Result<Vec<Plan>, String> {
             statement: attribute(statement, "StatementText"),
             total_cost: number(statement, "StatementSubTreeCost"),
             roots: rel_ops(statement).into_iter().map(node).collect(),
+            missing_indexes: missing_indexes(statement),
         })
         .collect())
+}
+
+/// The `MissingIndexGroup`s of a statement; a group without a `MissingIndex` is skipped.
+fn missing_indexes(statement: Node<'_, '_>) -> Vec<MissingIndex> {
+    statement
+        .descendants()
+        .filter(|element| element.has_tag_name("MissingIndexGroup"))
+        .filter_map(|group| {
+            let index = child(group, "MissingIndex")?;
+            let usage = |name: &str| -> Vec<String> {
+                index
+                    .children()
+                    .filter(|group| group.is_element() && group.has_tag_name("ColumnGroup"))
+                    .filter(|group| {
+                        group
+                            .attribute("Usage")
+                            .is_some_and(|u| u.eq_ignore_ascii_case(name))
+                    })
+                    .flat_map(|group| group.children())
+                    .filter(|column| column.is_element() && column.has_tag_name("Column"))
+                    .filter_map(|column| column.attribute("Name").map(str::to_owned))
+                    .collect()
+            };
+            let table: Vec<&str> = ["Schema", "Table"]
+                .iter()
+                .filter_map(|part| index.attribute(*part))
+                .collect();
+            Some(MissingIndex {
+                impact: number(group, "Impact"),
+                table: table.join("."),
+                equality: usage("EQUALITY"),
+                inequality: usage("INEQUALITY"),
+                include: usage("INCLUDE"),
+            })
+        })
+        .collect()
 }
 
 /// The nearest `RelOp` descendants of `element`: the search stops at every `RelOp` it finds, which
@@ -301,6 +398,52 @@ mod tests {
         format!(
             r#"<ShowPlanXML xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><BatchSequence><Batch><Statements><StmtSimple StatementText="SELECT 1" StatementSubTreeCost="1">{operators}</StmtSimple></Statements></Batch></BatchSequence></ShowPlanXML>"#
         )
+    }
+
+    /// A statement with two missing-index groups, columns listed out of order, and one statement without.
+    const HINTS: &str = r#"<ShowPlanXML xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan">
+  <BatchSequence><Batch><Statements>
+    <StmtSimple StatementText="SELECT 1" StatementSubTreeCost="1">
+      <QueryPlan>
+        <MissingIndexes>
+          <MissingIndexGroup Impact="85.5">
+            <MissingIndex Database="[example]" Schema="[dbo]" Table="[orders]">
+              <ColumnGroup Usage="INCLUDE"><Column Name="[total]" ColumnId="4" /><Column Name="[note]" ColumnId="5" /></ColumnGroup>
+              <ColumnGroup Usage="INEQUALITY"><Column Name="[created]" ColumnId="3" /></ColumnGroup>
+              <ColumnGroup Usage="EQUALITY"><Column Name="[customer_id]" ColumnId="2" /><Column Name="[status]" ColumnId="6" /></ColumnGroup>
+            </MissingIndex>
+          </MissingIndexGroup>
+          <MissingIndexGroup Impact="12">
+            <MissingIndex Database="[example]" Schema="[dbo]" Table="[customers]">
+              <ColumnGroup Usage="EQUALITY"><Column Name="[email]" ColumnId="2" /></ColumnGroup>
+            </MissingIndex>
+          </MissingIndexGroup>
+        </MissingIndexes>
+      </QueryPlan>
+    </StmtSimple>
+    <StmtSimple StatementText="SELECT 2" StatementSubTreeCost="1"><QueryPlan /></StmtSimple>
+  </Statements></Batch></BatchSequence>
+</ShowPlanXML>"#;
+
+    // the DDL must follow the ColumnGroup usage, not the element order: key columns equality first, then inequality, then INCLUDE
+    #[test]
+    fn missing_index_ddl_lists_equality_then_inequality_then_include() {
+        let plans = parse_showplan(HINTS).unwrap();
+        assert_eq!(plans[0].missing_indexes.len(), 2, "all groups listed");
+        assert_eq!(plans[0].missing_indexes[0].impact, 85.5);
+        assert_eq!(
+            plans[0].missing_indexes[0].ddl(),
+            "CREATE NONCLUSTERED INDEX [IX_orders_customer_id_status_created] ON [dbo].[orders] \
+             ([customer_id], [status], [created]) INCLUDE ([total], [note])"
+        );
+        assert_eq!(
+            plans[0].missing_indexes[1].ddl(),
+            "CREATE NONCLUSTERED INDEX [IX_customers_email] ON [dbo].[customers] ([email])"
+        );
+        assert!(
+            plans[1].missing_indexes.is_empty(),
+            "hints of another statement"
+        );
     }
 
     fn estimated_plan() -> Plan {
