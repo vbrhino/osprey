@@ -262,7 +262,6 @@ impl App {
     /// Removes the profile, its keychain entry and the connection it has open, and shows the tree
     /// again.
     pub(super) fn delete(&mut self, id: i64) {
-        self.close_link(id);
         let Some(store) = self.store.as_ref() else {
             self.profile_error = self.store_error.clone();
             return;
@@ -271,6 +270,7 @@ impl App {
             self.profile_error = Some(error.to_string());
             return;
         }
+        self.close_link(id);
         let keychain = if self.store_error.is_none() {
             (self.keychain.delete_password)(id)
                 .err()

@@ -1333,3 +1333,22 @@ fn a_result_too_large_fails_the_query_in_its_tab() {
     let drawn = texts(|ui| app.show_status(ui));
     assert!(names(&drawn, "result too large"), "{drawn:?}");
 }
+
+// the dot is the strip's only cue for which connection a tab runs on: a colour that does not come
+// from the profile that tab is bound to points the user at another server.
+#[test]
+fn a_tab_in_the_strip_carries_the_colour_of_its_profile() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+
+    let dots: Vec<egui::Color32> = shapes(|ui| {
+        app.show_editor(ui);
+    })
+    .iter()
+    .filter_map(|clipped| match &clipped.shape {
+        egui::Shape::Circle(dot) => Some(dot.fill),
+        _ => None,
+    })
+    .collect();
+
+    assert_eq!(dots, [environment_color(Environment::Test)], "{dots:?}");
+}
