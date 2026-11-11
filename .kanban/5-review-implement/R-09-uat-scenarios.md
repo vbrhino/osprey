@@ -48,3 +48,4 @@ As the owner, I want the main daily flows covered by business scenarios, so that
 - 2026-11-11 12:15 kanban-flow: STOPPED for the overseer: implement ended rc=4 (blocked)
 - 2026-11-11 overseer: block accepted: product bug (SQL type names) → R-25; pill without accessible name → R-26; R-09 resumes after both (four scenarios already green).
 - 2026-11-11 14:31 kanban-flow: implement on local
+- 2026-11-11 14:47 kanban-flow: STOPPED for the overseer: implement ended rc=4 (blocked)
