@@ -55,6 +55,9 @@ impl ConnConfig {
     /// Built with tiberius::Config setters (never via an ADO string: no quoting pitfalls). SQL login only.
     pub fn to_tiberius(&self) -> Config {
         let mut config = Config::new();
+        // A query runs until it ends or the user cancels it: the driver's own deadline would leave
+        // the connection out of step with the server mid-result.
+        config.command_timeout(None);
         config.host(&self.host);
         config.port(self.port);
         if let Some(database) = &self.database {
@@ -161,6 +164,13 @@ mod tests {
         assert!(debug.contains("database: None"), "{debug}");
         assert!(debug.contains("bypass: false"), "{debug}");
         assert!(debug.contains("encryption: Off"), "{debug}");
+    }
+
+    // tiberius gives up on a result after 30 s by default, so a long report query would fail halfway
+    // and leave its connection unusable.
+    #[test]
+    fn to_tiberius_sets_no_command_timeout() {
+        assert_eq!(fixture().to_tiberius().get_command_timeout(), None);
     }
 
     // A hand-written Debug can drop a field, print the password, or list fields in the wrong
