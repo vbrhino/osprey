@@ -44,3 +44,4 @@ As a user of a Redis or Elasticsearch connection, I want no Explain button and n
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-11 15:31 kanban-flow: implement on sonnet
 - 2026-11-11 15:44 kanban-flow: STOPPED for the overseer: rework round 2 ended without a report
+- 2026-11-11 overseer: re-review ended without a report; r1 findings checked by hand (hover, count fallback, request paths, Explain per kind, weak default index); empty-index/Redis bar test overruled (covered by caps().databases). index_tree.rs conflict with R-28 (two new tests) resolved keeping both. Merged; 975 unit, 8 UAT, 6 live ES green.
