@@ -1143,6 +1143,57 @@ mod tests {
         );
     }
 
+    // a key row stays one row high: a long name that wraps or widens the row, or a missing type,
+    // makes the rows a frame skips differ from the rows it drew and lands the keys wrong.
+    #[test]
+    fn long_and_typeless_keys_keep_the_rows_of_a_long_list_in_place() {
+        let ctx = ctx_without_animation();
+        let keys: Vec<Item> = (0..400)
+            .map(|number| {
+                let long = if number % 7 == 0 {
+                    "x".repeat(400)
+                } else {
+                    String::new()
+                };
+                let kind = if number % 5 == 0 { "" } else { "string" };
+                key(&format!("key{number:03}{long}"), kind)
+            })
+            .collect();
+        let mut tree = KeyTree::new();
+        let asked = frame(&mut tree, &ctx, Vec::new());
+        answer(&mut tree, &asked, &keys, true);
+
+        let numbers = |drawn: &Drawn| -> Vec<u32> {
+            drawn
+                .texts()
+                .iter()
+                .filter_map(|text| text.strip_prefix("key"))
+                .filter_map(|rest| rest.get(..3)?.parse().ok())
+                .collect()
+        };
+
+        frame(&mut tree, &ctx, Vec::new());
+        let drawn = scrolled(&mut tree, &ctx, egui::vec2(0.0, -300.0));
+        let shown = numbers(&drawn);
+        assert!(
+            shown.len() > 1 && shown.windows(2).all(|pair| pair[1] == pair[0] + 1),
+            "halfway down the rows on screen follow each other: {shown:?}"
+        );
+        assert!(shown[0] > 0, "the view left the top: {shown:?}");
+
+        let drawn = scrolled(&mut tree, &ctx, egui::vec2(0.0, -10_000.0));
+        let shown = numbers(&drawn);
+        assert_eq!(
+            shown.last(),
+            Some(&399),
+            "the last key is reachable: {shown:?}"
+        );
+        assert!(
+            shown.windows(2).all(|pair| pair[1] == pair[0] + 1),
+            "the rows at the bottom follow each other: {shown:?}"
+        );
+    }
+
     // a closed folder is one row like a key: drawing all the folders of a long list, also the ones
     // out of view, is the frame cost this tree does not pay, and a folder row counted at the wrong
     // height lands the last one somewhere else.
