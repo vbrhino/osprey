@@ -107,6 +107,8 @@ pub struct Editor {
     selection: Option<Range<usize>>,
     /// The cursor egui keeps for the buffer that was shown last no longer describes `text`.
     stale_cursor: bool,
+    /// Character index the cursor and the view move to on the next frame.
+    reveal: Option<usize>,
     /// The completion popup, while it is open.
     completion: Option<Completion>,
     /// What the empty buffer says, in the language of the engine the tab runs on.
@@ -122,6 +124,7 @@ impl Editor {
             text: String::new(),
             selection: None,
             stale_cursor: false,
+            reveal: None,
             completion: None,
             hint: HINT,
             explain: true,
@@ -143,6 +146,11 @@ impl Editor {
         self.selection = None;
         self.stale_cursor = true;
         self.completion = None;
+    }
+
+    /// Puts the cursor before character `index` of the buffer and scrolls it into view.
+    pub fn reveal(&mut self, index: usize) {
+        self.reveal = Some(index);
     }
 
     /// Show the editor and the buttons below its bar.
@@ -181,6 +189,21 @@ impl Editor {
             .desired_rows(12)
             .hint_text(self.hint)
             .show(ui);
+
+        if let Some(index) = self.reveal.take() {
+            let at = egui::text::CCursor::new(index);
+            let mut state = output.state.clone();
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::one(at)));
+            state.store(ui.ctx(), id);
+            let rect = output
+                .galley
+                .pos_from_cursor(at)
+                .translate(output.galley_pos.to_vec2());
+            ui.scroll_to_rect(rect, Some(egui::Align::Center));
+            ui.memory_mut(|memory| memory.request_focus(id));
+        }
 
         let cursor = output.cursor_range.map_or(0, |range| range.primary.index.0);
         let (typed_something, typed_word_char) = typed_chars(ui);

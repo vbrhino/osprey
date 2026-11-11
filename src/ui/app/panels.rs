@@ -338,6 +338,7 @@ impl App {
     ) {
         self.definition_id += 1;
         self.definition_title = Some(object.to_owned());
+        self.definition_find = None;
         self.definition_error = None;
         self.send_to(
             profile_id,
@@ -358,6 +359,26 @@ impl App {
         if let Some(title) = self.definition_title.take() {
             tab.title = title;
         }
+        let at = self
+            .definition_find
+            .take()
+            .and_then(|term| find_ignoring_case(&text, &term));
         tab.editor.set_text(text);
+        if let Some(index) = at {
+            tab.editor.reveal(index);
+        }
     }
+}
+
+/// The character index of the first place `term` occurs in `text`, ignoring case.
+fn find_ignoring_case(text: &str, term: &str) -> Option<usize> {
+    let fold = |letter: char| letter.to_lowercase().next().unwrap_or(letter);
+    let term: Vec<char> = term.chars().map(fold).collect();
+    if term.is_empty() {
+        return None;
+    }
+    let letters: Vec<char> = text.chars().map(fold).collect();
+    letters
+        .windows(term.len())
+        .position(|window| window == term.as_slice())
 }
