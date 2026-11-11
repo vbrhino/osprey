@@ -683,7 +683,7 @@ fn connecting_a_second_profile_keeps_the_first_open_on_its_own_worker() {
 #[test]
 fn disconnecting_closes_the_active_connection_and_keeps_the_results_of_its_tabs() {
     let (mut app, workers) = app_on_test_workers();
-    let (_sent_shop, events_shop) = connect(
+    let (sent_shop, events_shop) = connect(
         &mut app,
         &workers,
         profile(Some(63), "", "shop", Environment::Test, false),
@@ -706,7 +706,7 @@ fn disconnecting_closes_the_active_connection_and_keeps_the_results_of_its_tabs(
         })
         .unwrap();
     app.drain_events();
-    let (_sent_orders, _events_orders) = connect(
+    let (sent_orders, _events_orders) = connect(
         &mut app,
         &workers,
         profile(Some(64), "", "orders", Environment::Test, false),
@@ -715,6 +715,14 @@ fn disconnecting_closes_the_active_connection_and_keeps_the_results_of_its_tabs(
 
     app.tabs.select(0);
     app.disconnect();
+    assert!(
+        disconnect_sent(&sent_shop),
+        "the app asked the connection of the tab on screen to close"
+    );
+    assert!(
+        !disconnect_sent(&sent_orders),
+        "and no other open connection"
+    );
     events_shop.send(Event::Disconnected).unwrap();
     app.drain_events();
 
@@ -729,5 +737,39 @@ fn disconnecting_closes_the_active_connection_and_keeps_the_results_of_its_tabs(
         app.tabs.active().sets[0].row_count(),
         4,
         "the tab of the closed connection keeps its rows"
+    );
+}
+
+// connecting a profile that is already open shows its connection instead of opening a second one:
+// two links for one profile run the same server twice, orphan a worker, and split the state the
+// tabs look the connection up by.
+#[test]
+fn connecting_an_open_profile_reuses_its_link_and_its_worker() {
+    let (mut app, workers) = app_on_test_workers();
+    let (_sent, events) = connect(
+        &mut app,
+        &workers,
+        profile(Some(65), "", "shop", Environment::Test, false),
+        "shop",
+    );
+    events
+        .send(Event::ContextChanged(test_key("warehouse")))
+        .unwrap();
+    app.drain_events();
+    let context = app
+        .link(65)
+        .expect("the open connection")
+        .session
+        .context
+        .clone();
+
+    app.connect(profile(Some(65), "", "shop", Environment::Test, false));
+
+    assert_eq!(app.links.len(), 1, "the open profile gets no second link");
+    assert!(workers.last().is_none(), "and no worker of its own");
+    assert_eq!(
+        app.link(65).expect("the open connection").session.context,
+        context,
+        "the connection keeps the session it had"
     );
 }

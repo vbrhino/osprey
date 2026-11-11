@@ -230,6 +230,45 @@ fn switching_to_a_tab_of_another_connection_shows_that_connections_log() {
     );
 }
 
+// the log in the panel belongs to the connection of the tab on screen: a connection running in the
+// background that moves to another database must not replace the list the user is looking at.
+#[test]
+fn a_background_connection_that_moves_does_not_replace_the_log_on_screen() {
+    let (mut app, workers) = app_on_test_workers();
+    let (_sent_shop, _events_shop) = connect(
+        &mut app,
+        &workers,
+        profile(Some(71), "", "shop", Environment::Test, false),
+        "shop",
+    );
+    app.run("SELECT 1".to_owned());
+    let (_sent_orders, events_orders) = connect(
+        &mut app,
+        &workers,
+        profile(Some(72), "", "orders", Environment::Test, false),
+        "reporting",
+    );
+    app.run("SELECT 2".to_owned());
+
+    app.tabs.select(0);
+    assert!(
+        names(&texts(|ui| app.show_panels(ui)), "SELECT 1"),
+        "the log of the tab on screen is the one it runs in"
+    );
+
+    events_orders
+        .send(Event::ContextChanged(test_key("sandbox")))
+        .unwrap();
+    app.drain_events();
+
+    let drawn = texts(|ui| app.show_panels(ui));
+    assert!(names(&drawn, "SELECT 1"), "{drawn:?}");
+    assert!(
+        !names(&drawn, "SELECT 2"),
+        "the background connection's log does not come over it"
+    );
+}
+
 // the starred tables are read per server: without a reload when the connection names itself,
 // the ★ Favorites branch stays empty until the app restarts.
 #[test]

@@ -26,6 +26,11 @@ pub(super) const TAB_OF_ANOTHER_CONNECTION: &str = "this tab belongs to another 
 /// there is no connection to open for it.
 pub(super) const PROFILE_GONE: &str = "that connection is not saved any more";
 
+/// What the status line says about a confirmed request whose tab is gone: the script was agreed to
+/// in a tab the user closed, and running it in the tab now on screen would put its rows where
+/// nobody asked for them.
+pub(super) const TAB_GONE: &str = "the tab that asked for that run is closed";
+
 impl App {
     /// The run state a connection leaves behind when it opens again: its open question, the
     /// override that was ticked for it, and the setting of the database it ran in belong to that
@@ -116,7 +121,7 @@ impl App {
     /// shows what the store took; a store that refuses leaves the bar on what it still holds, and an
     /// app with no store at all already says in red why nothing is saved.
     pub(super) fn toggle_confirm_writes(&mut self) {
-        let Some(profile_id) = self.active_profile_id() else {
+        let Some(profile_id) = self.sync_active_tab() else {
             return;
         };
         let Some(database) = self.current_database() else {
@@ -130,7 +135,7 @@ impl App {
     /// connection and runs when it is there; while another query runs on it the run is refused with a
     /// word in the status line.
     pub(super) fn run(&mut self, sql: String) {
-        let Some(profile_id) = self.active_profile_id() else {
+        let Some(profile_id) = self.sync_active_tab() else {
             return;
         };
         if self.link(profile_id).is_none() {
@@ -158,7 +163,7 @@ impl App {
     /// run. A tab whose connection is closed opens that connection first; while another query runs,
     /// the request is refused with the same word as a run.
     pub(super) fn explain(&mut self, sql: String, actual: bool) {
-        let Some(profile_id) = self.active_profile_id() else {
+        let Some(profile_id) = self.sync_active_tab() else {
             return;
         };
         if self.link(profile_id).is_none() {
@@ -289,7 +294,9 @@ impl App {
     /// session on what it said about its last query and puts the reason in the status line.
     fn start_query_in_tab(&mut self, profile_id: i64) -> Option<u64> {
         let last = self.link(profile_id)?.session.status.clone();
-        let query_id = self.with_link(profile_id, |_, link| link.session.start_query())?;
+        let query_id = self
+            .link_mut(profile_id)
+            .map(|link| link.session.start_query())?;
         if self.tabs.start(profile_id, query_id) {
             return Some(query_id);
         }
@@ -440,7 +447,7 @@ impl App {
     /// Asks the DB thread of the connection of the tab on screen to stop the query it is running:
     /// the flag is the only way to reach a thread that reads no commands while it is inside a query.
     pub(super) fn request_cancel(&mut self) {
-        let Some(profile_id) = self.active_profile_id() else {
+        let Some(profile_id) = self.sync_active_tab() else {
             return;
         };
         if !self

@@ -41,25 +41,32 @@ impl App {
     }
 
     /// The connection the tab on screen runs its queries on: None when that tab belongs to no
-    /// connection, or the one it belongs to is closed. Reads the mirror of the last
-    /// [`App::active_profile_id`], so a caller that draws or runs after the tabs moved looks there
-    /// first.
+    /// connection, or the one it belongs to is closed. Reads the `active` mirror, which only
+    /// [`App::sync_active_tab`] brings up to date: a caller that runs asks there first, and a caller
+    /// that draws has just done so in the frame that laid the tabs out.
     pub(super) fn active_link(&self) -> Option<&Link> {
         self.active.and_then(|profile_id| self.link(profile_id))
     }
 
     /// The connection the tab on screen runs its queries on, None when it has none.
     pub(super) fn active_link_mut(&mut self) -> Option<&mut Link> {
-        let profile_id = self.active_profile_id()?;
+        let profile_id = self.sync_active_tab()?;
         self.link_mut(profile_id)
     }
 
-    /// The connection the tab on screen belongs to, None for a tab that belongs to none. Reading it
-    /// is also what brings the mirror `active_link` works from up to date, so a frame that moved the
-    /// tabs asks here before it draws or runs anything.
-    pub(super) fn active_profile_id(&mut self) -> Option<i64> {
+    /// Brings the `active` mirror up to date with the tab on screen and returns the connection that
+    /// tab belongs to, None for a tab that belongs to none: whoever runs something against a
+    /// connection, or draws what a connection holds, asks here first.
+    pub(super) fn sync_active_tab(&mut self) -> Option<i64> {
         self.active = self.tabs.active().profile_id;
         self.active
+    }
+
+    /// Whether `profile_id` is the connection of the tab on screen, read from the tabs themselves:
+    /// what that connection answers may change what the window shows, while a connection running in
+    /// the background changes only its own state.
+    pub(super) fn is_active(&mut self, profile_id: i64) -> bool {
+        self.tabs.active().profile_id == Some(profile_id)
     }
 
     /// Whether the connection of `profile_id` is open and knows the database its queries run in:
@@ -67,21 +74,6 @@ impl App {
     pub(super) fn link_ready(&self, profile_id: i64) -> bool {
         self.link(profile_id)
             .is_some_and(|link| link.session.context.is_some())
-    }
-
-    /// Hands the link of `profile_id` to `handle` together with the app, so one answer can be given
-    /// against the connection and the rest of the window at once, and puts the link back where it
-    /// was; None when that profile is not open.
-    pub(super) fn with_link<T>(
-        &mut self,
-        profile_id: i64,
-        handle: impl FnOnce(&mut Self, &mut Link) -> T,
-    ) -> Option<T> {
-        let index = self.link_index(profile_id)?;
-        let mut link = self.links.remove(index);
-        let answered = handle(self, &mut link);
-        self.links.insert(index, link);
-        Some(answered)
     }
 
     /// Opens a connection for `profile` on a DB thread of its own: every connection runs one
@@ -142,7 +134,7 @@ impl App {
 
     /// Closes the connection of the tab on screen, leaving its tabs and their results.
     pub(super) fn disconnect(&mut self) {
-        let Some(profile_id) = self.active_profile_id() else {
+        let Some(profile_id) = self.sync_active_tab() else {
             return;
         };
         self.send_to(profile_id, Command::Disconnect);
@@ -151,8 +143,10 @@ impl App {
     /// Asks the connection of `profile_id` for the databases of its server; the tree marks that node
     /// loading, so a connection costs one catalog query however long it stays open.
     pub(super) fn request_databases(&mut self, profile_id: i64) {
-        let command = self.with_link(profile_id, |_, link| link.explorer.request(Node::Databases));
-        if let Some(Some(command)) = command {
+        let command = self
+            .link_mut(profile_id)
+            .and_then(|link| link.explorer.request(Node::Databases));
+        if let Some(command) = command {
             self.send_to(profile_id, command);
         }
     }
@@ -191,7 +185,7 @@ impl App {
 
     /// Sends `command` to the connection of the tab on screen.
     pub(super) fn send(&mut self, command: Command) {
-        let Some(profile_id) = self.active_profile_id() else {
+        let Some(profile_id) = self.sync_active_tab() else {
             return;
         };
         self.send_to(profile_id, command);
@@ -200,7 +194,7 @@ impl App {
     /// Sends `command` to the DB thread of `profile_id`; a closed channel means that thread stopped,
     /// which ends the query it was running in its session and in the tab that ran it.
     pub(super) fn send_to(&mut self, profile_id: i64, command: Command) {
-        let sent = self.with_link(profile_id, |_, link| match &link.backend {
+        let sent = self.link_mut(profile_id).map(|link| match &link.backend {
             Backend::Sql(handle) => handle.commands.send(command),
         });
         let Some(Err(_)) = sent else {

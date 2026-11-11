@@ -14,6 +14,7 @@ use crate::ui::tabs::Tab;
 use crate::ui::theme;
 
 use super::now_ms;
+use super::run::TAB_GONE;
 use super::sort::order_of;
 use super::{App, Asked, ResultsTab, Side, link_id, set_of, slot_count, slot_index};
 
@@ -150,7 +151,7 @@ impl App {
     /// shows no bar: its results stay, its queries do not run.
     pub(super) fn show_connection(&mut self, ui: &mut egui::Ui) {
         let connected = self
-            .active_profile_id()
+            .sync_active_tab()
             .and_then(|profile_id| self.link(profile_id))
             .filter(|link| link.session.server.is_some());
         let Some(link) = connected else {
@@ -272,7 +273,10 @@ impl App {
             Some(true) => {
                 // The script was agreed to in its own tab: a run that started in the tab now on
                 // screen would put its rows in another connection's buffer.
-                self.show_tab(question.tab);
+                if !self.show_tab(question.tab) {
+                    self.run_error = Some(TAB_GONE.to_owned());
+                    return;
+                }
                 match question.asked {
                     Asked::Run => {
                         let allow_write = question.dialog.kind() == ConfirmKind::Override;
@@ -295,18 +299,25 @@ impl App {
             None => self.confirm = Some(question),
         }
     }
-    /// Shows the tab `id` again and says whether a tab of that id is still there: the strip keeps
-    /// no lookup by id, so the app walks it the way a click on the strip does.
+    /// Shows the tab `id` again and says whether a tab of that id is still there. The strip keeps no
+    /// lookup by id, so the app walks it the way a click on the strip does; showing a tab past the
+    /// last one leaves the tab on screen, so the walk stops where the tab it shows stops changing.
     fn show_tab(&mut self, id: u64) -> bool {
-        let last = self.tabs.saved().len();
-        for index in 0..last {
+        let mut index = 0;
+        let mut previous: Option<u64> = None;
+        loop {
             self.tabs.select(index);
-            if self.tabs.active().id == id {
-                self.active_profile_id();
+            let active = self.tabs.active().id;
+            if active == id {
+                self.sync_active_tab();
                 return true;
             }
+            if previous == Some(active) {
+                return false;
+            }
+            previous = Some(active);
+            index += 1;
         }
-        false
     }
     /// The saved connections, and the attempt one of them asks for; the only way in while no
     /// connection is open.
@@ -324,7 +335,7 @@ impl App {
     /// out.
     pub(super) fn show_panels(&mut self, ui: &mut egui::Ui) {
         self.sync_shown_link();
-        let Some(profile_id) = self.active_profile_id() else {
+        let Some(profile_id) = self.sync_active_tab() else {
             return;
         };
         if !self
@@ -609,7 +620,7 @@ impl App {
     /// tab whose connection has closed says what its own last query did.
     fn query_status(&mut self) -> Status {
         let active = self.tabs.active().status.clone();
-        let Some(profile_id) = self.active_profile_id() else {
+        let Some(profile_id) = self.sync_active_tab() else {
             return active;
         };
         let Some(query_id) = self.link(profile_id).map(|link| link.session.query_id) else {

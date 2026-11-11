@@ -91,7 +91,7 @@ impl App {
                 name,
             } => self.request_definition(&database, &schema, &name),
             ExplorerAction::SetConfirmWrites { database, on } => {
-                let Some(profile_id) = self.active_profile_id() else {
+                let Some(profile_id) = self.sync_active_tab() else {
                     return;
                 };
                 self.set_confirm_writes(profile_id, &database, on);
@@ -102,7 +102,7 @@ impl App {
     /// goes through the same gate as SQL the user typed. Clicking the table again focuses the tab it
     /// already has, filters and all.
     fn open_table_tab(&mut self, database: &str, schema: &str, name: &str) {
-        let Some(profile_id) = self.active_profile_id() else {
+        let Some(profile_id) = self.sync_active_tab() else {
             return;
         };
         self.tabs
@@ -113,7 +113,7 @@ impl App {
     /// reads the stars back so the tree shows what the store now holds; the tree names the database,
     /// which need not be the one queries run in.
     fn toggle_favorite(&mut self, database: &str, table: &TableRef) {
-        let Some(profile_id) = self.active_profile_id() else {
+        let Some(profile_id) = self.sync_active_tab() else {
             return;
         };
         let Some(server_name) = self
@@ -155,7 +155,7 @@ impl App {
             HistoryAction::SetFavorite { id, favorite } => self.set_history_favorite(id, favorite),
             HistoryAction::Delete(id) => self.delete_history(id),
             HistoryAction::FilterChanged => {
-                let Some(profile_id) = self.active_profile_id() else {
+                let Some(profile_id) = self.sync_active_tab() else {
                     return;
                 };
                 self.reload_history_of_context(profile_id);
@@ -188,7 +188,7 @@ impl App {
     }
     /// Reads the query log of the connection the tab on screen runs on back into the panel.
     fn reload_history_of_active(&mut self) {
-        let Some(profile_id) = self.active_profile_id() else {
+        let Some(profile_id) = self.sync_active_tab() else {
             return;
         };
         self.reload_history_of_context(profile_id);
@@ -219,7 +219,7 @@ impl App {
     /// search goes.
     pub(super) fn show_editor(&mut self, ui: &mut egui::Ui) -> Option<EditorAction> {
         self.tabs.show_bar(ui);
-        self.active_profile_id();
+        self.sync_active_tab();
         self.show_editor_bar(ui);
         let objects = cached_objects(self.active, &self.links);
         let tab = self.tabs.active();

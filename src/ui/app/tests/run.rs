@@ -1,4 +1,4 @@
-use super::super::run::TAB_OF_ANOTHER_CONNECTION;
+use super::super::run::TAB_GONE;
 use super::*;
 
 // a run request while a query runs, or with nothing to run it on, would leave the worker
@@ -51,9 +51,8 @@ fn a_command_to_a_stopped_db_thread_fails_the_query() {
     ));
 }
 
-// a run never starts in a tab of another connection: the tab the question was asked in is closed,
-// and running the agreed script in the tab now on screen would file its rows in another server's
-// buffer and its script in another database's log.
+// a run never starts in a tab nobody asked it in: the tab the question was asked in is closed, so
+// the confirmed script runs nowhere, and the tab now on screen neither runs it nor files it.
 #[test]
 fn a_question_whose_tab_is_closed_runs_in_no_tab() {
     let (mut app, workers) = app_on_test_workers();
@@ -113,7 +112,7 @@ fn a_question_whose_tab_is_closed_runs_in_no_tab() {
         "the tab on screen is left alone"
     );
     assert!(
-        names(&texts(|ui| app.show_status(ui)), TAB_OF_ANOTHER_CONNECTION),
+        names(&texts(|ui| app.show_status(ui)), TAB_GONE),
         "the refusal is on the status line"
     );
     assert!(
@@ -122,6 +121,51 @@ fn a_question_whose_tab_is_closed_runs_in_no_tab() {
             .expect("the log reads")
             .is_empty(),
         "a refused run is not filed in the log"
+    );
+}
+
+// the confirmed script starts in the tab that asked for it: with another tab of the same connection
+// on screen, starting the query in the tab now shown would put its rows in a buffer the user never
+// ran.
+#[test]
+fn a_confirmed_run_starts_in_the_tab_that_asked_and_not_the_tab_on_screen() {
+    let (mut app, workers) = app_on_test_workers();
+    let (sent, _events) = connect(
+        &mut app,
+        &workers,
+        profile(Some(48), "", "shop", Environment::Production, false),
+        "reporting",
+    );
+    app.run("DELETE FROM t".to_owned());
+    let asked = app.tabs.active().id;
+    app.tabs.add();
+    assert_ne!(
+        app.tabs.active().id,
+        asked,
+        "another tab of the same connection is on screen"
+    );
+
+    let ctx = egui::Context::default();
+    frame_of(|ui| app.show_confirm(ui), &ctx, Vec::new());
+    let confirm = text_center(&ctx, |ui| app.show_confirm(ui), "Confirm");
+    frame_of(|ui| app.show_confirm(ui), &ctx, press_and_release(confirm));
+
+    assert_eq!(sent_execute(&sent).0, "DELETE FROM t");
+    assert_eq!(
+        app.tabs.active().id,
+        asked,
+        "the tab that asked is on screen again"
+    );
+    assert_eq!(
+        app.tabs.active().status,
+        Status::Running { rows: 0 },
+        "and that tab is the one that runs"
+    );
+    app.tabs.select(1);
+    assert_eq!(
+        app.tabs.active().status,
+        Status::Idle,
+        "the tab that was on screen runs nothing"
     );
 }
 
@@ -160,6 +204,83 @@ fn a_run_in_a_tab_of_a_closed_connection_opens_it_and_runs_when_it_is_connected(
         app.tabs.active().status,
         Status::Running { rows: 0 },
         "and starts in the tab that asked for it"
+    );
+}
+
+// a run held for a connection that is still opening belongs to the tab that asked for it: when the
+// user moved on to another tab, the script must not start in the tab that happens to be there.
+#[test]
+fn a_held_run_does_not_start_in_a_tab_the_user_switched_to() {
+    let store = Store::open_in_memory().expect("in memory store");
+    store
+        .save_profile(&profile(Some(49), "", "shop", Environment::Test, false))
+        .expect("the profile is saved");
+    let (mut app, workers) = app_on_workers(Some(store), None);
+    app.tabs.active().profile_id = Some(49);
+
+    app.run("SELECT id FROM dbo.orders".to_owned());
+    let (sent, events) = workers.last().expect("the connection the run asked for");
+    app.tabs.add();
+
+    events
+        .send(Event::Connected {
+            server: SERVER.to_owned(),
+        })
+        .unwrap();
+    events
+        .send(Event::ContextChanged(test_key("shop")))
+        .unwrap();
+    app.drain_events();
+
+    assert!(no_run_sent(&sent), "the held run is dropped, not run here");
+    assert_eq!(
+        app.tabs.active().status,
+        Status::Idle,
+        "and the tab now on screen runs nothing"
+    );
+}
+
+// a run held for a connection that never opened dies with it: the next connection of the same
+// profile is another session, and the script the user asked in the failed one is not part of it.
+#[test]
+fn a_held_run_dies_with_the_connection_that_never_opened() {
+    let store = Store::open_in_memory().expect("in memory store");
+    store
+        .save_profile(&profile(Some(50), "", "shop", Environment::Test, false))
+        .expect("the profile is saved");
+    let (mut app, workers) = app_on_workers(Some(store), None);
+    app.tabs.active().profile_id = Some(50);
+
+    app.run("SELECT id FROM dbo.orders".to_owned());
+    let (_sent, events) = workers.last().expect("the connection the run asked for");
+    events
+        .send(Event::ConnectFailed {
+            message: "tcp connect failed".to_owned(),
+        })
+        .unwrap();
+    app.drain_events();
+    assert!(
+        app.links.is_empty(),
+        "the failed attempt leaves no connection"
+    );
+
+    app.connect(profile(Some(50), "", "shop", Environment::Test, false));
+    let (sent, events) = workers.last().expect("the worker of the second attempt");
+    events
+        .send(Event::Connected {
+            server: SERVER.to_owned(),
+        })
+        .unwrap();
+    events
+        .send(Event::ContextChanged(test_key("shop")))
+        .unwrap();
+    app.drain_events();
+
+    assert!(no_run_sent(&sent), "the held run does not come back");
+    assert_eq!(
+        app.tabs.active().status,
+        Status::Idle,
+        "and no tab starts a query"
     );
 }
 

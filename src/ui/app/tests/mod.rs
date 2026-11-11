@@ -644,6 +644,12 @@ fn no_run_sent(sent: &Receiver<Command>) -> bool {
         .all(|command| !matches!(command, Command::Execute { .. } | Command::Explain { .. }))
 }
 
+/// Whether `sent` holds the command that asks this worker to close its connection.
+fn disconnect_sent(sent: &Receiver<Command>) -> bool {
+    sent.try_iter()
+        .any(|command| matches!(command, Command::Disconnect))
+}
+
 /// The `Explore` the app sent, or a failure naming what it sent instead.
 fn sent_explore(sent: &Receiver<Command>) -> (u64, Node) {
     match sent.try_recv() {

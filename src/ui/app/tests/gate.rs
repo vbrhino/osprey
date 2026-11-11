@@ -418,6 +418,58 @@ fn answering_the_dialog_after_switching_tabs_sends_to_the_connection_it_was_aske
     );
 }
 
+// the override was ticked on one connection: answered after a tab switch it still runs its script
+// on that connection, with the write allowed, and the other connection neither runs nor takes the
+// override.
+#[test]
+fn answering_an_override_after_switching_tabs_allows_the_write_on_that_connection_only() {
+    let (mut app, workers) = app_on_test_workers();
+    let (sent_shop, _events_shop) = connect(
+        &mut app,
+        &workers,
+        profile(Some(57), "", "shop", Environment::Test, true),
+        "reporting",
+    );
+    link_mut(&mut app).override_on = true;
+    app.run("INSERT INTO t VALUES (1)".to_owned());
+    assert_eq!(
+        app.confirm
+            .as_ref()
+            .expect("the override question is open")
+            .dialog
+            .kind(),
+        ConfirmKind::Override,
+        "a write on a read-only connection asks for the override"
+    );
+
+    let (sent_orders, _events_orders) = connect(
+        &mut app,
+        &workers,
+        profile(Some(58), "", "orders", Environment::Test, true),
+        "sandbox",
+    );
+
+    let ctx = egui::Context::default();
+    frame_of(|ui| app.show_confirm(ui), &ctx, Vec::new());
+    let confirm = text_center(&ctx, |ui| app.show_confirm(ui), "Confirm");
+    frame_of(|ui| app.show_confirm(ui), &ctx, press_and_release(confirm));
+
+    let (sql, allow_write) = sent_execute(&sent_shop);
+    assert_eq!(sql, "INSERT INTO t VALUES (1)");
+    assert!(
+        allow_write,
+        "the override travels with the run it was ticked for"
+    );
+    assert!(
+        no_run_sent(&sent_orders),
+        "the other connection runs nothing"
+    );
+    assert!(
+        !app.link(58).expect("the other connection").override_on,
+        "and keeps no override of the connection before it"
+    );
+}
+
 // the bar is where the setting of the database queries run in is visible and reachable: a label
 // that flips without the store, or a store write the label never shows, leaves the user guessing
 // which of their runs will be asked about; without a named database there is nothing to toggle.

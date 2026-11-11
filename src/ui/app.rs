@@ -148,7 +148,7 @@ pub struct App {
     /// The run a tab asked for while its connection was still opening.
     pending: Option<Pending>,
     /// The connection the tab on screen belongs to, as of the last look at the tabs: what the
-    /// helpers that only read the app work from, refreshed by [`App::active_profile_id`].
+    /// helpers that only read the app work from, refreshed by [`App::sync_active_tab`].
     active: Option<i64>,
     /// The profile whose panels and query log the window shows: the connection of the tab on
     /// screen, retired when another tab comes over.
@@ -359,13 +359,19 @@ impl App {
                 ref items,
                 ..
             } => {
-                if self.with_link(profile_id, |_, link| link.explorer.apply(&event)) == Some(true) {
+                if self
+                    .link_mut(profile_id)
+                    .is_some_and(|link| link.explorer.apply(&event))
+                {
                     self.show_confirm_writes_of(profile_id, items);
                     return;
                 }
             }
             Event::Explored { .. } | Event::ExploreFailed { .. } => {
-                if self.with_link(profile_id, |_, link| link.explorer.apply(&event)) == Some(true) {
+                if self
+                    .link_mut(profile_id)
+                    .is_some_and(|link| link.explorer.apply(&event))
+                {
                     return;
                 }
             }
@@ -425,11 +431,15 @@ impl App {
             }
             Event::Connected { .. } => {
                 self.profiles.set_error(None);
-                self.use_error = None;
-                self.settings_error = None;
-                self.definition_error = None;
+                if self.is_active(profile_id) {
+                    self.use_error = None;
+                    self.settings_error = None;
+                    self.definition_error = None;
+                }
                 self.retire_run_state(profile_id);
-                self.with_link(profile_id, |_, link| link.explorer.reset());
+                if let Some(link) = self.link_mut(profile_id) {
+                    link.explorer.reset();
+                }
                 self.request_databases(profile_id);
             }
             Event::Disconnected => {
@@ -438,14 +448,22 @@ impl App {
                 return;
             }
             Event::ContextChanged(ref key) => {
-                self.use_error = None;
+                // What the window shows belongs to the connection of the tab on screen: a
+                // connection running in the background keeps its log, its stars and its failures to
+                // itself, and takes the tree and the panel no further than its own link.
+                let on_screen = self.is_active(profile_id);
+                if on_screen {
+                    self.use_error = None;
+                }
                 // The question names the database its script runs in, so it goes with the database
                 // it was asked for; answering it after a switch would run the script somewhere the
                 // user never agreed to.
                 self.drop_question_of(profile_id);
                 self.load_confirm_writes(profile_id, key);
-                let loaded = self.read_history(key);
-                self.set_history(loaded);
+                if on_screen {
+                    let loaded = self.read_history(key);
+                    self.set_history(loaded);
+                }
                 self.reload_favorites(profile_id, &key.server_name);
                 self.request_catalog(profile_id, key);
             }
@@ -455,17 +473,17 @@ impl App {
             } => {
                 // A catalog the DB thread could not read is reported as a database this connection
                 // cannot read, so the ask goes back on the table.
-                let was_pending = self.with_link(profile_id, |_, link| {
+                let was_pending = self.link(profile_id).is_some_and(|link| {
                     link.catalog_pending
                         .as_ref()
                         .is_some_and(|pending| pending.database == *database)
                 });
-                if was_pending == Some(true)
-                    && let Some(link) = self.link_mut(profile_id)
-                {
+                if was_pending && let Some(link) = self.link_mut(profile_id) {
                     link.catalog_pending = None;
                 }
-                self.use_error = Some(format!("cannot use {database}: {message}"));
+                if self.is_active(profile_id) {
+                    self.use_error = Some(format!("cannot use {database}: {message}"));
+                }
             }
             Event::QueryDone {
                 query_id,
@@ -488,12 +506,12 @@ impl App {
                 self.finish_tab(profile_id, query_id, Status::Failed(message.clone()));
             }
         }
-        self.with_link(profile_id, |_, link| {
+        if let Some(link) = self.link_mut(profile_id) {
             link.session.apply(event);
             if !link.session.is_running() {
                 link.cancelling = false;
             }
-        });
+        }
         if names_itself {
             self.run_pending();
         }
@@ -659,7 +677,7 @@ impl App {
     /// The search of the current frame: Ctrl+P opens it over the objects of the database the tab on
     /// screen runs its queries in, and what it chose is carried out.
     pub(super) fn show_search(&mut self, ui: &egui::Ui) {
-        self.active_profile_id();
+        self.sync_active_tab();
         let ctx = ui.ctx();
         if ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::P)) {
             self.palette.open();
