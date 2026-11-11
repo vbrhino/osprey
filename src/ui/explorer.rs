@@ -6,6 +6,7 @@ use crate::db::catalog::{Item, Node, ObjectKind, quote_ident};
 use crate::db::protocol::{Command, Event};
 use crate::store::favorites::TableRef;
 use crate::ui::icons;
+use egui::collapsing_header::CollapsingState;
 
 /// The branches of a schema, in the order the tree shows them.
 const KINDS: [(ObjectKind, &str); 4] = [
@@ -39,6 +40,15 @@ pub enum ExplorerAction {
     Send(Command),
     /// Put this SQL in the editor.
     InsertSql(String),
+    /// Show the rows of a table or view.
+    OpenTable {
+        /// Database the table lives in, as the tree names it.
+        database: String,
+        /// Schema the table lives in.
+        schema: String,
+        /// The table whose rows to show.
+        name: String,
+    },
     /// Star or un-star `table` in `database`.
     ToggleFavorite {
         /// Database the table lives in, as the tree names it.
@@ -197,7 +207,11 @@ impl Explorer {
             .id_salt(Node::Databases)
             .default_open(true)
             .show(ui, |ui| self.show_children(ui, Node::Databases, frame));
-        self.retry_toggled(&response, || Node::Databases, frame);
+        self.retry_toggled(
+            response.header_response.changed(),
+            || Node::Databases,
+            frame,
+        );
     }
 
     /// Asks for `node` when this frame opened it, then draws its children.
@@ -302,7 +316,7 @@ impl Explorer {
             }
         });
         self.retry_toggled(
-            &response,
+            response.header_response.changed(),
             || Node::Schemas {
                 database: database.name.clone(),
             },
@@ -352,7 +366,7 @@ impl Explorer {
                             self.show_children(ui, node, frame);
                         });
                     self.retry_toggled(
-                        &response,
+                        response.header_response.changed(),
                         || Node::Objects {
                             database: database.to_owned(),
                             schema: schema.to_owned(),
@@ -364,7 +378,7 @@ impl Explorer {
             });
     }
 
-    /// One object: a table or view opens into its columns and offers its SELECT and its star; a
+    /// One object: a table or view has an arrow into its columns and a name that opens its rows; a
     /// procedure or function is a leaf.
     fn show_object(
         &mut self,
@@ -381,32 +395,27 @@ impl Explorer {
         match kind {
             ObjectKind::Table | ObjectKind::View => {
                 let starred = is_favorite(frame.favorites, database, schema, name);
-                let label = object_label(ui, name, starred, egui::TextStyle::Button);
-                let response = egui::CollapsingHeader::new(label)
-                    .id_salt(("columns", database, schema, name))
-                    .show(ui, |ui| {
-                        let node = Node::Columns {
-                            database: database.to_owned(),
-                            schema: schema.to_owned(),
-                            object: name.to_owned(),
-                        };
-                        self.show_children(ui, node, frame);
-                    });
-                object_menu(
-                    &response.header_response,
-                    database,
-                    schema,
-                    name,
-                    starred,
-                    frame,
-                );
+                let id = ui.make_persistent_id(("columns", database, schema, name));
+                let (arrow, header, _) =
+                    CollapsingState::load_with_default_open(ui.ctx(), id, false)
+                        .show_header(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(object_label(ui, name, starred))
+                                    .sense(egui::Sense::click()),
+                            )
+                        })
+                        .body(|ui| {
+                            self.show_children(ui, columns_node(database, schema, name), frame);
+                        });
+                if header.inner.clicked() {
+                    frame.actions.push(open_table(database, schema, name));
+                }
+                header.response.container_context_menu(|ui| {
+                    object_menu(ui, database, schema, name, starred, frame);
+                });
                 self.retry_toggled(
-                    &response,
-                    || Node::Columns {
-                        database: database.to_owned(),
-                        schema: schema.to_owned(),
-                        object: name.to_owned(),
-                    },
+                    arrow.clicked(),
+                    || columns_node(database, schema, name),
                     frame,
                 );
             }
@@ -425,15 +434,11 @@ impl Explorer {
     }
 
     /// A header that was just collapsed or expanded and whose last answer failed asks again; while
-    /// a header stays open the error stays on screen and no query goes out. `node` is built only on
-    /// a toggle, the only frame this can do anything.
-    fn retry_toggled(
-        &mut self,
-        response: &egui::CollapsingResponse<()>,
-        node: impl FnOnce() -> Node,
-        frame: &mut Frame<'_>,
-    ) {
-        if !response.header_response.changed() {
+    /// a header stays open the error stays on screen and no query goes out. `toggled` is what the
+    /// header's own arrow reported, `node` is built only on a toggle, the only frame this can do
+    /// anything.
+    fn retry_toggled(&mut self, toggled: bool, node: impl FnOnce() -> Node, frame: &mut Frame<'_>) {
+        if !toggled {
             return;
         }
         if let Some(command) = self.retry(&node()) {
@@ -459,7 +464,7 @@ fn database_label(name: &str, current: bool) -> egui::RichText {
     if current { label.strong() } else { label }
 }
 
-/// A table or view that is not a branch of its own: a row that senses clicks.
+/// A table or view that is not a branch of its own: a row whose name senses clicks.
 fn show_row(
     ui: &mut egui::Ui,
     database: &str,
@@ -468,55 +473,69 @@ fn show_row(
     starred: bool,
     frame: &mut Frame<'_>,
 ) {
-    let label = object_label(ui, name, starred, egui::TextStyle::Body);
-    let response = ui.add(egui::Label::new(label).sense(egui::Sense::click()));
-    object_menu(&response, database, schema, name, starred, frame);
+    let response =
+        ui.add(egui::Label::new(object_label(ui, name, starred)).sense(egui::Sense::click()));
+    if response.clicked() {
+        frame.actions.push(open_table(database, schema, name));
+    }
+    response.context_menu(|ui| object_menu(ui, database, schema, name, starred, frame));
 }
 
-/// What a table or view offers: its `SELECT TOP (1000)` on a double click, and in its context menu
-/// the same, its name on the clipboard, and its star.
+/// What a table or view offers in its context menu: its `SELECT TOP (1000)`, its name on the
+/// clipboard, its star, and its source.
 fn object_menu(
-    response: &egui::Response,
+    ui: &mut egui::Ui,
     database: &str,
     schema: &str,
     name: &str,
     starred: bool,
     frame: &mut Frame<'_>,
 ) {
-    if response.double_clicked() {
+    if ui.button("Select top 1000").clicked() {
         let sql = select_top_sql(database, &table_ref(schema, name));
         frame.actions.push(ExplorerAction::InsertSql(sql));
+        ui.close();
     }
+    if ui.button(format!("{} Copy name", icons::COPY)).clicked() {
+        ui.ctx().copy_text(qualified_name(schema, name));
+        ui.close();
+    }
+    let star_entry = if starred {
+        UNSTAR.to_owned()
+    } else {
+        format!("{} {FAVORITE}", icons::STAR)
+    };
+    if ui.button(star_entry).clicked() {
+        frame.actions.push(ExplorerAction::ToggleFavorite {
+            database: database.to_owned(),
+            table: table_ref(schema, name),
+        });
+        ui.close();
+    }
+    if ui.button(SCRIPT_DEFINITION).clicked() {
+        frame
+            .actions
+            .push(script_definition(database, schema, name));
+        ui.close();
+    }
+}
 
-    response.context_menu(|ui| {
-        if ui.button("Select top 1000").clicked() {
-            let sql = select_top_sql(database, &table_ref(schema, name));
-            frame.actions.push(ExplorerAction::InsertSql(sql));
-            ui.close();
-        }
-        if ui.button(format!("{} Copy name", icons::COPY)).clicked() {
-            ui.ctx().copy_text(qualified_name(schema, name));
-            ui.close();
-        }
-        let star_entry = if starred {
-            UNSTAR.to_owned()
-        } else {
-            format!("{} {FAVORITE}", icons::STAR)
-        };
-        if ui.button(star_entry).clicked() {
-            frame.actions.push(ExplorerAction::ToggleFavorite {
-                database: database.to_owned(),
-                table: table_ref(schema, name),
-            });
-            ui.close();
-        }
-        if ui.button(SCRIPT_DEFINITION).clicked() {
-            frame
-                .actions
-                .push(script_definition(database, schema, name));
-            ui.close();
-        }
-    });
+/// What the tree asks for a click on the name of `schema`.`name` in `database`.
+fn open_table(database: &str, schema: &str, name: &str) -> ExplorerAction {
+    ExplorerAction::OpenTable {
+        database: database.to_owned(),
+        schema: schema.to_owned(),
+        name: name.to_owned(),
+    }
+}
+
+/// The node holding the columns of `schema`.`name` in `database`.
+fn columns_node(database: &str, schema: &str, name: &str) -> Node {
+    Node::Columns {
+        database: database.to_owned(),
+        schema: schema.to_owned(),
+        object: name.to_owned(),
+    }
 }
 
 /// What the tree asks for the `Script definition` entry of `schema`.`name` in `database`.
@@ -529,16 +548,11 @@ fn script_definition(database: &str, schema: &str, name: &str) -> ExplorerAction
 }
 
 /// The row label of an object: a starred one carries the star in the accent colour.
-fn object_label(
-    ui: &egui::Ui,
-    name: &str,
-    starred: bool,
-    text_style: egui::TextStyle,
-) -> egui::WidgetText {
+fn object_label(ui: &egui::Ui, name: &str, starred: bool) -> egui::WidgetText {
     if !starred {
         return egui::WidgetText::from(name);
     }
-    let font_id = text_style.resolve(ui.style());
+    let font_id = egui::TextStyle::Body.resolve(ui.style());
     let mut job = egui::text::LayoutJob::default();
     job.append(
         icons::STAR,
@@ -646,6 +660,208 @@ mod tests {
         match explorer.loaded.get(node) {
             Some(Loaded::Ready(items)) => Some(items.clone()),
             _ => None,
+        }
+    }
+
+    /// What one frame of the tree did: what it asked the app to do, and what it painted where.
+    struct Drawn {
+        actions: Vec<ExplorerAction>,
+        painted: Vec<(String, egui::Rect)>,
+    }
+
+    impl Drawn {
+        /// The text the tree painted this frame, in the order it painted it.
+        fn texts(&self) -> Vec<&str> {
+            self.painted.iter().map(|(text, _)| text.as_str()).collect()
+        }
+
+        /// Where this frame drew `wanted`.
+        fn rect(&self, wanted: &str) -> egui::Rect {
+            self.painted
+                .iter()
+                .find(|(text, _)| text == wanted)
+                .map(|(_, rect)| *rect)
+                .unwrap_or_else(|| panic!("{wanted} is drawn: {:?}", self.texts()))
+        }
+
+        /// The centre of the `wanted` text: the point to click to hit it.
+        fn center(&self, wanted: &str) -> egui::Pos2 {
+            self.rect(wanted).center()
+        }
+    }
+
+    /// One frame of the tree in `ctx`, with `events` as its only input.
+    fn frame(
+        explorer: &mut Explorer,
+        ctx: &egui::Context,
+        favorites: &BTreeMap<String, Vec<TableRef>>,
+        events: Vec<egui::Event>,
+    ) -> Drawn {
+        let mut actions = Vec::new();
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 400.0),
+                )),
+                focused: true,
+                events,
+                ..Default::default()
+            },
+            |ui| actions = explorer.show(ui, None, favorites, &BTreeMap::new()),
+        );
+        let painted = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some((
+                    text.galley.text().to_owned(),
+                    clipped.shape.visual_bounding_rect(),
+                )),
+                _ => None,
+            })
+            .collect();
+        output.drop_without_applying_deltas();
+        Drawn { actions, painted }
+    }
+
+    /// Answers every catalog query `drawn` asked for, so the next frame has its children.
+    fn answer(explorer: &mut Explorer, drawn: &Drawn) {
+        for action in &drawn.actions {
+            let ExplorerAction::Send(Command::Explore { request_id, node }) = action else {
+                continue;
+            };
+            let answer = Event::Explored {
+                request_id: *request_id,
+                node: node.clone(),
+                items: match node {
+                    Node::Databases => vec![item("Sales")],
+                    Node::Schemas { .. } => vec![item("dbo")],
+                    Node::Objects { kind, .. } => match *kind {
+                        ObjectKind::Table => vec![item("Orders")],
+                        ObjectKind::View => vec![item("RecentOrders")],
+                        _ => Vec::new(),
+                    },
+                    Node::Columns { .. } => vec![item("OrderId")],
+                },
+            };
+            explorer.apply(&answer);
+        }
+    }
+
+    /// A press and a release of the primary button at `pos`.
+    fn click_at(pos: egui::Pos2) -> Vec<egui::Event> {
+        button_at(pos, egui::PointerButton::Primary)
+    }
+
+    /// A press and a release of the right button at `pos`: what opens a context menu.
+    fn right_click_at(pos: egui::Pos2) -> Vec<egui::Event> {
+        button_at(pos, egui::PointerButton::Secondary)
+    }
+
+    /// A press and a release of `button` at `pos`.
+    fn button_at(pos: egui::Pos2, button: egui::PointerButton) -> Vec<egui::Event> {
+        let pressed = |pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button,
+            modifiers: egui::Modifiers::NONE,
+        };
+        vec![pressed(true), pressed(false)]
+    }
+
+    /// The point that hits the arrow in front of the `name` text: the arrow owns the indent before
+    /// it, and nothing else in the row.
+    fn arrow_of(ctx: &egui::Context, name: &egui::Rect) -> egui::Pos2 {
+        let indent = ctx.global_style().spacing.indent;
+        egui::pos2(name.left() - indent / 2.0, name.center().y)
+    }
+
+    /// A context that draws a branch open the frame it is opened: egui tweens a branch open over
+    /// `animation_time`, so a test would have to run frames of advancing time before the row it
+    /// wants to click is on screen.
+    fn ctx_without_animation() -> egui::Context {
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|style| style.animation_time = 0.0);
+        ctx
+    }
+
+    /// The tree opened down to the `branch` of `dbo` in `Sales`, with the frame that draws the rows
+    /// that branch lists.
+    fn tree_at(
+        ctx: &egui::Context,
+        explorer: &mut Explorer,
+        favorites: &BTreeMap<String, Vec<TableRef>>,
+        branch: &str,
+    ) -> Drawn {
+        let mut drawn = frame(explorer, ctx, favorites, Vec::new());
+        answer(explorer, &drawn);
+        for header in ["Sales", "dbo", branch] {
+            drawn = frame(explorer, ctx, favorites, Vec::new());
+            let opened = drawn.center(header);
+            drawn = frame(explorer, ctx, favorites, click_at(opened));
+            answer(explorer, &drawn);
+        }
+        frame(explorer, ctx, favorites, Vec::new())
+    }
+
+    /// The starred tables of `Sales` with one starred table, and the tree opened to its `Favorites`
+    /// branch, with the frame that draws the starred row.
+    fn tree_at_a_starred_table(
+        ctx: &egui::Context,
+        explorer: &mut Explorer,
+        favorites: &BTreeMap<String, Vec<TableRef>>,
+    ) -> Drawn {
+        let mut drawn = frame(explorer, ctx, favorites, Vec::new());
+        answer(explorer, &drawn);
+        drawn = frame(explorer, ctx, favorites, Vec::new());
+        let database = drawn.center("Sales");
+        drawn = frame(explorer, ctx, favorites, click_at(database));
+        answer(explorer, &drawn);
+        drawn = frame(explorer, ctx, favorites, Vec::new());
+        let starred = drawn.center(&format!("{} {FAVORITES}", icons::STAR));
+        frame(explorer, ctx, favorites, click_at(starred))
+    }
+
+    /// The `OpenTable`s of a frame, by the parts they carry.
+    fn opened(drawn: &Drawn) -> Vec<(&str, &str, &str)> {
+        drawn
+            .actions
+            .iter()
+            .filter_map(|action| match action {
+                ExplorerAction::OpenTable {
+                    database,
+                    schema,
+                    name,
+                } => Some((database.as_str(), schema.as_str(), name.as_str())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The nodes a frame asked the catalog for.
+    fn asked(drawn: &Drawn) -> Vec<Node> {
+        drawn
+            .actions
+            .iter()
+            .filter_map(|action| match action {
+                ExplorerAction::Send(Command::Explore { node, .. }) => Some(node.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Answers every catalog query `drawn` asked for with `message`.
+    fn fail(explorer: &mut Explorer, drawn: &Drawn, message: &str) {
+        for action in &drawn.actions {
+            if let ExplorerAction::Send(Command::Explore { request_id, node }) = action {
+                let failure = Event::ExploreFailed {
+                    request_id: *request_id,
+                    node: node.clone(),
+                    message: message.to_owned(),
+                };
+                explorer.apply(&failure);
+            }
         }
     }
 
@@ -932,5 +1148,164 @@ mod tests {
     fn qualified_name_brackets_both_parts() {
         assert_eq!(qualified_name("dbo", "Orders"), "[dbo].[Orders]");
         assert_eq!(qualified_name("a]b", "c]d"), "[a]]b].[c]]d]");
+    }
+
+    // the name is the one-click way to a table's rows: a name that does not sense clicks, or one
+    // whose click toggles the branch instead, leaves the user with columns where the rows should
+    // be.
+    #[test]
+    fn a_click_on_a_table_name_asks_to_open_it() {
+        let ctx = ctx_without_animation();
+        let favorites = BTreeMap::new();
+        let mut explorer = Explorer::new();
+        let drawn = tree_at(&ctx, &mut explorer, &favorites, "Tables");
+
+        // the columns are loaded and the branch closed again first: a toggle there asks for
+        // nothing, so only the columns on screen give it away
+        let arrow = arrow_of(&ctx, &drawn.rect("Orders"));
+        let drawn = frame(&mut explorer, &ctx, &favorites, click_at(arrow));
+        answer(&mut explorer, &drawn);
+        let drawn = frame(&mut explorer, &ctx, &favorites, Vec::new());
+        assert!(
+            drawn.texts().contains(&"OrderId"),
+            "the arrow opened the columns"
+        );
+        let drawn = frame(&mut explorer, &ctx, &favorites, click_at(arrow));
+        assert!(
+            !drawn.texts().contains(&"OrderId"),
+            "the arrow closed them again"
+        );
+
+        let name = drawn.center("Orders");
+        let clicked = frame(&mut explorer, &ctx, &favorites, click_at(name));
+        let drawn = frame(&mut explorer, &ctx, &favorites, Vec::new());
+
+        assert_eq!(
+            opened(&clicked),
+            [("Sales", "dbo", "Orders")],
+            "one OpenTable with the parts of the clicked row"
+        );
+        assert!(
+            clicked
+                .actions
+                .iter()
+                .all(|action| matches!(action, ExplorerAction::OpenTable { .. })),
+            "a click on the name asks for nothing else"
+        );
+        assert!(
+            !drawn.texts().contains(&"OrderId"),
+            "a click on the name does not open the columns"
+        );
+    }
+
+    // the arrow is what shows a table's columns: a name that takes the whole row's click, or a
+    // header that no longer senses its own arrow, leaves the columns never asked for.
+    #[test]
+    fn a_click_on_the_arrow_asks_for_the_columns() {
+        let ctx = ctx_without_animation();
+        let favorites = BTreeMap::new();
+        let mut explorer = Explorer::new();
+        let drawn = tree_at(&ctx, &mut explorer, &favorites, "Tables");
+
+        let arrow = arrow_of(&ctx, &drawn.rect("Orders"));
+        let drawn = frame(&mut explorer, &ctx, &favorites, click_at(arrow));
+
+        assert_eq!(asked(&drawn), [columns_node("Sales", "dbo", "Orders")]);
+        assert!(
+            opened(&drawn).is_empty(),
+            "a click on the arrow opens no table"
+        );
+    }
+
+    // a table whose columns failed is retried by its arrow, and by the toggle alone: wired to
+    // another response of the new header it is never retried, or retried every frame its header
+    // stays open.
+    #[test]
+    fn the_arrow_retries_a_failed_column_list_once() {
+        let ctx = ctx_without_animation();
+        let favorites = BTreeMap::new();
+        let mut explorer = Explorer::new();
+        let drawn = tree_at(&ctx, &mut explorer, &favorites, "Tables");
+
+        let arrow = arrow_of(&ctx, &drawn.rect("Orders"));
+        let drawn = frame(&mut explorer, &ctx, &favorites, click_at(arrow));
+        fail(&mut explorer, &drawn, "permission denied");
+
+        let drawn = frame(&mut explorer, &ctx, &favorites, Vec::new());
+        assert!(
+            drawn.texts().contains(&"permission denied"),
+            "the failure is shown: {:?}",
+            drawn.texts()
+        );
+        assert!(
+            asked(&drawn).is_empty(),
+            "a header that stays open asks for nothing"
+        );
+
+        let drawn = frame(&mut explorer, &ctx, &favorites, click_at(arrow));
+        assert_eq!(
+            asked(&drawn),
+            [columns_node("Sales", "dbo", "Orders")],
+            "the toggle asks again"
+        );
+    }
+
+    // a view reads rows like a table does: a shared arm that splits, or one that only lets tables
+    // through, leaves views no way in but the context menu.
+    #[test]
+    fn a_click_on_a_view_name_asks_to_open_it() {
+        let ctx = ctx_without_animation();
+        let favorites = BTreeMap::new();
+        let mut explorer = Explorer::new();
+        let drawn = tree_at(&ctx, &mut explorer, &favorites, "Views");
+
+        let name = drawn.center("RecentOrders");
+        let drawn = frame(&mut explorer, &ctx, &favorites, click_at(name));
+
+        assert_eq!(opened(&drawn), [("Sales", "dbo", "RecentOrders")]);
+    }
+
+    // a starred table is a row drawn by a second site: a click that only works in the Tables branch
+    // leaves the Favorites branch a label nothing happens on.
+    #[test]
+    fn a_click_on_a_starred_table_name_asks_to_open_it() {
+        let ctx = ctx_without_animation();
+        let mut favorites: BTreeMap<String, Vec<TableRef>> = BTreeMap::new();
+        favorites.insert("Sales".to_owned(), vec![table_ref("sales", "Invoice")]);
+        let mut explorer = Explorer::new();
+        let drawn = tree_at_a_starred_table(&ctx, &mut explorer, &favorites);
+
+        // a starred row paints its star in front of the name, in one label
+        let name = drawn.center(&format!("{}Invoice", icons::STAR));
+        let drawn = frame(&mut explorer, &ctx, &favorites, click_at(name));
+
+        assert_eq!(opened(&drawn), [("Sales", "sales", "Invoice")]);
+    }
+
+    // the menu is where the SELECT, the star and the source live now that a click opens the rows:
+    // a menu hung on the wrong response of the new header stops opening on a right click.
+    #[test]
+    fn right_clicking_a_table_row_opens_its_menu() {
+        let ctx = ctx_without_animation();
+        let favorites = BTreeMap::new();
+        let mut explorer = Explorer::new();
+        let drawn = tree_at(&ctx, &mut explorer, &favorites, "Tables");
+
+        let name = drawn.center("Orders");
+        frame(&mut explorer, &ctx, &favorites, right_click_at(name));
+        let drawn = frame(&mut explorer, &ctx, &favorites, Vec::new());
+
+        for entry in [
+            "Select top 1000",
+            &format!("{} Copy name", icons::COPY),
+            &format!("{} {FAVORITE}", icons::STAR),
+            SCRIPT_DEFINITION,
+        ] {
+            assert!(
+                drawn.texts().contains(&entry),
+                "{entry}: {:?}",
+                drawn.texts()
+            );
+        }
     }
 }
