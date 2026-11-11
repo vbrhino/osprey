@@ -6,7 +6,7 @@ use crate::ui::icons;
 const TABLE_SQL: &str = "SELECT TOP (1000) * FROM [reporting].[dbo].[Invoice];";
 
 /// A set with these (`name`, `type`) columns and `cells` row-major; an empty cell is NULL.
-fn typed_set(columns: &[(&str, &str)], cells: &[&str]) -> ResultSet {
+pub(super) fn typed_set(columns: &[(&str, &str)], cells: &[&str]) -> ResultSet {
     let mut set = ResultSet::new(
         columns
             .iter()
@@ -59,7 +59,7 @@ fn table_of(app: &mut App) -> &mut TableQuery {
 }
 
 /// A press and a release of the secondary button at `pos`: the way a context menu opens.
-fn right_click_in(pos: egui::Pos2) -> Vec<egui::Event> {
+pub(super) fn right_click_in(pos: egui::Pos2) -> Vec<egui::Event> {
     vec![
         egui::Event::PointerMoved(pos),
         egui::Event::PointerButton {
@@ -78,20 +78,20 @@ fn right_click_in(pos: egui::Pos2) -> Vec<egui::Event> {
 }
 
 /// Types `text` one character at a time, the way a keyboard does.
-fn typed(text: &str) -> Vec<egui::Event> {
+pub(super) fn typed(text: &str) -> Vec<egui::Event> {
     text.chars()
         .map(|letter| egui::Event::Text(letter.to_string()))
         .collect()
 }
 
 /// One frame of the results area, then a click on `wanted` in it.
-fn click_in_results(app: &mut App, ctx: &egui::Context, wanted: &str) {
+pub(super) fn click_in_results(app: &mut App, ctx: &egui::Context, wanted: &str) {
     let at = text_center(ctx, |ui| app.show_results(ui), wanted);
     frame_of(|ui| app.show_results(ui), ctx, click_in(at));
 }
 
 /// Where the results area draws `wanted`: the point to click to hit it.
-fn results_at(app: &mut App, ctx: &egui::Context, wanted: &str) -> egui::Pos2 {
+pub(super) fn results_at(app: &mut App, ctx: &egui::Context, wanted: &str) -> egui::Pos2 {
     frame_of(|ui| app.show_results(ui), ctx, Vec::new());
     text_center(ctx, |ui| app.show_results(ui), wanted)
 }

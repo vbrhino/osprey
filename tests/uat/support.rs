@@ -24,6 +24,9 @@ const FIND: Duration = Duration::from_secs(10);
 /// The pause between two frames while the app waits for its threads.
 const TICK: Duration = Duration::from_millis(20);
 
+/// How far one sideways scroll moves the content, in points.
+const STEP: f32 = 100.0;
+
 /// Passwords of the profiles of the running scenario, by profile id: what the keychain stand-in reads.
 static PASSWORDS: Mutex<Option<HashMap<i64, String>>> = Mutex::new(None);
 
@@ -173,6 +176,56 @@ impl Uat {
             self.harness.step();
             std::thread::sleep(TICK);
         }
+    }
+
+    /// Scrolls the area under the widget labelled `anchor` sideways (right, or left) until some
+    /// widget labelled `wanted` is drawn: a grid wider than the window keeps columns out of reach.
+    pub fn scroll_until(&mut self, wanted: &str, anchor: &str, right: bool) {
+        self.until_labelled(anchor);
+        let at = self.harness.get_by_label(anchor).rect().center();
+        self.harness.hover_at(at);
+        let step = if right { -STEP } else { STEP };
+        let deadline = Instant::now() + FIND;
+        while self.harness.query_all_by_label(wanted).next().is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "{}: `{wanted}` never scrolled into view within {FIND:?}",
+                self.scenario
+            );
+            self.harness.event(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(step, 0.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: egui::Modifiers::NONE,
+            });
+            self.harness.run_steps(2);
+        }
+    }
+
+    /// Clicks the text box showing `hint` while empty, once it is drawn: a search box carries no
+    /// label, only its placeholder.
+    pub fn click_hint(&mut self, hint: &str) {
+        let deadline = Instant::now() + FIND;
+        loop {
+            let found = self
+                .harness
+                .root()
+                .children_recursive()
+                .find(|node| node.accesskit_node().placeholder() == Some(hint));
+            if let Some(node) = found {
+                node.click();
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{}: no box showing `{hint}` within {FIND:?}",
+                self.scenario
+            );
+            self.harness.step();
+            std::thread::sleep(TICK);
+        }
+        self.harness.run_steps(2);
     }
 
     /// Clicks the first widget whose label contains `text`, once one is drawn: a sorted column

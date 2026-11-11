@@ -71,3 +71,54 @@ fn an_index_opens_as_hits_and_a_delete_is_refused() {
     uat.wait_for("read-only connection", ANSWER);
     uat.shot("delete-refused");
 }
+
+// a user who writes no DSL finds documents by clicking: the chips and the search box have to reach
+// the cluster as a request, or the grid keeps showing the first 1000 hits of everything.
+#[test]
+#[ignore]
+fn finding_paid_orders_of_one_customer_without_a_query() {
+    let Some(profile) = search_profile() else {
+        return;
+    };
+    let mut uat = Uat::start(
+        "finding_paid_orders_of_one_customer_without_a_query",
+        &[profile],
+    );
+    uat.click("Search");
+    uat.wait_for("shop-orders-", ANSWER);
+    uat.click(&format!("{} shop-orders-2026", icons::TABLE));
+    uat.wait_for("1000 rows in", ANSWER);
+
+    uat.scroll_until("status", "created", true);
+    uat.right_click("status");
+    uat.click("Filter on column");
+    uat.type_text("paid");
+    uat.scroll_until("customer_id", "lines", false);
+    uat.right_click("customer_id");
+    uat.click("Filter on column");
+    uat.type_text("42");
+    uat.shot("chips");
+    uat.click("Apply");
+    uat.wait_for_editor("\"customer_id\": 42", ANSWER);
+    uat.wait_for(" rows in", ANSWER);
+    assert!(!uat.sees("1000 rows in"), "the hits are narrowed");
+    assert!(!uat.sees("(0 rows)"), "customer 42 has paid orders");
+    uat.scroll_until("paid", "lines", true);
+    for other in ["open", "shipped", "cancelled"] {
+        assert!(!uat.sees_exactly(other), "no {other} order is listed");
+    }
+    uat.shot("paid-orders-of-42");
+
+    uat.click(&format!("{} shop-customers", icons::TABLE));
+    uat.wait_for("1000 rows in", ANSWER);
+    uat.click_hint("Search all fields");
+    uat.type_text("Gent");
+    uat.key(egui::Key::Enter);
+    uat.wait_for(" rows in", ANSWER);
+    assert!(!uat.sees("1000 rows in"), "the customers are narrowed");
+    assert!(!uat.sees("(0 rows)"), "Gent has customers");
+    for other in ["Antwerpen", "Brussel", "Leuven", "Brugge", "Liège", "Namur"] {
+        assert!(!uat.sees_exactly(other), "no customer in {other} is listed");
+    }
+    uat.shot("customers-in-gent");
+}

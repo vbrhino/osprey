@@ -164,6 +164,8 @@ pub struct App {
     /// The type each open Redis connection reported for its keys, as the key tree showed them: what
     /// a click on a key turns into the command that shows that kind of key.
     key_kinds: HashMap<i64, HashMap<String, String>>,
+    /// The mapping types the app asked for to search an index tab.
+    index_fields: search::IndexFields,
     /// Why the connection of a profile could not be opened, shown under its row in the tree.
     connect_error: HashMap<i64, String>,
     /// The query log of the connection the tab on screen belongs to.
@@ -338,6 +340,7 @@ impl App {
             tree_filter: String::new(),
             databases: HashMap::new(),
             key_kinds: HashMap::new(),
+            index_fields: search::IndexFields::default(),
             connect_error: HashMap::new(),
             history: HistoryPanel::new(),
             favorites_error: None,
@@ -518,6 +521,7 @@ impl App {
                 }
                 self.databases.remove(&profile_id);
                 self.key_kinds.remove(&profile_id);
+                self.index_fields.forget(profile_id);
                 self.request_databases(profile_id);
             }
             Event::Disconnected => {
@@ -596,6 +600,7 @@ impl App {
             }
             // A listing answer belongs to the index tree of its own connection.
             Event::EsListed { .. } | Event::EsListFailed { .. } => {
+                self.index_fields.apply(profile_id, &event);
                 if let Some(link) = self.link_mut(profile_id) {
                     link.indices.apply(&event);
                 }
@@ -1034,6 +1039,7 @@ mod connection;
 mod export;
 mod panels;
 mod run;
+mod search;
 mod sort;
 mod view;
 

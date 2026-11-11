@@ -905,6 +905,7 @@ mod env;
 mod es;
 mod export;
 mod gate;
+mod index_tabs;
 mod panels;
 mod plan;
 mod redis;

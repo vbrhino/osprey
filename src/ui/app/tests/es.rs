@@ -1,8 +1,7 @@
-use super::sort::{rows, rows_of, sort_qty, tab_order};
 use super::*;
 
 /// The Elasticsearch profile a test connects: no user, so its password is an API key.
-fn es_profile(id: i64, read_only: bool) -> Profile {
+pub(super) fn es_profile(id: i64, read_only: bool) -> Profile {
     Profile {
         id: Some(id),
         folder: String::new(),
@@ -34,7 +33,7 @@ fn es_key() -> DbKey {
 
 /// Opens an Elasticsearch connection for `profile` on a fake thread of its own and lets it report
 /// its cluster and its default index; returns that thread's ends, with the `Connect` already spent.
-fn open_es(app: &mut App, workers: &EsWorkers, profile: Profile) -> EsEnds {
+pub(super) fn open_es(app: &mut App, workers: &EsWorkers, profile: Profile) -> EsEnds {
     save_profile(app, &profile);
     app.connect(profile);
     let (sent, events, cancel) = workers
@@ -162,7 +161,12 @@ fn disconnect_and_cancel_reach_the_es_thread() {
 
 /// Draws one frame so the index tree asks for its listing, answers it with a single index `name`,
 /// and lets the app take the answer; returns the listing's request id.
-fn answer_listing(app: &mut App, sent: &Receiver<EsCommand>, events: &Sender<Event>, name: &str) {
+pub(super) fn answer_listing(
+    app: &mut App,
+    sent: &Receiver<EsCommand>,
+    events: &Sender<Event>,
+    name: &str,
+) {
     frame(app, &egui::Context::default(), Vec::new());
     let Some(EsCommand::ListIndices { request_id }) = sent
         .try_iter()
@@ -288,24 +292,6 @@ fn a_second_click_on_an_index_reruns_its_tab() {
 
     assert_eq!(app.tabs.saved().len(), tabs, "the tab is reused");
     assert!(sent_es_execute(&sent).is_some(), "the search ran again");
-}
-
-// The hits of an index tab sort on a header click like any free query tab: a tab that bailed
-// out of the local sort would leave the table unordered.
-#[test]
-fn the_hits_of_an_index_tab_sort_on_a_header_click() {
-    let (mut app, workers) = app_on_es_workers();
-    let (_sent, events, _cancel) = open_es(&mut app, &workers, es_profile(31, true));
-    app.apply_tree_action(TreeAction::OpenIndex {
-        profile_id: 31,
-        index: "orders".to_owned(),
-    });
-    rows_of(&mut app, &events, rows());
-    finish_query(&mut app, &events);
-
-    sort_qty(&mut app, &egui::Context::default(), "qty");
-
-    assert_eq!(tab_order(&mut app), Some((1, false, vec![1, 2, 0])));
 }
 
 // An Elasticsearch command sent to a SQL connection must fail the tab with the engine named: a
