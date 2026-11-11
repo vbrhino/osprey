@@ -989,3 +989,114 @@ fn a_reopen_that_fails_says_why_and_disconnects() {
     assert_silent(&worker, "Disconnected");
     assert_eq!(failure(&run(&worker, "PING", false)), "not connected");
 }
+
+/// Sends one `Scan` of the root and returns every event until its answer.
+fn scan_events(worker: &KvHandle) -> Vec<Event> {
+    worker
+        .commands
+        .send(KvCommand::Scan {
+            request_id: QUERY_ID.fetch_add(1, Ordering::Relaxed),
+            prefix: String::new(),
+        })
+        .unwrap();
+    let mut events = Vec::new();
+    loop {
+        let event = worker.events.recv_timeout(QUERY_WITHIN).unwrap();
+        let answered = matches!(event, Event::KeysScanned { .. } | Event::ScanFailed { .. });
+        events.push(event);
+        if answered {
+            return events;
+        }
+    }
+}
+
+// The key tree scans on its own: a scan that found the socket dead and left it in the slot failed
+// every later command with "Broken pipe", and a scan after the network came back did not reopen.
+#[test]
+#[ignore]
+fn a_scan_on_a_dropped_connection_marks_it_lost_and_the_next_scan_reopens_it() {
+    let mut proxy = KillableProxy::start();
+    let worker = through(&proxy);
+
+    proxy.kill();
+    let failed = scan_events(&worker);
+    assert!(
+        matches!(failed.as_slice(), [Event::ScanFailed { message, .. }] if message.ends_with(LOST)),
+        "the scan does not find the connection lost: {failed:?}"
+    );
+    assert_silent(&worker, "the failed scan");
+
+    proxy.revive();
+    let events = scan_events(&worker);
+    assert!(
+        matches!(
+            events.as_slice(),
+            [
+                Event::Connected { .. },
+                Event::ContextChanged(_),
+                Event::KeysScanned { .. }
+            ]
+        ),
+        "the scan after the network came back did not reopen the connection: {events:?}"
+    );
+}
+
+/// Sends one `Health` and returns the message of the `HealthFailed` that answers it.
+fn health_failure(worker: &KvHandle) -> String {
+    worker.commands.send(KvCommand::Health).unwrap();
+    match worker.events.recv_timeout(QUERY_WITHIN).unwrap() {
+        Event::HealthFailed(message) => message,
+        other => panic!("the health poll answered {other:?}"),
+    }
+}
+
+// An idle user's connection is found dead by the health poll first: a poll that left the dead
+// socket in its slot failed every later run, and one that reopened kept reconnecting, or closed the
+// link, while the network was still down.
+#[test]
+#[ignore]
+fn a_health_poll_marks_a_dropped_connection_lost_without_reopening_it() {
+    let mut proxy = KillableProxy::start();
+    let worker = through(&proxy);
+
+    proxy.kill();
+    let found = health_failure(&worker);
+    assert!(
+        found.ends_with(LOST),
+        "the poll does not find the connection lost: {found}"
+    );
+    assert_eq!(health_failure(&worker), HEALTH_LOST);
+    assert_silent(&worker, "the polls");
+
+    proxy.revive();
+    let events = run(&worker, "PING", false);
+    assert!(
+        matches!(events.first(), Some(Event::Connected { .. }))
+            && matches!(events.last(), Some(Event::QueryDone { .. })),
+        "the run after the network came back did not reopen the connection: {events:?}"
+    );
+}
+
+// A link the user closed has to stay closed: a lost slot kept across Disconnect reconnected it on
+// the next command behind the user's back.
+#[test]
+#[ignore]
+fn disconnecting_a_lost_connection_does_not_reopen_it() {
+    let mut proxy = KillableProxy::start();
+    let worker = through(&proxy);
+
+    proxy.kill();
+    run(&worker, "PING", false);
+    worker.commands.send(KvCommand::Disconnect).unwrap();
+    assert!(matches!(
+        worker.events.recv_timeout(QUERY_WITHIN).unwrap(),
+        Event::Disconnected
+    ));
+
+    proxy.revive();
+    let events = run(&worker, "PING", false);
+    assert!(
+        matches!(events.as_slice(), [Event::QueryFailed { message, .. }] if message == "not connected"),
+        "the closed link reopened: {events:?}"
+    );
+}
