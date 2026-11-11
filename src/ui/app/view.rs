@@ -192,6 +192,7 @@ impl App {
             .map(|context| context.database.clone());
         let profile_id = link_id(link);
         let writes_confirmed = self.confirm_writes_on(profile_id);
+        let has_databases = link.kind().caps().databases;
         let databases: &[String] = self
             .databases
             .get(&profile_id)
@@ -218,7 +219,11 @@ impl App {
                         read_only_chip(ui, color);
                     }
                     if let Some(current) = database.as_deref() {
-                        switched = database_picker(ui, current, databases);
+                        if has_databases {
+                            switched = database_picker(ui, current, databases);
+                        } else if !current.is_empty() {
+                            ui.label(RichText::new(current).weak());
+                        }
                         if ui
                             .selectable_label(
                                 writes_confirmed,

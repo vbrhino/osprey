@@ -111,6 +111,8 @@ pub struct Editor {
     completion: Option<Completion>,
     /// What the empty buffer says, in the language of the engine the tab runs on.
     hint: &'static str,
+    /// Whether the engine of the tab can explain a query, so the Explain button is shown.
+    explain: bool,
 }
 
 impl Editor {
@@ -122,11 +124,13 @@ impl Editor {
             stale_cursor: false,
             completion: None,
             hint: HINT,
+            explain: true,
         }
     }
 
     /// Lets the empty buffer say what `kind` runs, so a tab on another engine does not ask for SQL.
     pub(crate) fn set_engine(&mut self, kind: Kind) {
+        self.explain = kind.caps().explain;
         self.hint = match kind {
             Kind::Mssql | Kind::Redis => HINT,
             Kind::Elastic => ES_HINT,
@@ -163,8 +167,12 @@ impl Editor {
 
         let keys = request_keys(ui, self.completion.is_some());
 
-        let buttons =
-            ui.horizontal(|ui| (ui.button("Run").clicked(), ui.button("Explain").clicked()));
+        let buttons = ui.horizontal(|ui| {
+            (
+                ui.button("Run").clicked(),
+                self.explain && ui.button("Explain").clicked(),
+            )
+        });
 
         let output = egui::TextEdit::multiline(&mut self.text)
             .id(id)
@@ -868,6 +876,17 @@ mod tests {
         editor.set_engine(Kind::Elastic);
         let (_, shapes) = show(&mut editor, &egui::Context::default(), &[], []);
         assert!(drew(&shapes, "GET /index/_search — Ctrl+Enter or Run"));
+    }
+
+    // an Explain button on a tab whose engine has no plan offers a click that can only fail.
+    #[test]
+    fn an_elasticsearch_editor_has_no_explain_button() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new();
+        editor.set_engine(Kind::Elastic);
+        let shapes = settle(&mut editor, &ctx, &[]);
+        assert!(rect_of(&shapes, "Run").is_some());
+        assert!(rect_of(&shapes, "Explain").is_none());
     }
 
     // Ctrl+Shift+L must be matched before Ctrl+L, or the actual plan asks for the estimate.

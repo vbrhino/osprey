@@ -369,3 +369,21 @@ fn a_new_connection_resets_the_index_tree() {
         "the tree asks for its indices again"
     );
 }
+
+// A picker on an engine without databases opens an empty list; the default index is only a name.
+#[test]
+fn the_es_bar_names_the_default_index_without_a_database_picker() {
+    let (mut app, workers) = app_on_es_workers();
+    open_es(&mut app, &workers, es_profile(31, false));
+    app.databases.insert(31, vec!["other".to_owned()]);
+
+    let ctx = egui::Context::default();
+    let index = text_center(&ctx, |ui| app.show_connection(ui), "orders");
+    frame_of(|ui| app.show_connection(ui), &ctx, click_in(index));
+    let drawn = frame_of(|ui| app.show_connection(ui), &ctx, Vec::new());
+
+    assert!(
+        !drawn.iter().any(|shown| shown == "other"),
+        "no picker opens: {drawn:?}"
+    );
+}

@@ -284,8 +284,13 @@ fn show_row(
                 } else {
                     icons::TABLE
                 };
-                let clicked =
-                    name_and_detail(ui, height, &format!("{icon} {}", item.name), &item.detail);
+                let clicked = name_and_detail(
+                    ui,
+                    height,
+                    &format!("{icon} {}", item.name),
+                    &item.name,
+                    &item.detail,
+                );
                 if clicked {
                     *opened = Some(item.name.clone());
                 }
@@ -294,7 +299,7 @@ fn show_row(
         Row::Field(field) => {
             ui.horizontal(|ui| {
                 ui.add_space(ui.spacing().indent);
-                name_and_detail(ui, height, &field.name, &field.detail);
+                name_and_detail(ui, height, &field.name, &field.name, &field.detail);
             });
         }
         Row::Note { text, error } => {
@@ -312,8 +317,8 @@ fn show_row(
 }
 
 /// A name cut at its share of the row and the detail in weak text behind it; true when the name
-/// was clicked.
-fn name_and_detail(ui: &mut egui::Ui, height: f32, name: &str, detail: &str) -> bool {
+/// was clicked. `full` is what the cut name shows on hover.
+fn name_and_detail(ui: &mut egui::Ui, height: f32, name: &str, full: &str, detail: &str) -> bool {
     let name_width = if detail.is_empty() {
         ui.available_width()
     } else {
@@ -329,7 +334,7 @@ fn name_and_detail(ui: &mut egui::Ui, height: f32, name: &str, detail: &str) -> 
                     .truncate()
                     .sense(egui::Sense::click()),
             );
-            clicked = response.clicked();
+            clicked = response.on_hover_text(full).clicked();
         },
     );
     if !detail.is_empty() {
@@ -484,6 +489,43 @@ mod tests {
         assert!(tree.apply(&indices_answer(id, items)));
         let drawn = frame(&mut tree, &ctx, Vec::new());
         (tree, ctx, drawn)
+    }
+
+    // a name cut to its share of the row must stay readable: hover and screen readers get all of it, even in a row too narrow for it.
+    #[test]
+    fn a_row_is_labelled_with_the_full_name() {
+        let ctx = ctx_without_animation();
+        ctx.enable_accesskit();
+        let mut tree = IndexTree::new();
+        let id = list_id(tree.request());
+        assert!(tree.apply(&indices_answer(
+            id,
+            &[item("shop-orders-2026", "index · 12 docs · green")]
+        )));
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(60.0, 400.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                tree.show(ui);
+            },
+        );
+        let update = output
+            .platform_output
+            .accesskit_update
+            .clone()
+            .expect("an accessibility update");
+        output.drop_without_applying_deltas();
+        assert!(
+            update.nodes.iter().any(|(_, node)| node
+                .value()
+                .is_some_and(|value| value.contains("shop-orders-2026"))),
+            "no node carries the full name"
+        );
     }
 
     // asking again while the listing is on its way or stored queues a request per frame; an answer

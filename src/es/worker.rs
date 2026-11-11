@@ -276,19 +276,17 @@ fn execute(
 fn list_indices(open: &Cluster) -> Result<Vec<Item>, String> {
     let indices = success_json(&send(open, http::Method::GET, CAT_INDICES, None)?)?;
     let aliases = success_json(&send(open, http::Method::GET, CAT_ALIASES, None)?)?;
-    let mut items: Vec<Item> = rows(&indices)
-        .filter_map(|row| {
-            let name = visible(&row["index"])?;
-            Some(Item {
-                detail: format!(
-                    "index · {} docs · {}",
-                    text(&row["docs.count"]),
-                    text(&row["health"])
-                ),
-                name,
-            })
-        })
-        .collect();
+    let mut items: Vec<Item> = Vec::new();
+    for row in rows(&indices) {
+        let Some(name) = visible(&row["index"]) else {
+            continue;
+        };
+        let docs = top_level_docs(open, &name).unwrap_or_else(|| text(&row["docs.count"]));
+        items.push(Item {
+            detail: format!("index · {docs} docs · {}", text(&row["health"])),
+            name,
+        });
+    }
     // An alias over several indices comes back once per index; the tree shows it once.
     let mut by_alias: Vec<(String, Vec<String>)> = Vec::new();
     for row in rows(&aliases) {
@@ -306,6 +304,15 @@ fn list_indices(open: &Cluster) -> Result<Vec<Item>, String> {
         name,
     }));
     Ok(items)
+}
+
+/// The documents of `index` as `_count` counts them, nested documents left out; `None` when the
+/// cluster does not answer, so the tree falls back to the Lucene count `_cat/indices` listed.
+fn top_level_docs(open: &Cluster, index: &str) -> Option<String> {
+    let path = format!("/_cat/count/{}?format=json&h=count", encode_index(index));
+    let answer = success_json(&send(open, http::Method::GET, &path, None).ok()?).ok()?;
+    let count = text(&rows(&answer).next()?["count"]);
+    (!count.is_empty()).then_some(count)
 }
 
 /// The fields of one index or alias by dotted path, with their mapping type; an alias over several
@@ -960,20 +967,25 @@ mod tests {
     }
 
     // The index tree shows indices with docs and health, then aliases once each with their indices,
-    // and never the cluster's own `.` indices.
+    // and never the cluster's own `.` indices. Its doc count is the `_count` of the index (12), not
+    // the Lucene count of `_cat/indices` that includes nested documents (36).
     #[test]
     fn list_indices_hides_dot_names_and_groups_aliases() {
         let (worker, _seen) = connected(vec![
             (
                 200,
                 r#"[{"index":".security","health":"green","docs.count":"9"},
-                    {"index":"orders-1","health":"yellow","docs.count":"12"}]"#,
+                    {"index":"orders-1","health":"yellow","docs.count":"36"}]"#,
             ),
             (
                 200,
                 r#"[{"alias":".kibana","index":".kibana_1"},
                     {"alias":"orders","index":"orders-1"},
                     {"alias":"orders","index":"orders-2"}]"#,
+            ),
+            (
+                200,
+                r#"[{"epoch":"1","timestamp":"10:00:00","count":"12"}]"#,
             ),
         ]);
         worker
