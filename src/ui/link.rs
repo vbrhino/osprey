@@ -1,0 +1,64 @@
+//! One open connection: the profile it was made from, the thread behind it, and everything that
+//! belongs to it while it is open.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::Receiver;
+
+use crate::conn::config::DbKey;
+use crate::db::catalog::CatalogObject;
+use crate::db::protocol::Event;
+use crate::db::worker::WorkerHandle;
+use crate::store::favorites::TableRef;
+use crate::store::profiles::Profile;
+use crate::ui::explorer::Explorer;
+use crate::ui::session::Session;
+
+/// The thread an open connection runs on.
+pub enum Backend {
+    /// A SQL Server connection, on its DB thread.
+    Sql(WorkerHandle),
+}
+
+/// Everything the app holds for one open connection.
+pub struct Link {
+    /// The profile the connection was made from, kept without its password; None while the
+    /// connection was not made from a stored profile.
+    pub profile: Option<Profile>,
+    /// The thread the connection runs on.
+    pub backend: Backend,
+    /// State of the connection and the query it last started.
+    pub session: Session,
+    /// The object tree of the connected server.
+    pub explorer: Explorer,
+    /// Starred tables by database, as the store holds them for this server.
+    pub favorites: BTreeMap<String, Vec<TableRef>>,
+    /// Confirm-before-write per database of the connected server; unset means off.
+    pub confirm_writes: BTreeMap<String, bool>,
+    /// The objects of a database, as the server listed them, filled only by `Catalog` events.
+    pub catalog: HashMap<DbKey, Vec<CatalogObject>>,
+    /// The database whose objects are on their way: asking again before the answer comes back
+    /// should not fetch them a second time.
+    pub catalog_pending: Option<DbKey>,
+    /// The write override of the editor bar: spent by the run it was asked for.
+    pub override_on: bool,
+    /// A cancel the DB thread has not answered yet.
+    pub cancelling: bool,
+}
+
+impl Link {
+    /// The channel the app reads this connection's events from.
+    pub fn events(&self) -> &Receiver<Event> {
+        match &self.backend {
+            Backend::Sql(handle) => &handle.events,
+        }
+    }
+
+    /// The flag the app sets to stop the query this connection is running.
+    pub fn cancel_flag(&self) -> &Arc<AtomicBool> {
+        match &self.backend {
+            Backend::Sql(handle) => &handle.cancel,
+        }
+    }
+}

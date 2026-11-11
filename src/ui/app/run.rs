@@ -11,7 +11,7 @@ use crate::ui::run_gate::{ConfirmDialog, ConfirmKind, Gate, decide};
 use crate::ui::session::Status;
 
 use super::now_ms;
-use super::{App, Asked, Question, ResultsTab};
+use super::{App, Asked, Backend, Question, ResultsTab};
 
 /// What the status line says about a run the app refused because a query already runs.
 pub(super) const ANOTHER_RUNNING: &str = "another query is running";
@@ -25,12 +25,13 @@ impl App {
     /// for it, and the setting of the database it ran in belong to that connection, not the next.
     pub(super) fn retire_run_state(&mut self) {
         self.confirm = None;
-        self.override_on = false;
-        self.confirm_writes.clear();
+        self.link.override_on = false;
+        self.link.confirm_writes.clear();
     }
     /// Whether the open connection is one the worker gates: the profile it was made from.
     pub(super) fn read_only(&self) -> bool {
-        self.connected
+        self.link
+            .profile
             .as_ref()
             .is_some_and(|profile| profile.cfg.read_only)
     }
@@ -38,7 +39,7 @@ impl App {
     /// or the default it stores for a database reached through an environment where writes are
     /// sensitive. Unset means off, and nothing is stored for an environment that is not sensitive.
     pub(super) fn load_confirm_writes(&mut self, key: &DbKey) {
-        let sensitive = self.connected.as_ref().is_some_and(|profile| {
+        let sensitive = self.link.profile.as_ref().is_some_and(|profile| {
             matches!(
                 profile.environment,
                 Environment::Acceptance | Environment::Production
@@ -83,13 +84,14 @@ impl App {
             // refuses.
             None => false,
         };
-        self.confirm_writes.insert(key.database.clone(), on);
+        self.link.confirm_writes.insert(key.database.clone(), on);
     }
     /// Turns confirm-before-write for the database queries run in over in the store, and shows what
     /// the store took; a store that refuses leaves the bar on what it still holds, and an app with no
     /// store at all already says in red why nothing is saved.
     pub(super) fn toggle_confirm_writes(&mut self) {
         let Some(database) = self
+            .link
             .session
             .context
             .as_ref()
@@ -114,7 +116,7 @@ impl App {
         match decide(
             &sql,
             self.read_only(),
-            self.override_on,
+            self.link.override_on,
             self.confirm_writes_on(),
         ) {
             Gate::Run { allow_write } => self.send_run(sql, allow_write),
@@ -138,7 +140,7 @@ impl App {
         match decide(
             &sql,
             self.read_only(),
-            self.override_on,
+            self.link.override_on,
             self.confirm_writes_on(),
         ) {
             // A plan request carries no `allow_write`: on a read-only connection the worker keeps
@@ -149,12 +151,12 @@ impl App {
     }
     /// Whether nothing can start now: a question is open, or there is no connection to send on.
     fn blocked(&self) -> bool {
-        self.session.server.is_none() || self.confirm.is_some()
+        self.link.session.server.is_none() || self.confirm.is_some()
     }
     /// Whether a run or a plan request is refused because a query already runs: the reason goes in
     /// the status line, and a request that may go through clears the reason of the last refusal.
     fn refused_while_running(&mut self) -> bool {
-        if !self.session.is_running() {
+        if !self.link.session.is_running() {
             self.run_error = None;
             return false;
         }
@@ -164,8 +166,9 @@ impl App {
     /// Opens the question the gate wants asked, naming the database its script runs in and what
     /// confirming it sends; the override is spent by the question it was ticked for.
     fn ask(&mut self, sql: String, kind: ConfirmKind, reason: String, asked: Asked) {
-        self.override_on = false;
+        self.link.override_on = false;
         let database = self
+            .link
             .session
             .context
             .as_ref()
@@ -179,12 +182,12 @@ impl App {
     /// hands out: None when that tab belongs to another connection, which leaves the session on what
     /// it said about its last query and puts the reason in the status line.
     fn start_query_in_tab(&mut self) -> Option<u64> {
-        let last = self.session.status.clone();
-        let query_id = self.session.start_query();
+        let last = self.link.session.status.clone();
+        let query_id = self.link.session.start_query();
         if self.tabs.start(self.tab_profile_id(), query_id) {
             return Some(query_id);
         }
-        self.session.status = last;
+        self.link.session.status = last;
         self.run_error = Some(TAB_OF_ANOTHER_CONNECTION.to_owned());
         None
     }
@@ -192,7 +195,7 @@ impl App {
     /// database it runs in, and the tab on screen is the one its rows belong to. A tab of another
     /// connection gets the refusal in the status line and sends nothing.
     pub(super) fn send_run(&mut self, sql: String, allow_write: bool) {
-        self.override_on = false;
+        self.link.override_on = false;
         self.run_error = None;
         let Some(query_id) = self.start_query_in_tab() else {
             return;
@@ -213,7 +216,7 @@ impl App {
         // write override like a run; an estimated plan runs nothing and leaves the tick for the run
         // it was ticked for.
         if actual {
-            self.override_on = false;
+            self.link.override_on = false;
         }
         self.run_error = None;
         let Some(query_id) = self.start_query_in_tab() else {
@@ -292,7 +295,7 @@ impl App {
     /// Files `sql` under the database it runs in and shows it in the log; a query with no database
     /// yet is not recorded, and a store that will not take it says so in the status line.
     fn record(&mut self, sql: &str) {
-        let written = match self.session.context.as_ref() {
+        let written = match self.link.session.context.as_ref() {
             Some(key) => self
                 .store
                 .as_ref()
@@ -318,20 +321,23 @@ impl App {
     /// Sends `command` to the DB thread; a closed channel means that thread stopped, which ends
     /// the query it was running in the session and in the tab that ran it.
     pub(super) fn send(&mut self, command: Command) {
-        if self.worker.commands.send(command).is_ok() {
+        let sent = match &self.link.backend {
+            Backend::Sql(handle) => handle.commands.send(command),
+        };
+        if sent.is_ok() {
             return;
         }
         let message = "the database thread stopped";
-        self.session.status = Status::Failed(message.to_owned());
+        self.link.session.status = Status::Failed(message.to_owned());
         self.end_running_tab(message);
     }
     /// Asks the DB thread to stop the query it is running: the flag is the only way to reach a
     /// thread that reads no commands while it is inside a query.
     pub(super) fn request_cancel(&mut self) {
-        if !self.session.is_running() {
+        if !self.link.session.is_running() {
             return;
         }
-        self.worker.cancel.store(true, Ordering::Relaxed);
-        self.cancelling = true;
+        self.link.cancel_flag().store(true, Ordering::Relaxed);
+        self.link.cancelling = true;
     }
 }

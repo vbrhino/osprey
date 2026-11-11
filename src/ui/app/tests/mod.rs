@@ -19,6 +19,7 @@ use crate::conn::config::{ConnConfig, DbKey};
 use crate::db::catalog::{Item, Node, ObjectKind};
 use crate::model::result::{ColumnMeta, ResultSet};
 use crate::store::ai::AiProvider;
+use crate::store::profiles::Profile;
 use crate::store::profiles::{Environment, Kind};
 use crate::ui::ai_panel::AiAction;
 use crate::ui::explorer::ExplorerAction;
@@ -251,9 +252,9 @@ fn chunk(count: usize, rows: usize, value: &str) -> ResultSet {
 
 /// Connects `app` and starts one query on it, returning the id the worker reports under.
 fn connected_query(app: &mut App, sql: &str) -> u64 {
-    app.session.server = Some("Microsoft SQL Server 2022".to_owned());
+    app.link.session.server = Some("Microsoft SQL Server 2022".to_owned());
     app.run(sql.to_owned());
-    app.session.query_id
+    app.link.session.query_id
 }
 
 /// The shapes `pane` draws: the second of two frames, because a window lays out its contents
@@ -452,8 +453,8 @@ fn item(name: &str) -> Item {
 
 /// Connects the test app to `server` with its queries running in `database`.
 fn connect_to(app: &mut App, server: &str, database: &str) {
-    app.session.server = Some("Microsoft SQL Server 2022".to_owned());
-    app.session.context = Some(DbKey {
+    app.link.session.server = Some("Microsoft SQL Server 2022".to_owned());
+    app.link.session.context = Some(DbKey {
         server_name: server.to_owned(),
         database: database.to_owned(),
     });
@@ -487,7 +488,7 @@ fn store_that_takes_no_settings(store: &Store) {
 /// Connects the test app from a saved profile of `environment` whose `read_only` is as given,
 /// with its queries running in `database`.
 fn connect_as(app: &mut App, environment: Environment, read_only: bool, database: &str) {
-    app.connected = Some(profile(
+    app.link.profile = Some(profile(
         Some(STORED_PROFILE),
         "",
         "acerta",
@@ -501,7 +502,7 @@ fn connect_as(app: &mut App, environment: Environment, read_only: bool, database
 fn finish_query(app: &mut App, events: &Sender<Event>) {
     events
         .send(Event::QueryDone {
-            query_id: app.session.query_id,
+            query_id: app.link.session.query_id,
             elapsed: Duration::from_millis(1),
             total_rows: 0,
         })

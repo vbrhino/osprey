@@ -149,7 +149,7 @@ impl App {
     /// server says it is, and the way to close it or reach the settings. Only a production
     /// connection colours the bar, and then only with a line under it.
     pub(super) fn show_connection(&mut self, ui: &mut egui::Ui) {
-        let Some(server) = self.session.server.as_deref() else {
+        let Some(server) = self.link.session.server.as_deref() else {
             ui.horizontal(|ui| {
                 ui.label("Not connected");
                 if ui.button(SETTINGS).clicked() {
@@ -159,9 +159,10 @@ impl App {
             return;
         };
 
-        let connected = self.connected.as_ref();
+        let connected = self.link.profile.as_ref();
         let color = connected.map_or_else(|| ui.visuals().panel_fill, profile_color);
         let database = self
+            .link
             .session
             .context
             .as_ref()
@@ -231,15 +232,16 @@ impl App {
     /// The bar above the editor: the write override of a read-only connection, and the way to stop
     /// a query that runs, by button or by Esc.
     pub(super) fn show_editor_bar(&mut self, ui: &mut egui::Ui) {
-        if self.session.server.is_none() {
+        if self.link.session.server.is_none() {
             return;
         }
         let read_only = self.read_only();
         ui.horizontal(|ui| {
             if read_only {
-                ui.checkbox(&mut self.override_on, OVERRIDE);
+                ui.checkbox(&mut self.link.override_on, OVERRIDE);
             }
-            if self.session.is_running() && (ui.button(CANCEL).clicked() || escape_pressed(ui)) {
+            if self.link.session.is_running() && (ui.button(CANCEL).clicked() || escape_pressed(ui))
+            {
                 self.request_cancel();
             }
         });
@@ -278,11 +280,12 @@ impl App {
     /// The tree on the left and the side panel on the right: both belong to an open connection,
     /// and what either one asked for is carried out before the next panel is laid out.
     pub(super) fn show_panels(&mut self, ui: &mut egui::Ui) {
-        if self.session.server.is_none() {
+        if self.link.session.server.is_none() {
             return;
         }
 
         let current_db = self
+            .link
             .session
             .context
             .as_ref()
@@ -291,8 +294,12 @@ impl App {
             .resizable(true)
             .default_size(EXPLORER_WIDTH)
             .show(ui, |ui| {
-                self.explorer
-                    .show(ui, current_db, &self.favorites, &self.confirm_writes)
+                self.link.explorer.show(
+                    ui,
+                    current_db,
+                    &self.link.favorites,
+                    &self.link.confirm_writes,
+                )
             })
             .inner;
         for action in actions {
@@ -530,8 +537,11 @@ impl App {
     fn query_status(&mut self) -> Status {
         let profile_id = self.tab_profile_id();
         self.tabs
-            .running(profile_id, self.session.query_id)
-            .map_or_else(|| self.session.status.clone(), |tab| tab.status.clone())
+            .running(profile_id, self.link.session.query_id)
+            .map_or_else(
+                || self.link.session.status.clone(),
+                |tab| tab.status.clone(),
+            )
     }
     /// The status line: why nothing is saved, what a panel could not read or write, why the last
     /// database switch failed, why a plan could not be read, why a run was refused, what the last
@@ -557,7 +567,7 @@ impl App {
 
         let status = self.query_status();
         let failed = matches!(status, Status::Failed(_));
-        let text = if self.cancelling && self.session.is_running() {
+        let text = if self.link.cancelling && self.link.session.is_running() {
             Some(CANCELLING.to_owned())
         } else {
             status_text(&status)

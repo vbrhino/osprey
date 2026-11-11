@@ -230,7 +230,7 @@ fn a_context_change_brings_back_the_starred_tables_of_the_server() {
     app.drain_events();
 
     assert_eq!(
-        app.favorites.get("reporting").map(|tables| tables
+        app.link.favorites.get("reporting").map(|tables| tables
             .iter()
             .map(|table| table.name.as_str())
             .collect::<Vec<_>>()),
@@ -262,7 +262,7 @@ fn starring_a_table_writes_it_under_the_connected_server_and_shows_it_again() {
         "the star is written under the connected server, in the database the tree names"
     );
     assert_eq!(
-        app.favorites, starred,
+        app.link.favorites, starred,
         "the tree draws from what the store now holds"
     );
 
@@ -271,7 +271,7 @@ fn starring_a_table_writes_it_under_the_connected_server_and_shows_it_again() {
         table,
     });
     assert!(
-        app.favorites.is_empty(),
+        app.link.favorites.is_empty(),
         "the second toggle removes the star"
     );
     assert!(
@@ -300,7 +300,7 @@ fn a_starred_table_shows_its_star_in_the_tree() {
         })
         .unwrap();
     app.drain_events();
-    app.favorites.insert(
+    app.link.favorites.insert(
         "Sales".to_owned(),
         vec![TableRef {
             schema: "dbo".to_owned(),
@@ -401,7 +401,7 @@ fn a_history_row_loads_its_sql_and_a_double_click_runs_it() {
         panic!("HistoryAction::Run starts a query");
     };
     assert_eq!(
-        query_id, app.session.query_id,
+        query_id, app.link.session.query_id,
         "the worker answers under the id the session counts"
     );
     assert_eq!(sql, "SELECT 2");
@@ -593,7 +593,7 @@ fn a_panel_that_cannot_read_the_store_says_so_until_the_store_answers_again() {
 #[test]
 fn a_star_without_a_context_writes_nothing() {
     let (mut app, _sent, _events) = app_on_test_channels();
-    app.session.server = Some("Microsoft SQL Server 2022".to_owned());
+    app.link.session.server = Some("Microsoft SQL Server 2022".to_owned());
 
     app.apply_explorer_action(ExplorerAction::ToggleFavorite {
         database: "reporting".to_owned(),
@@ -608,7 +608,7 @@ fn a_star_without_a_context_writes_nothing() {
         .query_row("SELECT count(*) FROM favorite_tables", [], |row| row.get(0))
         .expect("favorite table count");
     assert_eq!(rows, 0, "no server named: no star written");
-    assert!(app.favorites.is_empty(), "and none shown");
+    assert!(app.link.favorites.is_empty(), "and none shown");
 }
 
 // every node below the databases is asked for by the tree, not by the app: a command the tree

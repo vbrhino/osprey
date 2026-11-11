@@ -70,7 +70,7 @@ fn rows_land_in_the_tab_that_ran_them_and_the_status_line_follows_them() {
 
     // the session counts the same rows, so only a count it does not agree on tells whether the
     // status line reads the tab or the session.
-    app.session.status = Status::Running { rows: 99 };
+    app.link.session.status = Status::Running { rows: 99 };
     app.tabs.select(1);
     let drawn = texts(|ui| app.show_status(ui));
     assert!(
@@ -912,7 +912,7 @@ fn a_refusal_is_forgotten_by_the_next_request_that_goes_through() {
 fn a_refusal_is_forgotten_by_a_run_that_goes_through_the_gate() {
     let (mut app, sent, events) = app_on_test_channels();
     connect_as(&mut app, Environment::Production, false, "reporting");
-    app.confirm_writes.insert("reporting".to_owned(), true);
+    app.link.confirm_writes.insert("reporting".to_owned(), true);
     connected_query(&mut app, "SELECT 1");
     sent_execute(&sent);
     app.tabs.add();
@@ -1204,7 +1204,7 @@ fn a_set_that_grows_past_the_app_limit_fails_the_query_in_its_tab() {
     );
     assert_eq!(tab.sets[0].row_count(), 1, "the rows that fit stay");
     assert_eq!(
-        app.session.status,
+        app.link.session.status,
         Status::Failed("result too large".to_owned()),
         "and so does the status line"
     );

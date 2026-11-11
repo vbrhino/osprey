@@ -6,7 +6,7 @@ use super::*;
 fn the_override_toggle_asks_once_and_sends_allow_write_for_that_run_only() {
     let (mut app, sent, events) = app_on_test_channels();
     connect_as(&mut app, Environment::Acceptance, true, "reporting");
-    app.override_on = true;
+    app.link.override_on = true;
 
     app.run("INSERT INTO t VALUES (1)".to_owned());
     assert!(
@@ -14,7 +14,7 @@ fn the_override_toggle_asks_once_and_sends_allow_write_for_that_run_only() {
         "an override is asked for before it runs"
     );
     assert!(
-        !app.override_on,
+        !app.link.override_on,
         "the toggle is spent by the run it was asked for"
     );
     assert_eq!(
@@ -129,7 +129,7 @@ fn the_editor_bar_offers_the_override_only_on_a_read_only_connection() {
     let drawn = texts(|ui| app.show_editor_bar(ui));
     assert!(!names(&drawn, OVERRIDE), "{drawn:?}");
 
-    app.connected = Some(profile(
+    app.link.profile = Some(profile(
         Some(1),
         "",
         "acerta",
@@ -146,7 +146,7 @@ fn the_editor_bar_offers_the_override_only_on_a_read_only_connection() {
         &ctx,
         press_and_release(toggle),
     );
-    assert!(app.override_on, "the toggle holds the override");
+    assert!(app.link.override_on, "the toggle holds the override");
 }
 
 // acc and prod start confirming writes, but only where nobody has chosen: storing over a stored
@@ -156,7 +156,7 @@ fn the_editor_bar_offers_the_override_only_on_a_read_only_connection() {
 fn a_sensitive_database_starts_confirming_writes_only_when_unset() {
     for environment in [Environment::Acceptance, Environment::Production] {
         let (mut app, _sent, events) = app_on_test_channels();
-        app.connected = Some(profile(Some(1), "", "acerta", environment, false));
+        app.link.profile = Some(profile(Some(1), "", "acerta", environment, false));
         let sensitive = test_key("reporting");
         let chosen = test_key("sandbox");
         store(&app)
@@ -187,7 +187,7 @@ fn a_sensitive_database_starts_confirming_writes_only_when_unset() {
     }
 
     let (mut app, _sent, events) = app_on_test_channels();
-    app.connected = Some(profile(Some(1), "", "acerta", Environment::Local, false));
+    app.link.profile = Some(profile(Some(1), "", "acerta", Environment::Local, false));
     let local = test_key("playground");
     events.send(Event::ContextChanged(local.clone())).unwrap();
     app.drain_events();
@@ -209,7 +209,7 @@ fn an_unreadable_setting_still_confirms_a_sensitive_database() {
         .conn()
         .execute("DROP TABLE db_settings", [])
         .expect("db_settings gone");
-    app.connected = Some(profile(
+    app.link.profile = Some(profile(
         Some(1),
         "",
         "acerta",
@@ -241,7 +241,7 @@ fn an_unreadable_setting_still_confirms_a_sensitive_database() {
 fn a_default_the_store_refuses_leaves_the_database_unconfirmed_and_says_so() {
     let (mut app, _sent, events) = app_on_test_channels();
     store_that_takes_no_settings(store(&app));
-    app.connected = Some(profile(
+    app.link.profile = Some(profile(
         Some(1),
         "",
         "acerta",
@@ -308,7 +308,7 @@ fn a_database_switch_or_a_new_connection_retires_the_question_and_the_override()
     store(&app)
         .set_confirm_writes(&test_key("sandbox"), true)
         .expect("a setting was chosen before");
-    app.override_on = true;
+    app.link.override_on = true;
     app.run("INSERT INTO t VALUES (1)".to_owned());
     assert!(app.confirm.is_some(), "the override question is open");
 
@@ -326,11 +326,11 @@ fn a_database_switch_or_a_new_connection_retires_the_question_and_the_override()
         "the switch takes the setting of the database it landed in"
     );
 
-    app.override_on = true;
+    app.link.override_on = true;
     app.run("INSERT INTO u VALUES (1)".to_owned());
     assert!(app.confirm.is_some(), "the next question is open");
     // ticked again and not yet spent by a run: this is what the bar leaves behind.
-    app.override_on = true;
+    app.link.override_on = true;
     events.send(Event::Disconnected).unwrap();
     app.drain_events();
     assert!(
@@ -339,7 +339,7 @@ fn a_database_switch_or_a_new_connection_retires_the_question_and_the_override()
     );
     assert!(no_run_sent(&sent), "and no run with it");
     assert!(
-        !app.override_on,
+        !app.link.override_on,
         "and it retires the override ticked for it"
     );
     assert!(
@@ -348,13 +348,13 @@ fn a_database_switch_or_a_new_connection_retires_the_question_and_the_override()
     );
 
     connect_as(&mut app, Environment::Acceptance, true, "reporting");
-    app.override_on = true;
+    app.link.override_on = true;
     app.run("INSERT INTO v VALUES (1)".to_owned());
     assert!(
         app.confirm.is_some(),
         "a question asked on the connection before it is open"
     );
-    app.override_on = true;
+    app.link.override_on = true;
     events
         .send(Event::Connected {
             server: "Microsoft SQL Server 2025".to_owned(),
@@ -367,7 +367,7 @@ fn a_database_switch_or_a_new_connection_retires_the_question_and_the_override()
     );
     assert!(no_run_sent(&sent), "and runs nothing for it");
     assert!(
-        !app.override_on,
+        !app.link.override_on,
         "and the override of the connection before it"
     );
 }
@@ -378,8 +378,8 @@ fn a_database_switch_or_a_new_connection_retires_the_question_and_the_override()
 #[test]
 fn the_bar_shows_and_toggles_confirm_writes_for_the_current_database() {
     let (mut app, _sent, events) = app_on_test_channels();
-    app.connected = Some(profile(Some(1), "", "acerta", Environment::Local, false));
-    app.session.server = Some("Microsoft SQL Server 2022".to_owned());
+    app.link.profile = Some(profile(Some(1), "", "acerta", Environment::Local, false));
+    app.link.session.server = Some("Microsoft SQL Server 2022".to_owned());
     let drawn = texts(|ui| app.show_connection(ui));
     assert!(
         !drawn.iter().any(|text| text.starts_with("Confirm writes")),
@@ -441,27 +441,27 @@ fn the_cancel_button_and_esc_ask_the_worker_to_stop() {
         press_and_release(button),
     );
     assert!(
-        app.worker.cancel.load(Ordering::Relaxed),
+        app.link.cancel_flag().load(Ordering::Relaxed),
         "the button sets the flag"
     );
 
     finish_query(&mut app, &events);
     // the DB thread clears the flag when it takes the next command; the test does it here.
-    app.worker.cancel.store(false, Ordering::Relaxed);
+    app.link.cancel_flag().store(false, Ordering::Relaxed);
     assert!(
         !names(&texts(|ui| app.show_editor_bar(ui)), CANCEL),
         "an answered query needs no way out"
     );
     frame_of(|ui| app.show_editor_bar(ui), &ctx, vec![esc()]);
     assert!(
-        !app.worker.cancel.load(Ordering::Relaxed),
+        !app.link.cancel_flag().load(Ordering::Relaxed),
         "and Esc is left to the rest of the window"
     );
 
     app.run("SELECT 2".to_owned());
     frame_of(|ui| app.show_editor_bar(ui), &ctx, vec![esc()]);
     assert!(
-        app.worker.cancel.load(Ordering::Relaxed),
+        app.link.cancel_flag().load(Ordering::Relaxed),
         "while a query runs, Esc asks too"
     );
 }
@@ -484,7 +484,7 @@ fn the_status_says_cancelling_until_the_worker_answers() {
 
     events
         .send(Event::QueryFailed {
-            query_id: app.session.query_id,
+            query_id: app.link.session.query_id,
             message: "cancelled".to_owned(),
         })
         .unwrap();

@@ -11,6 +11,7 @@ pub mod filter_bar;
 pub mod grid;
 pub mod history;
 pub mod icons;
+pub mod link;
 pub mod palette;
 pub mod plan_view;
 pub mod profiles;

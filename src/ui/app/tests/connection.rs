@@ -38,8 +38,8 @@ fn a_saved_profile_is_listed_when_the_app_starts() {
 #[test]
 fn a_run_records_the_query_for_its_database() {
     let (mut app, _sent, _events) = app_on_test_channels();
-    app.session.server = Some("Microsoft SQL Server 2022".to_owned());
-    app.session.context = Some(DbKey {
+    app.link.session.server = Some("Microsoft SQL Server 2022".to_owned());
+    app.link.session.context = Some(DbKey {
         server_name: "example.test".to_owned(),
         database: "master".to_owned(),
     });
@@ -47,6 +47,7 @@ fn a_run_records_the_query_for_its_database() {
     app.run("SELECT 1".to_owned());
 
     let key = app
+        .link
         .session
         .context
         .as_ref()
@@ -61,7 +62,7 @@ fn a_run_records_the_query_for_its_database() {
 #[test]
 fn a_run_without_a_context_records_nothing() {
     let (mut app, _sent, _events) = app_on_test_channels();
-    app.session.server = Some("Microsoft SQL Server 2022".to_owned());
+    app.link.session.server = Some("Microsoft SQL Server 2022".to_owned());
 
     app.run("SELECT 1".to_owned());
 
@@ -81,8 +82,8 @@ fn a_query_that_cannot_be_recorded_says_so_and_still_runs() {
         .conn()
         .execute("DROP TABLE history", [])
         .expect("history gone");
-    app.session.server = Some("Microsoft SQL Server 2022".to_owned());
-    app.session.context = Some(DbKey {
+    app.link.session.server = Some("Microsoft SQL Server 2022".to_owned());
+    app.link.session.context = Some(DbKey {
         server_name: "example.test".to_owned(),
         database: "master".to_owned(),
     });
@@ -137,7 +138,7 @@ fn connecting_a_profile_sends_its_configuration_and_keeps_no_password() {
     let mut kept = typed.clone();
     kept.cfg.password.clear();
     assert_eq!(
-        app.connected,
+        app.link.profile,
         Some(kept),
         "the connected profile keeps no password"
     );
@@ -165,7 +166,8 @@ fn connecting_a_saved_profile_takes_its_password_from_the_keychain() {
         "the keychain entry opens the connection"
     );
     assert_eq!(
-        app.connected
+        app.link
+            .profile
             .as_ref()
             .expect("the bar names the profile")
             .cfg
@@ -213,7 +215,7 @@ fn a_keychain_that_fails_shows_the_reason_and_connects_nothing() {
         "nothing goes out when the password could not be read"
     );
     assert_eq!(
-        app.connected, None,
+        app.link.profile, None,
         "a failed attempt leaves no open profile"
     );
     assert!(shows(&mut app, "keychain: cannot unlock the keychain"));
@@ -239,7 +241,7 @@ fn a_connect_failure_shows_in_the_manager_and_a_connect_clears_it() {
         .unwrap();
     app.drain_events();
     assert_eq!(
-        app.connected, None,
+        app.link.profile, None,
         "a failed attempt leaves no open profile"
     );
     assert!(
@@ -277,7 +279,10 @@ fn disconnecting_retires_the_connected_profile_and_the_failure_before_it() {
         })
         .unwrap();
     app.drain_events();
-    assert!(app.connected.is_some(), "an open connection has a profile");
+    assert!(
+        app.link.profile.is_some(),
+        "an open connection has a profile"
+    );
 
     app.profiles
         .set_error(Some("tcp connect failed".to_owned()));
@@ -285,7 +290,7 @@ fn disconnecting_retires_the_connected_profile_and_the_failure_before_it() {
     app.drain_events();
 
     assert_eq!(
-        app.connected, None,
+        app.link.profile, None,
         "the bar has no profile once the connection closed"
     );
     assert!(
@@ -299,8 +304,8 @@ fn disconnecting_retires_the_connected_profile_and_the_failure_before_it() {
 #[test]
 fn the_bar_names_the_connected_profile_and_its_read_only_state() {
     let (mut app, _sent, _events) = app_on_test_channels();
-    app.session.server = Some("Microsoft SQL Server 2022".to_owned());
-    app.connected = Some(profile(
+    app.link.session.server = Some("Microsoft SQL Server 2022".to_owned());
+    app.link.profile = Some(profile(
         Some(1),
         "clients",
         "acerta",
@@ -323,8 +328,8 @@ fn the_bar_names_the_connected_profile_and_its_read_only_state() {
 #[test]
 fn a_writable_profile_without_a_folder_is_named_without_the_chip() {
     let (mut app, _sent, _events) = app_on_test_channels();
-    app.session.server = Some("Microsoft SQL Server 2022".to_owned());
-    app.connected = Some(profile(None, "", "acerta", Environment::Acceptance, false));
+    app.link.session.server = Some("Microsoft SQL Server 2022".to_owned());
+    app.link.profile = Some(profile(None, "", "acerta", Environment::Acceptance, false));
 
     let drawn = texts(|ui| app.show_connection(ui));
     assert!(names(&drawn, "acerta"), "{drawn:?}");
@@ -346,8 +351,8 @@ fn a_writable_profile_without_a_folder_is_named_without_the_chip() {
 #[test]
 fn the_bar_names_the_database_its_queries_run_in() {
     let (mut app, _sent, events) = app_on_test_channels();
-    app.connected = Some(profile(None, "", "acerta", Environment::Test, false));
-    app.session.server = Some("Microsoft SQL Server 2022".to_owned());
+    app.link.profile = Some(profile(None, "", "acerta", Environment::Test, false));
+    app.link.session.server = Some("Microsoft SQL Server 2022".to_owned());
 
     let drawn = texts(|ui| app.show_connection(ui));
     assert!(
@@ -370,8 +375,8 @@ fn the_bar_names_the_database_its_queries_run_in() {
 #[test]
 fn the_bar_shows_the_server_line_in_weak_text() {
     let (mut app, _sent, _events) = app_on_test_channels();
-    app.session.server = Some("Microsoft SQL Server 2022".to_owned());
-    app.connected = Some(profile(None, "", "acerta", Environment::Test, false));
+    app.link.session.server = Some("Microsoft SQL Server 2022".to_owned());
+    app.link.profile = Some(profile(None, "", "acerta", Environment::Test, false));
 
     let drawn = colored(|ui| app.show_connection(ui));
     let server = drawn
@@ -390,10 +395,10 @@ fn the_bar_shows_the_server_line_in_weak_text() {
 #[test]
 fn the_bar_pills_the_environment_in_the_profile_colour() {
     let (mut app, _sent, _events) = app_on_test_channels();
-    app.session.server = Some("Microsoft SQL Server 2022".to_owned());
+    app.link.session.server = Some("Microsoft SQL Server 2022".to_owned());
     let mut acc = profile(None, "", "acerta", Environment::Acceptance, false);
     acc.color = Some([0x12, 0x34, 0x56]);
-    app.connected = Some(acc.clone());
+    app.link.profile = Some(acc.clone());
     let color = profile_color(&acc);
 
     assert_ne!(
@@ -416,11 +421,11 @@ fn the_bar_pills_the_environment_in_the_profile_colour() {
 #[test]
 fn only_a_production_profile_lines_the_bar_in_its_colour() {
     let (mut app, _sent, _events) = app_on_test_channels();
-    app.session.server = Some("Microsoft SQL Server 2022".to_owned());
+    app.link.session.server = Some("Microsoft SQL Server 2022".to_owned());
 
     let mut prod = profile(None, "", "acerta", Environment::Production, true);
     prod.color = Some([0x12, 0x34, 0x56]);
-    app.connected = Some(prod.clone());
+    app.link.profile = Some(prod.clone());
     let drawn = rects(|ui| app.show_connection(ui));
     let bar = drawn
         .iter()
@@ -461,7 +466,7 @@ fn only_a_production_profile_lines_the_bar_in_its_colour() {
         }
         let mut other = profile(None, "", "acerta", environment, true);
         other.color = prod.color;
-        app.connected = Some(other.clone());
+        app.link.profile = Some(other.clone());
         assert!(
             !rects(|ui| app.show_connection(ui))
                 .iter()

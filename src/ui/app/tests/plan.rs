@@ -75,7 +75,7 @@ fn an_actual_plan_goes_through_the_run_gate_and_answers_with_a_plan_request() {
 
     let (query_id, sql, actual) = sent_explain(&sent);
     assert_eq!(
-        query_id, app.session.query_id,
+        query_id, app.link.session.query_id,
         "the plan reports under the query that asked for it"
     );
     assert_eq!(sql, "DELETE FROM t", "the plan of the asked script");
@@ -106,10 +106,10 @@ fn an_actual_plan_the_gate_allows_goes_out_at_once() {
     app.explain("DELETE FROM t".to_owned(), true);
 
     let (query_id, sql, actual) = sent_explain(&sent);
-    assert_eq!(query_id, app.session.query_id, "a query of its own");
+    assert_eq!(query_id, app.link.session.query_id, "a query of its own");
     assert_eq!(sql, "DELETE FROM t");
     assert!(actual, "Ctrl+Shift+L asks for the plan of a run");
-    assert!(app.session.is_running(), "the plan request runs");
+    assert!(app.link.session.is_running(), "the plan request runs");
     assert!(
         store(&app)
             .history(&key, "", 10)
@@ -125,7 +125,7 @@ fn an_actual_plan_the_gate_allows_goes_out_at_once() {
 fn an_actual_plan_asks_for_the_override_and_answers_with_a_plan_request() {
     let (mut app, sent, _events) = app_on_test_channels();
     connect_as(&mut app, Environment::Acceptance, true, "reporting");
-    app.override_on = true;
+    app.link.override_on = true;
 
     app.explain("DELETE FROM t".to_owned(), true);
     assert_eq!(
@@ -137,7 +137,7 @@ fn an_actual_plan_asks_for_the_override_and_answers_with_a_plan_request() {
         ConfirmKind::Override
     );
     assert!(
-        !app.override_on,
+        !app.link.override_on,
         "the override is spent by the question it was ticked for"
     );
 
@@ -166,7 +166,7 @@ fn an_actual_plan_asks_for_the_override_and_answers_with_a_plan_request() {
 fn an_estimated_plan_asks_nothing_and_spends_no_override() {
     let (mut app, sent, _events) = app_on_test_channels();
     connect_as(&mut app, Environment::Production, true, "reporting");
-    app.override_on = true;
+    app.link.override_on = true;
 
     app.explain("DELETE FROM t".to_owned(), false);
 
@@ -175,11 +175,11 @@ fn an_estimated_plan_asks_nothing_and_spends_no_override() {
         "an estimated plan runs nothing: nothing to confirm"
     );
     let (query_id, sql, actual) = sent_explain(&sent);
-    assert_eq!(query_id, app.session.query_id, "a query of its own");
+    assert_eq!(query_id, app.link.session.query_id, "a query of its own");
     assert_eq!(sql, "DELETE FROM t");
     assert!(!actual, "Ctrl+L asks for the estimate");
     assert!(
-        app.override_on,
+        app.link.override_on,
         "the write override waits for the run it was ticked for"
     );
 }

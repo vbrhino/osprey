@@ -16,7 +16,6 @@ use crate::model::result::{CapacityError, ColumnMeta, ResultSet};
 use crate::store::ai::AiProvider;
 use crate::store::db::{Store, StoreError};
 use crate::store::favorites::TableRef;
-use crate::store::profiles::Profile;
 use crate::store::secrets::{self, SecretError};
 use crate::store::tabs::SavedTab;
 use crate::ui::ai_panel::AiPanel;
@@ -24,6 +23,7 @@ use crate::ui::editor::EditorAction;
 use crate::ui::explorer::{Explorer, select_top_sql};
 use crate::ui::grid::Selection;
 use crate::ui::history::HistoryPanel;
+use crate::ui::link::{Backend, Link};
 use crate::ui::palette::{Palette, PaletteAction};
 use crate::ui::profiles::ProfileManager;
 use crate::ui::run_gate::ConfirmDialog;
@@ -94,10 +94,10 @@ enum Side {
 
 /// The window: connection bar, SQL editor tabs, result sets and status line, fed by the DB thread.
 pub struct App {
-    worker: WorkerHandle,
+    /// The open connection: its profile, DB thread, session, object tree and their caches.
+    link: Link,
     /// The AI thread: the commands it takes and the answers streaming back.
     ai: AiHandle,
-    session: Session,
     /// The editor tabs: each holds its own buffer, result sets, plans and pinned sets.
     tabs: Tabs,
     /// Profiles, history and favorite tables; None when not even an in-memory store opened.
@@ -119,26 +119,10 @@ pub struct App {
     keychain: Keychain,
     /// The saved connections, listed while no connection is open.
     profiles: ProfileManager,
-    /// The profile the open connection was made from, kept without its password.
-    connected: Option<Profile>,
-    /// The object tree of the connected server.
-    explorer: Explorer,
     /// The query log of the database queries run in.
     history: HistoryPanel,
-    /// Starred tables by database, as the store holds them for the connected server.
-    favorites: BTreeMap<String, Vec<TableRef>>,
-    /// The write override of the editor bar: spent by the run it was asked for.
-    override_on: bool,
     /// The request the gate wants asked about, while its dialog is open.
     confirm: Option<Question>,
-    /// Confirm-before-write per database of the connected server: the bar shows the entry of the
-    /// database queries run in, the tree one check mark per database; unset means off.
-    confirm_writes: BTreeMap<String, bool>,
-    /// The objects of a database, as the server listed them, filled only by `Catalog` events.
-    catalog: HashMap<DbKey, Vec<CatalogObject>>,
-    /// The database whose objects are on their way: switching to it again before the answer comes
-    /// back should not ask for them a second time.
-    catalog_pending: Option<DbKey>,
     /// The AI panel of the side panel.
     ai_panel: AiPanel,
     /// The configured AI providers, as the store holds them.
@@ -168,8 +152,6 @@ pub struct App {
     /// Why the last definition was not shown: an object the catalog does not know, or the server
     /// refusing to read it.
     definition_error: Option<String>,
-    /// A cancel the DB thread has not answered yet.
-    cancelling: bool,
     /// Which part of the tab on screen its results area shows.
     tab: ResultsTab,
     /// Id of the tab `tab`, `widths`, `cell` and `query_sql` belong to: another tab on screen
@@ -244,29 +226,32 @@ impl App {
         let saved_tabs = tabs.saved();
         let results_of = tabs.active().id;
         let mut app = Self {
-            worker,
+            link: Link {
+                profile: None,
+                backend: Backend::Sql(worker),
+                session: Session::default(),
+                explorer: Explorer::new(),
+                favorites: BTreeMap::new(),
+                confirm_writes: BTreeMap::new(),
+                catalog: HashMap::new(),
+                catalog_pending: None,
+                override_on: false,
+                cancelling: false,
+            },
             ai,
-            session: Session::default(),
             tabs,
             store,
             store_error,
             history_error: None,
             keychain: Keychain::default(),
             profiles: ProfileManager::new(Vec::new()),
-            connected: None,
-            explorer: Explorer::new(),
             history: HistoryPanel::new(),
-            favorites: BTreeMap::new(),
             favorites_error: None,
             use_error: None,
             settings_error: None,
             tabs_error,
             run_error: None,
-            override_on: false,
             confirm: None,
-            confirm_writes: BTreeMap::new(),
-            catalog: HashMap::new(),
-            catalog_pending: None,
             ai_panel: AiPanel::new(),
             ai_providers: ai_providers.clone(),
             ai_error,
@@ -280,7 +265,6 @@ impl App {
             definition_id: 0,
             definition_title: None,
             definition_error: None,
-            cancelling: false,
             tab: ResultsTab::Set(0),
             results_of,
             widths: Vec::new(),
@@ -317,8 +301,8 @@ impl App {
     /// Hands every event that arrived since the last frame to the tree first, then to the tab that
     /// ran its query, the session and the connection manager, waiting for none of them.
     fn drain_events(&mut self) {
-        while let Ok(event) = self.worker.events.try_recv() {
-            if self.explorer.apply(&event) {
+        while let Ok(event) = self.link.events().try_recv() {
+            if self.link.explorer.apply(&event) {
                 if let Event::Explored {
                     node: Node::Databases,
                     items,
@@ -335,13 +319,13 @@ impl App {
                 // queries run in now: a switch that came between the ask and the answer would
                 // otherwise file these objects under the database the user switched to.
                 Event::Catalog { database, objects } => {
-                    self.catalog_pending = None;
-                    if let Some(context) = self.session.context.as_ref() {
+                    self.link.catalog_pending = None;
+                    if let Some(context) = self.link.session.context.as_ref() {
                         let key = DbKey {
                             server_name: context.server_name.clone(),
                             database,
                         };
-                        self.catalog.insert(key, objects);
+                        self.link.catalog.insert(key, objects);
                     }
                 }
                 Event::Definition { request_id, text } => {
@@ -375,10 +359,12 @@ impl App {
                     // the rule of its own reducer — the latest query, still running — taken from
                     // the chunk before it moves, so a chunk whose tab the user closed is counted
                     // too and one of a query the session no longer runs is counted nowhere.
-                    let counted = query_id == self.session.query_id && self.session.is_running();
+                    let counted =
+                        query_id == self.link.session.query_id && self.link.session.is_running();
                     let received = rows.row_count() as u64;
                     self.add_rows(query_id, set_index, rows);
-                    if counted && let Status::Running { rows: seen } = &mut self.session.status {
+                    if counted && let Status::Running { rows: seen } = &mut self.link.session.status
+                    {
                         *seen += received;
                     }
                 }
@@ -388,7 +374,7 @@ impl App {
                 event => {
                     match &event {
                         Event::ConnectFailed { message } => {
-                            self.connected = None;
+                            self.link.profile = None;
                             self.profiles.set_error(Some(message.clone()));
                         }
                         Event::Connected { .. } => {
@@ -397,18 +383,18 @@ impl App {
                             self.settings_error = None;
                             self.definition_error = None;
                             self.retire_run_state();
-                            self.explorer.reset();
+                            self.link.explorer.reset();
                             self.request_databases();
                         }
                         Event::Disconnected => {
                             let profile_id = self.tab_profile_id();
-                            self.connected = None;
+                            self.link.profile = None;
                             self.profiles.set_error(None);
                             self.use_error = None;
                             self.definition_error = None;
                             self.retire_run_state();
                             self.tabs.disconnected(profile_id);
-                            self.explorer.reset();
+                            self.link.explorer.reset();
                         }
                         Event::ContextChanged(key) => {
                             self.use_error = None;
@@ -425,11 +411,12 @@ impl App {
                             // A catalog the DB thread could not read is reported as a database this
                             // connection cannot read, so the ask goes back on the table.
                             if self
+                                .link
                                 .catalog_pending
                                 .as_ref()
                                 .is_some_and(|pending| pending.database == *database)
                             {
-                                self.catalog_pending = None;
+                                self.link.catalog_pending = None;
                             }
                             self.use_error = Some(format!("cannot use {database}: {message}"));
                         }
@@ -451,9 +438,9 @@ impl App {
                         }
                         _ => {}
                     }
-                    self.session.apply(event);
-                    if !self.session.is_running() {
-                        self.cancelling = false;
+                    self.link.session.apply(event);
+                    if !self.link.session.is_running() {
+                        self.link.cancelling = false;
                     }
                 }
             }
@@ -463,7 +450,8 @@ impl App {
     /// The connection the tabs follow: the id of the profile the open connection was made from,
     /// `NO_PROFILE` for a profile the store has no row for yet.
     pub(super) fn tab_profile_id(&self) -> i64 {
-        self.connected
+        self.link
+            .profile
             .as_ref()
             .and_then(|profile| profile.id)
             .unwrap_or(NO_PROFILE)
@@ -501,7 +489,7 @@ impl App {
         } else if let Err(CapacityError) = append_rows(set, rows, limit) {
             let message = "result too large".to_owned();
             tab.status = Status::Failed(message.clone());
-            self.session.status = Status::Failed(message);
+            self.link.session.status = Status::Failed(message);
             self.tabs.finish(self.tab_profile_id());
             return;
         }
@@ -525,7 +513,10 @@ impl App {
     /// Ends the query in flight in the tab that ran it, with `message`: a DB thread that closed its
     /// channel, or a connection that went down, will not answer it.
     fn end_running_tab(&mut self, message: &str) {
-        self.finish_tab(self.session.query_id, Status::Failed(message.to_owned()));
+        self.finish_tab(
+            self.link.session.query_id,
+            Status::Failed(message.to_owned()),
+        );
     }
 
     /// Files the plans a query reported in the tab that asked for them: every showplan document
@@ -603,10 +594,10 @@ impl App {
     /// Asks the DB thread for the objects of `key` unless they are cached for it or on their way;
     /// completion, quick search and go-to-definition have nothing to offer without them.
     fn request_catalog(&mut self, key: &DbKey) {
-        if self.catalog.contains_key(key) || self.catalog_pending.as_ref() == Some(key) {
+        if self.link.catalog.contains_key(key) || self.link.catalog_pending.as_ref() == Some(key) {
             return;
         }
-        self.catalog_pending = Some(key.clone());
+        self.link.catalog_pending = Some(key.clone());
         self.send(Command::LoadCatalog {
             database: key.database.clone(),
         });
@@ -615,7 +606,7 @@ impl App {
     /// The objects of the database queries run in: what completion, quick search and
     /// go-to-definition work from, empty while the server has not answered for it.
     pub(super) fn catalog_objects(&self) -> &[CatalogObject] {
-        objects_of(&self.catalog, self.session.context.as_ref())
+        objects_of(&self.link.catalog, self.link.session.context.as_ref())
     }
 
     /// The tab strip, the editor bar and the buffer of this tab, over the objects of the database
@@ -625,7 +616,7 @@ impl App {
     pub(super) fn show_editor(&mut self, ui: &mut egui::Ui) -> Option<EditorAction> {
         self.tabs.show_bar(ui);
         self.show_editor_bar(ui);
-        let objects = objects_of(&self.catalog, self.session.context.as_ref());
+        let objects = objects_of(&self.link.catalog, self.link.session.context.as_ref());
         let tab = self.tabs.active();
         let asked = tab.editor.show(ui, objects);
         let (caret, range) = editor_caret(ui, &tab.editor.text);
@@ -641,7 +632,7 @@ impl App {
         if ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::P)) {
             self.palette.open();
         }
-        let objects = objects_of(&self.catalog, self.session.context.as_ref());
+        let objects = objects_of(&self.link.catalog, self.link.session.context.as_ref());
         let chosen = self.palette.show(ctx, objects);
         if let Some(action) = chosen {
             self.apply_palette_action(action);
@@ -671,7 +662,8 @@ impl App {
 
     /// The database queries run in, which is the one the search's objects came from.
     fn current_database(&self) -> Option<String> {
-        self.session
+        self.link
+            .session
             .context
             .as_ref()
             .map(|context| context.database.clone())
@@ -731,6 +723,7 @@ impl App {
     /// took; a store that refuses leaves the app on what it still holds.
     pub(super) fn set_confirm_writes(&mut self, database: &str, on: bool) {
         let Some(server_name) = self
+            .link
             .session
             .context
             .as_ref()
@@ -748,7 +741,7 @@ impl App {
             .map(|store| store.set_confirm_writes(&key, on));
         match written {
             Some(Ok(())) => {
-                self.confirm_writes.insert(key.database, on);
+                self.link.confirm_writes.insert(key.database, on);
                 self.settings_error = None;
             }
             Some(Err(error)) => {
@@ -761,8 +754,9 @@ impl App {
     /// Whether writes to the database queries run in are confirmed first: what the app holds for
     /// it, which is what the bar above the connection shows.
     pub(super) fn confirm_writes_on(&self) -> bool {
-        self.session.context.as_ref().is_some_and(|context| {
-            self.confirm_writes
+        self.link.session.context.as_ref().is_some_and(|context| {
+            self.link
+                .confirm_writes
                 .get(&context.database)
                 .is_some_and(|on| *on)
         })
@@ -771,7 +765,7 @@ impl App {
     /// The stored setting of every database the tree just listed, so its menu shows the check
     /// where the store has one.
     pub(super) fn show_confirm_writes_of(&mut self, databases: &[Item]) {
-        let read = match (self.session.context.as_ref(), self.store.as_ref()) {
+        let read = match (self.link.session.context.as_ref(), self.store.as_ref()) {
             (Some(context), Some(store)) => databases
                 .iter()
                 .map(|database| {
@@ -787,7 +781,9 @@ impl App {
         for (database, setting) in read {
             match setting {
                 Ok(on) => {
-                    self.confirm_writes.insert(database, on.unwrap_or(false));
+                    self.link
+                        .confirm_writes
+                        .insert(database, on.unwrap_or(false));
                 }
                 Err(error) => {
                     self.settings_error = Some(format!("confirm writes is not shown: {error}"));
@@ -971,7 +967,7 @@ impl eframe::App for App {
         }
         self.show_confirm(ui);
         self.show_settings(ui);
-        if self.session.server.is_none() {
+        if self.link.session.server.is_none() {
             self.show_connections(ui);
         }
     }
@@ -979,7 +975,11 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_tabs();
         let _ = self.ai.commands.send(AiCommand::Shutdown);
-        let _ = self.worker.commands.send(Command::Shutdown);
+        match &self.link.backend {
+            Backend::Sql(handle) => {
+                let _ = handle.commands.send(Command::Shutdown);
+            }
+        }
     }
 }
 
