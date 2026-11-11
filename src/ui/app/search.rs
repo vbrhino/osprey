@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::db::protocol::Event;
-use crate::es::index_query::{IndexQuery, operators};
+use crate::es::index_query::operators;
 use crate::es::protocol::EsCommand;
 use crate::sql::table_query::Filter;
 
@@ -98,12 +98,17 @@ impl App {
         );
     }
 
-    /// Field → ES mapping type of `index` on `profile_id`: the tree's listing, else the app's own;
-    /// empty while neither answered.
-    fn index_types(&self, profile_id: i64, index: &str) -> BTreeMap<String, String> {
+    /// Field → ES mapping type of the index the tab on screen searches: the tree's listing, else
+    /// the app's own; empty while neither answered or for a tab that is not an index tab.
+    fn active_types(&mut self) -> BTreeMap<String, String> {
+        let tab = self.tabs.active();
+        let (Some(profile_id), Some(query)) = (tab.profile_id, tab.index.as_ref()) else {
+            return BTreeMap::new();
+        };
+        let index = query.index.clone();
         if let Some(fields) = self
             .link(profile_id)
-            .and_then(|link| link.indices.fields(index))
+            .and_then(|link| link.indices.fields(&index))
         {
             return fields
                 .iter()
@@ -112,38 +117,36 @@ impl App {
         }
         self.index_fields
             .types
-            .get(&(profile_id, index.to_owned()))
+            .get(&(profile_id, index))
             .cloned()
             .unwrap_or_default()
-    }
-
-    /// The search of the tab on screen and the mapping types of its index; None for a tab that is
-    /// not an index tab.
-    fn active_search(&mut self) -> Option<(IndexQuery, BTreeMap<String, String>)> {
-        let tab = self.tabs.active();
-        let query = tab.index.clone()?;
-        let types = tab
-            .profile_id
-            .map(|profile_id| self.index_types(profile_id, &query.index))
-            .unwrap_or_default();
-        Some((query, types))
     }
 
     /// Writes the request the index tab on screen stands for into its editor and runs it through
     /// the same gate as a typed request; a chip the translator refuses says so in the status line
     /// and sends nothing.
     pub(super) fn run_index_query(&mut self) {
-        let Some((query, types)) = self.active_search() else {
-            return;
+        self.try_run_index_query();
+    }
+
+    /// [`App::run_index_query`]; false when there was nothing to run or the translator refused.
+    fn try_run_index_query(&mut self) -> bool {
+        let types = self.active_types();
+        let Some(query) = self.tabs.active().index.as_ref() else {
+            return false;
         };
         match query.console(&types) {
             Ok(request) => {
-                self.tabs.active().editor.set_text(request.clone());
                 // written by the app, not typed: the tab keeps its search.
                 self.editor_text.clone_from(&request);
+                self.tabs.active().editor.set_text(request.clone());
                 self.run(request);
+                true
             }
-            Err(message) => self.run_error = Some(message),
+            Err(message) => {
+                self.run_error = Some(message);
+                false
+            }
         }
     }
 
@@ -159,35 +162,31 @@ impl App {
     /// A header click on an index tab: the server orders on `field` (ascending, descending, off)
     /// and the tab runs again. An order the server cannot sort on says so and is not kept.
     pub(super) fn sort_index_tab(&mut self, field: &str) {
-        let Some((mut query, types)) = self.active_search() else {
-            return;
-        };
-        query.cycle_order(field);
-        if let Err(message) = query.console(&types) {
-            self.run_error = Some(message);
-            return;
-        }
-        self.tabs.active().index = Some(query);
-        self.run_index_query();
-    }
-
-    /// `Filter on column` on an index tab: a chip with the default operator of the field's mapping
-    /// type (`type_name`, the grid's guess, for a field the mapping lacks), its value box taking
-    /// the keyboard next frame. Nothing runs.
-    pub(super) fn add_index_column_filter(&mut self, field: &str, type_name: &str) {
-        let Some((_, types)) = self.active_search() else {
-            return;
-        };
-        let es_type = types.get(field).map_or(type_name, String::as_str);
-        let mut chip = Filter::new(field, es_type);
-        if let Some(op) = operators(es_type).first() {
-            chip.op = *op;
-        }
         let Some(query) = self.tabs.active().index.as_mut() else {
             return;
         };
-        query.filters.push(chip);
-        self.filter_focus = Some(query.filters.len() - 1);
+        let previous = query.order.clone();
+        query.cycle_order(field);
+        if !self.try_run_index_query()
+            && let Some(query) = self.tabs.active().index.as_mut()
+        {
+            query.order = previous;
+        }
+    }
+
+    /// `Filter on column` on an index tab: a chip with the default operator of the field's mapping
+    /// type, its value box taking the keyboard next frame. Nothing runs.
+    pub(super) fn add_index_column_filter(&mut self, field: &str) {
+        let added = self.add_index_chip(field, |es_type| {
+            let mut chip = Filter::new(field, es_type);
+            if let Some(op) = operators(es_type).first() {
+                chip.op = *op;
+            }
+            chip
+        });
+        if let Some(position) = added {
+            self.filter_focus = Some(position);
+        }
     }
 
     /// `Filter on this value` or `Exclude this value` on an index tab: Equals or NotEquals on the
@@ -195,19 +194,32 @@ impl App {
     pub(super) fn add_index_value_filter(
         &mut self,
         field: &str,
-        type_name: &str,
         value: Option<&str>,
         exclude: bool,
     ) {
-        let Some((_, types)) = self.active_search() else {
-            return;
-        };
-        let es_type = types.get(field).map_or(type_name, String::as_str);
-        let chip = Filter::on_value(field, es_type, value, exclude);
-        let Some(query) = self.tabs.active().index.as_mut() else {
-            return;
-        };
-        query.filters.push(chip);
-        self.run_index_query();
+        if self
+            .add_index_chip(field, |es_type| {
+                Filter::on_value(field, es_type, value, exclude)
+            })
+            .is_some()
+        {
+            self.run_index_query();
+        }
+    }
+
+    /// Adds the chip `chip_of` builds from the mapping type of `field` to the index tab on screen;
+    /// a field the mapping lacks (`_id`, `_index`) gets the type the translator sees for it: none.
+    /// Returns the chip's position; None for a tab that is not an index tab.
+    fn add_index_chip(
+        &mut self,
+        field: &str,
+        chip_of: impl FnOnce(&str) -> Filter,
+    ) -> Option<usize> {
+        let types = self.active_types();
+        let query = self.tabs.active().index.as_mut()?;
+        query
+            .filters
+            .push(chip_of(types.get(field).map_or("", String::as_str)));
+        Some(query.filters.len() - 1)
     }
 }

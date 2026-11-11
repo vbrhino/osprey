@@ -616,7 +616,7 @@ impl App {
             GridAction::FilterColumn(col) => {
                 if let Some((column, type_name)) = self.column_of(slot, col) {
                     if index {
-                        self.add_index_column_filter(&column, &type_name);
+                        self.add_index_column_filter(&column);
                     } else {
                         self.add_column_filter(&column, &type_name);
                     }
@@ -625,7 +625,7 @@ impl App {
             GridAction::FilterValue { col, row, exclude } => {
                 if let Some((column, type_name, value)) = self.cell_of(slot, row, col) {
                     if index {
-                        self.add_index_value_filter(&column, &type_name, value.as_deref(), exclude);
+                        self.add_index_value_filter(&column, value.as_deref(), exclude);
                     } else {
                         self.add_value_filter(&column, &type_name, value.as_deref(), exclude);
                     }
