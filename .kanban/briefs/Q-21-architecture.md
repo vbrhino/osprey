@@ -43,16 +43,21 @@ abstractions, traits, generics nobody needs) is a finding as much as a gap.
 Your previous findings are below. Judge ONLY whether they are fixed, and whether the fix introduced a new defect.
 Do not raise new findings about code that did not change since then. Unfixed or newly broken = rework; otherwise accept.
 
-# Q-21 review — architecture (r1)
+# Q-21 review — architecture (r2)
 
-Scope checked: `git diff build...HEAD` (9980a69). Files: `src/kv/protocol.rs`, `src/kv/worker.rs`, `src/kv/mod.rs` (+2 `pub mod`, as architecture.md:211), `src/db/protocol.rs` (+`KeysScanned`, `ScanFailed`), `tests/live_redis.rs`, `src/ui/session.rs` (two arms added to an exhaustive match: forced by the new variants, accepted). No `Cargo.toml`/`lib.rs` change. Public signatures match architecture.md:931-943. Threads: own `std::thread`, `std::sync::mpsc`, only shared state is the `cancel` flag. `cargo fmt --check`, `clippy -D warnings`, `cargo test` green.
+Checked `git diff build...HEAD` again, with the r1→r2 delta at `9980a69..dfdea11`. The delta touches only `src/kv/protocol.rs`, `src/kv/worker.rs` and `tests/live_redis.rs`, all in scope. `cargo fmt --check`, `clippy -D warnings` and `cargo test` pass.
+
+r1 findings:
+- A failed or cancelled query now reports its context too: `QueryFailed`, then `report_context` (`src/kv/worker.rs:293-304`). This matches `db::worker`. The live test is `SELECT 1\nNOSUCHCMD` (`tests/live_redis.rs:520`). Fixed.
+- The `connect_timeout` plumbing is gone and `connect` uses `CONNECT_TIMEOUT` directly. Fixed.
+
+New in the delta: if the server answers `INFO server` with an error (no auth, wrong password, not allowed), the connect fails with `ConnectFailed`. Before, the UI got `Connected` for a session it could not use. This is correct and fits the protocol.
 
 ## Findings
 
-- `src/kv/worker.rs:298-299` — a failed or cancelled query returns `QueryFailed` without `report_context`. Script `SELECT 3` + `BADCMD` (or `SELECT 3` + a read-only refusal, or a cancel after the `SELECT`) leaves the session in db 3 while the UI still holds `DbKey { database: "0" }`: the next query, the key tree scan and history/favorites run against a database other than the one shown. `db::worker::query` reports context for every `Ended::Reported`, failed queries included (`src/db/worker.rs:371-374`); the Redis twin should match. Fix: send `QueryFailed`, then `report_context(open, uplink)`. Add a live test: `SELECT 1\nNOSUCHCMD` → `QueryFailed` then `ContextChanged(database: "1")`.
-- `src/kv/worker.rs:49,63,114` — `connect_timeout` is threaded through `run` and `handle`, but `spawn` always passes `CONNECT_TIMEOUT` and no test calls `run` directly. Use the constant in `connect`. In `db::worker` the parameter exists because the reconnect-after-cancel needs it; here nothing does.
+None.
 
-VERDICT: rework
+VERDICT: accept
 
 ## Report
 Findings as a short list: file:line — problem — why it matters. Only actionable findings; no praise.

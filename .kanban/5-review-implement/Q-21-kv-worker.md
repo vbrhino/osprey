@@ -49,3 +49,4 @@ As a user, I want Redis commands to run on their own thread with the same events
 - 2026-11-11 04:42 kanban-flow: STOPPED for the overseer: no convergence after 3 rounds (test-coverage)
 - 2026-11-11 overseer: steered one more round: NOAUTH live test + doc comment (test-coverage r3).
 - 2026-11-11 05:28 kanban-flow: implement on local
+- 2026-11-11 05:33 kanban-flow: STOPPED for the overseer: verify red after merge
