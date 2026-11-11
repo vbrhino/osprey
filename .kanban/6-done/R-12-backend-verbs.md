@@ -6,10 +6,10 @@ complexity: standard
 tier: sonnet
 depends_on: [R-11]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -27,10 +27,10 @@ As a user, I want a command my connection cannot run to fail visibly, so that a 
 
 ## Acceptance criteria
 
-- [ ] `open_connection`, `send_run`, `disconnect_link` and `on_exit` contain no `match` on `Backend`/`Kind`
-- [ ] `Backend::connect(cfg)` builds the engine's config; for Redis a bad database index becomes the engine's `ConnectFailed` (as today, tested)
-- [ ] every former `misrouted(..)` call site fails the tab (or the request) with `Unsupported("<what> is not available on <Kind::display>")` shown in the tab status; tested for Explain on a Redis tab
-- [ ] `grep -rn misrouted src` is empty; all other tests unchanged
+- [x] `open_connection`, `send_run`, `disconnect_link` and `on_exit` contain no `match` on `Backend`/`Kind`
+- [x] `Backend::connect(cfg)` builds the engine's config; for Redis a bad database index becomes the engine's `ConnectFailed` (as today, tested)
+- [x] every former `misrouted(..)` call site fails the tab (or the request) with `Unsupported("<what> is not available on <Kind::display>")` shown in the tab status; tested for Explain on a Redis tab
+- [x] `grep -rn misrouted src` is empty; all other tests unchanged
 
 ## Artifacts
 
@@ -49,3 +49,4 @@ As a user, I want a command my connection cannot run to fail visibly, so that a 
 - 2026-11-11 overseer: the red verify was the shared target dir (.cargo/config.toml, removed from the repo); green in its own target (915). Back to implement for the report + reviews.
 - 2026-11-11 15:01 kanban-flow: implement on sonnet
 - 2026-11-11 15:05 kanban-flow: facets accept after 2 round(s) on sonnet; merged; functional review: overseer
+- 2026-11-11 15:30 overseer: functional accept — misrouted gone, verbs on Backend; red verify was the shared target dir → 6-done
