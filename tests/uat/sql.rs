@@ -26,6 +26,18 @@ fn demo_profile(name: &str, environment: Environment, read_only: bool) -> Option
     })
 }
 
+/// Opens `demo_shop` down to its `orders` table and waits for the tab that table runs in.
+fn open_orders(uat: &mut Uat) {
+    uat.click("demo_shop");
+    uat.wait_for("sales", ANSWER);
+    uat.click("sales");
+    uat.wait_for("Tables", ANSWER);
+    uat.click("Tables");
+    uat.wait_for("orders", ANSWER);
+    uat.click("orders");
+    uat.wait_for("1000 rows in", ANSWER);
+}
+
 #[test]
 #[ignore]
 fn browsing_a_table_shows_its_first_thousand_rows() {
@@ -101,4 +113,121 @@ fn a_read_only_production_profile_refuses_a_delete() {
         "order 1 is still there"
     );
     uat.shot("order-still-there");
+}
+
+// a header's `Filter on column` has to reach the server, not just the screen: a filter applied to
+// the rows already on screen would keep showing a thousand rows for a customer that has twenty-five.
+#[test]
+#[ignore]
+fn filtering_orders_of_one_customer() {
+    let Some(profile) = demo_profile("Demo tst", Environment::Test, false) else {
+        return;
+    };
+    let mut uat = Uat::start("filtering_orders_of_one_customer", &[profile]);
+    uat.click("Demo tst");
+    uat.wait_for("Disconnect", ANSWER);
+    open_orders(&mut uat);
+    uat.shot("orders-open");
+
+    uat.right_click("customer_id");
+    uat.click("Filter on column");
+    uat.type_text("42");
+    uat.key(egui::Key::Enter);
+    uat.wait_for("25 rows in", ANSWER);
+    uat.shot("filtered-on-customer-42");
+    assert!(
+        uat.editor_text().contains("WHERE [customer_id] = 42"),
+        "an int column is compared to a number, not to N'42': the editor holds `{}`",
+        uat.editor_text()
+    );
+}
+
+// the second click on a header has to turn the tab's query around: a header that only ever sorts
+// ascending leaves the newest order of the demo data off the top of the grid.
+#[test]
+#[ignore]
+fn sorting_orders_newest_first() {
+    let Some(profile) = demo_profile("Demo tst", Environment::Test, false) else {
+        return;
+    };
+    let mut uat = Uat::start("sorting_orders_newest_first", &[profile]);
+    uat.click("Demo tst");
+    uat.wait_for("Disconnect", ANSWER);
+    open_orders(&mut uat);
+
+    uat.click("ordered_at");
+    uat.wait_for_editor("ORDER BY [ordered_at];", ANSWER);
+    uat.shot("sorted-oldest-first");
+
+    uat.click_containing("ordered_at");
+    uat.wait_for_editor("ORDER BY [ordered_at] DESC;", ANSWER);
+    uat.wait_for("2026-11-09 23:47", ANSWER);
+    let first = uat.first_text_starting_with("2026-").unwrap_or_default();
+    assert!(
+        first.starts_with("2026-11-09"),
+        "the newest order is the first row on screen: {first}"
+    );
+    uat.shot("sorted-newest-first");
+}
+
+// a tab runs on the connection it was made for: a bar that followed the last profile clicked in
+// the tree instead of the tab on screen would let a query run against the server the user is not
+// looking at.
+#[test]
+#[ignore]
+fn two_connections_side_by_side() {
+    let (Some(tst), Some(prod)) = (
+        demo_profile("Demo tst", Environment::Test, false),
+        demo_profile("Demo prod", Environment::Production, true),
+    ) else {
+        return;
+    };
+    let mut uat = Uat::start("two_connections_side_by_side", &[tst, prod]);
+    uat.shot("two-profiles");
+
+    uat.click("Demo tst");
+    uat.wait_for("Disconnect", ANSWER);
+    let bar = uat.bar_texts();
+    assert!(
+        bar.iter().any(|shown| shown == "Demo tst"),
+        "the bar names tst: {bar:?}"
+    );
+    uat.shot("tst-tab");
+
+    uat.click("Demo prod");
+    uat.wait_for("Disconnect", ANSWER);
+    let bar = uat.bar_texts();
+    assert!(
+        bar.iter().any(|shown| shown == "Demo prod"),
+        "the bar names prod: {bar:?}"
+    );
+    assert!(
+        bar.iter().any(|shown| shown == "READ ONLY"),
+        "prod is read-only: {bar:?}"
+    );
+    uat.shot("prod-tab");
+
+    uat.click("Query 1");
+    let bar = uat.bar_texts();
+    assert!(
+        bar.iter().any(|shown| shown == "Demo tst"),
+        "the tst tab shows the tst connection: {bar:?}"
+    );
+    assert!(
+        !bar.iter().any(|shown| shown == "READ ONLY"),
+        "tst can write: {bar:?}"
+    );
+    uat.shot("back-to-tst-tab");
+
+    uat.click("Query 2");
+    let bar = uat.bar_texts();
+    assert!(
+        bar.iter().any(|shown| shown == "Demo prod"),
+        "the prod tab shows the prod connection: {bar:?}"
+    );
+    assert!(
+        bar.iter().any(|shown| shown == "READ ONLY"),
+        "prod is read-only: {bar:?}"
+    );
+    uat.shot("back-to-prod-tab");
 }
