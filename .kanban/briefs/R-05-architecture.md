@@ -1,16 +1,8 @@
----
-id: R-05
-title: Business fixtures and their seeder
-type: build
-complexity: standard
-depends_on: [R-02]
-reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
----
+# Review brief R-05 — facet: architecture
 
+You review ONE facet of card R-05. You do not fix anything; you do not commit.
+
+## The card
 ## Story
 
 As a tester, I want one command that loads the demo shop data into the local SQL Server, Redis and Elasticsearch, so that UAT scenarios run on known data.
@@ -35,15 +27,19 @@ As a tester, I want one command that loads the demo shop data into the local SQL
 - [ ] Elasticsearch (ureq, basic auth `elastic`): deletes then creates `shop-customers` (2000 docs: name, city, vip, since) and `shop-orders-2026` (20 000 docs: customer_id, total, status keyword, created date, nested lines {sku, qty}) with an explicit mapping, alias `shop-orders`; deterministic data (own small LCG); `_bulk` in chunks of 2000 with `refresh=true`
 - [ ] running it twice gives the same counts (report them)
 
-## Artifacts
 
-- brief (= plan): `.kanban/briefs/R-05.md`
-- design: `.kanban/architecture.md`
-- reports: `.kanban/reports/R-05-*.md`
+## What to judge (only this facet)
 
-## Log
+Judge only this card's commits: `git diff build...HEAD`. The card fills the file(s) `architecture.md`
+assigns to it and implements the exact public signatures listed there; nothing else changes (no other
+module, no `Cargo.toml`, no `lib.rs`/`mod.rs` beyond what the card names). Threading rules hold: the UI
+never blocks, the DB thread owns the client, channels are `std::sync::mpsc`. Over-engineering (extra
+abstractions, traits, generics nobody needs) is a finding as much as a gap.
 
-- 2026-11-11 `1-requirement` — card written from the user's fourth request (Elasticsearch engine, modularity review, performance suite, UAT suite).
-- 2026-11-11 `2-plan` — brief written by the overseer (plan = brief).
-- 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
-- 2026-11-11 10:13 kanban-flow: implement on local
+## How
+- The change is on this branch: `git log --oneline -5`, `git diff main...HEAD`.
+- You may run `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test -q`.
+
+## Report
+Findings as a short list: file:line — problem — why it matters. Only actionable findings; no praise.
+Then one line exactly: `VERDICT: accept` or `VERDICT: rework` (rework only for real defects in this facet, not taste).
