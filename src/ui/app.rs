@@ -9,9 +9,8 @@ use eframe::CreationContext;
 use crate::ai::runner::{self, AiCommand, AiHandle};
 use crate::conn::config::DbKey;
 use crate::db::catalog::{CatalogObject, Item, Node};
-use crate::db::protocol::{Command, Event};
+use crate::db::protocol::Event;
 use crate::db::worker::{self, WorkerHandle};
-use crate::kv::protocol::KvCommand;
 use crate::kv::worker::KvHandle;
 use crate::model::plan::parse_showplan;
 use crate::model::result::{CapacityError, ColumnMeta, ResultSet};
@@ -26,7 +25,7 @@ use crate::ui::editor::EditorAction;
 use crate::ui::explorer::select_top_sql;
 use crate::ui::grid::Selection;
 use crate::ui::history::HistoryPanel;
-use crate::ui::link::{Backend, Link};
+use crate::ui::link::Link;
 use crate::ui::palette::{Palette, PaletteAction};
 use crate::ui::profiles::ProfileForm;
 use crate::ui::run_gate::ConfirmDialog;
@@ -1005,14 +1004,7 @@ impl eframe::App for App {
         self.save_tabs();
         let _ = self.ai.commands.send(AiCommand::Shutdown);
         for link in &self.links {
-            match &link.backend {
-                Backend::Sql(handle) => {
-                    let _ = handle.commands.send(Command::Shutdown);
-                }
-                Backend::Kv(handle) => {
-                    let _ = handle.commands.send(KvCommand::Shutdown);
-                }
-            }
+            link.backend.shutdown();
         }
     }
 }

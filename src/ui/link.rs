@@ -6,11 +6,12 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Receiver;
 
-use crate::conn::config::DbKey;
+use crate::conn::config::{ConnConfig, DbKey};
 use crate::db::catalog::CatalogObject;
-use crate::db::protocol::Event;
+use crate::db::protocol::{Command, Event};
 use crate::db::worker::WorkerHandle;
 use crate::engine::Kind;
+use crate::kv::protocol::{KvCommand, KvConfig};
 use crate::kv::worker::KvHandle;
 use crate::store::favorites::TableRef;
 use crate::store::profiles::Profile;
@@ -24,6 +25,102 @@ pub enum Backend {
     Sql(WorkerHandle),
     /// A Redis connection, on its Redis thread.
     Kv(KvHandle),
+}
+
+/// Why a connection could not be asked to open: the engine's own words for a config it cannot use.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Unsupported(pub String);
+
+impl Backend {
+    /// The engine this thread runs.
+    pub fn kind(&self) -> Kind {
+        match self {
+            Backend::Sql(_) => Kind::Mssql,
+            Backend::Kv(_) => Kind::Redis,
+        }
+    }
+
+    /// The channel the app reads this thread's events from.
+    pub fn events(&self) -> &Receiver<Event> {
+        match self {
+            Backend::Sql(handle) => &handle.events,
+            Backend::Kv(handle) => &handle.events,
+        }
+    }
+
+    /// The flag the app sets to stop the query this thread is running.
+    pub fn cancel_flag(&self) -> &Arc<AtomicBool> {
+        match self {
+            Backend::Sql(handle) => &handle.cancel,
+            Backend::Kv(handle) => &handle.cancel,
+        }
+    }
+
+    /// Asks the thread to open the connection `cfg` describes; a config the engine cannot use
+    /// (a Redis database index it cannot have) or a thread that has stopped comes back as the
+    /// connect failure text.
+    pub fn connect(&self, cfg: ConnConfig) -> Result<(), Unsupported> {
+        let stopped = || Unsupported("the connection thread stopped".to_owned());
+        match self {
+            Backend::Sql(handle) => handle
+                .commands
+                .send(Command::Connect(cfg))
+                .map_err(|_| stopped()),
+            Backend::Kv(handle) => {
+                let config = KvConfig::from_conn(&cfg).map_err(Unsupported)?;
+                handle
+                    .commands
+                    .send(KvCommand::Connect(config))
+                    .map_err(|_| stopped())
+            }
+        }
+    }
+
+    /// Runs `script` as one query under `query_id`; false when the thread has stopped.
+    pub fn execute(&self, query_id: u64, script: String, allow_write: bool) -> bool {
+        match self {
+            Backend::Sql(handle) => handle
+                .commands
+                .send(Command::Execute {
+                    query_id,
+                    sql: script,
+                    allow_write,
+                })
+                .is_ok(),
+            Backend::Kv(handle) => handle
+                .commands
+                .send(KvCommand::Execute {
+                    query_id,
+                    script,
+                    allow_write,
+                })
+                .is_ok(),
+        }
+    }
+
+    /// Asks the thread to close its connection.
+    pub fn disconnect(&self) {
+        match self {
+            Backend::Sql(handle) => {
+                let _ = handle.commands.send(Command::Disconnect);
+            }
+            Backend::Kv(handle) => {
+                let _ = handle.commands.send(KvCommand::Disconnect);
+            }
+        }
+    }
+
+    /// Asks the thread to end.
+    pub fn shutdown(&self) {
+        match self {
+            Backend::Sql(handle) => {
+                let _ = handle.commands.send(Command::Shutdown);
+            }
+            Backend::Kv(handle) => {
+                let _ = handle.commands.send(KvCommand::Shutdown);
+            }
+        }
+    }
 }
 
 /// Everything the app holds for one open connection.
@@ -58,26 +155,17 @@ pub struct Link {
 impl Link {
     /// The channel the app reads this connection's events from.
     pub fn events(&self) -> &Receiver<Event> {
-        match &self.backend {
-            Backend::Sql(handle) => &handle.events,
-            Backend::Kv(handle) => &handle.events,
-        }
+        self.backend.events()
     }
 
     /// The flag the app sets to stop the query this connection is running.
     pub fn cancel_flag(&self) -> &Arc<AtomicBool> {
-        match &self.backend {
-            Backend::Sql(handle) => &handle.cancel,
-            Backend::Kv(handle) => &handle.cancel,
-        }
+        self.backend.cancel_flag()
     }
 
     /// The engine this connection runs on, as its thread says: every feature question is asked of
     /// that engine's caps, every engine-specific command is picked from this.
     pub fn kind(&self) -> Kind {
-        match &self.backend {
-            Backend::Sql(_) => Kind::Mssql,
-            Backend::Kv(_) => Kind::Redis,
-        }
+        self.backend.kind()
     }
 }

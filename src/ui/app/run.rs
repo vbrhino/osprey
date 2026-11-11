@@ -6,8 +6,6 @@ use std::sync::atomic::Ordering;
 use crate::conn::config::DbKey;
 use crate::db::catalog::Item;
 use crate::db::protocol::Command;
-use crate::engine::Kind;
-use crate::kv::protocol::KvCommand;
 use crate::sql::table_query::Filter;
 use crate::store::profiles::{Environment, Profile};
 use crate::ui::run_gate::{ConfirmDialog, ConfirmKind, Gate, decide};
@@ -335,23 +333,11 @@ impl App {
         self.record(profile_id, &sql);
         self.clear_results();
         self.query_sql = Some(sql.clone());
-        match self.kind(profile_id) {
-            Kind::Redis => self.send_kv(
-                profile_id,
-                KvCommand::Execute {
-                    query_id,
-                    script: sql,
-                    allow_write,
-                },
-            ),
-            _ => self.send_to(
-                profile_id,
-                Command::Execute {
-                    query_id,
-                    sql,
-                    allow_write,
-                },
-            ),
+        let stopped = self
+            .link(profile_id)
+            .is_some_and(|link| !link.backend.execute(query_id, sql, allow_write));
+        if stopped {
+            self.thread_stopped(profile_id);
         }
     }
     /// Sends the plan request under a new query id, retiring the results of the tab's query it
