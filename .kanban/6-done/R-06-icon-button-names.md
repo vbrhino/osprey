@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [R-01, R-03]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -27,10 +27,10 @@ As a screen-reader user and as a UI test, I want every icon-only button to have 
 
 ## Acceptance criteria
 
-- [ ] `icon_button(ui, icon, name)` shows only the glyph, sets the accessible label to `name` (`Response::widget_info`) and `name` as hover text
-- [ ] names: close tab `Close tab`, close result `Close result`, filter chip mark `Remove filter`, pin `Pin result`, settings `Settings`; others: a short verb phrase
-- [ ] a test walks the AccessKit tree of the app (egui_kittest harness on `App::with_env` with a tab showing a result set) and finds no `Button` whose label is only private-use characters (U+E000–U+F8FF)
-- [ ] `Settings` is found by `get_by_label("Settings")` and opens the settings window
+- [x] `icon_button(ui, icon, name)` shows only the glyph, sets the accessible label to `name` (`Response::widget_info`) and `name` as hover text
+- [x] names: close tab `Close tab`, close result `Close result`, filter chip mark `Remove filter`, pin `Pin result`, settings `Settings`; others: a short verb phrase
+- [x] a test walks the AccessKit tree of the app (egui_kittest harness on `App::with_env` with a tab showing a result set) and finds no `Button` whose label is only private-use characters (U+E000–U+F8FF)
+- [x] `Settings` is found by `get_by_label("Settings")` and opens the settings window
 
 ## Artifacts
 
@@ -45,3 +45,4 @@ As a screen-reader user and as a UI test, I want every icon-only button to have 
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-11 11:16 kanban-flow: implement on local
 - 2026-11-11 11:45 kanban-flow: facets accept after 2 round(s) on local; merged; functional review: overseer
+- 2026-11-11 13:06 overseer: functional accept — UAT clicks named icon buttons → 6-done
