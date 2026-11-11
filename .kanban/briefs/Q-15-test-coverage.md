@@ -43,27 +43,28 @@ code (`show*`) is exempt; its pure helpers are not.
 Your previous findings are below. Judge ONLY whether they are fixed, and whether the fix introduced a new defect.
 Do not raise new findings about code that did not change since then. Unfixed or newly broken = rework; otherwise accept.
 
-# Q-15 review — test coverage (r1)
+# Q-15 review — test coverage (r2)
 
-Ran: `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test -q`: all green (787 passed, 5 ignored; 2 integration passed, 43 ignored).
+Scope: `git diff build...HEAD`, with focus on `7a86f04..HEAD` (round-1 fixes). `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test -q`: green (793 passed, 5 ignored; integration 2 passed, 43 ignored).
+
+All five r1 findings are closed:
+- r1-1: `connection.rs` disconnect test asserts `Disconnect` on the shop worker only.
+- r1-2: `connecting_an_open_profile_reuses_its_link_and_its_worker`.
+- r1-3: `a_held_run_does_not_start_in_a_tab_the_user_switched_to` (`tabs.add()` inherits profile 49, so dropping the guard would send `Execute`) and `a_held_run_dies_with_the_connection_that_never_opened`.
+- r1-4: `answering_an_override_after_switching_tabs_allows_the_write_on_that_connection_only`.
+- r1-5: `a_confirmed_run_starts_in_the_tab_that_asked_and_not_the_tab_on_screen` plus `TAB_GONE` in the closed-tab test.
 
 ## Findings
 
-1. `src/ui/app/tests/connection.rs:684` (`disconnecting_closes_the_active_connection_and_keeps_the_results_of_its_tabs`): no assertion on which worker gets `Command::Disconnect`. The test drops `_sent_shop`/`_sent_orders` and sends the shop worker's `Disconnected` itself, so the app's own part (`disconnect()` → `send_to(active_profile_id)`, `connection.rs:144`) is never checked. Why it matters: if `disconnect` sent to the wrong link (the last one, or all of them), this test still passes. The worker would close the other connection, or both, and the AC "Disconnect closes only the active link" would be broken with nothing failing. Fix: assert that `sent_shop` got `Disconnect` and `sent_orders` got nothing.
+1. `src/ui/app.rs:434-438, 481-483` and `src/ui/app/panels.rs:66-71`: round 1 added `is_active` guards so a background link leaves the window's error state alone. Untested guards:
+   - `Connected`: clearing `use_error`, `settings_error` and `definition_error`.
+   - `UseFailed`: setting `use_error`.
+   - `reload_favorites`: setting and clearing `favorites_error`.
+   - `load_confirm_writes`: `settings_error` (`run.rs`).
 
-2. `src/ui/app/connection.rs:178` (connecting a profile that is already open → `focus_link`, no new worker): untested. Why it matters: this is the edge of AC 1. A regression that opens a second link, or replaces the link for the same profile id, would drop the running query and orphan its worker. `link(profile_id)` lookups would also hit the first of two duplicates. Fix: a test that connects profile A twice and asserts `links.len() == 1`, `workers.last()` is None after the second connect, and A's session survives.
+   Only the history guard has a test (`panels.rs:236`). Every `UseFailed` test (`catalog.rs:218,235`, `panels.rs:407,778`) runs on a single connection. Why it matters: dropping any of these `is_active` checks passes the suite. The user would then see "cannot use X: …" on the status line for a connection they are not looking at, or a background reconnect would silently wipe the error of the tab on screen. That is AC 3 ("the connection bar … follow the active tab's link") for the status line. Fix: one two-connection test. With tab A on screen, B's `UseFailed` must not reach the status line, and B's `Connected` must not clear A's `use_error`.
 
-3. `src/ui/app/run.rs:223` (`run_pending`): only the success path is tested (`run.rs:132`). Neither guard has a test:
-   - the user switches to another tab before `Connected` arrives. The run must not start in the tab on screen (`active.id != held.tab`).
-   - the connection fails, or disconnects, before it is ready. `close_link` clears `pending` (`connection.rs:132`), so a later connection of the same profile must not fire the stale run.
-
-   Why it matters: both are AC 4 edge cases. If they broke, a script would run in a tab or session the user did not run it in (`run_pending` has a Production gate, but the rows would still go to the wrong buffer). That is the same class of bug the card guards against for the confirm dialog. Fix: one test per guard. Each asserts `no_run_sent` after the `Connected`/`ContextChanged` drain.
-
-4. `src/ui/app/tests/gate.rs:377`: the tab-switch test covers only the Production write question (`allow_write: false`). The override question (read-only connection, `ConfirmKind::Override` → `allow_write: true`) after a tab switch is not covered. `override_on` is per link, and nothing checks that a tick on A's tab leaves B's run without the override. Why it matters: AC 5 names "the confirm and override dialogs". The override is the path that lets a write through. Lower priority because it shares `show_confirm`'s `question.profile_id`. Fix: extend the test, or add a variant on a read-only profile that asserts `allow_write: true` arrives on the original worker only.
-
-5. `src/ui/app/tests/run.rs:58` (`a_question_whose_tab_is_closed_runs_in_no_tab`): only covers the case where the tab now on screen belongs to another connection. `show_tab`'s `false` result is ignored in `view.rs:275`. If another tab of the same connection is on screen, the agreed script runs in that tab, and no test pins whether that is intended. Why it matters: the test name promises "runs in no tab", but the code only refuses because of the profile mismatch. Fix: decide the behaviour and add the same-connection case.
-
-No test was found that catches no bug. The rewritten tests (`panels.rs:122`, `run.rs:58`, `run.rs:169` with colliding per-session query ids, `run.rs:407` on real threads) each target a concrete misrouting.
+2. `src/ui/app/tests/gate.rs:467-470`: the assertion `!app.link(58)…override_on` checks a link that was just connected, and new links start with `override_on: false`. It only fails if `connect` copied the override from another link, which is not a plausible bug. Why it matters: it reads as coverage of "the override stays on its own link" without testing it. Fix: tick the override on 58 before answering A's question and assert it survives, or drop the assertion.
 
 VERDICT: rework
 
