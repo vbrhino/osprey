@@ -1,7 +1,9 @@
 //! The key tree of an open Redis connection: its keys grouped into folders on ':', a folder listed
 //! from a complete scan above it when there is one and scanned with a SCAN of its own otherwise.
+//! The children of a prefix are cut when a scan answer changes what lists them, and a frame lays
+//! out only the rows its viewport shows.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::db::catalog::Item;
 use crate::db::protocol::Event;
@@ -92,6 +94,9 @@ pub struct KeyTree {
     /// The children of every prefix the tree lists, cut from the scans the last time one of them
     /// changed; a frame that lists a prefix again takes them from here.
     listed: HashMap<String, Vec<KeyNode>>,
+    /// The folders last drawn open: a closed folder is one row a frame can count, an open one has
+    /// children of its own to draw.
+    open: HashSet<String>,
     next_id: u64,
     /// The prefix the root of the tree lists, as the filter box last asked for it.
     root: String,
@@ -107,10 +112,15 @@ struct Frame<'a> {
     actions: &'a mut Vec<KeyTreeAction>,
     /// The children of the prefixes on screen, held out of the map while their level is drawn.
     listed: &'a mut HashMap<String, Vec<KeyNode>>,
+    /// The folders this frame leaves open, so the next one knows their row is more than a row.
+    open: &'a mut HashSet<String>,
     /// The band of rows this frame shows, in the same coordinates as the cursor of its ui.
     visible: egui::Rangef,
     /// The height of one key row including the space behind it, measured on the first key drawn.
     row: Option<f32>,
+    /// The height of one closed folder row including the space behind it, measured on the first
+    /// folder drawn.
+    header: Option<f32>,
 }
 
 impl KeyTree {
@@ -119,6 +129,7 @@ impl KeyTree {
         Self {
             scans: HashMap::new(),
             listed: HashMap::new(),
+            open: HashSet::new(),
             next_id: 0,
             root: String::new(),
             filter: String::new(),
@@ -149,6 +160,7 @@ impl KeyTree {
     pub fn reset(&mut self) {
         self.scans.clear();
         self.listed.clear();
+        self.open.clear();
         self.root.clear();
         self.filter.clear();
     }
@@ -197,8 +209,10 @@ impl KeyTree {
             wanted: &mut wanted,
             actions: &mut actions,
             listed: &mut self.listed,
+            open: &mut self.open,
             visible: egui::Rangef::EVERYTHING,
             row: None,
+            header: None,
         };
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -247,8 +261,8 @@ fn show_level(
 ) {
     match source(scans, prefix) {
         Some(Loaded::Ready { keys, complete }) => {
-            // The children of a prefix are cut once, when a scan changes what lists it, and live in
-            // the frame between the levels drawn around them.
+            // What a prefix lists is cut when a scan answer changes it, not when a frame lists it:
+            // the list is taken out of the map for the level and handed back after it.
             let nodes = frame
                 .listed
                 .remove(prefix)
@@ -291,9 +305,9 @@ fn covering<'a>(scans: &'a HashMap<String, Loaded>, prefix: &str) -> Option<&'a 
         .map(|(_, loaded)| loaded)
 }
 
-/// The rows of one level: a frame draws the rows inside its viewport and keeps only the space of
-/// the rows outside it. A folder is always drawn: what hangs under an open one has no height to
-/// count, and folders are the branches a user walks, not the list they scroll past.
+/// The rows of one level: a frame draws the rows its viewport shows and keeps the space of the
+/// rows outside it, counted at the height of the rows it drew. A folder that is open is always
+/// drawn: what hangs under it has no height to count until it is.
 fn show_children(
     ui: &mut egui::Ui,
     scans: &HashMap<String, Loaded>,
@@ -301,45 +315,42 @@ fn show_children(
     frame: &mut Frame<'_>,
 ) {
     let spacing = ui.spacing().item_spacing.y;
+    let mut kept = 0.0;
     let mut next = 0;
     while next < nodes.len() {
-        if let KeyNode::Folder { .. } = &nodes[next] {
-            show_node(ui, scans, &nodes[next], frame);
-            next += 1;
-            continue;
-        }
-        let end = key_run_end(nodes, next);
-        let mut at = next;
-        while at < end {
-            let top = ui.cursor().top();
-            if let Some(row) = frame.row.filter(|row| *row > 0.0) {
-                if top >= frame.visible.max {
-                    ui.allocate_space(egui::vec2(0.0, (end - at) as f32 * row - spacing));
-                    break;
-                }
-                if top + row <= frame.visible.min {
-                    let above = (((frame.visible.min - top) / row).ceil() as usize).min(end - at);
-                    ui.allocate_space(egui::vec2(0.0, above as f32 * row - spacing));
-                    at += above;
-                    continue;
+        let pitch = match &nodes[next] {
+            KeyNode::Key { .. } => frame.row,
+            KeyNode::Folder { prefix, .. } => {
+                if frame.open.contains(prefix.as_str()) {
+                    None
+                } else {
+                    frame.header
                 }
             }
-            let before = ui.cursor().top();
-            show_node(ui, scans, &nodes[at], frame);
-            frame.row = Some(ui.cursor().top() - before);
-            at += 1;
+        };
+        if let Some(pitch) = pitch.filter(|pitch| *pitch > 0.0) {
+            let top = ui.cursor().top() + kept;
+            if top >= frame.visible.max || top + pitch <= frame.visible.min {
+                kept += pitch;
+                next += 1;
+                continue;
+            }
         }
-        next = end;
+        if kept > 0.0 {
+            ui.allocate_space(egui::vec2(0.0, kept - spacing));
+            kept = 0.0;
+        }
+        let before = ui.cursor().top();
+        show_node(ui, scans, &nodes[next], frame);
+        match &nodes[next] {
+            KeyNode::Key { .. } => frame.row = Some(ui.cursor().top() - before),
+            KeyNode::Folder { .. } => frame.header = Some(ui.cursor().top() - before),
+        }
+        next += 1;
     }
-}
-
-/// The index just past the run of keys that starts at `first`: a run has rows of one height, so
-/// the frame can keep their space in one step instead of walking them.
-fn key_run_end(nodes: &[KeyNode], first: usize) -> usize {
-    nodes[first..]
-        .iter()
-        .position(|node| !matches!(node, KeyNode::Key { .. }))
-        .map_or(nodes.len(), |past| first + past)
+    if kept > 0.0 {
+        ui.allocate_space(egui::vec2(0.0, kept - spacing));
+    }
 }
 
 /// One row of the tree: a folder opens into its own children, a key shows its type and a click on
@@ -359,6 +370,11 @@ fn show_node(
             let response = egui::CollapsingHeader::new(folder_label(ui, name, *count))
                 .id_salt(("keys", prefix))
                 .show(ui, |ui| show_level(ui, scans, prefix, frame));
+            if response.fully_closed() {
+                frame.open.remove(prefix);
+            } else {
+                frame.open.insert(prefix.clone());
+            }
             if response.header_response.changed()
                 && matches!(scans.get(prefix), Some(Loaded::Failed(_)))
             {
@@ -942,6 +958,119 @@ mod tests {
         assert!(
             drawn.texts().contains(&NARROW),
             "the box is empty again: {:?}",
+            drawn.texts()
+        );
+    }
+
+    /// A mouse wheel over the tree: the scroll area moves its content by `delta`.
+    fn wheel(delta: egui::Vec2) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(egui::pos2(100.0, 200.0)),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta,
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    }
+
+    /// The frame after the scroll area stopped moving what [`wheel`] started: a wheel leaves
+    /// momentum behind and the content keeps moving over the frames that follow it.
+    fn scrolled(tree: &mut KeyTree, ctx: &egui::Context, delta: egui::Vec2) -> Drawn {
+        let mut drawn = frame(tree, ctx, wheel(delta));
+        for _ in 0..8 {
+            drawn = frame(tree, ctx, Vec::new());
+        }
+        drawn
+    }
+
+    // a scan answer replaces what a prefix lists: the children kept for it from the answer before
+    // would list keys that are gone and hide the keys that came with this one.
+    #[test]
+    fn a_new_scan_answer_for_a_prefix_replaces_its_cached_children() {
+        let ctx = ctx_without_animation();
+        let mut tree = KeyTree::new();
+        let asked = frame(&mut tree, &ctx, Vec::new());
+        answer(&mut tree, &asked, &[key("user:1", "string")], true);
+
+        let listed = frame(&mut tree, &ctx, Vec::new());
+        let opened = frame(&mut tree, &ctx, click_at(listed.center("user 1")));
+        assert!(opened.texts().contains(&"1"), "{:?}", opened.texts());
+
+        let asked = narrow(&mut tree, &ctx, &opened, "user:");
+        assert_eq!(asked.asked(), ["user:"]);
+        answer(&mut tree, &asked, &[key("user:2:cart", "hash")], true);
+
+        let drawn = frame(&mut tree, &ctx, Vec::new());
+        assert!(drawn.texts().contains(&"2 1"), "{:?}", drawn.texts());
+        assert!(
+            !drawn.texts().contains(&"1"),
+            "the key of the answer this one replaces is gone: {:?}",
+            drawn.texts()
+        );
+    }
+
+    // rows outside the viewport keep the space of a row without being drawn: without that space
+    // the keys at the bottom of a long list never come on screen, and a wrong space lands them
+    // somewhere else.
+    #[test]
+    fn scrolling_down_a_long_list_of_keys_reaches_its_last_row() {
+        let ctx = ctx_without_animation();
+        let keys: Vec<Item> = (0..400)
+            .map(|number| key(&format!("key{number:03}"), "string"))
+            .collect();
+        let mut tree = KeyTree::new();
+        let asked = frame(&mut tree, &ctx, Vec::new());
+        answer(&mut tree, &asked, &keys, true);
+
+        let drawn = frame(&mut tree, &ctx, Vec::new());
+        assert!(drawn.texts().contains(&"key000"), "{:?}", drawn.texts());
+        assert!(
+            !drawn.texts().contains(&"key399"),
+            "the list is longer than the viewport: {:?}",
+            drawn.texts()
+        );
+
+        let drawn = scrolled(&mut tree, &ctx, egui::vec2(0.0, -10_000.0));
+        assert!(
+            drawn.texts().contains(&"key399"),
+            "the last key is at the bottom of the space the list kept: {:?}",
+            drawn.texts()
+        );
+        assert!(
+            !drawn.texts().contains(&"key000"),
+            "the top of the list is out of view now: {:?}",
+            drawn.texts()
+        );
+    }
+
+    // a closed folder is one row like a key: drawing all the folders of a long list, also the ones
+    // out of view, is the frame cost this tree does not pay, and a folder row counted at the wrong
+    // height lands the last one somewhere else.
+    #[test]
+    fn scrolling_down_a_long_list_of_folders_reaches_its_last_one() {
+        let ctx = ctx_without_animation();
+        let keys: Vec<Item> = (0..400)
+            .map(|number| key(&format!("fold{number:03}:1"), "string"))
+            .collect();
+        let mut tree = KeyTree::new();
+        let asked = frame(&mut tree, &ctx, Vec::new());
+        answer(&mut tree, &asked, &keys, true);
+
+        let drawn = frame(&mut tree, &ctx, Vec::new());
+        assert!(drawn.texts().contains(&"fold000 1"), "{:?}", drawn.texts());
+        assert!(
+            !drawn.texts().contains(&"fold399 1"),
+            "the folders out of view are not drawn: {:?}",
+            drawn.texts()
+        );
+
+        let drawn = scrolled(&mut tree, &ctx, egui::vec2(0.0, -10_000.0));
+        assert!(
+            drawn.texts().contains(&"fold399 1"),
+            "the last folder is at the bottom of the space the list kept: {:?}",
             drawn.texts()
         );
     }
