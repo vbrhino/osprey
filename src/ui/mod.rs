@@ -10,6 +10,7 @@ pub mod editor;
 pub mod explorer;
 pub mod filter_bar;
 pub mod grid;
+pub mod health_widget;
 pub mod history;
 pub mod icons;
 pub mod index_tree;

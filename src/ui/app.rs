@@ -601,6 +601,7 @@ impl App {
                 }
                 return;
             }
+            Event::Health(_) | Event::HealthFailed(_) => return,
         }
         if let Some(link) = self.link_mut(profile_id) {
             link.session.apply(event);
