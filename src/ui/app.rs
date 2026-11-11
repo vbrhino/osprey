@@ -35,6 +35,10 @@ use crate::ui::theme;
 /// How long the app waits between two looks at the open tabs.
 const TABS_SAVED_AFTER: Duration = Duration::from_secs(30);
 
+/// The connection an app runs its tabs on when the open connection was made from a profile the
+/// store has no row for yet.
+pub(super) const NO_PROFILE: i64 = 0;
+
 /// Where the app reads and writes profile passwords.
 struct Keychain {
     password: fn(i64) -> Result<Option<String>, SecretError>,
@@ -435,13 +439,13 @@ impl App {
         }
     }
 
-    /// The connection the tabs follow: the id of the profile the open connection was made from, 0
-    /// for a profile the store has no row for yet.
+    /// The connection the tabs follow: the id of the profile the open connection was made from,
+    /// `NO_PROFILE` for a profile the store has no row for yet.
     pub(super) fn tab_profile_id(&self) -> i64 {
         self.connected
             .as_ref()
             .and_then(|profile| profile.id)
-            .unwrap_or(0)
+            .unwrap_or(NO_PROFILE)
     }
 
     /// The tab still streaming `query_id`, unless it gave up on that query itself.

@@ -32,9 +32,12 @@ use crate::ui::settings::SettingsAction;
 /// How wide a character is taken to be while sampling; the grid only has to agree with itself.
 const CHAR_WIDTH: f32 = 8.0;
 
-/// The connection a test app runs its queries on: it connects without a stored profile, so the
-/// tabs of its tabs carry no profile id and the app names that connection 0.
-const APP_PROFILE: i64 = 0;
+/// The connection a test app runs its tabs on: it connects without a stored profile, so its tabs
+/// carry no profile id and the app names that connection `NO_PROFILE`.
+const APP_PROFILE: i64 = NO_PROFILE;
+
+/// The id of the stored profile `connect_as` connects the app from.
+const STORED_PROFILE: i64 = 1;
 
 /// Why a test app has no store, as `open_store` would have written it.
 const NOT_SAVED: &str =
@@ -484,7 +487,13 @@ fn store_that_takes_no_settings(store: &Store) {
 /// Connects the test app from a saved profile of `environment` whose `read_only` is as given,
 /// with its queries running in `database`.
 fn connect_as(app: &mut App, environment: Environment, read_only: bool, database: &str) {
-    app.connected = Some(profile(Some(1), "", "acerta", environment, read_only));
+    app.connected = Some(profile(
+        Some(STORED_PROFILE),
+        "",
+        "acerta",
+        environment,
+        read_only,
+    ));
     connect_to(app, "example.test", database);
 }
 

@@ -316,7 +316,6 @@ impl Tabs {
     /// renames it in place, and the tab a query runs in shows a spinner.
     pub fn show_bar(&mut self, ui: &mut egui::Ui) {
         let active = self.active;
-        let running: Vec<usize> = self.running.iter().map(|(_, index, _)| *index).collect();
         let renaming = self.renaming;
         let mut shown = None;
         let mut closed = None;
@@ -336,7 +335,7 @@ impl Tabs {
                     let title = ui
                         .selectable_label(index == active, &tab.title)
                         .on_hover_text(&tab.title);
-                    if running.contains(&index) {
+                    if self.running.iter().any(|(_, run, _)| *run == index) {
                         ui.add(egui::Spinner::new());
                     }
                     if title.clicked() {
@@ -426,6 +425,7 @@ mod tests {
     use super::*;
     use crate::model::result::ColumnMeta;
     use crate::sql::table_query::Filter;
+    use std::time::Duration;
 
     /// A connection the tabs of these tests belong to.
     const PROFILE: i64 = 1;
@@ -667,6 +667,42 @@ mod tests {
         );
     }
 
+    // Shifting or dropping only the first running entry when a tab closes moves the rows of a
+    // streaming query into the tab beside it, and a closed tab that keeps its run hands its rows to
+    // a tab the user closed.
+    #[test]
+    fn closing_a_tab_shifts_every_running_tab_around_it() {
+        const THIRD: i64 = 3;
+        /// The title of the tab `profile` runs `query` in, None when it runs no tab.
+        fn titled(tabs: &mut Tabs, profile: i64, query: u64) -> Option<String> {
+            tabs.running(profile, query).map(|tab| tab.title.clone())
+        }
+        let mut tabs = Tabs::new(vec![
+            saved("a", ""),
+            saved("b", ""),
+            saved("c", ""),
+            saved("d", ""),
+        ]);
+        tabs.select(0);
+        tabs.start(PROFILE, 10);
+        tabs.select(2);
+        tabs.start(OTHER, 20);
+        tabs.select(3);
+        tabs.start(THIRD, 30);
+
+        tabs.close(1);
+
+        assert_eq!(titled(&mut tabs, PROFILE, 10), Some("a".to_owned()));
+        assert_eq!(titled(&mut tabs, OTHER, 20), Some("c".to_owned()));
+        assert_eq!(titled(&mut tabs, THIRD, 30), Some("d".to_owned()));
+
+        tabs.close(2);
+
+        assert_eq!(titled(&mut tabs, PROFILE, 10), Some("a".to_owned()));
+        assert_eq!(titled(&mut tabs, OTHER, 20), Some("c".to_owned()));
+        assert!(titled(&mut tabs, THIRD, 30).is_none(), "its tab is closed");
+    }
+
     // Clearing the whole tab for a new run also throws away the set the user pinned to compare
     // the new result with.
     #[test]
@@ -754,6 +790,40 @@ mod tests {
         assert_eq!(tabs.active().status, Status::Idle, "the tab is left alone");
     }
 
+    // A tab with no connection — a fresh one, or one restored from a save that predates profiles —
+    // is the ordinary tab to run in: refusing it leaves the user no tab that runs.
+    #[test]
+    fn a_tab_with_no_connection_takes_the_run_of_the_open_connection() {
+        let mut tabs = Tabs::new(Vec::new());
+        let id = tabs.active().id;
+
+        assert!(tabs.start(PROFILE, 7));
+
+        assert_eq!(tabs.running(PROFILE, 7).map(|tab| tab.id), Some(id));
+        assert_eq!(tabs.active().profile_id, None, "the tab stays unbound");
+    }
+
+    // A second run on a connection that keeps the tab it ran before in its running list hands the
+    // old query's rows to a tab the user replaced, and leaves two tabs to answer one connection.
+    #[test]
+    fn a_new_run_on_a_connection_replaces_the_tab_it_ran() {
+        let mut tabs = Tabs::new(Vec::new());
+        let first = tabs.add_for(Some(PROFILE));
+        let second = tabs.add_for(Some(PROFILE));
+        let second_id = tabs.tabs[second].id;
+        tabs.select(first);
+        tabs.start(PROFILE, 1);
+        tabs.select(second);
+        tabs.start(PROFILE, 2);
+
+        assert!(tabs.running(PROFILE, 1).is_none(), "the old run is over");
+        assert_eq!(
+            tabs.running(PROFILE, 2).map(|tab| tab.id),
+            Some(second_id),
+            "the new run holds the slot"
+        );
+    }
+
     // A connection going down ending every run fails the query of a tab on another server, and one
     // ending no run leaves a spinner turning forever.
     #[test]
@@ -795,6 +865,36 @@ mod tests {
             Status::Failed("result too large".to_owned())
         );
         assert!(tabs.running(PROFILE, 7).is_none());
+    }
+
+    // A connection that goes down while it runs nothing ending another connection's run, or the
+    // finished result of one of its own tabs, fails work that has nothing to do with it.
+    #[test]
+    fn disconnected_of_a_connection_running_nothing_changes_nothing() {
+        let mut tabs = Tabs::new(Vec::new());
+        let idle = tabs.add_for(Some(PROFILE));
+        let running = tabs.add_for(Some(OTHER));
+        tabs.select(running);
+        tabs.start(OTHER, 8);
+        tabs.tabs[idle].sets.push(result_set("1"));
+        tabs.tabs[idle].status = Status::Done {
+            rows: 1,
+            elapsed: Duration::ZERO,
+        };
+
+        tabs.disconnected(PROFILE);
+
+        assert_eq!(
+            tabs.tabs[idle].status,
+            Status::Done {
+                rows: 1,
+                elapsed: Duration::ZERO,
+            },
+            "its finished result stands"
+        );
+        assert_eq!(tabs.tabs[idle].sets.len(), 1, "and keeps its rows");
+        assert!(matches!(tabs.tabs[running].status, Status::Running { .. }));
+        assert!(tabs.running(OTHER, 8).is_some());
     }
 
     // Pinning `sets.first()` whatever the caller asked for, or titling every pinned copy
@@ -975,6 +1075,7 @@ mod tests {
         assert_ne!(other_key, first);
         assert_ne!(other_connection, first);
         assert_eq!(tabs.tabs.len(), 4);
+        assert_eq!(tabs.tabs[again].profile_id, Some(PROFILE));
         assert_eq!(tabs.active().title, "cache:user:1");
         assert_eq!(tabs.active().key.as_deref(), Some("cache:user:1"));
         assert_eq!(tabs.active().profile_id, Some(OTHER));
