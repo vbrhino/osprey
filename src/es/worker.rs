@@ -2,6 +2,8 @@
 //! a script one after the other, shaping every response into result sets, stopping a query the UI
 //! cancels, and listing the indices and fields of the index tree.
 
+use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
@@ -305,11 +307,14 @@ fn list_indices(open: &Cluster) -> Result<Vec<Item>, String> {
     let indices = success_json(&send(open, http::Method::GET, CAT_INDICES, None)?)?;
     let aliases = success_json(&send(open, http::Method::GET, CAT_ALIASES, None)?)?;
     let mut items: Vec<Item> = Vec::new();
-    for row in rows(&indices) {
-        let Some(name) = visible(&row["index"]) else {
-            continue;
-        };
-        let docs = top_level_docs(open, &name).unwrap_or_else(|| text(&row["docs.count"]));
+    let listed: Vec<(String, &Value)> = rows(&indices)
+        .filter_map(|row| Some((visible(&row["index"])?, row)))
+        .collect();
+    let mut counted = top_level_docs(open, listed.len());
+    for (name, row) in listed {
+        let docs = counted
+            .remove(&name)
+            .unwrap_or_else(|| text(&row["docs.count"]));
         items.push(Item {
             detail: format!("index · {docs} docs · {}", text(&row["health"])),
             name,
@@ -334,13 +339,37 @@ fn list_indices(open: &Cluster) -> Result<Vec<Item>, String> {
     Ok(items)
 }
 
-/// The documents of `index` as `_count` counts them, nested documents left out; `None` when the
-/// cluster does not answer, so the tree falls back to the Lucene count `_cat/indices` listed.
-fn top_level_docs(open: &Cluster, index: &str) -> Option<String> {
-    let path = format!("/_cat/count/{}?format=json&h=count", encode_index(index));
-    let answer = success_json(&send(open, http::Method::GET, &path, None).ok()?).ok()?;
-    let count = text(&rows(&answer).next()?["count"]);
-    (!count.is_empty()).then_some(count)
+/// The documents per index as a search counts them, nested documents left out, for at most `limit`
+/// indices in one call; empty when the cluster does not answer, so the tree falls back to the Lucene
+/// count `_cat/indices` listed.
+fn top_level_docs(open: &Cluster, limit: usize) -> HashMap<String, String> {
+    if limit == 0 {
+        return HashMap::new();
+    }
+    let body = format!(
+        r#"{{"size":0,"track_total_hits":false,"aggs":{{"i":{{"terms":{{"field":"_index","size":{limit}}}}}}}}}"#
+    );
+    let answer = send(
+        open,
+        http::Method::POST,
+        "/*,-.*/_search?ignore_unavailable=true",
+        Some((&body, "application/json")),
+    )
+    .and_then(|answer| success_json(&answer));
+    let Ok(answer) = answer else {
+        return HashMap::new();
+    };
+    answer["aggregations"]["i"]["buckets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|bucket| {
+            Some((
+                bucket["key"].as_str()?.to_owned(),
+                text(&bucket["doc_count"]),
+            ))
+        })
+        .collect()
 }
 
 /// The fields of one index or alias by dotted path, with their mapping type; an alias over several
@@ -424,9 +453,11 @@ fn send(
     path: &str,
     body: Option<(&str, &str)>,
 ) -> Result<Answer, String> {
-    let mut builder = http::Request::builder()
-        .method(method)
-        .uri(format!("{}{path}", open.config.base_url));
+    let mut builder = http::Request::builder().method(method).uri(format!(
+        "{}{}",
+        open.config.base_url,
+        encode_non_ascii(path)
+    ));
     if let Some(auth) = &open.config.auth {
         builder = builder.header("Authorization", auth);
     }
@@ -536,6 +567,19 @@ fn ndjson_terminated(body: &str, content_type: &str) -> String {
     } else {
         body.to_owned()
     }
+}
+
+/// The path with every non-ASCII byte as `%XX`, so a Cyrillic index name reaches the cluster as UTF-8.
+fn encode_non_ascii(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        if byte.is_ascii() {
+            out.push(char::from(byte));
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
 }
 
 /// An index or alias name as one path segment: everything outside the characters index names use
@@ -1055,9 +1099,8 @@ mod tests {
             ),
             (
                 200,
-                r#"[{"epoch":"1","timestamp":"10:00:00","count":"12"}]"#,
+                r#"{"aggregations":{"i":{"buckets":[{"key":"orders-1","doc_count":12},{"key":"orders-2","doc_count":4}]}}}"#,
             ),
-            (200, r#"[{"epoch":"1","timestamp":"10:00:00","count":"4"}]"#),
         ]);
         worker
             .commands
@@ -1091,16 +1134,57 @@ mod tests {
         );
         let counts: Vec<String> = seen
             .try_iter()
-            .filter(|request| request.contains("/_cat/count/"))
+            .filter(|request| request.contains("_search"))
+            .collect();
+        assert_eq!(counts.len(), 1, "one count request, never one per index");
+        let request = &counts[0];
+        assert!(
+            request.starts_with("POST /*,-.*/_search?ignore_unavailable=true HTTP/1.1"),
+            "{request}"
+        );
+        assert!(
+            request.contains(r#""size":2"#) && request.contains(r#""field":"_index""#),
+            "the bucket size must cover every listed index: {request}"
+        );
+    }
+
+    // With no index listed there is nothing to count: a size-0 terms aggregation must not go out.
+    #[test]
+    fn list_indices_sends_no_count_request_for_an_empty_cluster() {
+        let (worker, seen) = connected(vec![(200, "[]"), (200, "[]")]);
+        worker
+            .commands
+            .send(EsCommand::ListIndices { request_id: 7 })
+            .unwrap();
+        let event = worker.events.recv_timeout(ANSWER_WITHIN).unwrap();
+        assert!(matches!(event, Event::EsListed { .. }), "{event:?}");
+        assert!(seen.try_iter().all(|request| !request.contains("_search")));
+    }
+
+    // A Cyrillic path must go out as UTF-8 percent-encoding and an existing `%20` or query string must
+    // stay untouched; raw bytes are mojibake and double-encoding breaks `%20`.
+    #[test]
+    fn non_ascii_path_bytes_are_percent_encoded_and_the_rest_is_kept() {
+        let (worker, seen) = connected(vec![(200, "{}"), (200, "{}")]);
+        worker
+            .commands
+            .send(EsCommand::Execute {
+                query_id: 1,
+                script: "GET /индекс/_search\nGET /a%20b?x=1".to_owned(),
+                allow_write: false,
+            })
+            .unwrap();
+        events_until(&worker, ended);
+        let lines: Vec<String> = seen
+            .try_iter()
             .map(|request| request.lines().next().unwrap_or_default().to_owned())
             .collect();
         assert_eq!(
-            counts,
+            lines,
             [
-                "GET /_cat/count/orders-1?format=json&h=count HTTP/1.1",
-                "GET /_cat/count/orders-2?format=json&h=count HTTP/1.1",
-            ],
-            "one count per listed index, never for the cluster's own"
+                "GET /%D0%B8%D0%BD%D0%B4%D0%B5%D0%BA%D1%81/_search HTTP/1.1",
+                "GET /a%20b?x=1 HTTP/1.1",
+            ]
         );
     }
 
