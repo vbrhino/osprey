@@ -11,7 +11,6 @@ use mssql_ui::db::catalog::{CatalogObject, Item, Node, ObjectKind};
 use mssql_ui::db::protocol::{Command, Event};
 use mssql_ui::db::worker::{WorkerHandle, spawn};
 use mssql_ui::model::result::{ColumnMeta, ResultSet};
-use tiberius::ColumnType;
 
 /// How long the server may take for one query, and how long it is given to stay silent.
 const QUERY_WITHIN: Duration = Duration::from_secs(30);
@@ -546,8 +545,8 @@ fn two_selects_in_one_batch_come_as_two_sets() {
     assert_eq!(columns_of(&events, 1)[0].name, "label");
     assert_eq!(
         columns_of(&events, 0)[0].type_name,
-        format!("{:?}", ColumnType::Int4),
-        "the server type in the driver's own words"
+        "int",
+        "filters and sort key on the SQL type name"
     );
     assert_eq!(chunk_of(&events, 0).cell(2, 0), Some("3"));
     assert_eq!(chunk_of(&events, 1).cell(0, 0), Some("x"));
