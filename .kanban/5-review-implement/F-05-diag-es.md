@@ -40,3 +40,4 @@ As an Elasticsearch user, I want shards, unassigned reasons and index settings a
 - 2026-11-11 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-11 23:34 kanban-flow: implement on sonnet
+- 2026-11-11 23:41 kanban-flow: STOPPED for the overseer: verify red after merge
