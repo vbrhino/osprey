@@ -110,13 +110,28 @@ pub fn parse_showplan(xml: &str) -> Result<Vec<Plan>, String> {
         .root_element()
         .descendants()
         .filter(|element| element.has_tag_name("StmtSimple"))
-        .map(|statement| Plan {
-            statement: attribute(statement, "StatementText"),
-            total_cost: number(statement, "StatementSubTreeCost"),
-            roots: rel_ops(statement).into_iter().map(node).collect(),
-            missing_indexes: missing_indexes(statement),
+        .map(|statement| {
+            let mut roots: Vec<PlanNode> = rel_ops(statement).into_iter().map(node).collect();
+            if let Some(first) = roots.first_mut() {
+                first.warnings.extend(plan_warnings(statement));
+            }
+            Plan {
+                statement: attribute(statement, "StatementText"),
+                total_cost: number(statement, "StatementSubTreeCost"),
+                roots,
+                missing_indexes: missing_indexes(statement),
+            }
         })
         .collect())
+}
+
+/// The element names under the `Warnings` of a statement's `QueryPlan`, where the server puts the
+/// warnings of the whole plan (`PlanAffectingConvert`, `MemoryGrantWarning`, `ColumnsWithNoStatistics`).
+/// They have no operator of their own, so [`parse_showplan`] shows them on the first root.
+fn plan_warnings(statement: Node<'_, '_>) -> Vec<String> {
+    child(statement, "QueryPlan")
+        .map(warnings)
+        .unwrap_or_default()
 }
 
 /// The `MissingIndexGroup`s of a statement; a group without a `MissingIndex` is skipped.
@@ -221,7 +236,7 @@ fn actual_rows(rel_op: Node<'_, '_>) -> Option<u64> {
     })
 }
 
-/// The element names under this operator's `Warnings` element, e.g. `NoJoinPredicate`.
+/// The element names under the `Warnings` element of an operator or a `QueryPlan`, e.g. `NoJoinPredicate`.
 fn warnings(rel_op: Node<'_, '_>) -> Vec<String> {
     child(rel_op, "Warnings")
         .into_iter()
@@ -709,5 +724,22 @@ mod tests {
     #[test]
     fn invalid_xml_is_an_error() {
         assert!(parse_showplan("<ShowPlanXML><Batch>").is_err());
+    }
+
+    // the server reports a conversion on the whole plan, not on an operator: without lifting it onto
+    // the tree the plan view never sees it
+    #[test]
+    fn plan_level_warnings_land_on_the_first_root_only() {
+        let xml = r#"<ShowPlanXML xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><BatchSequence><Batch><Statements>
+          <StmtSimple StatementText="SELECT 1" StatementSubTreeCost="1">
+            <QueryPlan>
+              <Warnings><PlanAffectingConvert ConvertIssue="Seek Plan" /></Warnings>
+              <RelOp NodeId="0" PhysicalOp="Table Scan" LogicalOp="Table Scan" EstimateRows="1" EstimatedTotalSubtreeCost="1" />
+              <RelOp NodeId="1" PhysicalOp="Table Scan" LogicalOp="Table Scan" EstimateRows="1" EstimatedTotalSubtreeCost="1" />
+            </QueryPlan>
+          </StmtSimple></Statements></Batch></BatchSequence></ShowPlanXML>"#;
+        let plans = parse_showplan(xml).expect("parses");
+        assert_eq!(plans[0].roots[0].warnings, ["PlanAffectingConvert"]);
+        assert!(plans[0].roots[1].warnings.is_empty());
     }
 }
