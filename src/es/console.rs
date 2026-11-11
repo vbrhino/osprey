@@ -1,5 +1,5 @@
-//! Dev Tools console text into requests: a `METHOD path` line at column 0 starts a request, the lines
-//! up to the next request line are its body, `#` and `//` lines are comments.
+//! Dev Tools console text into requests: a `METHOD path` line starts a request, the lines up to the
+//! next request line are its body, `#` and `//` lines are comments, `"""` strings become JSON strings.
 
 /// The HTTP method a console request line asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,7 +24,13 @@ pub struct EsRequest {
 pub fn parse_console(text: &str) -> Result<Vec<EsRequest>, String> {
     let mut requests: Vec<EsRequest> = Vec::new();
     let mut body: Vec<&str> = Vec::new();
+    let mut in_literal = false;
     for (index, line) in text.lines().enumerate() {
+        if in_literal {
+            in_literal = literal_open_after(line, in_literal);
+            body.push(line);
+            continue;
+        }
         if let Some((method, path)) = request_line(line) {
             if let Some(previous) = requests.last_mut() {
                 previous.body = take_body(&mut body);
@@ -48,6 +54,7 @@ pub fn parse_console(text: &str) -> Result<Vec<EsRequest>, String> {
             }
             continue;
         }
+        in_literal = literal_open_after(line, in_literal);
         body.push(line);
     }
     if let Some(previous) = requests.last_mut() {
@@ -56,9 +63,10 @@ pub fn parse_console(text: &str) -> Result<Vec<EsRequest>, String> {
     Ok(requests)
 }
 
-/// The method and path of a request line: a known method at column 0, whitespace, a path without spaces.
+/// The method and path of a request line: a known method, whitespace, a path without spaces; leading
+/// blanks are allowed.
 fn request_line(line: &str) -> Option<(Method, &str)> {
-    let (word, path) = line.split_once(char::is_whitespace)?;
+    let (word, path) = line.trim_start().split_once(char::is_whitespace)?;
     let path = path.trim();
     if path.is_empty() || path.contains(char::is_whitespace) {
         return None;
@@ -103,8 +111,45 @@ fn take_body(lines: &mut Vec<&str>) -> Option<String> {
     if lines.is_empty() {
         None
     } else {
-        Some(lines.join("\n"))
+        Some(quoted_literals(&lines.join("\n")))
     }
+}
+
+/// Whether a `"""` literal is still open at the end of `line`, given whether one was open at its start.
+fn literal_open_after(line: &str, open: bool) -> bool {
+    open ^ (line.matches("\"\"\"").count() % 2 == 1)
+}
+
+/// The body with every `"""…"""` literal outside a JSON string replaced by the JSON string of its text.
+fn quoted_literals(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut rest = body;
+    let mut in_string = false;
+    let mut escaped = false;
+    while let Some(c) = rest.chars().next() {
+        if !in_string
+            && let Some(inner) = rest.strip_prefix("\"\"\"")
+            && let Some(end) = inner.find("\"\"\"")
+        {
+            out.push_str(&serde_json::to_string(&inner[..end]).unwrap_or_default());
+            rest = &inner[end + 3..];
+            continue;
+        }
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+        } else if c == '"' {
+            in_string = true;
+        }
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    out
 }
 
 #[cfg(test)]
@@ -222,13 +267,28 @@ mod tests {
         assert_eq!(requests[0].body.as_deref(), Some("FOO bar\nGET"));
     }
 
-    // A request line starts at column 0: an indented method word is body text, otherwise a body line that
-    // mentions a method splits the request in two.
+    // Pasted Kibana requests are often indented; refusing `  GET /_cat/health` fails the script.
     #[test]
-    fn an_indented_method_word_is_not_a_request_line() {
-        let requests = parse_console("GET /a\n  GET /b").unwrap();
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].body.as_deref(), Some("  GET /b"));
+    fn an_indented_request_line_is_a_request_line() {
+        let requests = parse_console("  GET /_cat/health\n\tPOST /a").unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].path, "/_cat/health");
+        assert_eq!(requests[1].method, Method::Post);
+    }
+
+    // Kibana's `"""` strings reach Elasticsearch as JSON strings; sent raw they are x_content_parse_exception.
+    // A request-like or comment-like line inside one is text, not a request or a comment.
+    #[test]
+    fn a_triple_quoted_string_becomes_a_json_string() {
+        let requests = parse_console(
+            "POST /a/_search\n{\"q\": \"\"\"multi\nGET /x\n# keep\"\"\", \"s\": \"a\\\"b\"}\nGET /b",
+        )
+        .unwrap();
+        assert_eq!(requests.len(), 2);
+        let body: serde_json::Value =
+            serde_json::from_str(requests[0].body.as_deref().unwrap()).unwrap();
+        assert_eq!(body["q"], "multi\nGET /x\n# keep");
+        assert_eq!(body["s"], "a\"b");
     }
 
     // The query string belongs to the path: `/_cat/indices?v` asks for the verbose form.

@@ -74,11 +74,27 @@ impl TestIndex {
         index
     }
 
+    /// The index name as one URL path segment, non-ASCII bytes as `%XX`.
+    fn segment(&self) -> String {
+        self.name
+            .bytes()
+            .map(|byte| {
+                if byte.is_ascii() {
+                    char::from(byte).to_string()
+                } else {
+                    format!("%{byte:02X}")
+                }
+            })
+            .collect()
+    }
+
     /// Sends one request to `/<index><suffix>` and returns its status.
     fn call(&self, method: http::Method, suffix: &str, body: Option<&str>) -> u16 {
-        let mut builder = http::Request::builder()
-            .method(method)
-            .uri(format!("{}/{}{suffix}", self.config.base_url, self.name));
+        let mut builder = http::Request::builder().method(method).uri(format!(
+            "{}/{}{suffix}",
+            self.config.base_url,
+            self.segment()
+        ));
         if let Some(auth) = &self.config.auth {
             builder = builder.header("Authorization", auth);
         }
@@ -99,7 +115,11 @@ impl TestIndex {
         self.call(http::Method::POST, "/_refresh", None);
         let mut builder = http::Request::builder()
             .method(http::Method::GET)
-            .uri(format!("{}/{}/_count", self.config.base_url, self.name));
+            .uri(format!(
+                "{}/{}/_count",
+                self.config.base_url,
+                self.segment()
+            ));
         if let Some(auth) = &self.config.auth {
             builder = builder.header("Authorization", auth);
         }
@@ -278,6 +298,20 @@ fn list_indices_lists_the_test_index() {
         item.detail
     );
     assert!(items.iter().all(|item| !item.name.starts_with('.')));
+}
+
+// A Cyrillic index name must reach the cluster as UTF-8 percent-encoding; sent raw it is mojibake.
+#[test]
+#[ignore]
+fn a_non_ascii_index_name_reaches_the_cluster_intact() {
+    let Some(config) = live_server() else { return };
+    let index = TestIndex::new(&config, "индекс", &[r#"{"name":"alpha"}"#]);
+    let (worker, _) = connected(&config);
+    let events = run(&worker, &format!("GET /{}/_search", index.name), false);
+    assert!(
+        matches!(events.last(), Some(Event::QueryDone { total_rows, .. }) if *total_rows == 1),
+        "{events:?}"
+    );
 }
 
 // Expanding an index lists its fields by dotted path with their mapping types.
