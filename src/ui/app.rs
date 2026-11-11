@@ -514,6 +514,7 @@ impl App {
                 if let Some(link) = self.link_mut(profile_id) {
                     link.explorer.reset();
                     link.keys.reset();
+                    link.indices.reset();
                 }
                 self.databases.remove(&profile_id);
                 self.key_kinds.remove(&profile_id);
@@ -593,7 +594,13 @@ impl App {
                 }
                 return;
             }
-            Event::EsListed { .. } | Event::EsListFailed { .. } => {}
+            // A listing answer belongs to the index tree of its own connection.
+            Event::EsListed { .. } | Event::EsListFailed { .. } => {
+                if let Some(link) = self.link_mut(profile_id) {
+                    link.indices.apply(&event);
+                }
+                return;
+            }
         }
         if let Some(link) = self.link_mut(profile_id) {
             link.session.apply(event);

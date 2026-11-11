@@ -158,3 +158,93 @@ fn disconnect_and_cancel_reach_the_es_thread() {
     );
     assert!(app.link_index(31).is_none(), "the link is gone");
 }
+
+/// Draws one frame so the index tree asks for its listing, answers it with a single index `name`,
+/// and lets the app take the answer; returns the listing's request id.
+fn answer_listing(app: &mut App, sent: &Receiver<EsCommand>, events: &Sender<Event>, name: &str) {
+    frame(app, &egui::Context::default(), Vec::new());
+    let Some(EsCommand::ListIndices { request_id }) = sent
+        .try_iter()
+        .find(|command| matches!(command, EsCommand::ListIndices { .. }))
+    else {
+        panic!("the index tree asks for the indices");
+    };
+    events
+        .send(Event::EsListed {
+            request_id,
+            index: None,
+            items: vec![Item {
+                name: name.to_owned(),
+                detail: "index".to_owned(),
+            }],
+        })
+        .expect("the listing answer");
+    app.drain_events();
+}
+
+// The tree of an Elasticsearch profile must list its own indices, and a click must open the index
+// as a tab that runs its search on that connection's thread.
+#[test]
+fn the_index_tree_lists_indices_and_a_click_runs_the_search_of_one() {
+    let (mut app, workers) = app_on_es_workers();
+    let (sent, events, _cancel) = open_es(&mut app, &workers, es_profile(31, true));
+    answer_listing(&mut app, &sent, &events, "orders-2026");
+
+    let drawn = texts(|ui| app.show_panels(ui));
+    assert!(
+        drawn.iter().any(|shown| shown.contains("orders-2026")),
+        "the index hangs under its profile: {drawn:?}"
+    );
+
+    app.apply_tree_action(TreeAction::OpenIndex {
+        profile_id: 31,
+        index: "orders-2026".to_owned(),
+    });
+    assert_eq!(app.tabs.active().index.as_deref(), Some("orders-2026"));
+    let (script, allow_write) = sent_es_execute(&sent).expect("the search reached the thread");
+    assert_eq!(
+        script,
+        "GET /orders-2026/_search\n{\"size\": 1000, \"query\": {\"match_all\": {}}}"
+    );
+    assert!(!allow_write);
+}
+
+// A tree command must reach the thread of its own link, not whichever connection is on screen.
+#[test]
+fn a_tree_command_goes_to_the_thread_of_its_own_profile() {
+    let (mut app, workers) = app_on_es_workers();
+    let (sent, _events, _cancel) = open_es(&mut app, &workers, es_profile(31, true));
+
+    app.apply_tree_action(TreeAction::Es {
+        profile_id: 31,
+        command: EsCommand::ListIndices { request_id: 9 },
+    });
+
+    assert!(matches!(
+        sent.try_recv(),
+        Ok(EsCommand::ListIndices { request_id: 9 })
+    ));
+}
+
+// A new connection starts a new tree: indices of the cluster it replaced would be offered as if
+// they were the new cluster's.
+#[test]
+fn a_new_connection_resets_the_index_tree() {
+    let (mut app, workers) = app_on_es_workers();
+    let (sent, events, _cancel) = open_es(&mut app, &workers, es_profile(31, true));
+    answer_listing(&mut app, &sent, &events, "orders-2026");
+
+    events
+        .send(Event::Connected {
+            server: "Elasticsearch 8.15.0".to_owned(),
+        })
+        .expect("the connected answer");
+    app.drain_events();
+    frame(&mut app, &egui::Context::default(), Vec::new());
+
+    assert!(
+        sent.try_iter()
+            .any(|command| matches!(command, EsCommand::ListIndices { .. })),
+        "the tree asks for its indices again"
+    );
+}

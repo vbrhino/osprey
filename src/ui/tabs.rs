@@ -56,6 +56,8 @@ pub struct Tab {
     pub table: Option<TableQuery>,
     /// The key this tab shows, None for a tab that is not a key tab.
     pub key: Option<String>,
+    /// The index this tab searches, None for a tab that is not an index tab.
+    pub index: Option<String>,
     /// How this tab shows its rows: the column it sorts on, whether that descends, and the order
     /// the rows of its sets are drawn and copied and exported in.
     pub order: Option<(usize, bool, Vec<u32>)>,
@@ -195,6 +197,7 @@ impl Tabs {
             pinned: Vec::new(),
             table: None,
             key: None,
+            index: None,
             order: None,
         }
     }
@@ -241,6 +244,26 @@ impl Tabs {
         self.tabs.push(tab);
         self.active = index;
         index
+    }
+
+    /// Shows the tab of `profile_id` for `index`, adding one titled with the index and holding a
+    /// search of its first 1000 documents when no tab of that connection shows it yet; returns the
+    /// index of the tab shown.
+    pub fn open_index(&mut self, profile_id: i64, index: &str) -> usize {
+        if let Some(position) = self.tabs.iter().position(|tab| {
+            tab.profile_id == Some(profile_id) && tab.index.as_deref() == Some(index)
+        }) {
+            self.select(position);
+            return position;
+        }
+        let position = self.tabs.len();
+        let script =
+            format!("GET /{index}/_search\n{{\"size\": 1000, \"query\": {{\"match_all\": {{}}}}}}");
+        let mut tab = self.fresh_tab(index.to_owned(), script, Some(profile_id));
+        tab.index = Some(index.to_owned());
+        self.tabs.push(tab);
+        self.active = position;
+        position
     }
 
     /// Marks the active tab as running `query_id` for `profile_id`: its sets, plans and local sort
@@ -1081,6 +1104,23 @@ mod tests {
 
     // A key tab reused across connections, or a new tab for every click on the same key, either
     // mixes two servers' keys into one tab or fills the strip.
+    // An index tab is found again per connection, and its search is the first thousand documents:
+    // sharing it across connections would show another cluster's index.
+    #[test]
+    fn open_index_reuses_the_index_tab_of_its_connection_only() {
+        let mut tabs = Tabs::new(Vec::new());
+        let first = tabs.open_index(PROFILE, "orders");
+        let again = tabs.open_index(PROFILE, "orders");
+        let other_connection = tabs.open_index(OTHER, "orders");
+
+        assert_eq!(first, again);
+        assert_ne!(first, other_connection);
+        assert_eq!(
+            tabs.active().editor.text,
+            "GET /orders/_search\n{\"size\": 1000, \"query\": {\"match_all\": {}}}"
+        );
+    }
+
     #[test]
     fn open_key_reuses_the_key_tab_of_its_connection_only() {
         let mut tabs = Tabs::new(Vec::new());

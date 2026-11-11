@@ -31,6 +31,7 @@ use crate::ui::conn_tree::TreeAction;
 use crate::ui::explorer::{Explorer, ExplorerAction};
 use crate::ui::history::HistoryAction;
 use crate::ui::icons;
+use crate::ui::index_tree::IndexTree;
 use crate::ui::key_tree::KeyTree;
 use crate::ui::link::Backend;
 use crate::ui::profiles::{environment_color, profile_color};
@@ -423,6 +424,7 @@ fn new_link(handle: WorkerHandle, profile: Profile) -> Link {
         session: Session::default(),
         explorer: Explorer::new(),
         keys: KeyTree::new(),
+        indices: IndexTree::new(),
         favorites: BTreeMap::new(),
         confirm_writes: BTreeMap::new(),
         catalog: HashMap::new(),
