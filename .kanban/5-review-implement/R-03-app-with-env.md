@@ -47,3 +47,4 @@ As a tester, I want to start the real app on a store and keychain of my choosing
 - 2026-11-11 10:13 kanban-flow: STOPPED for the overseer: implement ended rc=1 (no report)
 - 2026-11-11 overseer: local session never started (rc=1); on the critical path, pinned to sonnet; back to 4-implement.
 - 2026-11-11 11:11 kanban-flow: implement on sonnet
+- 2026-11-11 11:15 kanban-flow: facets accept after 2 round(s) on sonnet; merged; functional review: overseer
