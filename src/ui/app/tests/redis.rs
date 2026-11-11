@@ -93,6 +93,7 @@ fn command_kind(command: &KvCommand) -> &'static str {
         KvCommand::Connect(_) => "Connect",
         KvCommand::Execute { .. } => "Execute",
         KvCommand::Scan { .. } => "Scan",
+        KvCommand::Analyse { .. } => "Analyse",
         KvCommand::Health => "Health",
         KvCommand::Disconnect => "Disconnect",
         KvCommand::Shutdown => "Shutdown",
@@ -579,4 +580,24 @@ fn a_redis_thread_that_ends_while_connecting_fails_the_connect_and_frees_the_pro
     );
     app.connect(profile);
     assert!(workers.last().is_some(), "Connect opens a new Redis thread");
+}
+
+// The Analyse button has to reach the Redis thread of the tab on screen with the default sample; a
+// tab left idle would show an analysis that never started.
+#[test]
+fn analyse_asks_the_redis_thread_for_the_default_sample() {
+    let (mut app, workers) = app_on_kv_workers();
+    let (sent, _events, _cancel) = open_redis(&mut app, &workers, redis_profile(7, true, "0"));
+
+    app.analyse();
+
+    let sample = sent.try_iter().find_map(|command| match command {
+        KvCommand::Analyse { sample, .. } => Some(sample),
+        _ => None,
+    });
+    assert_eq!(sample, Some(crate::kv::memory::DEFAULT_SAMPLE));
+    assert!(
+        matches!(app.tabs.active().status, Status::Running { .. }),
+        "the tab shows the analysis as running"
+    );
 }

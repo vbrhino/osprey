@@ -1153,3 +1153,97 @@ fn disconnecting_a_lost_connection_does_not_reopen_it() {
         "the closed link reopened: {events:?}"
     );
 }
+
+/// Sends an analysis of up to `sample` keys and returns its events up to `QueryDone` or `QueryFailed`.
+fn analyse(worker: &KvHandle, sample: usize) -> Vec<Event> {
+    worker
+        .commands
+        .send(KvCommand::Analyse {
+            query_id: QUERY_ID.fetch_add(1, Ordering::Relaxed),
+            sample,
+        })
+        .unwrap();
+    let mut events = Vec::new();
+    loop {
+        let event = worker.events.recv_timeout(QUERY_WITHIN).unwrap();
+        let ended = matches!(event, Event::QueryDone { .. } | Event::QueryFailed { .. });
+        events.push(event);
+        if ended {
+            return events;
+        }
+    }
+}
+
+// The largest key of a test set has to head the top-keys table, whatever order SCAN lists keys in,
+// and the summary has to say how many keys it sampled and that the totals are scaled.
+#[test]
+#[ignore]
+fn the_largest_key_of_a_test_set_ranks_first_in_the_analysis() {
+    let worker = connected(|_| {});
+    let prefix = "mssql-ui-test:analyse:";
+    let big = format!("{prefix}big");
+    seed(&worker, prefix, 30);
+    run(&worker, &format!("SETRANGE {big} 200000 x"), true);
+
+    let events = analyse(&worker, 10_000);
+    let rows: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Rows {
+                set_index, rows, ..
+            } => Some((*set_index, rows)),
+            _ => None,
+        })
+        .collect();
+    let top = rows
+        .iter()
+        .find(|(index, _)| *index == 2)
+        .map(|(_, set)| *set);
+    let summary = rows
+        .iter()
+        .find(|(index, _)| *index == 0)
+        .map(|(_, set)| *set);
+    assert_eq!(top.and_then(|set| set.cell(0, 1)), Some(big.as_str()));
+    let summary = summary.expect("the summary table");
+    assert!(
+        summary
+            .cell(0, 1)
+            .is_some_and(|note| note.contains("totals are"))
+    );
+    assert!(
+        summary
+            .cell(1, 1)
+            .is_some_and(|sample| sample.contains(" keys"))
+    );
+
+    unseed(&worker, prefix, 30);
+    clear(&worker, &[big.as_str()]);
+}
+
+// The analysis reads the flag between its SCAN rounds: a stopped analysis has to fail with
+// "cancelled" instead of reporting a part of the keyspace as if it were all of it.
+#[test]
+#[ignore]
+fn a_cancelled_analysis_reports_cancelled() {
+    let worker = connected(|_| {});
+    let prefix = "mssql-ui-test:cancelled-analysis:";
+    seed(&worker, prefix, SEED_CANCEL);
+
+    let answered = Arc::new(AtomicBool::new(false));
+    let raising = {
+        let cancel = Arc::clone(&worker.cancel);
+        let answered = Arc::clone(&answered);
+        std::thread::spawn(move || {
+            while !answered.load(Ordering::Relaxed) {
+                cancel.store(true, Ordering::Relaxed);
+                std::hint::spin_loop();
+            }
+        })
+    };
+    let events = analyse(&worker, 10_000);
+    answered.store(true, Ordering::Relaxed);
+    raising.join().unwrap();
+
+    assert_eq!(failure(&events), "cancelled");
+    unseed(&worker, prefix, SEED_CANCEL);
+}
