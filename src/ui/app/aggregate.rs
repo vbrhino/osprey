@@ -4,6 +4,7 @@
 use crate::model::aggregate::{Aggregate, aggregate, describe};
 use crate::ui::grid::Selection;
 
+use super::filter;
 use super::sort::order_of;
 use super::{App, ResultsTab, set_of, slot_index};
 
@@ -22,6 +23,8 @@ pub(super) struct Asking {
     to: Selection,
     /// The column and direction the rows are ordered by; display rows mean other cells after a sort.
     sorted: Option<(usize, bool)>,
+    /// The filter the rows are drawn under; display rows mean other cells after it changes.
+    filter: Option<u64>,
 }
 
 /// What an aggregate thread reports back: the ask it answers, and the aggregate it found.
@@ -58,7 +61,7 @@ impl App {
         };
         let query_id = self.active_query_id();
         let tab = self.tabs.active();
-        let order = order_of(tab, self.sorted_slot, slot);
+        let order = order_of(tab, self.sorted_slot, self.filtered.as_ref(), slot);
         let asking = Asking {
             tab: tab.id,
             query_id,
@@ -69,6 +72,7 @@ impl App {
                 (Some(_), Some((col, descending, _))) => Some((*col, *descending)),
                 _ => None,
             },
+            filter: filter::serial_of(tab, self.sorted_slot, self.filtered.as_ref(), slot),
         };
         if self
             .aggregate

@@ -6,7 +6,7 @@ use crate::model::sort::{sort_order, value_kind};
 use crate::ui::session::Status;
 use crate::ui::tabs::Tab;
 
-use super::{App, ResultsTab, set_of};
+use super::{App, ResultsTab, filter, set_of};
 
 /// What the app waits a sort thread for: the tab and the result tab its header was clicked in, the
 /// query those rows came from, and the column and direction they were asked to be ordered in.
@@ -144,16 +144,19 @@ impl App {
     }
 }
 
-/// The row order to draw `slot` of `tab` with: the tab's permutation, and only while it was
-/// computed for that set.
-pub(super) fn order_of(
-    tab: &Tab,
+/// The row order to draw `slot` of `tab` with: the rows its filter kept, in the order they were
+/// filtered in, else the tab's permutation, and only while it was computed for that set.
+pub(super) fn order_of<'a>(
+    tab: &'a Tab,
     sorted_slot: Option<(u64, ResultsTab)>,
+    filtered: Option<&'a filter::Answer>,
     slot: ResultsTab,
-) -> Option<&[u32]> {
-    (sorted_slot == Some((tab.id, slot)))
-        .then(|| tab.order.as_ref().map(|(_, _, order)| order.as_slice()))
-        .flatten()
+) -> Option<&'a [u32]> {
+    filter::order_in(tab, sorted_slot, filtered, slot).or_else(|| {
+        (sorted_slot == Some((tab.id, slot)))
+            .then(|| tab.order.as_ref().map(|(_, _, order)| order.as_slice()))
+            .flatten()
+    })
 }
 
 /// The row of the set behind display row `row`; None when the order does not reach that row.

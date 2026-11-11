@@ -909,6 +909,7 @@ mod diag;
 mod env;
 mod es;
 mod export;
+mod filter;
 mod gate;
 mod health;
 mod index_tabs;

@@ -493,6 +493,9 @@ impl App {
         }
         ui.separator();
 
+        self.open_filter_on_shortcut(ui);
+        self.show_filter_box(ui);
+        self.sync_filter(ui.ctx());
         match self.tab {
             ResultsTab::Plan => {
                 for plan in &self.tabs.active().plans {
@@ -573,14 +576,16 @@ impl App {
         };
         // the arrow in a header marks the order these rows are drawn in: a table or index tab's
         // comes from its query, a free query tab's from the order this set was sorted into.
-        let order = order_of(tab, self.sorted_slot, slot);
-        let sorted = match order {
-            Some(_) => tab
-                .order
-                .as_ref()
-                .map(|&(column, descending, _)| (column, descending)),
-            None => tab
-                .table
+        let order = order_of(tab, self.sorted_slot, self.filtered.as_ref(), slot);
+        let local = (self.sorted_slot == Some((tab.id, slot)))
+            .then(|| {
+                tab.order
+                    .as_ref()
+                    .map(|&(column, descending, _)| (column, descending))
+            })
+            .flatten();
+        let sorted = local.or_else(|| {
+            tab.table
                 .as_ref()
                 .and_then(|table| table.order.as_ref())
                 .or_else(|| tab.index.as_ref().and_then(|query| query.order.as_ref()))
@@ -589,8 +594,8 @@ impl App {
                         .iter()
                         .position(|held| held.name.eq_ignore_ascii_case(column))
                         .map(|column| (column, *descending))
-                }),
-        };
+                })
+        });
         let (cell, asked) = show_grid(
             ui,
             set,
