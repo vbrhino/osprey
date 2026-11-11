@@ -19,6 +19,7 @@ use crate::ui::tabs::Tab;
 use crate::ui::theme;
 
 use super::now_ms;
+use super::plan_ai::EXPLAIN_WITH_AI;
 use super::plan_file::OPEN_PLAN;
 use super::run::TAB_GONE;
 use super::sort::{local_sort, order_of};
@@ -513,8 +514,17 @@ impl App {
         match self.tab {
             ResultsTab::Plan if self.plan_compare.is_some() => self.show_compare(ui),
             ResultsTab::Plan => {
-                for plan in &self.tabs.active().plans {
+                let mut explain = None;
+                for (index, plan) in self.tabs.active().plans.iter().enumerate() {
                     show_plan(ui, plan);
+                    if ui.button(EXPLAIN_WITH_AI).clicked() {
+                        explain = Some(index);
+                    }
+                }
+                if let Some(plan) =
+                    explain.and_then(|index| self.tabs.active().plans.get(index).cloned())
+                {
+                    self.explain_plan_with_ai(&plan);
                 }
             }
             ResultsTab::Set(_) | ResultsTab::Pinned(_) => self.show_slot(ui, self.tab),

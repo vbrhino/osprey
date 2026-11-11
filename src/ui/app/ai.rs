@@ -63,21 +63,34 @@ impl App {
     /// Asks `provider_id` to do `task` for the tab on screen. A provider the profile may not use is
     /// refused before a context is read or a command started, so nothing of this session reaches it.
     pub(super) fn ask_ai(&mut self, task: Task, include_rows: bool, provider_id: i64) {
-        let Some(provider) = self
+        let Some(provider) = self.permitted_provider(provider_id) else {
+            return;
+        };
+        let context = self.ai_context(include_rows);
+        let prompt = prompt(&task, &context);
+        self.start_ai_request(provider, prompt);
+    }
+
+    /// The provider `provider_id` when the store holds it and the profile may use it; otherwise
+    /// None, with the reason in the status line.
+    pub(super) fn permitted_provider(&mut self, provider_id: i64) -> Option<AiProvider> {
+        let provider = self
             .ai_providers
             .iter()
-            .find(|provider| provider.id == Some(provider_id))
-        else {
+            .find(|provider| provider.id == Some(provider_id));
+        let Some(provider) = provider else {
             self.ai_error = Some(PROVIDER_GONE.to_owned());
-            return;
+            return None;
         };
         if self.ai_local_only() && !provider.local {
             self.ai_error = Some(LOCAL_ONLY.to_owned());
-            return;
+            return None;
         }
-        let provider = provider.clone();
-        let context = self.ai_context(include_rows);
-        let prompt = prompt(&task, &context);
+        Some(provider.clone())
+    }
+
+    /// Sends `prompt` to `provider` as the request the panel follows from now on.
+    pub(super) fn start_ai_request(&mut self, provider: AiProvider, prompt: String) {
         self.ai_request_id += 1;
         let request_id = self.ai_request_id;
         let sent = self.send_ai(AiCommand::Run {
@@ -90,6 +103,48 @@ impl App {
         }
         self.ai_panel.started(request_id);
         self.ai_error = None;
+    }
+
+    /// The provider a request from outside the panel goes to: the default of the ones this profile
+    /// may ask, else the first of them; None, with the reason in the status line, when there is none.
+    pub(super) fn default_provider(&mut self) -> Option<AiProvider> {
+        let providers = allowed_providers(&self.ai_providers, self.ai_local_only());
+        let chosen = providers
+            .iter()
+            .find(|provider| provider.is_default)
+            .or(providers.first())
+            .map(|provider| (*provider).clone());
+        if chosen.is_none() {
+            self.ai_error = Some(
+                if self.ai_providers.is_empty() {
+                    PROVIDER_GONE
+                } else {
+                    LOCAL_ONLY
+                }
+                .to_owned(),
+            );
+        }
+        chosen
+    }
+
+    /// The context of a plan: where it ran and whether that connection is read-only, nothing of the
+    /// editor, the last error or the results.
+    pub(super) fn plan_context(&self) -> AiContext {
+        let link = self
+            .links
+            .iter()
+            .find(|link| Some(link_id(link)) == self.active);
+        build(&ContextInput {
+            database: link.and_then(|link| link.session.context.as_ref()),
+            environment: link.map(|link| link.profile.environment),
+            read_only: link.is_some_and(|link| link.profile.cfg.read_only),
+            sql: "",
+            selection: None,
+            last_error: None,
+            catalog: &[],
+            result: None,
+            include_rows: false,
+        })
     }
 
     /// Sends `command` to the AI thread; false when that thread is gone, said in the status line

@@ -233,6 +233,8 @@ pub struct App {
     plan_files: plan_file::PlanFiles,
     /// The two plans set side by side in the results area, while a comparison is open.
     plan_compare: Option<plan_compare::Compare>,
+    /// The prompt that explains a plan, shown until the user sends or drops it.
+    plan_prompt: Option<plan_ai::PlanPrompt>,
     /// The script the result sets of the tab on screen came from; an `INSERT` export names its
     /// table after it.
     query_sql: Option<String>,
@@ -415,6 +417,7 @@ impl App {
             plan_error: None,
             plan_files: plan_file::PlanFiles::default(),
             plan_compare: None,
+            plan_prompt: None,
             query_sql: None,
             cell: Vec::new(),
             filter_focus: None,
@@ -1116,6 +1119,7 @@ impl eframe::App for App {
         }
         self.show_confirm(ui);
         self.show_settings(ui);
+        self.show_plan_prompt(ui.ctx());
         self.show_profile_form(ui.ctx());
         self.show_delete_question(ui.ctx());
         self.show_password_prompt(ui.ctx());
@@ -1139,6 +1143,7 @@ mod export;
 mod filter;
 mod health;
 mod panels;
+mod plan_ai;
 mod plan_compare;
 mod plan_file;
 mod run;
