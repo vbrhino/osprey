@@ -1,6 +1,6 @@
 //! Drawing an execution plan tree.
 
-use crate::model::plan::{Plan, PlanNode};
+use crate::model::plan::{MissingIndex, Plan, PlanNode};
 use crate::ui::icons;
 
 /// An actual row count this far above or below the estimate is drawn in red.
@@ -26,9 +26,31 @@ pub fn show_plan(ui: &mut egui::Ui, plan: &Plan) {
     let first_line = plan.statement.lines().next().unwrap_or_default();
     ui.label(egui::RichText::new(first_line).monospace())
         .on_hover_text(&plan.statement);
+    for hint in &plan.missing_indexes {
+        show_missing_index(ui, hint);
+    }
     for root in &plan.roots {
         show_node(ui, root, plan.total_cost);
     }
+}
+
+/// A banner with the optimiser's estimated gain and the `CREATE INDEX` it asks for; the button copies
+/// the statement and nothing runs it.
+fn show_missing_index(ui: &mut egui::Ui, hint: &MissingIndex) {
+    let ddl = hint.ddl();
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(format!(
+                "{} Missing index, estimated impact {:.1}%",
+                icons::WARNING,
+                hint.impact
+            ));
+            if ui.button(format!("{} Copy", icons::COPY)).clicked() {
+                ui.ctx().copy_text(ddl.clone());
+            }
+        });
+        ui.label(egui::RichText::new(&ddl).monospace());
+    });
 }
 
 /// Draws one operator: its line, the share of the cost it spent itself, then the operators below it.
@@ -150,6 +172,18 @@ mod tests {
             statement: "SELECT id, total\nFROM dbo.orders".to_owned(),
             total_cost: 10.0,
             roots,
+            missing_indexes: Vec::new(),
+        }
+    }
+
+    /// A hint on `dbo.orders` with these key columns.
+    fn hint(impact: f64, equality: &str) -> MissingIndex {
+        MissingIndex {
+            impact,
+            table: "[dbo].[orders]".to_owned(),
+            equality: vec![equality.to_owned()],
+            inequality: Vec::new(),
+            include: Vec::new(),
         }
     }
 
@@ -460,5 +494,84 @@ mod tests {
             }),
             "{drawn:?}"
         );
+    }
+
+    // the banner is the whole feature: a hinted plan must show every hint with its impact and DDL, an
+    // unhinted plan nothing
+    #[test]
+    fn every_hint_is_listed_with_impact_and_ddl_and_none_without() {
+        let ctx = context();
+        let mut hinted = plan(vec![operator("Table Scan")]);
+        hinted.missing_indexes = vec![hint(85.5, "[customer_id]"), hint(12.0, "[status]")];
+        let drawn = frame(&ctx, &hinted, &[]);
+        for text in [
+            "estimated impact 85.5%",
+            "estimated impact 12.0%",
+            "([customer_id])",
+            "([status])",
+        ] {
+            assert!(
+                drawn.iter().any(|(run, _, _)| run.contains(text)),
+                "{text}: {drawn:?}"
+            );
+        }
+        let plain = frame(&ctx, &plan(vec![operator("Table Scan")]), &[]);
+        assert!(
+            !plain
+                .iter()
+                .any(|(run, _, _)| run.contains("Missing index")),
+            "{plain:?}"
+        );
+    }
+
+    // the button must put the DDL on the clipboard, and only there
+    #[test]
+    fn the_copy_button_copies_the_ddl() {
+        let ctx = context();
+        let mut hinted = plan(Vec::new());
+        hinted.missing_indexes = vec![hint(50.0, "[customer_id]")];
+        let drawn = frame(&ctx, &hinted, &[]);
+        let button = drawn
+            .iter()
+            .find(|(run, _, _)| run.contains("Copy"))
+            .expect("copy button")
+            .2
+            .center();
+        let click = |pressed| egui::Event::PointerButton {
+            pos: button,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut copied = String::new();
+        for events in [
+            vec![egui::Event::PointerMoved(button)],
+            vec![click(true)],
+            vec![click(false)],
+        ] {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_max(
+                        egui::Pos2::ZERO,
+                        egui::pos2(800.0, 600.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| show_plan(ui, &hinted),
+            );
+            copied.push_str(
+                &output
+                    .platform_output
+                    .commands
+                    .iter()
+                    .filter_map(|command| match command {
+                        egui::OutputCommand::CopyText(text) => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<String>(),
+            );
+        }
+        assert_eq!(copied, hinted.missing_indexes[0].ddl());
     }
 }

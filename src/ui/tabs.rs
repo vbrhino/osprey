@@ -523,6 +523,7 @@ mod tests {
             statement: "SELECT 1".into(),
             total_cost: 1.0,
             roots: Vec::new(),
+            missing_indexes: Vec::new(),
         }
     }
 
