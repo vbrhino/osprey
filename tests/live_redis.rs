@@ -543,6 +543,59 @@ fn get_and_hgetall_come_back_as_their_own_tables() {
     clear(&worker, &[key, hash]);
 }
 
+// The bundled diagnostics run on a read-only profile as they are: header comments included, the
+// slow-log threshold behind the entries as a second set, one row per client and per command.
+#[test]
+#[ignore]
+fn the_bundled_diagnostics_run_on_a_read_only_profile() {
+    let admin = connected(|_| {});
+    let before = outline(&run(&admin, "CONFIG GET slowlog-log-slower-than", false))[1].clone();
+    let before = before.rsplit(',').next().unwrap_or("10000").to_owned();
+    run(&admin, "CONFIG SET slowlog-log-slower-than 0", true);
+    run(&admin, "PING", false);
+    let guarded = connected(|cfg| cfg.read_only = true);
+
+    let diagnostics = |name: &str| {
+        mssql_ui::diag::load(mssql_ui::engine::Kind::Redis, None)
+            .into_iter()
+            .find(|d| d.title == name)
+            .unwrap_or_else(|| panic!("no diagnostic {name}"))
+            .text
+    };
+
+    let slow = outline(&run(&guarded, &diagnostics("Slow log"), false));
+    assert_eq!(
+        slow[0], "set 0 id:int,time:,duration_us:int,command:,client:",
+        "{slow:?}"
+    );
+    assert!(slow[1].contains(",PING,"), "{slow:?}");
+    assert_eq!(slow[2], "set 1 field:,value:", "{slow:?}");
+    assert_eq!(slow[3], "rows 1 slowlog-log-slower-than,0", "{slow:?}");
+
+    let clients = outline(&run(&guarded, &diagnostics("Clients"), false));
+    assert!(clients[0].starts_with("set 0 id:,addr:"), "{clients:?}");
+    assert!(clients[0].contains(",cmd:"), "{clients:?}");
+    assert!(clients[1].contains("client|list"), "{clients:?}");
+
+    let stats = outline(&run(&guarded, &diagnostics("Command stats"), false));
+    assert_eq!(
+        stats[0], "set 0 command:,calls:int,usec:int,usec_per_call:float",
+        "{stats:?}"
+    );
+    assert!(
+        stats[1].starts_with("rows 0 ping,") || stats[1].contains(" | ping,"),
+        "{stats:?}"
+    );
+
+    let config = outline(&run(&guarded, &diagnostics("Configuration"), false));
+    assert_eq!(config[0], "set 0 field:,value:", "{config:?}");
+    run(
+        &admin,
+        &format!("CONFIG SET slowlog-log-slower-than {before}"),
+        true,
+    );
+}
+
 // A line the parser refuses ends the script: the user reading the grid cannot tell which of the
 // lines behind it ran, so none of them may.
 #[test]
