@@ -6,7 +6,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::ai::{AI_THREAD_STOPPED, LOCAL_ONLY, PROVIDER_GONE};
-use super::connection::PASSWORD_NOT_TOUCHED;
+use super::connection::{PASSWORD_NOT_TOUCHED, THREAD_STOPPED};
 use super::panels::HISTORY_LIMIT;
 use super::view::{
     AI_TAB, CANCEL, CANCELLING, CONNECTIONS_WIDTH, HISTORY_TAB, OVERRIDE, PLAN_TAB, READ_ONLY,

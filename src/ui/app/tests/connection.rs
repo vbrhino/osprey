@@ -859,3 +859,27 @@ fn connecting_an_open_profile_reuses_its_link_and_its_worker() {
         "the connection keeps the session it had"
     );
 }
+
+// A connected link whose thread ends while it runs nothing has no tab to fail: unless its own
+// session says so, the user keeps a connection that looks fine and does nothing.
+#[test]
+fn a_connected_link_whose_thread_ended_says_so_without_a_running_query() {
+    let (mut app, sent, events) = app_on_test_channels();
+    events
+        .send(Event::Connected {
+            server: SERVER.to_owned(),
+        })
+        .unwrap();
+    app.drain_events();
+    sent.try_iter().for_each(drop);
+    drop((sent, events));
+
+    app.drain_events();
+
+    assert_eq!(
+        link(&app).session.status,
+        Status::Failed(THREAD_STOPPED.to_owned())
+    );
+    let drawn = texts(|ui| app.show_status(ui));
+    assert!(names(&drawn, THREAD_STOPPED), "{drawn:?}");
+}

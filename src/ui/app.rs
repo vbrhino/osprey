@@ -1,7 +1,7 @@
 //! The application window: the panes, the connections it keeps open, and the threads behind them.
 
 use std::collections::HashMap;
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::CreationContext;
@@ -407,16 +407,28 @@ impl App {
 
     /// Hands every event that arrived since the last frame to the link that sent it: the tree first,
     /// then the tab that ran its query and the state of its connection. Every link drains its own
-    /// channel, so the rows of a query on one connection are read while another runs its own.
+    /// channel, so the rows of a query on one connection are read while another runs its own. A
+    /// channel whose thread is gone ends its link after the events it still held.
     fn drain_events(&mut self) {
         let mut arrived: Vec<(i64, Event)> = Vec::new();
+        let mut stopped: Vec<i64> = Vec::new();
         for link in &self.links {
-            while let Ok(event) = link.events().try_recv() {
-                arrived.push((link_id(link), event));
+            loop {
+                match link.events().try_recv() {
+                    Ok(event) => arrived.push((link_id(link), event)),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        stopped.push(link_id(link));
+                        break;
+                    }
+                }
             }
         }
         for (profile_id, event) in arrived {
             self.apply_event(profile_id, event);
+        }
+        for profile_id in stopped {
+            self.channel_closed(profile_id);
         }
     }
 

@@ -35,6 +35,9 @@ const PASSWORD_NOT_STORED: &str = "Password not stored: no keychain on this syst
 /// form pre-fills for a SQL Server connection.
 const DEFAULT_PORT: u16 = 1433;
 
+/// What a connection and its running tab say when the thread of that connection is gone.
+pub(super) const THREAD_STOPPED: &str = "the connection thread stopped";
+
 /// Names the modal that asks about removing a profile, so its state survives across frames.
 const DELETE_MODAL: &str = "profile-delete";
 
@@ -359,7 +362,25 @@ impl App {
     /// What a stopped thread leaves behind: the session of its connection says so, and so does the
     /// tab that was running its query.
     pub(super) fn thread_stopped(&mut self, profile_id: i64) {
-        self.fail_link(profile_id, "the connection thread stopped".to_owned());
+        self.fail_link(profile_id, THREAD_STOPPED.to_owned());
+    }
+
+    /// Answers the event channel of `profile_id` closing. A link that never connected fails its
+    /// connect the way a refused one does, so it stops waiting and Connect can try again; the
+    /// password of the session stays, nothing says it was wrong. A connected link stays with the
+    /// failure on show, set once: the channel reports closed on every frame after.
+    pub(super) fn channel_closed(&mut self, profile_id: i64) {
+        let Some(link) = self.link(profile_id) else {
+            return;
+        };
+        if link.session.server.is_none() {
+            self.profile_error = Some(THREAD_STOPPED.to_owned());
+            self.connect_error
+                .insert(profile_id, THREAD_STOPPED.to_owned());
+            self.close_link(profile_id);
+        } else if link.session.status != Status::Failed(THREAD_STOPPED.to_owned()) {
+            self.thread_stopped(profile_id);
+        }
     }
 
     /// Ends the query the connection of `profile_id` was running as failed with `message`, in its

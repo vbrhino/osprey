@@ -25,6 +25,7 @@ rfd = "=0.18.0"
 roxmltree = "=0.21.2"
 redis = { version = "=1.8.1", default-features = false, features = ["tls-rustls", "tls-rustls-insecure", "tls-rustls-webpki-roots"] }
 ureq = { version = "=3.4.3", default-features = false, features = ["rustls"] }
+rustls = { version = "=0.23.46", default-features = false, features = ["std", "aws_lc_rs"] }
 
 [dev-dependencies]
 egui_kittest = { version = "=0.37.0", features = ["eframe", "snapshot", "wgpu"] }
