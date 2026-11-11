@@ -1,0 +1,108 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+          - target: x86_64-pc-windows-msvc
+            os: windows-2022
+          - target: aarch64-apple-darwin
+            os: macos-14
+          - target: x86_64-apple-darwin
+            os: macos-13
+    runs-on: ${{ matrix.os }}
+    env:
+      TAG: ${{ github.ref_name }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4.2.2
+      - name: Install GUI build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libgl1-mesa-dev libdbus-1-dev pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2.7.7
+        with:
+          key: ${{ matrix.target }}
+      - run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          name="mssql-ui-${TAG}-${TARGET}"
+          mkdir -p "dist/${name}"
+          cp "target/${TARGET}/release/mssql-ui" "dist/${name}/"
+          cp packaging/linux/mssql-ui.desktop "dist/${name}/"
+          cp assets/icon/icon-256.png "dist/${name}/mssql-ui.png"
+          tar -C dist -czf "${name}.tar.gz" "${name}"
+          echo "ASSET=${name}.tar.gz" >> "$GITHUB_ENV"
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          name="mssql-ui-${TAG}-${TARGET}"
+          mkdir -p "dist/${name}"
+          cp "target/${TARGET}/release/mssql-ui.exe" "dist/${name}/"
+          cd dist
+          7z a -tzip "../${name}.zip" "${name}"
+          echo "ASSET=${name}.zip" >> "$GITHUB_ENV"
+
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          name="mssql-ui-${TAG}-${TARGET}"
+          app="dist/${name}/mssql-ui.app"
+          mkdir -p "${app}/Contents/MacOS" "${app}/Contents/Resources"
+          cp "target/${TARGET}/release/mssql-ui" "${app}/Contents/MacOS/"
+          sed "s/__VERSION__/${TAG#v}/g" packaging/macos/Info.plist > "${app}/Contents/Info.plist"
+          iconset="$(mktemp -d)/icon.iconset"
+          mkdir "${iconset}"
+          for size in 16 32 128 256 512; do
+            sips -z "${size}" "${size}" assets/icon/icon-1024.png --out "${iconset}/icon_${size}x${size}.png"
+            sips -z "$((size * 2))" "$((size * 2))" assets/icon/icon-1024.png --out "${iconset}/icon_${size}x${size}@2x.png"
+          done
+          iconutil -c icns "${iconset}" -o "${app}/Contents/Resources/icon.icns"
+          ditto -c -k --keepParent "${app}" "${name}.zip"
+          echo "ASSET=${name}.zip" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4.6.2
+        with:
+          name: ${{ matrix.target }}
+          path: ${{ env.ASSET }}
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4.3.0
+        with:
+          path: assets
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          cd assets
+          sha256sum * > SHA256SUMS
+      - uses: softprops/action-gh-release@v2.2.2
+        with:
+          files: assets/*
+          generate_release_notes: true

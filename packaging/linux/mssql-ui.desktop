@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=mssql-ui
+Comment=Desktop client for SQL Server, Elasticsearch and Redis
+Exec=mssql-ui
+Icon=mssql-ui
+Terminal=false
+Categories=Development;Database;
