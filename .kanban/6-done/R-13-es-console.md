@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: []
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -26,10 +26,10 @@ As a user, I want to type requests as in Kibana Dev Tools, so that what I know w
 
 ## Acceptance criteria
 
-- [ ] `parse_console("GET /orders/_search\n{\"size\": 1}")` → one `EsRequest { Get, "/orders/_search", Some("{\"size\": 1}") }`; a path without leading `/` gets one; method case-insensitive
-- [ ] two requests separated by blank lines; a request without body → `None`; body lines kept as written (NDJSON stays multi-line), trailing blank lines trimmed
-- [ ] `#` and `//` lines outside a body are skipped; text before the first request line (other than comments/blank) → `Err` naming the line number; an unknown method word at column 0 is body text of the previous request
-- [ ] query string kept in `path` (`/_cat/indices?v`)
+- [x] `parse_console("GET /orders/_search\n{\"size\": 1}")` → one `EsRequest { Get, "/orders/_search", Some("{\"size\": 1}") }`; a path without leading `/` gets one; method case-insensitive
+- [x] two requests separated by blank lines; a request without body → `None`; body lines kept as written (NDJSON stays multi-line), trailing blank lines trimmed
+- [x] `#` and `//` lines outside a body are skipped; text before the first request line (other than comments/blank) → `Err` naming the line number; an unknown method word at column 0 is body text of the previous request
+- [x] query string kept in `path` (`/_cat/indices?v`)
 
 ## Artifacts
 
@@ -44,3 +44,4 @@ As a user, I want to type requests as in Kibana Dev Tools, so that what I know w
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-11 10:20 kanban-flow: implement on local
 - 2026-11-11 10:30 kanban-flow: facets accept after 1 round(s) on sonnet; merged; functional review: overseer
+- 2026-11-11 11:11 overseer: functional accept — console parse per AC → 6-done
