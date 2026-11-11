@@ -12,7 +12,7 @@ use redis::{ConnectionLike, ErrorKind, RedisError, Value};
 use crate::conn::config::DbKey;
 use crate::db::catalog::Item;
 use crate::db::protocol::Event;
-use crate::kv::command::parse_line;
+use crate::kv::command::{is_comment, parse_line};
 use crate::kv::health;
 use crate::kv::protocol::{KvCommand, KvConfig};
 use crate::kv::readonly::check_read_only;
@@ -435,7 +435,7 @@ fn execute(
             failed = Some(CANCELLED.to_owned());
             break;
         }
-        if line.trim_start().starts_with('#') {
+        if is_comment(line) {
             continue;
         }
         let args = match parse_line(line) {

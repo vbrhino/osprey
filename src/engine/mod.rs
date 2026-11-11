@@ -4,7 +4,7 @@ pub mod health;
 
 use crate::es::console::parse_console;
 use crate::es::readonly::check_read_only as check_es_request;
-use crate::kv::command::parse_line;
+use crate::kv::command::{is_comment, parse_line};
 use crate::kv::readonly::check_read_only as check_kv_command;
 use crate::sql::readonly::{Refused, check_read_only as check_sql_script};
 
@@ -109,11 +109,11 @@ impl Kind {
     }
 }
 
-/// Ok when every line of `script` that is not blank or a `#` comment only reads; a line that is not a command counts as a
-/// write, because the Redis gate has no backstop to fall back on.
+/// Ok when every line of `script` that is not blank or a `#` comment only reads; a line that is
+/// not a command counts as a write, because the Redis gate has no backstop to fall back on.
 fn check_kv_script(script: &str) -> Result<(), Refused> {
     for line in script.lines().map(str::trim) {
-        if line.is_empty() || line.starts_with('#') {
+        if line.is_empty() || is_comment(line) {
             continue;
         }
         match parse_line(line) {

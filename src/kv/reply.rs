@@ -14,8 +14,8 @@ const MEMBER_SCORE: [(&str, &str); 2] = [("member", ""), ("score", "float")];
 
 /// The reply of `args` as a table: `SLOWLOG GET` one row per entry (`id`, `time`, `duration_us`,
 /// `command`, `client`); `CLIENT LIST` one row per client with its `key=value` fields as columns;
-/// `INFO commandstats` `command`, `calls`, `usec`, `usec_per_call`; scalars one cell `value`; HGETALL/CONFIG GET pairs `field`,`value`;
-/// a `WITHSCORES` reply `member`,`score`; XRANGE `id`,`field`,`value`; other arrays `#`,`value`;
+/// `INFO commandstats` `command`, `calls`, `usec`, `usec_per_call`; scalars one cell `value`;
+/// HGETALL/CONFIG GET pairs `field`,`value`; a `WITHSCORES` reply `member`,`score`; XRANGE `id`,`field`,`value`; other arrays `#`,`value`;
 /// nested collections as one line of text; nil as a NULL cell. A server error is not shaped here.
 pub fn shape(args: &[String], reply: &Value) -> ResultSet {
     match reply {
@@ -116,7 +116,7 @@ fn list_set(items: &[Value]) -> ResultSet {
     set
 }
 
-/// `SLOWLOG GET`: entries `[id, unix seconds, microseconds, [argument, …], client address, client name]`.
+/// `SLOWLOG GET`: entries `[id, unix seconds, microseconds, [argument, …], client address, name]`.
 fn slowlog_set(entries: &[Value]) -> ResultSet {
     let mut set = ResultSet::new(columns(&[
         ("id", "int"),
@@ -131,11 +131,13 @@ fn slowlog_set(entries: &[Value]) -> ResultSet {
             _ => &[],
         };
         push_cell(&mut set, parts.first());
-        let seconds = match parts.get(1) {
-            Some(Value::Int(seconds)) => Some(*seconds),
+        let stamp = match parts.get(1) {
+            Some(Value::Int(seconds)) => chrono::DateTime::from_timestamp(*seconds, 0),
             _ => None,
         };
-        let _ = set.push_cell(|out| seconds.is_some_and(|seconds| write_utc(out, seconds)));
+        let _ = set.push_cell(|out| {
+            stamp.is_some_and(|stamp| write!(out, "{}", stamp.format("%Y-%m-%d %H:%M:%S")).is_ok())
+        });
         push_cell(&mut set, parts.get(2));
         let _ = set.push_cell(|out| match parts.get(3) {
             Some(Value::Array(words)) => {
@@ -150,22 +152,16 @@ fn slowlog_set(entries: &[Value]) -> ResultSet {
             _ => false,
         });
         let _ = set.push_cell(|out| {
-            let mut client = String::new();
-            if !parts
-                .get(4)
-                .is_some_and(|addr| write_value(&mut client, addr))
-            {
+            if !parts.get(4).is_some_and(|addr| write_value(out, addr)) {
                 return false;
             }
-            let mut name = String::new();
-            if parts
-                .get(5)
-                .is_some_and(|name_value| write_value(&mut name, name_value))
+            if let Some(Value::BulkString(name)) = parts.get(5)
                 && !name.is_empty()
             {
-                let _ = write!(client, " ({name})");
+                out.push_str(" (");
+                write_bytes(out, name);
+                out.push(')');
             }
-            out.push_str(&client);
             true
         });
     }
@@ -253,34 +249,6 @@ fn text_of(value: &Value) -> String {
     let mut out = String::new();
     write_value(&mut out, value);
     out
-}
-
-/// `seconds` since the Unix epoch as `YYYY-MM-DD HH:MM:SS` UTC.
-fn write_utc(out: &mut String, seconds: i64) -> bool {
-    let days = seconds.div_euclid(86_400);
-    let rest = seconds.rem_euclid(86_400);
-    let shifted = days + 719_468;
-    let era = shifted.div_euclid(146_097);
-    let day_of_era = shifted.rem_euclid(146_097);
-    let year_of_era =
-        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_part = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month_part + 2) / 5 + 1;
-    let month = if month_part < 10 {
-        month_part + 3
-    } else {
-        month_part - 9
-    };
-    let year = year_of_era + era * 400 + i64::from(month <= 2);
-    let _ = write!(
-        out,
-        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}",
-        rest / 3_600,
-        rest % 3_600 / 60,
-        rest % 60
-    );
-    true
 }
 
 /// XRANGE/XREVRANGE: every entry `[id, [field, value, …]]` gives one row per field.
@@ -681,6 +649,23 @@ mod tests {
         );
     }
 
+    // A pre-4.0 entry has no client, an out-of-range time or a non-array command is not a date or a
+    // command line, and an empty log is a header with no rows: none may panic or invent a cell.
+    #[test]
+    fn slowlog_entries_with_missing_parts_keep_null_cells() {
+        let short = Value::Array(vec![Value::Array(vec![
+            Value::Int(1),
+            Value::Int(i64::MAX),
+            Value::Int(5),
+            bulk("not-an-array"),
+        ])]);
+        let set = shape(&args("SLOWLOG GET"), &short);
+        assert_eq!(rows(&set), [vec![Some("1"), None, Some("5"), None, None]]);
+        let set = shape(&args("SLOWLOG GET"), &Value::Array(vec![]));
+        assert_eq!(names(&set).len(), 5);
+        assert_eq!(set.row_count(), 0);
+    }
+
     // CLIENT LIST is one text line per client; clients with different field sets (older servers,
     // modules) must still line up under the same column, with NULL where a client has no such field.
     #[test]
@@ -721,6 +706,23 @@ mod tests {
                 vec![Some("client|list"), Some("2"), Some("9"), Some("4.50")],
             ]
         );
+    }
+
+    // RESP2 sends INFO as a bulk string, the section name is typed in any case, and a value with
+    // `=` in it stays whole.
+    #[test]
+    fn bulk_replies_and_lowercase_arguments_shape_too() {
+        let stats = shape(
+            &args("info CommandStats"),
+            &bulk("# Commandstats\r\ncmdstat_get:calls=1,usec=2\r\n"),
+        );
+        assert_eq!(
+            rows(&stats),
+            [vec![Some("get"), Some("1"), Some("2"), None]]
+        );
+        let clients = shape(&args("client list"), &bulk("id=1 name=a=b\n"));
+        assert_eq!(rows(&clients), [vec![Some("1"), Some("a=b")]]);
+        assert_eq!(shape(&args("CLIENT LIST"), &bulk("")).row_count(), 0);
     }
 
     // Every TYPE has its own read; a type this app does not know asks for TYPE instead of a wrong command.

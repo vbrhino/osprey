@@ -200,7 +200,13 @@ mod tests {
     #[test]
     fn the_bundled_scripts_are_listed_for_their_own_engine_only() {
         assert_eq!(load(Kind::Mssql, None).len(), 2);
-        assert_eq!(load(Kind::Redis, None).len(), 4);
+        let redis = load(Kind::Redis, None);
+        let titles: Vec<&str> = redis.iter().map(|d| d.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            ["Slow log", "Clients", "Command stats", "Configuration"]
+        );
+        assert_eq!(redis[2].delta_key.as_deref(), Some("command"));
         assert_eq!(load(Kind::Elastic, None), []);
     }
 
