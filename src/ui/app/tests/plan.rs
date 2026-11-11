@@ -849,7 +849,7 @@ fn dropped_plan_files_open_and_other_files_are_left_alone() {
     assert_eq!(app.plan_error, None);
 }
 
-fn upper_dialog() -> Option<std::path::PathBuf> {
+fn chosen_plan() -> Option<std::path::PathBuf> {
     Some(plan_path("dialog.sqlplan"))
 }
 
@@ -890,7 +890,7 @@ fn the_dialogs_open_and_save_only_when_a_file_is_chosen() {
     let written = std::fs::read(&saved).expect("the saved file");
     std::fs::write(plan_path("dialog.sqlplan"), &written).expect("the plan file");
     std::fs::remove_file(&saved).ok();
-    app.plan_files.dialog.open_file = upper_dialog;
+    app.plan_files.dialog.open_file = chosen_plan;
     app.open_plan_dialog();
     std::fs::remove_file(plan_path("dialog.sqlplan")).ok();
     assert_eq!(app.tabs.saved().len(), tabs + 1);
