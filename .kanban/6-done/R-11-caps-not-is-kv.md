@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [R-10]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -26,9 +26,9 @@ As the developer, I want the app to ask what an engine can do, so that a third e
 
 ## Acceptance criteria
 
-- [ ] `grep -rn 'is_kv' src` is empty; `Link::kind()` and an app helper `tab_caps() -> Caps` (the active tab's link kind, Mssql caps when no link) exist
-- [ ] each former branch asks the matching cap (explain, ai, completion, palette, databases, catalog, table_tabs) or, where it sends an engine-specific command, matches on `Backend` in `ui/link.rs`
-- [ ] behaviour unchanged: all existing tests pass by name and count
+- [x] `grep -rn 'is_kv' src` is empty; `Link::kind()` and an app helper `tab_caps() -> Caps` (the active tab's link kind, Mssql caps when no link) exist
+- [x] each former branch asks the matching cap (explain, ai, completion, palette, databases, catalog, table_tabs) or, where it sends an engine-specific command, matches on `Backend` in `ui/link.rs`
+- [x] behaviour unchanged: all existing tests pass by name and count
 
 ## Artifacts
 
@@ -45,3 +45,4 @@ As the developer, I want the app to ask what an engine can do, so that a third e
 - 2026-11-11 14:07 kanban-flow: implement on local
 - 2026-11-11 14:14 kanban-flow: STOPPED for the overseer: no convergence after 3 rounds (architecture)
 - 2026-11-11 overseer: overrule the r3 architecture findings: conn_tree.rs is outside this card's boundary (tree choice → Z-03/R-19), the `Kind::Redis => kv, _ => sql` wildcards are R-12's scope; the rework sessions made no commits. Merged by hand; build green.
+- 2026-11-11 14:50 overseer: functional accept — is_kv gone; overrule noted → 6-done
