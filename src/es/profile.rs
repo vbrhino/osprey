@@ -12,7 +12,7 @@ const NO_PROFILE: &str =
 
 /// `script` with `"profile": true` set in the body of every `_search` request; the text of a script
 /// that does not parse, and of a request whose body is not a JSON object, stays as it is.
-pub fn with_profile(script: &str) -> String {
+pub(crate) fn with_profile(script: &str) -> String {
     let Ok(requests) = parse_console(script) else {
         return script.to_owned();
     };
@@ -228,18 +228,50 @@ mod tests {
         }
     }
 
-    // Every shard is its own tree: its percent is of its own root time, not of the sum over the shards.
+    // Percent is of the shard's own roots over all its searches, not of one root or of all shards; a shard
+    // with no time gives 0.0, not NaN; depth keeps indenting below the first child level.
     #[test]
-    fn percent_is_per_shard() {
+    fn percent_is_per_shard_and_depth_indents() {
         let node =
             |nanos| json!({"type": "TermQuery", "description": "a:b", "time_in_nanos": nanos});
+        let deep = json!({"type": "A", "time_in_nanos": 4_000, "children": [
+            {"type": "B", "time_in_nanos": 1, "children": [{"type": "C", "time_in_nanos": 1}]}
+        ]});
         let body = json!({"profile": {"shards": [
-            {"id": "s0", "searches": [{"query": [node(1_000)]}]},
-            {"id": "s1", "searches": [{"query": [node(9_000)]}]}
+            {"id": "s0", "searches": [{"query": [node(1_000)]}, {"query": [node(3_000)]}]},
+            {"id": "s1", "searches": [{"query": [node(9_000)]}]},
+            {"id": "s2", "searches": [{"query": [node(0)]}]},
+            {"id": "s3", "searches": [{"query": [deep]}]}
         ]}});
         let set = profile_set(&body);
-        assert_eq!(set.cell(0, 4), Some("100.0"));
-        assert_eq!(set.cell(1, 4), Some("100.0"));
+        assert_eq!(set.cell(0, 4), Some("25.0"));
+        assert_eq!(set.cell(1, 4), Some("75.0"));
+        assert_eq!(set.cell(2, 4), Some("100.0"));
+        assert_eq!(set.cell(3, 4), Some("0.0"));
+        assert_eq!(set.cell(6, 1), Some("    C"));
+    }
+
+    // Only `"profile": true` on a search asks for the tree: false, a string or a non-search path would
+    // add an unwanted message set to a normal search.
+    #[test]
+    fn only_true_on_a_search_asks_for_the_profile() {
+        let req = |path: &str, body: &str| EsRequest {
+            method: Method::Post,
+            path: path.to_owned(),
+            body: Some(body.to_owned()),
+        };
+        assert!(asks_profile(&req("/a/_search", "{\"profile\":true}")));
+        assert!(!asks_profile(&req("/a/_search", "{\"profile\":false}")));
+        assert!(!asks_profile(&req("/a/_search", "{\"profile\":\"true\"}")));
+        assert!(!asks_profile(&req("/a/_count", "{\"profile\":true}")));
+    }
+
+    // A script that does not parse goes out as typed, and an existing `"profile": false` is overridden.
+    #[test]
+    fn with_profile_keeps_unparsable_text_and_overrides_false() {
+        assert_eq!(with_profile("oops\nGET /a"), "oops\nGET /a");
+        let sent = parse_console(&with_profile("GET /a/_search\n{\"profile\":false}")).unwrap();
+        assert_eq!(sent[0].body.as_deref(), Some("{\"profile\":true}"));
     }
 
     // The toggle adds the flag to the sent search and leaves other requests and non-object bodies alone:

@@ -614,10 +614,21 @@ mod tests {
             path: "/orders/_search".to_owned(),
             body: body.map(str::to_owned),
         };
-        let body = json!({"hits": {"hits": [{"_id": "1"}]}});
-        assert_eq!(shape(&req(Some("{\"profile\":true}")), &body).len(), 2);
+        let body = json!({
+            "hits": {"hits": [{"_id": "1"}]},
+            "profile": {"shards": [{"id": "s0", "searches": [{"query": [{
+                "type": "BooleanQuery", "description": "a b", "time_in_nanos": 2_000,
+                "children": [
+                    {"type": "TermQuery", "description": "a", "time_in_nanos": 1_000},
+                    {"type": "TermQuery", "description": "b", "time_in_nanos": 1_000}
+                ]
+            }]}]}]}
+        });
         let sets = shape(&req(Some("{\"profile\":true}")), &body);
-        assert_eq!(sets[1].columns()[0].name, "message");
+        assert_eq!(sets.len(), 2);
+        assert_eq!(sets[0].columns()[1].name, "_id");
+        assert_eq!(sets[1].columns()[3].name, "time_ms");
+        assert_eq!(sets[1].row_count(), 3);
         assert_eq!(shape(&req(Some("{}")), &body).len(), 1);
     }
 

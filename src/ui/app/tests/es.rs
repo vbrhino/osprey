@@ -413,3 +413,25 @@ fn the_profile_toggle_profiles_the_sent_search_and_leaves_the_editor_text() {
             .any(|entry| entry.sql == "GET /orders/_search")
     );
 }
+
+// The toggle is per run, not per script text: off, the search goes out as typed; on, a connection that
+// is not Elasticsearch must not get its SQL rewritten and shows no Profile checkbox.
+#[test]
+fn the_profile_toggle_is_off_by_default_and_only_for_elasticsearch() {
+    let (mut app, workers) = app_on_es_workers();
+    let (sent, _events, _cancel) = open_es(&mut app, &workers, es_profile(31, true));
+    app.run("GET /orders/_search".to_owned());
+    let (script, _) = sent_es_execute(&sent).expect("the search reached the thread");
+    assert_eq!(script, "GET /orders/_search");
+
+    let (mut sql_app, sql_sent, _events) = app_on_test_channels();
+    link_mut(&mut sql_app).session.server = Some("Microsoft SQL Server 2022".to_owned());
+    sql_app.profile_search = true;
+    let drawn = texts(|ui| sql_app.show_editor_bar(ui));
+    assert!(!drawn.iter().any(|shown| shown == "Profile"), "{drawn:?}");
+    sql_app.run("SELECT 1".to_owned());
+    let Ok(Command::Execute { sql, .. }) = sql_sent.try_recv() else {
+        panic!("the SQL run goes out");
+    };
+    assert_eq!(sql, "SELECT 1");
+}
