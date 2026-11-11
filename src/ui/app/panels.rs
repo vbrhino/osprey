@@ -75,8 +75,10 @@ impl App {
                 // The rows of a table become a tab of their own later; until then the SELECT the
                 // tree would run is what reaches the editor.
                 let table = TableRef { schema, name };
-                let sql = select_top_sql(&database, &table);
-                self.tabs.active().editor.set_text(sql);
+                self.tabs
+                    .active()
+                    .editor
+                    .set_text(select_top_sql(&database, &table));
             }
             ExplorerAction::ToggleFavorite { database, table } => {
                 self.toggle_favorite(&database, &table);

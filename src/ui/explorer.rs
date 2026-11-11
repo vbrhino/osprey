@@ -207,7 +207,11 @@ impl Explorer {
             .id_salt(Node::Databases)
             .default_open(true)
             .show(ui, |ui| self.show_children(ui, Node::Databases, frame));
-        self.retry_toggled(&response.header_response, || Node::Databases, frame);
+        self.retry_toggled(
+            response.header_response.changed(),
+            || Node::Databases,
+            frame,
+        );
     }
 
     /// Asks for `node` when this frame opened it, then draws its children.
@@ -312,7 +316,7 @@ impl Explorer {
             }
         });
         self.retry_toggled(
-            &response.header_response,
+            response.header_response.changed(),
             || Node::Schemas {
                 database: database.name.clone(),
             },
@@ -362,7 +366,7 @@ impl Explorer {
                             self.show_children(ui, node, frame);
                         });
                     self.retry_toggled(
-                        &response.header_response,
+                        response.header_response.changed(),
                         || Node::Objects {
                             database: database.to_owned(),
                             schema: schema.to_owned(),
@@ -409,7 +413,11 @@ impl Explorer {
                 header.response.container_context_menu(|ui| {
                     object_menu(ui, database, schema, name, starred, frame);
                 });
-                self.retry_toggled(&arrow, || columns_node(database, schema, name), frame);
+                self.retry_toggled(
+                    arrow.clicked(),
+                    || columns_node(database, schema, name),
+                    frame,
+                );
             }
             ObjectKind::Procedure | ObjectKind::Function => {
                 let response = ui.add(egui::Label::new(name).sense(egui::Sense::click()));
@@ -426,15 +434,11 @@ impl Explorer {
     }
 
     /// A header that was just collapsed or expanded and whose last answer failed asks again; while
-    /// a header stays open the error stays on screen and no query goes out. `node` is built only on
-    /// a toggle, the only frame this can do anything.
-    fn retry_toggled(
-        &mut self,
-        header: &egui::Response,
-        node: impl FnOnce() -> Node,
-        frame: &mut Frame<'_>,
-    ) {
-        if !header.changed() {
+    /// a header stays open the error stays on screen and no query goes out. `toggled` is what the
+    /// header's own arrow reported, `node` is built only on a toggle, the only frame this can do
+    /// anything.
+    fn retry_toggled(&mut self, toggled: bool, node: impl FnOnce() -> Node, frame: &mut Frame<'_>) {
+        if !toggled {
             return;
         }
         if let Some(command) = self.retry(&node()) {
@@ -687,7 +691,12 @@ mod tests {
     }
 
     /// One frame of the tree in `ctx`, with `events` as its only input.
-    fn frame(explorer: &mut Explorer, ctx: &egui::Context, events: Vec<egui::Event>) -> Drawn {
+    fn frame(
+        explorer: &mut Explorer,
+        ctx: &egui::Context,
+        favorites: &BTreeMap<String, Vec<TableRef>>,
+        events: Vec<egui::Event>,
+    ) -> Drawn {
         let mut actions = Vec::new();
         let output = ctx.run_ui(
             egui::RawInput {
@@ -699,7 +708,7 @@ mod tests {
                 events,
                 ..Default::default()
             },
-            |ui| actions = explorer.show(ui, None, &BTreeMap::new(), &BTreeMap::new()),
+            |ui| actions = explorer.show(ui, None, favorites, &BTreeMap::new()),
         );
         let painted = output
             .shapes
@@ -730,6 +739,7 @@ mod tests {
                     Node::Schemas { .. } => vec![item("dbo")],
                     Node::Objects { kind, .. } => match *kind {
                         ObjectKind::Table => vec![item("Orders")],
+                        ObjectKind::View => vec![item("RecentOrders")],
                         _ => Vec::new(),
                     },
                     Node::Columns { .. } => vec![item("OrderId")],
@@ -741,13 +751,30 @@ mod tests {
 
     /// A press and a release of the primary button at `pos`.
     fn click_at(pos: egui::Pos2) -> Vec<egui::Event> {
-        let button = |pressed| egui::Event::PointerButton {
+        button_at(pos, egui::PointerButton::Primary)
+    }
+
+    /// A press and a release of the right button at `pos`: what opens a context menu.
+    fn right_click_at(pos: egui::Pos2) -> Vec<egui::Event> {
+        button_at(pos, egui::PointerButton::Secondary)
+    }
+
+    /// A press and a release of `button` at `pos`.
+    fn button_at(pos: egui::Pos2, button: egui::PointerButton) -> Vec<egui::Event> {
+        let pressed = |pressed| egui::Event::PointerButton {
             pos,
             pressed,
-            button: egui::PointerButton::Primary,
+            button,
             modifiers: egui::Modifiers::NONE,
         };
-        vec![button(true), button(false)]
+        vec![pressed(true), pressed(false)]
+    }
+
+    /// The point that hits the arrow in front of the `name` text: the arrow owns the indent before
+    /// it, and nothing else in the row.
+    fn arrow_of(ctx: &egui::Context, name: &egui::Rect) -> egui::Pos2 {
+        let indent = ctx.global_style().spacing.indent;
+        egui::pos2(name.left() - indent / 2.0, name.center().y)
     }
 
     /// A context that draws a branch open the frame it is opened: egui tweens a branch open over
@@ -759,17 +786,83 @@ mod tests {
         ctx
     }
 
-    /// The tree opened down to its `Tables` branch, with the frame that draws the `Orders` row.
-    fn tree_at_the_table(ctx: &egui::Context, explorer: &mut Explorer) -> Drawn {
-        let mut drawn = frame(explorer, ctx, Vec::new());
+    /// The tree opened down to the `branch` of `dbo` in `Sales`, with the frame that draws the rows
+    /// that branch lists.
+    fn tree_at(
+        ctx: &egui::Context,
+        explorer: &mut Explorer,
+        favorites: &BTreeMap<String, Vec<TableRef>>,
+        branch: &str,
+    ) -> Drawn {
+        let mut drawn = frame(explorer, ctx, favorites, Vec::new());
         answer(explorer, &drawn);
-        for header in ["Sales", "dbo", "Tables"] {
-            drawn = frame(explorer, ctx, Vec::new());
+        for header in ["Sales", "dbo", branch] {
+            drawn = frame(explorer, ctx, favorites, Vec::new());
             let opened = drawn.center(header);
-            drawn = frame(explorer, ctx, click_at(opened));
+            drawn = frame(explorer, ctx, favorites, click_at(opened));
             answer(explorer, &drawn);
         }
-        frame(explorer, ctx, Vec::new())
+        frame(explorer, ctx, favorites, Vec::new())
+    }
+
+    /// The starred tables of `Sales` with one starred table, and the tree opened to its `Favorites`
+    /// branch, with the frame that draws the starred row.
+    fn tree_at_a_starred_table(
+        ctx: &egui::Context,
+        explorer: &mut Explorer,
+        favorites: &BTreeMap<String, Vec<TableRef>>,
+    ) -> Drawn {
+        let mut drawn = frame(explorer, ctx, favorites, Vec::new());
+        answer(explorer, &drawn);
+        drawn = frame(explorer, ctx, favorites, Vec::new());
+        let database = drawn.center("Sales");
+        drawn = frame(explorer, ctx, favorites, click_at(database));
+        answer(explorer, &drawn);
+        drawn = frame(explorer, ctx, favorites, Vec::new());
+        let starred = drawn.center(&format!("{} {FAVORITES}", icons::STAR));
+        frame(explorer, ctx, favorites, click_at(starred))
+    }
+
+    /// The `OpenTable`s of a frame, by the parts they carry.
+    fn opened(drawn: &Drawn) -> Vec<(&str, &str, &str)> {
+        drawn
+            .actions
+            .iter()
+            .filter_map(|action| match action {
+                ExplorerAction::OpenTable {
+                    database,
+                    schema,
+                    name,
+                } => Some((database.as_str(), schema.as_str(), name.as_str())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The nodes a frame asked the catalog for.
+    fn asked(drawn: &Drawn) -> Vec<Node> {
+        drawn
+            .actions
+            .iter()
+            .filter_map(|action| match action {
+                ExplorerAction::Send(Command::Explore { node, .. }) => Some(node.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Answers every catalog query `drawn` asked for with `message`.
+    fn fail(explorer: &mut Explorer, drawn: &Drawn, message: &str) {
+        for action in &drawn.actions {
+            if let ExplorerAction::Send(Command::Explore { request_id, node }) = action {
+                let failure = Event::ExploreFailed {
+                    request_id: *request_id,
+                    node: node.clone(),
+                    message: message.to_owned(),
+                };
+                explorer.apply(&failure);
+            }
+        }
     }
 
     // an open node is drawn every frame: asking again each frame queues a catalog query per frame
@@ -1063,33 +1156,44 @@ mod tests {
     #[test]
     fn a_click_on_a_table_name_asks_to_open_it() {
         let ctx = ctx_without_animation();
+        let favorites = BTreeMap::new();
         let mut explorer = Explorer::new();
-        let drawn = tree_at_the_table(&ctx, &mut explorer);
+        let drawn = tree_at(&ctx, &mut explorer, &favorites, "Tables");
 
-        let drawn = frame(&mut explorer, &ctx, click_at(drawn.center("Orders")));
+        // the columns are loaded and the branch closed again first: a toggle there asks for
+        // nothing, so only the columns on screen give it away
+        let arrow = arrow_of(&ctx, &drawn.rect("Orders"));
+        let drawn = frame(&mut explorer, &ctx, &favorites, click_at(arrow));
+        answer(&mut explorer, &drawn);
+        let drawn = frame(&mut explorer, &ctx, &favorites, Vec::new());
+        assert!(
+            drawn.texts().contains(&"OrderId"),
+            "the arrow opened the columns"
+        );
+        let drawn = frame(&mut explorer, &ctx, &favorites, click_at(arrow));
+        assert!(
+            !drawn.texts().contains(&"OrderId"),
+            "the arrow closed them again"
+        );
 
-        let opened: Vec<(&str, &str, &str)> = drawn
-            .actions
-            .iter()
-            .filter_map(|action| match action {
-                ExplorerAction::OpenTable {
-                    database,
-                    schema,
-                    name,
-                } => Some((database.as_str(), schema.as_str(), name.as_str())),
-                _ => None,
-            })
-            .collect();
+        let name = drawn.center("Orders");
+        let clicked = frame(&mut explorer, &ctx, &favorites, click_at(name));
+        let drawn = frame(&mut explorer, &ctx, &favorites, Vec::new());
+
         assert_eq!(
-            opened,
+            opened(&clicked),
             [("Sales", "dbo", "Orders")],
             "one OpenTable with the parts of the clicked row"
         );
         assert!(
-            !drawn
+            clicked
                 .actions
                 .iter()
-                .any(|action| matches!(action, ExplorerAction::Send(_))),
+                .all(|action| matches!(action, ExplorerAction::OpenTable { .. })),
+            "a click on the name asks for nothing else"
+        );
+        assert!(
+            !drawn.texts().contains(&"OrderId"),
             "a click on the name does not open the columns"
         );
     }
@@ -1099,30 +1203,109 @@ mod tests {
     #[test]
     fn a_click_on_the_arrow_asks_for_the_columns() {
         let ctx = ctx_without_animation();
+        let favorites = BTreeMap::new();
         let mut explorer = Explorer::new();
-        let drawn = tree_at_the_table(&ctx, &mut explorer);
+        let drawn = tree_at(&ctx, &mut explorer, &favorites, "Tables");
 
-        let name = drawn.rect("Orders");
-        // the arrow owns the indent in front of the name, and nothing else in the row
-        let indent = ctx.global_style().spacing.indent;
-        let arrow = egui::pos2(name.left() - indent / 2.0, name.center().y);
-        let drawn = frame(&mut explorer, &ctx, click_at(arrow));
+        let arrow = arrow_of(&ctx, &drawn.rect("Orders"));
+        let drawn = frame(&mut explorer, &ctx, &favorites, click_at(arrow));
 
-        let asked: Vec<Node> = drawn
-            .actions
-            .iter()
-            .filter_map(|action| match action {
-                ExplorerAction::Send(Command::Explore { node, .. }) => Some(node.clone()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(asked, [columns_node("Sales", "dbo", "Orders")]);
+        assert_eq!(asked(&drawn), [columns_node("Sales", "dbo", "Orders")]);
         assert!(
-            !drawn
-                .actions
-                .iter()
-                .any(|action| matches!(action, ExplorerAction::OpenTable { .. })),
+            opened(&drawn).is_empty(),
             "a click on the arrow opens no table"
         );
+    }
+
+    // a table whose columns failed is retried by its arrow, and by the toggle alone: wired to
+    // another response of the new header it is never retried, or retried every frame its header
+    // stays open.
+    #[test]
+    fn the_arrow_retries_a_failed_column_list_once() {
+        let ctx = ctx_without_animation();
+        let favorites = BTreeMap::new();
+        let mut explorer = Explorer::new();
+        let drawn = tree_at(&ctx, &mut explorer, &favorites, "Tables");
+
+        let arrow = arrow_of(&ctx, &drawn.rect("Orders"));
+        let drawn = frame(&mut explorer, &ctx, &favorites, click_at(arrow));
+        fail(&mut explorer, &drawn, "permission denied");
+
+        let drawn = frame(&mut explorer, &ctx, &favorites, Vec::new());
+        assert!(
+            drawn.texts().contains(&"permission denied"),
+            "the failure is shown: {:?}",
+            drawn.texts()
+        );
+        assert!(
+            asked(&drawn).is_empty(),
+            "a header that stays open asks for nothing"
+        );
+
+        let drawn = frame(&mut explorer, &ctx, &favorites, click_at(arrow));
+        assert_eq!(
+            asked(&drawn),
+            [columns_node("Sales", "dbo", "Orders")],
+            "the toggle asks again"
+        );
+    }
+
+    // a view reads rows like a table does: a shared arm that splits, or one that only lets tables
+    // through, leaves views no way in but the context menu.
+    #[test]
+    fn a_click_on_a_view_name_asks_to_open_it() {
+        let ctx = ctx_without_animation();
+        let favorites = BTreeMap::new();
+        let mut explorer = Explorer::new();
+        let drawn = tree_at(&ctx, &mut explorer, &favorites, "Views");
+
+        let name = drawn.center("RecentOrders");
+        let drawn = frame(&mut explorer, &ctx, &favorites, click_at(name));
+
+        assert_eq!(opened(&drawn), [("Sales", "dbo", "RecentOrders")]);
+    }
+
+    // a starred table is a row drawn by a second site: a click that only works in the Tables branch
+    // leaves the Favorites branch a label nothing happens on.
+    #[test]
+    fn a_click_on_a_starred_table_name_asks_to_open_it() {
+        let ctx = ctx_without_animation();
+        let mut favorites: BTreeMap<String, Vec<TableRef>> = BTreeMap::new();
+        favorites.insert("Sales".to_owned(), vec![table_ref("sales", "Invoice")]);
+        let mut explorer = Explorer::new();
+        let drawn = tree_at_a_starred_table(&ctx, &mut explorer, &favorites);
+
+        // a starred row paints its star in front of the name, in one label
+        let name = drawn.center(&format!("{}Invoice", icons::STAR));
+        let drawn = frame(&mut explorer, &ctx, &favorites, click_at(name));
+
+        assert_eq!(opened(&drawn), [("Sales", "sales", "Invoice")]);
+    }
+
+    // the menu is where the SELECT, the star and the source live now that a click opens the rows:
+    // a menu hung on the wrong response of the new header stops opening on a right click.
+    #[test]
+    fn right_clicking_a_table_row_opens_its_menu() {
+        let ctx = ctx_without_animation();
+        let favorites = BTreeMap::new();
+        let mut explorer = Explorer::new();
+        let drawn = tree_at(&ctx, &mut explorer, &favorites, "Tables");
+
+        let name = drawn.center("Orders");
+        frame(&mut explorer, &ctx, &favorites, right_click_at(name));
+        let drawn = frame(&mut explorer, &ctx, &favorites, Vec::new());
+
+        for entry in [
+            "Select top 1000",
+            &format!("{} Copy name", icons::COPY),
+            &format!("{} {FAVORITE}", icons::STAR),
+            SCRIPT_DEFINITION,
+        ] {
+            assert!(
+                drawn.texts().contains(&entry),
+                "{entry}: {:?}",
+                drawn.texts()
+            );
+        }
     }
 }
