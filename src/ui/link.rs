@@ -23,9 +23,10 @@ pub enum Backend {
 
 /// Everything the app holds for one open connection.
 pub struct Link {
-    /// The profile the connection was made from, kept without its password; None while the
-    /// connection was not made from a stored profile.
-    pub profile: Option<Profile>,
+    /// The profile the connection was made from, kept without its password. A link exists only
+    /// while its profile is open, so the profile it was made from is always known; a profile the
+    /// store has no row for yet carries no id.
+    pub profile: Profile,
     /// The thread the connection runs on.
     pub backend: Backend,
     /// State of the connection and the query it last started.

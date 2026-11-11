@@ -6,7 +6,7 @@ use super::*;
 fn the_override_toggle_asks_once_and_sends_allow_write_for_that_run_only() {
     let (mut app, sent, events) = app_on_test_channels();
     connect_as(&mut app, Environment::Acceptance, true, "reporting");
-    app.link.override_on = true;
+    link_mut(&mut app).override_on = true;
 
     app.run("INSERT INTO t VALUES (1)".to_owned());
     assert!(
@@ -14,7 +14,7 @@ fn the_override_toggle_asks_once_and_sends_allow_write_for_that_run_only() {
         "an override is asked for before it runs"
     );
     assert!(
-        !app.link.override_on,
+        !link_mut(&mut app).override_on,
         "the toggle is spent by the run it was asked for"
     );
     assert_eq!(
@@ -54,7 +54,10 @@ fn cancelling_the_dialog_sends_and_records_nothing() {
     let key = test_key("reporting");
     events.send(Event::ContextChanged(key.clone())).unwrap();
     app.drain_events();
-    assert!(app.confirm_writes_on(), "prod asks before it writes");
+    assert!(
+        app.confirm_writes_on(APP_PROFILE),
+        "prod asks before it writes"
+    );
 
     app.run("DELETE FROM t".to_owned());
     assert_eq!(
@@ -129,13 +132,7 @@ fn the_editor_bar_offers_the_override_only_on_a_read_only_connection() {
     let drawn = texts(|ui| app.show_editor_bar(ui));
     assert!(!names(&drawn, OVERRIDE), "{drawn:?}");
 
-    app.link.profile = Some(profile(
-        Some(1),
-        "",
-        "acerta",
-        Environment::Acceptance,
-        true,
-    ));
+    link_mut(&mut app).profile = profile(Some(1), "", "acerta", Environment::Acceptance, true);
     let drawn = texts(|ui| app.show_editor_bar(ui));
     assert!(names(&drawn, OVERRIDE), "{drawn:?}");
 
@@ -146,7 +143,10 @@ fn the_editor_bar_offers_the_override_only_on_a_read_only_connection() {
         &ctx,
         press_and_release(toggle),
     );
-    assert!(app.link.override_on, "the toggle holds the override");
+    assert!(
+        link_mut(&mut app).override_on,
+        "the toggle holds the override"
+    );
 }
 
 // acc and prod start confirming writes, but only where nobody has chosen: storing over a stored
@@ -156,7 +156,7 @@ fn the_editor_bar_offers_the_override_only_on_a_read_only_connection() {
 fn a_sensitive_database_starts_confirming_writes_only_when_unset() {
     for environment in [Environment::Acceptance, Environment::Production] {
         let (mut app, _sent, events) = app_on_test_channels();
-        app.link.profile = Some(profile(Some(1), "", "acerta", environment, false));
+        link_mut(&mut app).profile = profile(Some(1), "", "acerta", environment, false);
         let sensitive = test_key("reporting");
         let chosen = test_key("sandbox");
         store(&app)
@@ -172,7 +172,10 @@ fn a_sensitive_database_starts_confirming_writes_only_when_unset() {
             Some(true),
             "{environment:?} starts confirming writes"
         );
-        assert!(app.confirm_writes_on(), "and the app shows what it stored");
+        assert!(
+            app.confirm_writes_on(APP_PROFILE),
+            "and the app shows what it stored"
+        );
 
         events.send(Event::ContextChanged(chosen)).unwrap();
         app.drain_events();
@@ -183,11 +186,14 @@ fn a_sensitive_database_starts_confirming_writes_only_when_unset() {
             Some(false),
             "{environment:?} leaves a stored choice alone"
         );
-        assert!(!app.confirm_writes_on(), "the app follows the store");
+        assert!(
+            !app.confirm_writes_on(APP_PROFILE),
+            "the app follows the store"
+        );
     }
 
     let (mut app, _sent, events) = app_on_test_channels();
-    app.link.profile = Some(profile(Some(1), "", "acerta", Environment::Local, false));
+    link_mut(&mut app).profile = profile(Some(1), "", "acerta", Environment::Local, false);
     let local = test_key("playground");
     events.send(Event::ContextChanged(local.clone())).unwrap();
     app.drain_events();
@@ -196,7 +202,7 @@ fn a_sensitive_database_starts_confirming_writes_only_when_unset() {
         None,
         "a local database gets no setting at all"
     );
-    assert!(!app.confirm_writes_on(), "unset means off");
+    assert!(!app.confirm_writes_on(APP_PROFILE), "unset means off");
 }
 
 // a setting the store will not answer is unknown, and an unknown database of a sensitive
@@ -209,20 +215,14 @@ fn an_unreadable_setting_still_confirms_a_sensitive_database() {
         .conn()
         .execute("DROP TABLE db_settings", [])
         .expect("db_settings gone");
-    app.link.profile = Some(profile(
-        Some(1),
-        "",
-        "acerta",
-        Environment::Production,
-        false,
-    ));
+    link_mut(&mut app).profile = profile(Some(1), "", "acerta", Environment::Production, false);
     events
         .send(Event::ContextChanged(test_key("reporting")))
         .unwrap();
     app.drain_events();
 
     assert!(
-        app.confirm_writes_on(),
+        app.confirm_writes_on(APP_PROFILE),
         "prod is asked about when its setting cannot be read"
     );
     let drawn = texts(|ui| app.show_status(ui));
@@ -241,20 +241,14 @@ fn an_unreadable_setting_still_confirms_a_sensitive_database() {
 fn a_default_the_store_refuses_leaves_the_database_unconfirmed_and_says_so() {
     let (mut app, _sent, events) = app_on_test_channels();
     store_that_takes_no_settings(store(&app));
-    app.link.profile = Some(profile(
-        Some(1),
-        "",
-        "acerta",
-        Environment::Production,
-        false,
-    ));
+    link_mut(&mut app).profile = profile(Some(1), "", "acerta", Environment::Production, false);
     events
         .send(Event::ContextChanged(test_key("reporting")))
         .unwrap();
     app.drain_events();
 
     assert!(
-        !app.confirm_writes_on(),
+        !app.confirm_writes_on(APP_PROFILE),
         "a default that was not stored confirms nothing"
     );
     let drawn = texts(|ui| app.show_status(ui));
@@ -303,12 +297,17 @@ fn a_refused_confirm_writes_toggle_leaves_the_bar_where_the_store_is() {
 // earlier yes into the next profile.
 #[test]
 fn a_database_switch_or_a_new_connection_retires_the_question_and_the_override() {
-    let (mut app, sent, events) = app_on_test_channels();
-    connect_as(&mut app, Environment::Acceptance, true, "reporting");
+    let (mut app, workers) = app_on_test_workers();
+    let (sent, events) = connect(
+        &mut app,
+        &workers,
+        stored_profile(Environment::Acceptance, true),
+        "reporting",
+    );
     store(&app)
         .set_confirm_writes(&test_key("sandbox"), true)
         .expect("a setting was chosen before");
-    app.link.override_on = true;
+    link_mut(&mut app).override_on = true;
     app.run("INSERT INTO t VALUES (1)".to_owned());
     assert!(app.confirm.is_some(), "the override question is open");
 
@@ -322,39 +321,39 @@ fn a_database_switch_or_a_new_connection_retires_the_question_and_the_override()
     );
     assert!(no_run_sent(&sent), "and nothing runs with it");
     assert!(
-        app.confirm_writes_on(),
+        app.confirm_writes_on(APP_PROFILE),
         "the switch takes the setting of the database it landed in"
     );
 
-    app.link.override_on = true;
+    link_mut(&mut app).override_on = true;
     app.run("INSERT INTO u VALUES (1)".to_owned());
     assert!(app.confirm.is_some(), "the next question is open");
-    // ticked again and not yet spent by a run: this is what the bar leaves behind.
-    app.link.override_on = true;
     events.send(Event::Disconnected).unwrap();
     app.drain_events();
     assert!(
-        app.confirm.is_none(),
-        "a connection that drops mid-question leaves no question behind"
+        app.links.is_empty(),
+        "a connection that drops mid-question leaves no link behind"
     );
+    assert!(app.confirm.is_none(), "and no question of that connection");
     assert!(no_run_sent(&sent), "and no run with it");
-    assert!(
-        !app.link.override_on,
-        "and it retires the override ticked for it"
-    );
-    assert!(
-        !app.confirm_writes_on(),
-        "and the setting of the database it ran in"
-    );
 
-    connect_as(&mut app, Environment::Acceptance, true, "reporting");
-    app.link.override_on = true;
+    let (sent, events) = connect(
+        &mut app,
+        &workers,
+        stored_profile(Environment::Acceptance, true),
+        "reporting",
+    );
+    assert!(
+        !link_mut(&mut app).override_on,
+        "a new connection starts without the override of the one before"
+    );
+    link_mut(&mut app).override_on = true;
     app.run("INSERT INTO v VALUES (1)".to_owned());
     assert!(
         app.confirm.is_some(),
-        "a question asked on the connection before it is open"
+        "a question asked on the new connection"
     );
-    app.link.override_on = true;
+    link_mut(&mut app).override_on = true;
     events
         .send(Event::Connected {
             server: "Microsoft SQL Server 2025".to_owned(),
@@ -367,8 +366,108 @@ fn a_database_switch_or_a_new_connection_retires_the_question_and_the_override()
     );
     assert!(no_run_sent(&sent), "and runs nothing for it");
     assert!(
-        !app.link.override_on,
+        !link_mut(&mut app).override_on,
         "and the override of the connection before it"
+    );
+}
+
+// the answer to a question goes to the connection it was asked on: a user who switches to a tab of
+// another connection before answering would otherwise run the script they agreed to there.
+#[test]
+fn answering_the_dialog_after_switching_tabs_sends_to_the_connection_it_was_asked_on() {
+    let (mut app, workers) = app_on_test_workers();
+    let (sent_shop, _events_shop) = connect(
+        &mut app,
+        &workers,
+        profile(Some(55), "", "shop", Environment::Production, false),
+        "reporting",
+    );
+    app.run("DELETE FROM t".to_owned());
+    assert!(app.confirm.is_some(), "prod asks before it writes");
+
+    let (sent_orders, _events_orders) = connect(
+        &mut app,
+        &workers,
+        profile(Some(56), "", "orders", Environment::Production, false),
+        "sandbox",
+    );
+    assert_eq!(
+        app.tabs.active().profile_id,
+        Some(56),
+        "the tab on screen now belongs to the other connection"
+    );
+
+    let ctx = egui::Context::default();
+    frame_of(|ui| app.show_confirm(ui), &ctx, Vec::new());
+    let confirm = text_center(&ctx, |ui| app.show_confirm(ui), "Confirm");
+    frame_of(|ui| app.show_confirm(ui), &ctx, press_and_release(confirm));
+
+    assert_eq!(
+        sent_execute(&sent_shop).0,
+        "DELETE FROM t",
+        "the answer goes to the connection it was asked on"
+    );
+    assert!(
+        no_run_sent(&sent_orders),
+        "and nothing runs on the connection now on screen"
+    );
+    assert_eq!(
+        app.tabs.active().profile_id,
+        Some(55),
+        "the run starts in the tab that asked for it"
+    );
+}
+
+// the override was ticked on one connection: answered after a tab switch it still runs its script
+// on that connection, with the write allowed, and the other connection neither runs nor takes the
+// override.
+#[test]
+fn answering_an_override_after_switching_tabs_allows_the_write_on_that_connection_only() {
+    let (mut app, workers) = app_on_test_workers();
+    let (sent_shop, _events_shop) = connect(
+        &mut app,
+        &workers,
+        profile(Some(57), "", "shop", Environment::Test, true),
+        "reporting",
+    );
+    link_mut(&mut app).override_on = true;
+    app.run("INSERT INTO t VALUES (1)".to_owned());
+    assert_eq!(
+        app.confirm
+            .as_ref()
+            .expect("the override question is open")
+            .dialog
+            .kind(),
+        ConfirmKind::Override,
+        "a write on a read-only connection asks for the override"
+    );
+
+    let (sent_orders, _events_orders) = connect(
+        &mut app,
+        &workers,
+        profile(Some(58), "", "orders", Environment::Test, true),
+        "sandbox",
+    );
+    link_mut(&mut app).override_on = true;
+
+    let ctx = egui::Context::default();
+    frame_of(|ui| app.show_confirm(ui), &ctx, Vec::new());
+    let confirm = text_center(&ctx, |ui| app.show_confirm(ui), "Confirm");
+    frame_of(|ui| app.show_confirm(ui), &ctx, press_and_release(confirm));
+
+    let (sql, allow_write) = sent_execute(&sent_shop);
+    assert_eq!(sql, "INSERT INTO t VALUES (1)");
+    assert!(
+        allow_write,
+        "the override travels with the run it was ticked for"
+    );
+    assert!(
+        no_run_sent(&sent_orders),
+        "the other connection runs nothing"
+    );
+    assert!(
+        app.link(58).expect("the other connection").override_on,
+        "and spends no override the other connection ticked for its own run"
     );
 }
 
@@ -378,8 +477,8 @@ fn a_database_switch_or_a_new_connection_retires_the_question_and_the_override()
 #[test]
 fn the_bar_shows_and_toggles_confirm_writes_for_the_current_database() {
     let (mut app, _sent, events) = app_on_test_channels();
-    app.link.profile = Some(profile(Some(1), "", "acerta", Environment::Local, false));
-    app.link.session.server = Some("Microsoft SQL Server 2022".to_owned());
+    link_mut(&mut app).profile = profile(Some(1), "", "acerta", Environment::Local, false);
+    link_mut(&mut app).session.server = Some("Microsoft SQL Server 2022".to_owned());
     let drawn = texts(|ui| app.show_connection(ui));
     assert!(
         !drawn.iter().any(|text| text.starts_with("Confirm writes")),
@@ -441,27 +540,29 @@ fn the_cancel_button_and_esc_ask_the_worker_to_stop() {
         press_and_release(button),
     );
     assert!(
-        app.link.cancel_flag().load(Ordering::Relaxed),
+        link_mut(&mut app).cancel_flag().load(Ordering::Relaxed),
         "the button sets the flag"
     );
 
     finish_query(&mut app, &events);
     // the DB thread clears the flag when it takes the next command; the test does it here.
-    app.link.cancel_flag().store(false, Ordering::Relaxed);
+    link_mut(&mut app)
+        .cancel_flag()
+        .store(false, Ordering::Relaxed);
     assert!(
         !names(&texts(|ui| app.show_editor_bar(ui)), CANCEL),
         "an answered query needs no way out"
     );
     frame_of(|ui| app.show_editor_bar(ui), &ctx, vec![esc()]);
     assert!(
-        !app.link.cancel_flag().load(Ordering::Relaxed),
+        !link_mut(&mut app).cancel_flag().load(Ordering::Relaxed),
         "and Esc is left to the rest of the window"
     );
 
     app.run("SELECT 2".to_owned());
     frame_of(|ui| app.show_editor_bar(ui), &ctx, vec![esc()]);
     assert!(
-        app.link.cancel_flag().load(Ordering::Relaxed),
+        link_mut(&mut app).cancel_flag().load(Ordering::Relaxed),
         "while a query runs, Esc asks too"
     );
 }
@@ -484,7 +585,7 @@ fn the_status_says_cancelling_until_the_worker_answers() {
 
     events
         .send(Event::QueryFailed {
-            query_id: app.link.session.query_id,
+            query_id: link_mut(&mut app).session.query_id,
             message: "cancelled".to_owned(),
         })
         .unwrap();

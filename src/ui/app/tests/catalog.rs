@@ -547,7 +547,7 @@ fn a_definition_answer_opens_its_tab_and_a_stale_one_does_not() {
         [SavedTab {
             title: "Query 1".to_owned(),
             sql: "SELECT 1".to_owned(),
-            profile_id: None,
+            profile_id: Some(APP_PROFILE),
         }],
         "the answer of a replaced question is dropped"
     );
@@ -673,11 +673,11 @@ fn the_tree_writes_confirm_writes_for_the_database_it_names() {
         "the database queries run in keeps its own"
     );
     assert!(
-        !app.confirm_writes_on(),
+        !app.confirm_writes_on(APP_PROFILE),
         "and the bar above the connection stays off"
     );
     assert_eq!(
-        app.link.confirm_writes.get("reporting"),
+        link_mut(&mut app).confirm_writes.get("reporting"),
         Some(&true),
         "the menu of that database opens checked, so the next click turns it off"
     );
@@ -691,17 +691,20 @@ fn the_tree_writes_confirm_writes_for_the_database_it_names() {
         Some(false),
         "the same entry turns it over again"
     );
-    assert_eq!(app.link.confirm_writes.get("reporting"), Some(&false));
+    assert_eq!(
+        link_mut(&mut app).confirm_writes.get("reporting"),
+        Some(&false)
+    );
 
     app.apply_explorer_action(ExplorerAction::SetConfirmWrites {
         database: "master".to_owned(),
         on: true,
     });
     assert!(
-        app.confirm_writes_on(),
+        app.confirm_writes_on(APP_PROFILE),
         "the tree toggling the database queries run in moves the bar"
     );
-    assert_eq!(app.link.confirm_writes.get("master"), Some(&true));
+    assert_eq!(link_mut(&mut app).confirm_writes.get("master"), Some(&true));
 }
 
 // the check in the tree's menu is the stored setting of that database: without reading them when
@@ -732,12 +735,12 @@ fn the_tree_shows_the_stored_confirm_writes_of_every_database() {
     app.drain_events();
 
     assert_eq!(
-        app.link.confirm_writes.get("reporting"),
+        link_mut(&mut app).confirm_writes.get("reporting"),
         Some(&true),
         "the database the store has a setting for is checked"
     );
     assert_eq!(
-        app.link.confirm_writes.get("master"),
+        link_mut(&mut app).confirm_writes.get("master"),
         Some(&false),
         "the one it has none for is not"
     );
@@ -798,7 +801,7 @@ fn a_tree_database_menu_turns_confirm_writes_of_its_database() {
         store(&app).confirm_writes(&test_key("master")).unwrap(),
         None
     );
-    assert!(!app.confirm_writes_on(), "the bar stays off");
+    assert!(!app.confirm_writes_on(APP_PROFILE), "the bar stays off");
 
     let header = tree_text(&mut app, &ctx, "reporting");
     frame_of(|ui| app.show_panels(ui), &ctx, right_click_in(header));
@@ -811,7 +814,7 @@ fn a_tree_database_menu_turns_confirm_writes_of_its_database() {
         "the menu opened on a checked entry turns it off"
     );
     assert_eq!(
-        app.link.confirm_writes.get("reporting"),
+        link_mut(&mut app).confirm_writes.get("reporting"),
         Some(&false),
         "and the tree shows what the store now holds"
     );

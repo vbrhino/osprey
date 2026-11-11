@@ -237,7 +237,7 @@ fn colour_dot(ui: &mut egui::Ui, color: egui::Color32) {
 
 /// The profile a connection was made from, None for a connection the store has no profile for.
 fn link_profile(link: &Link) -> Option<i64> {
-    link.profile.as_ref().and_then(|profile| profile.id)
+    link.profile.id
 }
 
 /// The folders of the panel, sorted, each holding its saved profiles by environment then name and
@@ -331,7 +331,7 @@ mod tests {
         let (events, received) = mpsc::channel();
         drop((sent, events));
         Link {
-            profile: Some(profile.clone()),
+            profile: profile.clone(),
             backend: Backend::Sql(WorkerHandle {
                 commands,
                 events: received,

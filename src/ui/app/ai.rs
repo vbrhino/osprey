@@ -9,7 +9,7 @@ use crate::ui::ai_panel::AiAction;
 use crate::ui::session::Status;
 use crate::ui::settings::SettingsAction;
 
-use super::{App, chars_between, objects_of};
+use super::{App, chars_between, link_id, objects_of};
 
 /// What the status line says about a profile that only allows AI commands running on this machine.
 pub(super) const LOCAL_ONLY: &str = "this profile only allows an AI command that runs here";
@@ -95,41 +95,39 @@ impl App {
         true
     }
 
-    /// Whether the profile of the open connection only allows AI providers that run on this
-    /// machine: the rule behind both what the panel may list and what a request may use.
+    /// Whether the profile of the connection the tab on screen runs on only allows AI providers that
+    /// run on this machine: the rule behind both what the panel may list and what a request may use.
     fn ai_local_only(&self) -> bool {
-        self.link
-            .profile
-            .as_ref()
-            .is_some_and(|profile| profile.ai_local_only)
+        self.active_link()
+            .is_some_and(|link| link.profile.ai_local_only)
     }
 
     /// The context of the tab on screen: its SQL and the selection in it, why its last query
-    /// failed, its first result set, and the objects of the database queries run in that its SQL
-    /// names.
+    /// failed, its first result set, and the objects of the database its connection runs in that
+    /// its SQL names.
     fn ai_context(&mut self, include_rows: bool) -> AiContext {
-        let environment = self
-            .link
-            .profile
-            .as_ref()
-            .map(|profile| profile.environment);
-        let read_only = self
-            .link
-            .profile
-            .as_ref()
-            .is_some_and(|profile| profile.cfg.read_only);
-        let catalog = &self.link.catalog;
-        let context = self.link.session.context.as_ref();
+        let link = self
+            .links
+            .iter()
+            .find(|link| Some(link_id(link)) == self.active);
+        let (environment, read_only) = link.map_or((None, false), |link| {
+            (Some(link.profile.environment), link.profile.cfg.read_only)
+        });
+        let database = link.and_then(|link| link.session.context.as_ref());
+        let catalog = match link {
+            Some(link) => objects_of(&link.catalog, link.session.context.as_ref()),
+            None => &[][..],
+        };
         let selected = self.editor_selection;
         let tab = self.tabs.active();
         build(&ContextInput {
-            database: context,
+            database,
             environment,
             read_only,
             sql: &tab.editor.text,
             selection: selected.map(|(from, to)| chars_between(&tab.editor.text, from, to)),
             last_error: failure(&tab.status),
-            catalog: objects_of(catalog, context),
+            catalog,
             result: tab.sets.first(),
             include_rows,
         })

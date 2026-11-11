@@ -1,4 +1,4 @@
-use super::super::run::TAB_OF_ANOTHER_CONNECTION;
+use super::super::run::TAB_GONE;
 use super::*;
 
 // a run request while a query runs, or with nothing to run it on, would leave the worker
@@ -10,9 +10,9 @@ fn a_query_starts_only_when_connected_and_idle() {
 
     app.run("SELECT 1".to_owned());
     assert!(sent.try_recv().is_err(), "not connected: nothing to run on");
-    assert_eq!(app.link.session.status, Status::Idle);
+    assert_eq!(link_mut(&mut app).session.status, Status::Idle);
 
-    app.link.session.server = Some("Microsoft SQL Server 2022".to_owned());
+    link_mut(&mut app).session.server = Some("Microsoft SQL Server 2022".to_owned());
     app.tab = ResultsTab::Set(2);
     app.run("SELECT 1".to_owned());
     let command = sent
@@ -23,7 +23,7 @@ fn a_query_starts_only_when_connected_and_idle() {
     };
     assert_eq!(query_id, 1);
     assert_eq!(sql, "SELECT 1");
-    assert!(app.link.session.is_running());
+    assert!(link_mut(&mut app).session.is_running());
     assert_eq!(
         app.tab,
         ResultsTab::Set(0),
@@ -45,74 +45,317 @@ fn a_command_to_a_stopped_db_thread_fails_the_query() {
     drop(sent);
 
     connected_query(&mut app, "SELECT 1");
-    assert!(matches!(app.link.session.status, Status::Failed(_)));
+    assert!(matches!(
+        link_mut(&mut app).session.status,
+        Status::Failed(_)
+    ));
 }
 
-// a run whose tab belongs to another connection would run this server's query in that other tab
-// and file a script the user never ran in the log: the app refuses it, sends nothing, and leaves
-// the session and the tab as they were.
+// a run never starts in a tab nobody asked it in: the tab the question was asked in is closed, so
+// the confirmed script runs nowhere, and the tab now on screen neither runs it nor files it.
 #[test]
-fn a_run_in_a_tab_of_another_connection_is_refused() {
-    let (mut app, sent, _events) = app_on_test_channels();
-    connect_to(&mut app, "example.test", "shop");
-    let last = Status::Done {
-        rows: 3,
-        elapsed: Duration::from_millis(10),
-    };
-    app.link.session.status = last.clone();
-    app.tabs.add_for(Some(5));
-    let history = store(&app)
-        .history(&test_key("shop"), "", 10)
-        .expect("the log reads");
+fn a_question_whose_tab_is_closed_runs_in_no_tab() {
+    let (mut app, workers) = app_on_test_workers();
+    let (sent_shop, _events_shop) = connect(
+        &mut app,
+        &workers,
+        profile(Some(43), "", "shop", Environment::Production, false),
+        "reporting",
+    );
+    let (sent_orders, _events_orders) = connect(
+        &mut app,
+        &workers,
+        profile(Some(44), "", "orders", Environment::Production, false),
+        "sandbox",
+    );
+    app.tabs.select(0);
+    app.run("DELETE FROM t".to_owned());
+    assert!(app.confirm.is_some(), "prod asks before it writes");
+    let last = app
+        .link(43)
+        .expect("the connection the question was asked on")
+        .session
+        .status
+        .clone();
 
-    app.run("SELECT id FROM dbo.orders".to_owned());
-
-    assert!(sent.try_recv().is_err(), "nothing goes out");
+    app.tabs.close(0);
     assert_eq!(
-        app.link.session.status, last,
-        "the session keeps its last query"
+        app.tabs.active().profile_id,
+        Some(44),
+        "the tab now on screen belongs to the other connection"
+    );
+
+    let ctx = egui::Context::default();
+    frame_of(|ui| app.show_confirm(ui), &ctx, Vec::new());
+    let confirm = text_center(&ctx, |ui| app.show_confirm(ui), "Confirm");
+    frame_of(|ui| app.show_confirm(ui), &ctx, press_and_release(confirm));
+
+    assert!(
+        no_run_sent(&sent_shop),
+        "the answered question sends nothing"
+    );
+    assert!(
+        no_run_sent(&sent_orders),
+        "and least of all to the connection now on screen"
+    );
+    assert_eq!(
+        app.link(43)
+            .expect("the connection the question was asked on")
+            .session
+            .status,
+        last,
+        "its session keeps its last query"
     );
     assert_eq!(
         app.tabs.active().status,
         Status::Idle,
-        "the tab is left alone"
+        "the tab on screen is left alone"
     );
     assert!(
-        names(&texts(|ui| app.show_status(ui)), TAB_OF_ANOTHER_CONNECTION),
+        names(&texts(|ui| app.show_status(ui)), TAB_GONE),
         "the refusal is on the status line"
     );
-    assert_eq!(
+    assert!(
         store(&app)
-            .history(&test_key("shop"), "", 10)
-            .expect("the log reads"),
-        history,
+            .history(&test_key("reporting"), "", 10)
+            .expect("the log reads")
+            .is_empty(),
         "a refused run is not filed in the log"
     );
 }
 
-// a plan request for a tab of another connection is refused the same way: an estimated plan runs
-// nothing, so it is the request the worker would answer with a plan no tab holds.
+// the confirmed script starts in the tab that asked for it: with another tab of the same connection
+// on screen, starting the query in the tab now shown would put its rows in a buffer the user never
+// ran.
 #[test]
-fn a_plan_request_in_a_tab_of_another_connection_is_refused() {
-    let (mut app, sent, _events) = app_on_test_channels();
-    connect_to(&mut app, "example.test", "shop");
-    let last = Status::Done {
-        rows: 1,
-        elapsed: Duration::from_millis(2),
-    };
-    app.link.session.status = last.clone();
-    app.tabs.add_for(Some(5));
+fn a_confirmed_run_starts_in_the_tab_that_asked_and_not_the_tab_on_screen() {
+    let (mut app, workers) = app_on_test_workers();
+    let (sent, _events) = connect(
+        &mut app,
+        &workers,
+        profile(Some(48), "", "shop", Environment::Production, false),
+        "reporting",
+    );
+    app.run("DELETE FROM t".to_owned());
+    let asked = app.tabs.active().id;
+    app.tabs.add();
+    assert_ne!(
+        app.tabs.active().id,
+        asked,
+        "another tab of the same connection is on screen"
+    );
 
-    app.explain("SELECT id FROM dbo.orders".to_owned(), false);
+    let ctx = egui::Context::default();
+    frame_of(|ui| app.show_confirm(ui), &ctx, Vec::new());
+    let confirm = text_center(&ctx, |ui| app.show_confirm(ui), "Confirm");
+    frame_of(|ui| app.show_confirm(ui), &ctx, press_and_release(confirm));
 
-    assert!(no_run_sent(&sent), "no plan request goes out");
+    assert_eq!(sent_execute(&sent).0, "DELETE FROM t");
     assert_eq!(
-        app.link.session.status, last,
-        "the session keeps its last query"
+        app.tabs.active().id,
+        asked,
+        "the tab that asked is on screen again"
+    );
+    assert_eq!(
+        app.tabs.active().status,
+        Status::Running { rows: 0 },
+        "and that tab is the one that runs"
+    );
+    app.tabs.select(1);
+    assert_eq!(
+        app.tabs.active().status,
+        Status::Idle,
+        "the tab that was on screen runs nothing"
+    );
+}
+
+// a tab keeps its query across a closed connection: running in it opens that connection first and
+// runs the script once the server names the database it runs in, instead of losing what the user
+// pressed Run on.
+#[test]
+fn a_run_in_a_tab_of_a_closed_connection_opens_it_and_runs_when_it_is_connected() {
+    let store = Store::open_in_memory().expect("in memory store");
+    store
+        .save_profile(&profile(Some(45), "", "shop", Environment::Test, false))
+        .expect("the profile is saved");
+    let (mut app, workers) = app_on_workers(Some(store), None);
+    app.tabs.active().profile_id = Some(45);
+
+    app.run("SELECT id FROM dbo.orders".to_owned());
+    let (sent, events) = workers.last().expect("the connection the run asked for");
+    assert!(no_run_sent(&sent), "the run waits for its connection");
+
+    events
+        .send(Event::Connected {
+            server: SERVER.to_owned(),
+        })
+        .unwrap();
+    events
+        .send(Event::ContextChanged(test_key("shop")))
+        .unwrap();
+    app.drain_events();
+
+    assert_eq!(
+        sent_execute(&sent).0,
+        "SELECT id FROM dbo.orders",
+        "the run goes out when its connection is there"
+    );
+    assert_eq!(
+        app.tabs.active().status,
+        Status::Running { rows: 0 },
+        "and starts in the tab that asked for it"
+    );
+}
+
+// a run held for a connection that is still opening belongs to the tab that asked for it: when the
+// user moved on to another tab, the script must not start in the tab that happens to be there.
+#[test]
+fn a_held_run_does_not_start_in_a_tab_the_user_switched_to() {
+    let store = Store::open_in_memory().expect("in memory store");
+    store
+        .save_profile(&profile(Some(49), "", "shop", Environment::Test, false))
+        .expect("the profile is saved");
+    let (mut app, workers) = app_on_workers(Some(store), None);
+    app.tabs.active().profile_id = Some(49);
+
+    app.run("SELECT id FROM dbo.orders".to_owned());
+    let (sent, events) = workers.last().expect("the connection the run asked for");
+    app.tabs.add();
+
+    events
+        .send(Event::Connected {
+            server: SERVER.to_owned(),
+        })
+        .unwrap();
+    events
+        .send(Event::ContextChanged(test_key("shop")))
+        .unwrap();
+    app.drain_events();
+
+    assert!(no_run_sent(&sent), "the held run is dropped, not run here");
+    assert_eq!(
+        app.tabs.active().status,
+        Status::Idle,
+        "and the tab now on screen runs nothing"
+    );
+}
+
+// a run held for a connection that never opened dies with it: the next connection of the same
+// profile is another session, and the script the user asked in the failed one is not part of it.
+#[test]
+fn a_held_run_dies_with_the_connection_that_never_opened() {
+    let store = Store::open_in_memory().expect("in memory store");
+    store
+        .save_profile(&profile(Some(50), "", "shop", Environment::Test, false))
+        .expect("the profile is saved");
+    let (mut app, workers) = app_on_workers(Some(store), None);
+    app.tabs.active().profile_id = Some(50);
+
+    app.run("SELECT id FROM dbo.orders".to_owned());
+    let (_sent, events) = workers.last().expect("the connection the run asked for");
+    events
+        .send(Event::ConnectFailed {
+            message: "tcp connect failed".to_owned(),
+        })
+        .unwrap();
+    app.drain_events();
+    assert!(
+        app.links.is_empty(),
+        "the failed attempt leaves no connection"
+    );
+
+    app.connect(profile(Some(50), "", "shop", Environment::Test, false));
+    let (sent, events) = workers.last().expect("the worker of the second attempt");
+    events
+        .send(Event::Connected {
+            server: SERVER.to_owned(),
+        })
+        .unwrap();
+    events
+        .send(Event::ContextChanged(test_key("shop")))
+        .unwrap();
+    app.drain_events();
+
+    assert!(no_run_sent(&sent), "the held run does not come back");
+    assert_eq!(
+        app.tabs.active().status,
+        Status::Idle,
+        "and no tab starts a query"
+    );
+}
+
+// two connections stream at once: the rows of a query belong to the tab of the connection that ran
+// it, and every link drains its own channel, so one slow server does not hold up the other's grid.
+#[test]
+fn rows_of_a_query_land_in_the_tab_of_their_connection_while_another_runs() {
+    let (mut app, workers) = app_on_test_workers();
+    let (_sent_shop, events_shop) = connect(
+        &mut app,
+        &workers,
+        profile(Some(46), "", "shop", Environment::Test, false),
+        "shop",
+    );
+    app.run("SELECT a FROM dbo.orders".to_owned());
+    let shop_query = app.link(46).expect("the first connection").session.query_id;
+
+    let (_sent_orders, events_orders) = connect(
+        &mut app,
+        &workers,
+        profile(Some(47), "", "orders", Environment::Test, false),
+        "reporting",
+    );
+    app.run("SELECT b FROM dbo.customers".to_owned());
+    let orders_query = app
+        .link(47)
+        .expect("the second connection")
+        .session
+        .query_id;
+
+    events_shop
+        .send(Event::ResultStarted {
+            query_id: shop_query,
+            set_index: 0,
+            columns: columns(1),
+        })
+        .unwrap();
+    events_shop
+        .send(Event::Rows {
+            query_id: shop_query,
+            set_index: 0,
+            rows: chunk(1, 3, "x"),
+        })
+        .unwrap();
+    events_orders
+        .send(Event::ResultStarted {
+            query_id: orders_query,
+            set_index: 0,
+            columns: columns(1),
+        })
+        .unwrap();
+    events_orders
+        .send(Event::Rows {
+            query_id: orders_query,
+            set_index: 0,
+            rows: chunk(1, 5, "y"),
+        })
+        .unwrap();
+    app.drain_events();
+
+    assert_eq!(
+        app.tabs.active().sets[0].row_count(),
+        5,
+        "the rows of the second connection land in its own tab"
+    );
+    app.tabs.select(0);
+    assert_eq!(
+        app.tabs.active().sets[0].row_count(),
+        3,
+        "while the first connection fills its own tab"
     );
     assert!(
-        names(&texts(|ui| app.show_status(ui)), TAB_OF_ANOTHER_CONNECTION),
-        "the refusal is on the status line"
+        app.link(46).is_some_and(|link| link.session.is_running())
+            && app.link(47).is_some_and(|link| link.session.is_running()),
+        "both connections still run their own query"
     );
 }
 
@@ -148,7 +391,7 @@ fn one_drain_hands_over_every_queued_event() {
 
     assert_eq!(app.tabs.active().sets[0].row_count(), 3);
     assert_eq!(
-        app.link.session.status,
+        link_mut(&mut app).session.status,
         Status::Done {
             rows: 3,
             elapsed: Duration::from_millis(1_500)
@@ -279,30 +522,40 @@ fn the_status_line_counts_rows_and_shows_two_decimal_seconds() {
     );
 }
 
-// the DB thread ends on `Shutdown`, not by itself: without it on exit the thread, and the
-// connection it holds, outlive the window.
+// every open connection's thread ends on `Shutdown`, not only the last one the window looked at:
+// a thread left behind keeps its server connection open after the window is gone.
 #[test]
-fn on_exit_ends_the_db_thread() {
+fn on_exit_ends_every_db_thread() {
     let ctx = egui::Context::default();
-    let worker = worker::spawn({
-        let ctx = ctx.clone();
-        move || ctx.request_repaint()
-    });
-    let mut app = App::with_worker(
-        worker,
-        ai_without_a_thread(),
+    let (mut app, _workers) = app_on_workers(
         Some(Store::open_in_memory().expect("in memory store")),
         None,
     );
+    let threads: Vec<Sender<Command>> = [801, 802]
+        .iter()
+        .map(|id| {
+            let handle = worker::spawn({
+                let ctx = ctx.clone();
+                move || ctx.request_repaint()
+            });
+            let commands = handle.commands.clone();
+            app.links.push(new_link(
+                handle,
+                profile(Some(*id), "", "acerta", Environment::Test, false),
+            ));
+            commands
+        })
+        .collect();
 
     eframe::App::on_exit(&mut app, None);
 
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let Backend::Sql(handle) = &app.link.backend;
-    while handle.commands.send(Command::Disconnect).is_ok() {
-        if Instant::now() >= deadline {
-            panic!("the DB thread still takes commands after on_exit");
+    for commands in threads {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while commands.send(Command::Disconnect).is_ok() {
+            if Instant::now() >= deadline {
+                panic!("a DB thread still takes commands after on_exit");
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
-        std::thread::sleep(Duration::from_millis(10));
     }
 }

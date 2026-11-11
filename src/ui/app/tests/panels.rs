@@ -35,17 +35,13 @@ fn an_explored_answer_fills_the_tree_and_is_not_asked_again() {
     );
 }
 
-// the tree is loaded from one server: after a disconnect its databases belong to nothing, and
-// a reconnect that reuses the old cache shows objects the user can no longer query.
+// the tree is loaded per connection: after a disconnect its databases belong to nothing, and a
+// connection that reuses the old cache shows objects the user can no longer query.
 #[test]
 fn a_new_connection_starts_the_tree_over_and_a_disconnect_empties_it() {
-    let (mut app, sent, events) = app_on_test_channels();
-    events
-        .send(Event::Connected {
-            server: "Microsoft SQL Server 2022".to_owned(),
-        })
-        .unwrap();
-    app.drain_events();
+    let (mut app, workers) = app_on_test_workers();
+    let (sent, events) =
+        open_connection(&mut app, &workers, stored_profile(Environment::Test, false));
     let (request_id, node) = sent_explore(&sent);
     events
         .send(Event::Explored {
@@ -64,15 +60,13 @@ fn a_new_connection_starts_the_tree_over_and_a_disconnect_empties_it() {
         "without a connection there is no tree to draw"
     );
 
-    events
-        .send(Event::Connected {
-            server: "Microsoft SQL Server 2022".to_owned(),
-        })
-        .unwrap();
-    app.drain_events();
+    let (sent, _) = open_connection(&mut app, &workers, stored_profile(Environment::Test, false));
     let (request_id, node) = sent_explore(&sent);
     assert_eq!(node, Node::Databases, "the new server is listed again");
-    assert_eq!(request_id, 1, "the old request is not still pending");
+    assert_eq!(
+        request_id, 0,
+        "the new connection asks with an id of its own tree"
+    );
     assert!(
         !names(&texts(|ui| app.show_panels(ui)), "reporting"),
         "the previous server's databases are gone"
@@ -122,30 +116,29 @@ fn a_second_connection_starts_the_tree_over_without_a_disconnect() {
     );
 }
 
-// an answer to a request of a connection that has closed can arrive late: taken into the tree
-// it puts back objects of a server the user is no longer on.
+// two connections ask the same node under the same request id: an answer taken into the tree of
+// the other one shows the user databases of a server they are not looking at.
 #[test]
-fn a_late_answer_after_a_disconnect_is_not_taken_into_the_tree() {
-    let (mut app, sent, events) = app_on_test_channels();
-    events
-        .send(Event::Connected {
-            server: "Microsoft SQL Server 2022".to_owned(),
-        })
-        .unwrap();
-    app.drain_events();
-    let (request_id, node) = sent_explore(&sent);
+fn a_tree_answer_belongs_to_the_connection_that_sent_it() {
+    let (mut app, workers) = app_on_test_workers();
+    let (sent_shop, events_shop) = open_connection(
+        &mut app,
+        &workers,
+        profile(Some(31), "", "shop", Environment::Test, false),
+    );
+    let (sent_orders, events_orders) = open_connection(
+        &mut app,
+        &workers,
+        profile(Some(32), "", "orders", Environment::Test, false),
+    );
+    let (request_id, node) = sent_explore(&sent_shop);
+    let (awaited, _) = sent_explore(&sent_orders);
+    assert_eq!(
+        request_id, awaited,
+        "both connections ask their databases under the same id"
+    );
 
-    events.send(Event::Disconnected).unwrap();
-    app.drain_events();
-    events
-        .send(Event::Connected {
-            server: "Microsoft SQL Server 2022".to_owned(),
-        })
-        .unwrap();
-    app.drain_events();
-    let (awaited, _) = sent_explore(&sent);
-
-    events
+    events_shop
         .send(Event::Explored {
             request_id,
             node,
@@ -153,17 +146,18 @@ fn a_late_answer_after_a_disconnect_is_not_taken_into_the_tree() {
         })
         .unwrap();
     app.drain_events();
+
     let drawn = texts(|ui| app.show_panels(ui));
     assert!(
         !names(&drawn, "reporting"),
-        "the answer of the closed connection is dropped"
+        "the answer of the other connection is not taken into this tree"
     );
     assert!(
         names(&drawn, "loading…"),
-        "the tree still waits for the request it made itself"
+        "this tree still waits for the request it made itself"
     );
 
-    events
+    events_orders
         .send(Event::Explored {
             request_id: awaited,
             node: Node::Databases,
@@ -171,7 +165,12 @@ fn a_late_answer_after_a_disconnect_is_not_taken_into_the_tree() {
         })
         .unwrap();
     app.drain_events();
-    assert!(names(&texts(|ui| app.show_panels(ui)), "current"));
+    let drawn = texts(|ui| app.show_panels(ui));
+    assert!(names(&drawn, "current"), "{drawn:?}");
+    assert!(
+        !names(&drawn, "reporting"),
+        "the databases of the other server stay on their own connection"
+    );
 }
 
 // the log belongs to the database queries run in: after a switch the panel would still list
@@ -199,6 +198,178 @@ fn a_context_change_reloads_the_log_for_the_new_database() {
     assert!(
         !names(&drawn, "SELECT 1"),
         "the log of the database that was left is gone"
+    );
+}
+
+// the log in the side panel belongs to the connection of the tab on screen: a list that stays when
+// a tab of another connection comes over offers queries the user cannot run there.
+#[test]
+fn switching_to_a_tab_of_another_connection_shows_that_connections_log() {
+    let (mut app, workers) = app_on_test_workers();
+    connect(
+        &mut app,
+        &workers,
+        profile(Some(41), "", "shop", Environment::Test, false),
+        "shop",
+    );
+    app.run("SELECT 1".to_owned());
+    connect(
+        &mut app,
+        &workers,
+        profile(Some(42), "", "orders", Environment::Test, false),
+        "reporting",
+    );
+    app.run("SELECT 2".to_owned());
+
+    app.tabs.select(0);
+    let drawn = texts(|ui| app.show_panels(ui));
+    assert!(names(&drawn, "SELECT 1"), "{drawn:?}");
+    assert!(
+        !names(&drawn, "SELECT 2"),
+        "the log of the connection the tab left is gone"
+    );
+}
+
+// the log in the panel belongs to the connection of the tab on screen: a connection running in the
+// background that moves to another database must not replace the list the user is looking at.
+#[test]
+fn a_background_connection_that_moves_does_not_replace_the_log_on_screen() {
+    let (mut app, workers) = app_on_test_workers();
+    let (_sent_shop, _events_shop) = connect(
+        &mut app,
+        &workers,
+        profile(Some(71), "", "shop", Environment::Test, false),
+        "shop",
+    );
+    app.run("SELECT 1".to_owned());
+    let (_sent_orders, events_orders) = connect(
+        &mut app,
+        &workers,
+        profile(Some(72), "", "orders", Environment::Test, false),
+        "reporting",
+    );
+    app.run("SELECT 2".to_owned());
+
+    app.tabs.select(0);
+    assert!(
+        names(&texts(|ui| app.show_panels(ui)), "SELECT 1"),
+        "the log of the tab on screen is the one it runs in"
+    );
+
+    events_orders
+        .send(Event::ContextChanged(test_key("sandbox")))
+        .unwrap();
+    app.drain_events();
+
+    let drawn = texts(|ui| app.show_panels(ui));
+    assert!(names(&drawn, "SELECT 1"), "{drawn:?}");
+    assert!(
+        !names(&drawn, "SELECT 2"),
+        "the background connection's log does not come over it"
+    );
+}
+
+// the status line speaks for the connection of the tab on screen: a connection running in the
+// background that cannot use one of its databases, or that opens again, has nothing to say there.
+#[test]
+fn a_background_connection_says_nothing_in_the_status_line() {
+    let (mut app, workers) = app_on_test_workers();
+    let (_sent_shop, events_shop) = connect(
+        &mut app,
+        &workers,
+        profile(Some(73), "", "shop", Environment::Production, false),
+        "shop",
+    );
+    let (_sent_orders, events_orders) = connect(
+        &mut app,
+        &workers,
+        profile(Some(74), "", "orders", Environment::Production, false),
+        "reporting",
+    );
+    app.tabs.select(0);
+
+    events_shop
+        .send(Event::UseFailed {
+            database: "warehouse".to_owned(),
+            message: "cannot open".to_owned(),
+        })
+        .unwrap();
+    app.drain_events();
+    assert!(
+        status_says(&mut app, "cannot use warehouse: cannot open"),
+        "the connection on screen says what it cannot use"
+    );
+
+    events_orders
+        .send(Event::UseFailed {
+            database: "sandbox".to_owned(),
+            message: "cannot open".to_owned(),
+        })
+        .unwrap();
+    app.drain_events();
+    assert!(
+        !status_says(&mut app, "cannot use sandbox: cannot open"),
+        "the connection in the background keeps its own failure to itself"
+    );
+
+    events_orders
+        .send(Event::Connected {
+            server: SERVER.to_owned(),
+        })
+        .unwrap();
+    app.drain_events();
+    assert!(
+        status_says(&mut app, "cannot use warehouse: cannot open"),
+        "and a connection opening elsewhere does not wipe the failure on screen"
+    );
+}
+
+// a store that will not answer for one connection is a failure of that connection: the setting and
+// the starred tables of a connection in the background leave the status line of the one on screen
+// alone, and are said when that connection comes over.
+#[test]
+fn a_background_connection_keeps_its_store_failures_to_itself() {
+    let (mut app, workers) = app_on_test_workers();
+    let (_sent_shop, events_shop) = connect(
+        &mut app,
+        &workers,
+        profile(Some(75), "", "shop", Environment::Production, false),
+        "shop",
+    );
+    let (_sent_orders, events_orders) = connect(
+        &mut app,
+        &workers,
+        profile(Some(76), "", "orders", Environment::Production, false),
+        "reporting",
+    );
+    app.tabs.select(0);
+    store_that_takes_no_settings(store(&app));
+    store_that_reads_no_favorites(store(&app));
+
+    events_orders
+        .send(Event::ContextChanged(test_key("sandbox")))
+        .unwrap();
+    app.drain_events();
+    assert!(
+        !status_says(&mut app, "confirm writes is not saved"),
+        "the setting of the background connection is not said here"
+    );
+    assert!(
+        !status_says(&mut app, "favorites are not shown"),
+        "and neither are its starred tables"
+    );
+
+    events_shop
+        .send(Event::ContextChanged(test_key("warehouse")))
+        .unwrap();
+    app.drain_events();
+    assert!(
+        status_says(&mut app, "confirm writes is not saved"),
+        "the connection on screen says the setting is not kept"
+    );
+    assert!(
+        status_says(&mut app, "favorites are not shown"),
+        "the connection on screen says both"
     );
 }
 
@@ -230,10 +401,13 @@ fn a_context_change_brings_back_the_starred_tables_of_the_server() {
     app.drain_events();
 
     assert_eq!(
-        app.link.favorites.get("reporting").map(|tables| tables
-            .iter()
-            .map(|table| table.name.as_str())
-            .collect::<Vec<_>>()),
+        link_mut(&mut app)
+            .favorites
+            .get("reporting")
+            .map(|tables| tables
+                .iter()
+                .map(|table| table.name.as_str())
+                .collect::<Vec<_>>()),
         Some(vec!["Invoice"]),
         "the tree draws from what the store holds for this server"
     );
@@ -262,7 +436,8 @@ fn starring_a_table_writes_it_under_the_connected_server_and_shows_it_again() {
         "the star is written under the connected server, in the database the tree names"
     );
     assert_eq!(
-        app.link.favorites, starred,
+        link_mut(&mut app).favorites,
+        starred,
         "the tree draws from what the store now holds"
     );
 
@@ -271,7 +446,7 @@ fn starring_a_table_writes_it_under_the_connected_server_and_shows_it_again() {
         table,
     });
     assert!(
-        app.link.favorites.is_empty(),
+        link_mut(&mut app).favorites.is_empty(),
         "the second toggle removes the star"
     );
     assert!(
@@ -300,7 +475,7 @@ fn a_starred_table_shows_its_star_in_the_tree() {
         })
         .unwrap();
     app.drain_events();
-    app.link.favorites.insert(
+    link_mut(&mut app).favorites.insert(
         "Sales".to_owned(),
         vec![TableRef {
             schema: "dbo".to_owned(),
@@ -401,7 +576,8 @@ fn a_history_row_loads_its_sql_and_a_double_click_runs_it() {
         panic!("HistoryAction::Run starts a query");
     };
     assert_eq!(
-        query_id, app.link.session.query_id,
+        query_id,
+        link_mut(&mut app).session.query_id,
         "the worker answers under the id the session counts"
     );
     assert_eq!(sql, "SELECT 2");
@@ -593,7 +769,7 @@ fn a_panel_that_cannot_read_the_store_says_so_until_the_store_answers_again() {
 #[test]
 fn a_star_without_a_context_writes_nothing() {
     let (mut app, _sent, _events) = app_on_test_channels();
-    app.link.session.server = Some("Microsoft SQL Server 2022".to_owned());
+    link_mut(&mut app).session.server = Some("Microsoft SQL Server 2022".to_owned());
 
     app.apply_explorer_action(ExplorerAction::ToggleFavorite {
         database: "reporting".to_owned(),
@@ -608,7 +784,7 @@ fn a_star_without_a_context_writes_nothing() {
         .query_row("SELECT count(*) FROM favorite_tables", [], |row| row.get(0))
         .expect("favorite table count");
     assert_eq!(rows, 0, "no server named: no star written");
-    assert!(app.link.favorites.is_empty(), "and none shown");
+    assert!(link_mut(&mut app).favorites.is_empty(), "and none shown");
 }
 
 // every node below the databases is asked for by the tree, not by the app: a command the tree

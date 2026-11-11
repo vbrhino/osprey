@@ -1,13 +1,18 @@
-//! The side panels: the query log and the starred tables of the object tree.
+//! The panels and the editor: the query log and the starred tables of the connection a tab runs on,
+//! the objects its server listed, and what the tree, the log and the buffer ask for.
 
 use super::App;
 use crate::conn::config::DbKey;
+use crate::db::protocol::Command;
 use crate::sql::table_query::TableQuery;
 use crate::store::db::StoreError;
 use crate::store::favorites::TableRef;
 use crate::store::history::HistoryEntry;
+use crate::ui::editor::EditorAction;
 use crate::ui::explorer::ExplorerAction;
 use crate::ui::history::HistoryAction;
+
+use super::{byte_at, cached_objects, editor_caret, named};
 
 /// Queries the history panel asks the store for; the list is scrolled, never searched.
 pub(super) const HISTORY_LIMIT: usize = 500;
@@ -37,33 +42,39 @@ impl App {
             None => {}
         }
     }
-    /// Reads the history of the database queries run in back into the panel; without such a
-    /// database there is no list to read.
-    pub(super) fn reload_history_of_context(&mut self) {
-        let loaded = match self.link.session.context.as_ref() {
-            Some(key) => self.read_history(key),
-            None => None,
-        };
+    /// Reads the history of the database the connection of `profile_id` runs in back into the panel;
+    /// without such a database there is no list to read.
+    pub(super) fn reload_history_of_context(&mut self, profile_id: i64) {
+        let loaded = self
+            .link(profile_id)
+            .and_then(|link| link.session.context.clone())
+            .and_then(|key| self.read_history(&key));
         self.set_history(loaded);
     }
-    /// Reads the starred tables of `server_name` back into the cache the tree draws from.
-    pub(super) fn reload_favorites(&mut self, server_name: &str) {
-        match self
+    /// Reads the starred tables of `server_name` back into the cache of `profile_id`, the tree of
+    /// which draws from them; a read that fails is only said of the connection on screen.
+    pub(super) fn reload_favorites(&mut self, profile_id: i64, server_name: &str) {
+        let read = self
             .store
             .as_ref()
-            .map(|store| store.favorite_tables(server_name))
-        {
+            .map(|store| store.favorite_tables(server_name));
+        match read {
             Some(Ok(favorites)) => {
-                self.link.favorites = favorites;
-                self.favorites_error = None;
+                if let Some(link) = self.link_mut(profile_id) {
+                    link.favorites = favorites;
+                }
+                if self.is_active(profile_id) {
+                    self.favorites_error = None;
+                }
             }
-            Some(Err(error)) => {
+            Some(Err(error)) if self.is_active(profile_id) => {
                 self.favorites_error = Some(format!("favorites are not shown: {error}"));
             }
-            None => {}
+            _ => {}
         }
     }
-    /// Carries out what the tree asked for: its catalog queries, its SELECTs, and its stars.
+    /// Carries out what the tree of the connection on screen asked for: its catalog queries, its
+    /// SELECTs, and its stars.
     pub(super) fn apply_explorer_action(&mut self, action: ExplorerAction) {
         match action {
             ExplorerAction::Send(command) => self.send(command),
@@ -82,28 +93,34 @@ impl App {
                 name,
             } => self.request_definition(&database, &schema, &name),
             ExplorerAction::SetConfirmWrites { database, on } => {
-                self.set_confirm_writes(&database, on);
+                let Some(profile_id) = self.sync_active_tab() else {
+                    return;
+                };
+                self.set_confirm_writes(profile_id, &database, on);
             }
         }
     }
     /// A click on a table name: its rows get a tab of their own, and the query that tab generates
-    /// goes through the same gate as SQL the user typed. Clicking the table again focuses the tab
-    /// it already has, filters and all.
+    /// goes through the same gate as SQL the user typed. Clicking the table again focuses the tab it
+    /// already has, filters and all.
     fn open_table_tab(&mut self, database: &str, schema: &str, name: &str) {
-        let profile_id = self.tab_profile_id();
+        let Some(profile_id) = self.sync_active_tab() else {
+            return;
+        };
         self.tabs
             .open_table(profile_id, TableQuery::new(database, schema, name));
         self.run_table_query();
     }
-    /// Stars or un-stars `table` in `database` of the connected server, then reads the stars back
-    /// so the tree shows what the store now holds; the tree names the database, which need not be
-    /// the one queries run in.
+    /// Stars or un-stars `table` in `database` of the server the tab on screen is connected to, then
+    /// reads the stars back so the tree shows what the store now holds; the tree names the database,
+    /// which need not be the one queries run in.
     fn toggle_favorite(&mut self, database: &str, table: &TableRef) {
+        let Some(profile_id) = self.sync_active_tab() else {
+            return;
+        };
         let Some(server_name) = self
-            .link
-            .session
-            .context
-            .as_ref()
+            .link(profile_id)
+            .and_then(|link| link.session.context.as_ref())
             .map(|context| context.server_name.clone())
         else {
             return;
@@ -112,17 +129,17 @@ impl App {
             server_name: server_name.clone(),
             database: database.to_owned(),
         };
-        let favorite = !self
-            .link
-            .favorites
-            .get(database)
-            .is_some_and(|tables| tables.contains(table));
+        let favorite = !self.link(profile_id).is_some_and(|link| {
+            link.favorites
+                .get(database)
+                .is_some_and(|tables| tables.contains(table))
+        });
         match self
             .store
             .as_ref()
             .map(|store| store.set_favorite_table(&key, table, favorite))
         {
-            Some(Ok(())) => self.reload_favorites(&server_name),
+            Some(Ok(())) => self.reload_favorites(profile_id, &server_name),
             Some(Err(error)) => {
                 self.favorites_error = Some(format!("favorites are not saved: {error}"));
             }
@@ -139,7 +156,12 @@ impl App {
             }
             HistoryAction::SetFavorite { id, favorite } => self.set_history_favorite(id, favorite),
             HistoryAction::Delete(id) => self.delete_history(id),
-            HistoryAction::FilterChanged => self.reload_history_of_context(),
+            HistoryAction::FilterChanged => {
+                let Some(profile_id) = self.sync_active_tab() else {
+                    return;
+                };
+                self.reload_history_of_context(profile_id);
+            }
         }
     }
     /// Stars or un-stars the entry, then reads the list back so its row shows the new star.
@@ -149,7 +171,7 @@ impl App {
             .as_ref()
             .map(|store| store.set_history_favorite(id, favorite))
         {
-            Some(Ok(())) => self.reload_history_of_context(),
+            Some(Ok(())) => self.reload_history_of_active(),
             Some(Err(error)) => {
                 self.history_error = Some(format!("the query is not starred: {error}"));
             }
@@ -159,11 +181,119 @@ impl App {
     /// Removes the entry, then reads the list back so its row is gone.
     fn delete_history(&mut self, id: i64) {
         match self.store.as_ref().map(|store| store.delete_history(id)) {
-            Some(Ok(())) => self.reload_history_of_context(),
+            Some(Ok(())) => self.reload_history_of_active(),
             Some(Err(error)) => {
                 self.history_error = Some(format!("the query is not deleted: {error}"));
             }
             None => {}
         }
+    }
+    /// Reads the query log of the connection the tab on screen runs on back into the panel.
+    fn reload_history_of_active(&mut self) {
+        let Some(profile_id) = self.sync_active_tab() else {
+            return;
+        };
+        self.reload_history_of_context(profile_id);
+    }
+    /// Asks the DB thread of `profile_id` for the objects of `key` unless they are cached for it or
+    /// on their way; completion, quick search and go-to-definition have nothing to offer without
+    /// them.
+    pub(super) fn request_catalog(&mut self, profile_id: i64, key: &DbKey) {
+        let asked = self.link(profile_id).is_some_and(|link| {
+            !link.catalog.contains_key(key) && link.catalog_pending.as_ref() != Some(key)
+        });
+        if !asked {
+            return;
+        }
+        if let Some(link) = self.link_mut(profile_id) {
+            link.catalog_pending = Some(key.clone());
+        }
+        self.send_to(
+            profile_id,
+            Command::LoadCatalog {
+                database: key.database.clone(),
+            },
+        );
+    }
+    /// The tab strip, the editor bar and the buffer of this tab, over the objects of the database
+    /// its connection runs in: what the buffer asks for comes back to the frame that drew it. The
+    /// cursor egui keeps for the buffer is remembered with it, because that is where a name from the
+    /// search goes.
+    pub(super) fn show_editor(&mut self, ui: &mut egui::Ui) -> Option<EditorAction> {
+        self.tabs.show_bar(ui);
+        self.sync_active_tab();
+        self.show_editor_bar(ui);
+        let objects = cached_objects(self.active, &self.links);
+        let tab = self.tabs.active();
+        let asked = tab.editor.show(ui, objects);
+        let (caret, range) = editor_caret(ui, &tab.editor.text);
+        self.insert_at = caret;
+        self.editor_selection = range;
+        asked
+    }
+    /// The database the tab on screen runs its queries in, which is the one its search's objects
+    /// came from.
+    pub(super) fn current_database(&self) -> Option<String> {
+        self.active_link()
+            .and_then(|link| link.session.context.as_ref())
+            .map(|context| context.database.clone())
+    }
+    /// Puts `name` in the buffer of the tab on screen where its cursor stood, leaving the rest of
+    /// the buffer where it is; the cursor index counts characters, the buffer is cut at a byte.
+    pub(super) fn insert_at_cursor(&mut self, name: &str) {
+        let tab = self.tabs.active();
+        let at = self.insert_at.min(tab.editor.text.chars().count());
+        let byte = byte_at(&tab.editor.text, at);
+        tab.editor.text.insert_str(byte, name);
+        self.insert_at = at + name.chars().count();
+    }
+    /// Asks the DB thread of the connection on screen for the source of the object the editor names.
+    /// The catalog decides which object that is: an identifier without a schema is the one it holds
+    /// under that name, `dbo` first. A name the catalog does not know is said so instead of asking
+    /// the server for an object that cannot be there.
+    pub(super) fn go_to_definition(&mut self, schema: Option<&str>, name: &str) {
+        let found = {
+            let objects = self.catalog_objects();
+            match schema {
+                Some(schema) => objects
+                    .iter()
+                    .find(|object| named(object, name, Some(schema))),
+                None => objects
+                    .iter()
+                    .find(|object| named(object, name, Some("dbo")))
+                    .or_else(|| objects.iter().find(|object| named(object, name, None))),
+            }
+            .map(|object| (object.schema.clone(), object.name.clone()))
+        };
+        match (found, self.current_database()) {
+            (Some((schema, object)), Some(database)) => {
+                self.request_definition(&database, &schema, &object);
+            }
+            _ => self.definition_error = Some(format!("not found: {name}")),
+        }
+    }
+    /// Asks the DB thread of the connection on screen for the source of one object, under an id that
+    /// retires the answer of every earlier question, and for a tab titled after that object.
+    pub(super) fn request_definition(&mut self, database: &str, schema: &str, object: &str) {
+        self.definition_id += 1;
+        self.definition_title = Some(object.to_owned());
+        self.definition_error = None;
+        self.send(Command::Definition {
+            request_id: self.definition_id,
+            database: database.to_owned(),
+            schema: schema.to_owned(),
+            object: object.to_owned(),
+        });
+    }
+    /// Shows the source of an object in a new tab titled after it, leaving the buffer the user was
+    /// typing where it was.
+    pub(super) fn show_definition(&mut self, text: String) {
+        self.definition_error = None;
+        self.tabs.add();
+        let tab = self.tabs.active();
+        if let Some(title) = self.definition_title.take() {
+            tab.title = title;
+        }
+        tab.editor.set_text(text);
     }
 }

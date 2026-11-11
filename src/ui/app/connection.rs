@@ -1,10 +1,18 @@
-//! The saved connections: what the connection manager asks the store and the keychain for.
+//! The connections the app holds open: which link a tab runs on, what opening and closing one
+//! costs, and what the connection manager asks the store and the keychain for.
+
+use std::collections::{BTreeMap, HashMap};
 
 use super::App;
 use crate::db::catalog::Node;
 use crate::db::protocol::Command;
 use crate::store::db::Store;
 use crate::store::profiles::Profile;
+use crate::ui::explorer::Explorer;
+use crate::ui::link::{Backend, Link};
+use crate::ui::session::{Session, Status};
+
+use super::{NO_PROFILE, link_id};
 
 /// Shown when a keychain write would land on another store's profile: an in-memory store numbers
 /// its profiles from 1 again, and the keychain account of id 1 belongs to the store on disk.
@@ -12,14 +20,140 @@ pub(super) const PASSWORD_NOT_TOUCHED: &str =
     "the password is not touched: the store is not the file on disk";
 
 impl App {
-    /// Asks the tree for the databases of the server it is on; the tree marks that node loading,
-    /// so a connection costs one catalog query however long it stays open.
-    pub(super) fn request_databases(&mut self) {
-        if let Some(command) = self.link.explorer.request(Node::Databases) {
-            self.send(command);
+    /// The place of the link of `profile_id` in the app's open connections, None when that profile
+    /// is not open.
+    pub(super) fn link_index(&self, profile_id: i64) -> Option<usize> {
+        self.links
+            .iter()
+            .position(|link| link_id(link) == profile_id)
+    }
+
+    /// The open connection of `profile_id`, None when that profile is not open.
+    pub(super) fn link(&self, profile_id: i64) -> Option<&Link> {
+        self.links.iter().find(|link| link_id(link) == profile_id)
+    }
+
+    /// The open connection of `profile_id`, None when that profile is not open.
+    pub(super) fn link_mut(&mut self, profile_id: i64) -> Option<&mut Link> {
+        self.links
+            .iter_mut()
+            .find(|link| link_id(link) == profile_id)
+    }
+
+    /// The connection the tab on screen runs its queries on: None when that tab belongs to no
+    /// connection, or the one it belongs to is closed. Reads the `active` mirror, which only
+    /// [`App::sync_active_tab`] brings up to date: a caller that runs asks there first, and a caller
+    /// that draws has just done so in the frame that laid the tabs out.
+    pub(super) fn active_link(&self) -> Option<&Link> {
+        self.active.and_then(|profile_id| self.link(profile_id))
+    }
+
+    /// The connection the tab on screen runs its queries on, None when it has none.
+    pub(super) fn active_link_mut(&mut self) -> Option<&mut Link> {
+        let profile_id = self.sync_active_tab()?;
+        self.link_mut(profile_id)
+    }
+
+    /// Brings the `active` mirror up to date with the tab on screen and returns the connection that
+    /// tab belongs to, None for a tab that belongs to none: whoever runs something against a
+    /// connection, or draws what a connection holds, asks here first.
+    pub(super) fn sync_active_tab(&mut self) -> Option<i64> {
+        self.active = self.tabs.active().profile_id;
+        self.active
+    }
+
+    /// Whether `profile_id` is the connection of the tab on screen, read from the tabs themselves:
+    /// what that connection answers may change what the window shows, while a connection running in
+    /// the background changes only its own state.
+    pub(super) fn is_active(&mut self, profile_id: i64) -> bool {
+        self.tabs.active().profile_id == Some(profile_id)
+    }
+
+    /// Whether the connection of `profile_id` is open and knows the database its queries run in:
+    /// a link that is still connecting has nothing to run a query in.
+    pub(super) fn link_ready(&self, profile_id: i64) -> bool {
+        self.link(profile_id)
+            .is_some_and(|link| link.session.context.is_some())
+    }
+
+    /// Opens a connection for `profile` on a DB thread of its own: every connection runs one
+    /// command at a time, and two connections run side by side.
+    fn open_link(&mut self, profile: Profile) -> i64 {
+        let handle = (self.spawn_worker)();
+        let profile_id = profile.id.unwrap_or(NO_PROFILE);
+        self.links.push(Link {
+            profile,
+            backend: Backend::Sql(handle),
+            session: Session::default(),
+            explorer: Explorer::new(),
+            favorites: BTreeMap::new(),
+            confirm_writes: BTreeMap::new(),
+            catalog: HashMap::new(),
+            catalog_pending: None,
+            override_on: false,
+            cancelling: false,
+        });
+        profile_id
+    }
+
+    /// Shows a tab of `profile_id`: the tab on screen when it belongs to that connection or to none
+    /// yet, a new tab bound to it when the tab on screen runs on another connection.
+    fn focus_link(&mut self, profile_id: i64) {
+        match self.tabs.active().profile_id {
+            None => self.tabs.active().profile_id = Some(profile_id),
+            Some(owner) if owner == profile_id => {}
+            Some(_) => {
+                self.tabs.add_for(Some(profile_id));
+            }
+        }
+        self.active = Some(profile_id);
+    }
+
+    /// Closes the connection of `profile_id`: its tabs stay with the results they have, a query it
+    /// was still running ends as disconnected, and its thread is not asked anything else.
+    pub(super) fn close_link(&mut self, profile_id: i64) {
+        if let Some(index) = self.link_index(profile_id) {
+            self.links.remove(index);
+        }
+        self.tabs.disconnected(profile_id);
+        self.drop_question_of(profile_id);
+        // What the window says about this connection describes a server the user is no longer on.
+        self.use_error = None;
+        self.definition_error = None;
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|held| held.profile_id == profile_id)
+        {
+            self.pending = None;
+        }
+        if self.shown == Some(profile_id) {
+            self.shown = None;
         }
     }
-    /// Opens the connection a profile describes; its password comes from its keychain entry.
+
+    /// Closes the connection of the tab on screen, leaving its tabs and their results.
+    pub(super) fn disconnect(&mut self) {
+        let Some(profile_id) = self.sync_active_tab() else {
+            return;
+        };
+        self.send_to(profile_id, Command::Disconnect);
+    }
+
+    /// Asks the connection of `profile_id` for the databases of its server; the tree marks that node
+    /// loading, so a connection costs one catalog query however long it stays open.
+    pub(super) fn request_databases(&mut self, profile_id: i64) {
+        let command = self
+            .link_mut(profile_id)
+            .and_then(|link| link.explorer.request(Node::Databases));
+        if let Some(command) = command {
+            self.send_to(profile_id, command);
+        }
+    }
+
+    /// Opens the connection a profile describes, or shows the one that is already open: its password
+    /// comes from its keychain entry, it gets a DB thread of its own, and a tab follows it. An open
+    /// connection of another profile stays open.
     pub(super) fn connect(&mut self, profile: Profile) {
         let password = match profile.id {
             Some(id) => match (self.keychain.password)(id) {
@@ -34,14 +168,49 @@ impl App {
         };
         self.profiles.set_error(None);
 
+        let profile_id = profile.id.unwrap_or(NO_PROFILE);
+        if self.link(profile_id).is_some() {
+            self.focus_link(profile_id);
+            return;
+        }
+
+        let mut cfg = profile.cfg.clone();
+        cfg.password = password;
         let mut connected = profile;
         connected.cfg.password.clear();
-        let mut cfg = connected.cfg.clone();
-        cfg.password = password;
-
-        self.link.profile = Some(connected);
-        self.send(Command::Connect(cfg));
+        self.open_link(connected);
+        self.focus_link(profile_id);
+        self.send_to(profile_id, Command::Connect(cfg));
     }
+
+    /// Sends `command` to the connection of the tab on screen.
+    pub(super) fn send(&mut self, command: Command) {
+        let Some(profile_id) = self.sync_active_tab() else {
+            return;
+        };
+        self.send_to(profile_id, command);
+    }
+
+    /// Sends `command` to the DB thread of `profile_id`; a closed channel means that thread stopped,
+    /// which ends the query it was running in its session and in the tab that ran it.
+    pub(super) fn send_to(&mut self, profile_id: i64, command: Command) {
+        let sent = self.link_mut(profile_id).map(|link| match &link.backend {
+            Backend::Sql(handle) => handle.commands.send(command),
+        });
+        let Some(Err(_)) = sent else {
+            return;
+        };
+        let message = "the database thread stopped";
+        let query_id = match self.link_mut(profile_id) {
+            Some(link) => {
+                link.session.status = Status::Failed(message.to_owned());
+                link.session.query_id
+            }
+            None => return,
+        };
+        self.finish_tab(profile_id, query_id, Status::Failed(message.to_owned()));
+    }
+
     /// Writes the profile, then its password when the form typed one, and shows the list again.
     pub(super) fn save(&mut self, profile: Profile, password: Option<String>) {
         let Some(store) = self.store.as_ref() else {

@@ -2,7 +2,6 @@
 
 use egui::RichText;
 
-use crate::db::protocol::Command;
 use crate::store::profiles::{Environment, Profile};
 use crate::ui::filter_bar::{FilterBarAction, show_filter_bar};
 use crate::ui::grid::{GridAction, GridView, column_widths, show_grid};
@@ -15,8 +14,9 @@ use crate::ui::tabs::Tab;
 use crate::ui::theme;
 
 use super::now_ms;
+use super::run::TAB_GONE;
 use super::sort::order_of;
-use super::{App, Asked, ResultsTab, Side, set_of, slot_count, slot_index};
+use super::{App, Asked, ResultsTab, Side, link_id, set_of, slot_count, slot_index};
 
 /// Rows of a result set sampled once for its column widths.
 const SAMPLE_ROWS: usize = 200;
@@ -145,11 +145,16 @@ impl App {
         );
     }
     /// The bar of an open connection: where it is — the environment as a pill in the profile's
-    /// colour, the profile, the database its queries run in — whether it may write, what the
-    /// server says it is, and the way to close it or reach the settings. Only a production
-    /// connection colours the bar, and then only with a line under it.
+    /// colour, the profile, the database its queries run in — whether it may write, what the server
+    /// says it is, and the way to close it or reach the settings. Only a production connection
+    /// colours the bar, and then only with a line under it. A tab whose own connection is closed
+    /// shows no bar: its results stay, its queries do not run.
     pub(super) fn show_connection(&mut self, ui: &mut egui::Ui) {
-        let Some(server) = self.link.session.server.as_deref() else {
+        let connected = self
+            .sync_active_tab()
+            .and_then(|profile_id| self.link(profile_id))
+            .filter(|link| link.session.server.is_some());
+        let Some(link) = connected else {
             ui.horizontal(|ui| {
                 ui.label("Not connected");
                 if ui.button(SETTINGS).clicked() {
@@ -159,17 +164,25 @@ impl App {
             return;
         };
 
-        let connected = self.link.profile.as_ref();
-        let color = connected.map_or_else(|| ui.visuals().panel_fill, profile_color);
-        let database = self
-            .link
+        let profile = &link.profile;
+        let server = link
+            .session
+            .server
+            .as_deref()
+            .unwrap_or_default()
+            .to_owned();
+        let color = profile_color(profile);
+        let database = link
             .session
             .context
             .as_ref()
-            .map(|context| context.database.as_str());
-        let writes_confirmed = self.confirm_writes_on();
-        let production =
-            connected.is_some_and(|profile| profile.environment == Environment::Production);
+            .map(|context| context.database.clone());
+        let profile_id = link_id(link);
+        let writes_confirmed = self.confirm_writes_on(profile_id);
+        let read_only = profile.cfg.read_only;
+        let production = profile.environment == Environment::Production;
+        let name = profile_label(profile);
+        let environment = profile.environment.label();
 
         let mut disconnect = false;
         let mut toggle_writes = false;
@@ -180,14 +193,12 @@ impl App {
             .inner_margin(BAR_MARGIN)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    if let Some(profile) = connected {
-                        theme::pill(ui, profile.environment.label(), color);
-                        ui.label(RichText::new(profile_label(profile)).strong());
-                        if profile.cfg.read_only {
-                            read_only_chip(ui, color);
-                        }
+                    theme::pill(ui, environment, color);
+                    ui.label(RichText::new(name).strong());
+                    if read_only {
+                        read_only_chip(ui, color);
                     }
-                    if let Some(database) = database {
+                    if let Some(database) = database.as_deref() {
                         ui.label(database);
                         if ui
                             .selectable_label(
@@ -226,28 +237,32 @@ impl App {
             self.settings_open = true;
         }
         if disconnect {
-            self.send(Command::Disconnect);
+            self.disconnect();
         }
     }
     /// The bar above the editor: the write override of a read-only connection, and the way to stop
     /// a query that runs, by button or by Esc.
     pub(super) fn show_editor_bar(&mut self, ui: &mut egui::Ui) {
-        if self.link.session.server.is_none() {
+        let Some(link) = self.active_link() else {
+            return;
+        };
+        let read_only = link.profile.cfg.read_only;
+        let running = link.session.is_running();
+        if !read_only && !running {
             return;
         }
-        let read_only = self.read_only();
         ui.horizontal(|ui| {
-            if read_only {
-                ui.checkbox(&mut self.link.override_on, OVERRIDE);
+            if read_only && let Some(link) = self.active_link_mut() {
+                ui.checkbox(&mut link.override_on, OVERRIDE);
             }
-            if self.link.session.is_running() && (ui.button(CANCEL).clicked() || escape_pressed(ui))
-            {
+            if running && (ui.button(CANCEL).clicked() || escape_pressed(ui)) {
                 self.request_cancel();
             }
         });
     }
-    /// The dialog of the request the gate wants asked about: its answer sends that request, or
-    /// drops it without a command and without a line in the log.
+    /// The dialog of the request the gate wants asked about: its answer sends that request to the
+    /// connection it was asked for and runs it in the tab that asked, whichever tab is on screen
+    /// when it is answered, or drops it without a command and without a line in the log.
     pub(super) fn show_confirm(&mut self, ui: &mut egui::Ui) {
         let Some(mut question) = self.confirm.take() else {
             return;
@@ -255,15 +270,53 @@ impl App {
         match question.dialog.show(ui.ctx()) {
             // Only the override lets a write through a gate: a write question confirms a write the
             // connection itself already allows.
-            Some(true) => match question.asked {
-                Asked::Run => {
-                    let allow_write = question.dialog.kind() == ConfirmKind::Override;
-                    self.send_run(question.dialog.sql().to_owned(), allow_write);
+            Some(true) => {
+                // The script was agreed to in its own tab: a run that started in the tab now on
+                // screen would put its rows in another connection's buffer.
+                if !self.show_tab(question.tab) {
+                    self.run_error = Some(TAB_GONE.to_owned());
+                    return;
                 }
-                Asked::ActualPlan => self.send_explain(question.dialog.sql().to_owned(), true),
-            },
+                match question.asked {
+                    Asked::Run => {
+                        let allow_write = question.dialog.kind() == ConfirmKind::Override;
+                        self.send_run(
+                            question.profile_id,
+                            question.dialog.sql().to_owned(),
+                            allow_write,
+                        );
+                    }
+                    Asked::ActualPlan => {
+                        self.send_explain(
+                            question.profile_id,
+                            question.dialog.sql().to_owned(),
+                            true,
+                        );
+                    }
+                }
+            }
             Some(false) => {}
             None => self.confirm = Some(question),
+        }
+    }
+    /// Shows the tab `id` again and says whether a tab of that id is still there. The strip keeps no
+    /// lookup by id, so the app walks it the way a click on the strip does; showing a tab past the
+    /// last one leaves the tab on screen, so the walk stops where the tab it shows stops changing.
+    fn show_tab(&mut self, id: u64) -> bool {
+        let mut index = 0;
+        let mut previous: Option<u64> = None;
+        loop {
+            self.tabs.select(index);
+            let active = self.tabs.active().id;
+            if active == id {
+                self.sync_active_tab();
+                return true;
+            }
+            if previous == Some(active) {
+                return false;
+            }
+            previous = Some(active);
+            index += 1;
         }
     }
     /// The saved connections, and the attempt one of them asks for; the only way in while no
@@ -277,29 +330,43 @@ impl App {
             self.apply_action(action);
         }
     }
-    /// The tree on the left and the side panel on the right: both belong to an open connection,
-    /// and what either one asked for is carried out before the next panel is laid out.
+    /// The tree on the left and the side panel on the right: both belong to the connection of the
+    /// tab on screen, and what either one asked for is carried out before the next panel is laid
+    /// out.
     pub(super) fn show_panels(&mut self, ui: &mut egui::Ui) {
-        if self.link.session.server.is_none() {
+        self.sync_shown_link();
+        let Some(profile_id) = self.sync_active_tab() else {
+            return;
+        };
+        if !self
+            .link(profile_id)
+            .is_some_and(|link| link.session.server.is_some())
+        {
             return;
         }
 
         let current_db = self
-            .link
-            .session
-            .context
-            .as_ref()
-            .map(|context| context.database.as_str());
+            .link(profile_id)
+            .and_then(|link| link.session.context.as_ref())
+            .map(|context| context.database.clone());
         let actions = egui::Panel::left("explorer")
             .resizable(true)
             .default_size(EXPLORER_WIDTH)
             .show(ui, |ui| {
-                self.link.explorer.show(
-                    ui,
-                    current_db,
-                    &self.link.favorites,
-                    &self.link.confirm_writes,
-                )
+                let mut links = std::mem::take(&mut self.links);
+                let actions = links
+                    .iter_mut()
+                    .find(|link| link_id(link) == profile_id)
+                    .map_or(Vec::new(), |link| {
+                        link.explorer.show(
+                            ui,
+                            current_db.as_deref(),
+                            &link.favorites,
+                            &link.confirm_writes,
+                        )
+                    });
+                self.links = links;
+                actions
             })
             .inner;
         for action in actions {
@@ -310,6 +377,20 @@ impl App {
             .resizable(true)
             .default_size(SIDE_WIDTH)
             .show(ui, |ui| self.show_side_panel(ui));
+    }
+    /// Brings the query log to the connection of the tab on screen: another connection means its own
+    /// log, and a tab whose connection is closed has none to show.
+    pub(super) fn sync_shown_link(&mut self) {
+        let shown = self.active_link().map(link_id);
+        if self.shown == shown {
+            return;
+        }
+        self.shown = shown;
+        let loaded = shown
+            .and_then(|profile_id| self.link(profile_id))
+            .and_then(|link| link.session.context.clone())
+            .and_then(|key| self.read_history(&key));
+        self.set_history(loaded);
     }
     /// The side panel: its two tabs and, under the one on screen, the query log or the AI panel.
     pub(super) fn show_side_panel(&mut self, ui: &mut egui::Ui) {
@@ -533,15 +614,28 @@ impl App {
         Some((name, type_name, value))
     }
     /// What the query on screen is doing: the tab that runs it says, whichever tab the user is
-    /// looking at; once none runs, the session says what its last query did.
+    /// looking at; once none runs, the session of its connection says what its last query did.
+    /// What the query on screen is doing: the tab that runs it says, whichever tab the user is
+    /// looking at; once none runs, the session of its connection says what its last query did, and a
+    /// tab whose connection has closed says what its own last query did.
     fn query_status(&mut self) -> Status {
-        let profile_id = self.tab_profile_id();
-        self.tabs
-            .running(profile_id, self.link.session.query_id)
-            .map_or_else(
-                || self.link.session.status.clone(),
-                |tab| tab.status.clone(),
-            )
+        let active = self.tabs.active().status.clone();
+        let Some(profile_id) = self.sync_active_tab() else {
+            return active;
+        };
+        let Some(query_id) = self.link(profile_id).map(|link| link.session.query_id) else {
+            return active;
+        };
+        match self
+            .tabs
+            .running(profile_id, query_id)
+            .map(|tab| tab.status.clone())
+        {
+            Some(status) => status,
+            None => self
+                .link(profile_id)
+                .map_or(active, |link| link.session.status.clone()),
+        }
     }
     /// The status line: why nothing is saved, what a panel could not read or write, why the last
     /// database switch failed, why a plan could not be read, why a run was refused, what the last
@@ -567,7 +661,10 @@ impl App {
 
         let status = self.query_status();
         let failed = matches!(status, Status::Failed(_));
-        let text = if self.link.cancelling && self.link.session.is_running() {
+        let cancelling = self
+            .active_link()
+            .is_some_and(|link| link.cancelling && link.session.is_running());
+        let text = if cancelling {
             Some(CANCELLING.to_owned())
         } else {
             status_text(&status)
