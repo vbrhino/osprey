@@ -10,15 +10,19 @@ use crate::conn::config::DbKey;
 use crate::db::catalog::CatalogObject;
 use crate::db::protocol::Event;
 use crate::db::worker::WorkerHandle;
+use crate::kv::worker::KvHandle;
 use crate::store::favorites::TableRef;
 use crate::store::profiles::Profile;
 use crate::ui::explorer::Explorer;
+use crate::ui::key_tree::KeyTree;
 use crate::ui::session::Session;
 
 /// The thread an open connection runs on.
 pub enum Backend {
     /// A SQL Server connection, on its DB thread.
     Sql(WorkerHandle),
+    /// A Redis connection, on its Redis thread.
+    Kv(KvHandle),
 }
 
 /// Everything the app holds for one open connection.
@@ -33,6 +37,8 @@ pub struct Link {
     pub session: Session,
     /// The object tree of the connected server.
     pub explorer: Explorer,
+    /// The key tree of the connected Redis server.
+    pub keys: KeyTree,
     /// Starred tables by database, as the store holds them for this server.
     pub favorites: BTreeMap<String, Vec<TableRef>>,
     /// Confirm-before-write per database of the connected server; unset means off.
@@ -53,6 +59,7 @@ impl Link {
     pub fn events(&self) -> &Receiver<Event> {
         match &self.backend {
             Backend::Sql(handle) => &handle.events,
+            Backend::Kv(handle) => &handle.events,
         }
     }
 
@@ -60,6 +67,12 @@ impl Link {
     pub fn cancel_flag(&self) -> &Arc<AtomicBool> {
         match &self.backend {
             Backend::Sql(handle) => &handle.cancel,
+            Backend::Kv(handle) => &handle.cancel,
         }
+    }
+
+    /// Whether this connection runs Redis commands rather than SQL.
+    pub fn is_kv(&self) -> bool {
+        matches!(self.backend, Backend::Kv(_))
     }
 }

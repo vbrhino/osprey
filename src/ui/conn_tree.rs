@@ -1,8 +1,12 @@
 //! The connections panel: saved profiles by folder, and below every open one its object tree.
 
+use std::collections::HashMap;
+
+use crate::kv::protocol::KvCommand;
 use crate::store::profiles::Profile;
 use crate::ui::explorer::ExplorerAction;
 use crate::ui::icons;
+use crate::ui::key_tree::KeyTreeAction;
 use crate::ui::link::Link;
 use crate::ui::profiles::{grouped, profile_color};
 use crate::ui::theme;
@@ -75,17 +79,26 @@ pub enum TreeAction {
         /// The key to show.
         key: String,
     },
+    /// What the key tree of this profile's Redis connection asked its thread to do.
+    Kv {
+        /// The profile whose connection the key tree belongs to.
+        profile_id: i64,
+        /// The command its thread should run.
+        command: KvCommand,
+    },
 }
 
 /// The saved profiles by folder, and below every open one the object tree of its connection.
 ///
 /// `filter` is the panel's filter box, kept by the app so it survives the frames the panel is
-/// closed; `current_db` names the database queries of a profile run in, drawn bold in its tree.
+/// closed; `current_db` names the database queries of a profile run in, drawn bold in its tree;
+/// `failed` says why the connection of a profile could not be opened, shown under its row.
 pub fn show_tree(
     ui: &mut egui::Ui,
     profiles: &[Profile],
     links: &mut [Link],
     filter: &mut String,
+    failed: &HashMap<i64, String>,
     current_db: impl Fn(i64) -> Option<String>,
 ) -> Vec<TreeAction> {
     let mut actions = Vec::new();
@@ -115,7 +128,7 @@ pub fn show_tree(
                     .default_open(true)
                     .show(ui, |ui| {
                         for (id, profile) in members {
-                            show_profile(ui, id, profile, links, &current_db, &mut actions);
+                            show_profile(ui, id, profile, links, failed, &current_db, &mut actions);
                         }
                     });
                 response.header_response.context_menu(|ui| {
@@ -132,13 +145,14 @@ pub fn show_tree(
     actions
 }
 
-/// One profile: its colour, name, environment, lock and plugs; expanded, the object tree of the
-/// connection it has open.
+/// One profile: its colour, name, environment, lock and plugs; expanded, the object tree of a SQL
+/// connection or the key tree of a Redis one.
 fn show_profile(
     ui: &mut egui::Ui,
     id: i64,
     profile: &Profile,
     links: &mut [Link],
+    failed: &HashMap<i64, String>,
     current_db: &impl Fn(i64) -> Option<String>,
     actions: &mut Vec<TreeAction>,
 ) {
@@ -171,6 +185,20 @@ fn show_profile(
         };
         let width = ui.available_width();
         ui.allocate_ui(egui::vec2(width, TREE_HEIGHT), |ui| {
+            if link.is_kv() {
+                let asked = link.keys.show(ui);
+                actions.extend(asked.into_iter().map(|action| match action {
+                    KeyTreeAction::Send(command) => TreeAction::Kv {
+                        profile_id: id,
+                        command,
+                    },
+                    KeyTreeAction::Open(key) => TreeAction::OpenKey {
+                        profile_id: id,
+                        key,
+                    },
+                }));
+                return;
+            }
             let Link {
                 explorer,
                 favorites,
@@ -184,6 +212,12 @@ fn show_profile(
             }));
         });
     });
+
+    // Why a connection the user asked for did not open, under the row that asked for it.
+    if let Some(message) = failed.get(&id) {
+        let color = ui.visuals().error_fg_color;
+        ui.colored_label(color, message);
+    }
 
     if header.inner.double_clicked() {
         actions.push(TreeAction::NewQuery(id));
@@ -294,6 +328,7 @@ mod tests {
     use super::*;
     use crate::conn::config::ConnConfig;
     use crate::db::catalog::Node;
+    use crate::ui::key_tree::KeyTree;
     use crate::db::protocol::Command;
     use crate::db::worker::WorkerHandle;
     use crate::store::profiles::{Environment, Kind};
@@ -339,6 +374,7 @@ mod tests {
             }),
             session: Session::default(),
             explorer: Explorer::new(),
+            keys: KeyTree::new(),
             favorites: BTreeMap::new(),
             confirm_writes: BTreeMap::new(),
             catalog: HashMap::new(),
@@ -487,7 +523,7 @@ mod tests {
                 events,
                 ..Default::default()
             },
-            |ui| actions = show_tree(ui, profiles, links, filter, |_| None),
+            |ui| actions = show_tree(ui, profiles, links, filter, &HashMap::new(), |_| None),
         );
         let painted = output
             .shapes

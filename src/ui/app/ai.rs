@@ -20,11 +20,18 @@ pub(super) const PROVIDER_GONE: &str = "that AI provider is not configured";
 /// What the status line says when the AI thread is gone.
 pub(super) const AI_THREAD_STOPPED: &str = "the AI thread stopped";
 
+/// What the AI panel says for a tab on a Redis connection: this round the AI works on SQL only.
+pub(super) const NO_AI_FOR_REDIS: &str = "the AI works on SQL, not on Redis commands";
+
 impl App {
     /// The AI panel: the providers this profile may ask, and whether the tab on screen has an
     /// error for `Fix error` to answer; what the panel asks for is carried out against the AI
-    /// thread, the buffer and the run gate.
+    /// thread, the buffer and the run gate. A Redis tab has no AI to ask.
     pub(super) fn show_ai_panel(&mut self, ui: &mut egui::Ui) {
+        if self.tab_is_kv() {
+            ui.weak(NO_AI_FOR_REDIS);
+            return;
+        }
         let has_error = failure(&self.tabs.active().status).is_some();
         let providers = allowed_providers(&self.ai_providers, self.ai_local_only());
         if let Some(action) = self.ai_panel.show(ui, &providers, has_error) {

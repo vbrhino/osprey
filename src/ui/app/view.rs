@@ -359,11 +359,17 @@ impl App {
                     links,
                     profiles,
                     tree_filter,
+                    connect_error,
                     ..
                 } = self;
-                conn_tree::show_tree(ui, profiles, links, tree_filter, |profile_id| {
-                    current.get(&profile_id).cloned()
-                })
+                conn_tree::show_tree(
+                    ui,
+                    profiles,
+                    links,
+                    tree_filter,
+                    connect_error,
+                    |profile_id| current.get(&profile_id).cloned(),
+                )
             })
             .inner;
         for action in actions {

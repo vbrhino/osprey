@@ -6,9 +6,10 @@ use std::sync::atomic::Ordering;
 use crate::conn::config::DbKey;
 use crate::db::catalog::Item;
 use crate::db::protocol::Command;
+use crate::kv::protocol::KvCommand;
 use crate::sql::table_query::Filter;
 use crate::store::profiles::{Environment, Profile};
-use crate::ui::run_gate::{ConfirmDialog, ConfirmKind, Gate, decide};
+use crate::ui::run_gate::{ConfirmDialog, ConfirmKind, Gate, decide, decide_kv};
 
 use super::now_ms;
 use super::{App, Asked, Pending, Question, ResultsTab};
@@ -29,6 +30,10 @@ pub(super) const PROFILE_GONE: &str = "that connection is not saved any more";
 /// in a tab the user closed, and running it in the tab now on screen would put its rows where
 /// nobody asked for them.
 pub(super) const TAB_GONE: &str = "the tab that asked for that run is closed";
+
+/// What the status line says about a plan asked for on a Redis connection: a Redis server has no
+/// execution plan to show.
+pub(super) const NO_PLAN_FOR_REDIS: &str = "a Redis connection has no execution plan";
 
 impl App {
     /// The run state a connection leaves behind when it opens again: its open question, the
@@ -144,15 +149,21 @@ impl App {
         if self.refused_while_running(profile_id) {
             return;
         }
-        match decide(
-            &sql,
-            self.read_only(profile_id),
-            self.override_on(profile_id),
-            self.confirm_writes_on(profile_id),
-        ) {
+        match self.gate_for(profile_id, &sql) {
             Gate::Run { allow_write } => self.send_run(profile_id, sql, allow_write),
             Gate::Confirm { kind, reason } => self.ask(profile_id, sql, kind, reason, Asked::Run),
         }
+    }
+    /// Which gate a run of `sql` goes through on `profile_id`: the Redis gate classifies the script
+    /// line by line, the SQL gate reads it as one script.
+    fn gate_for(&self, profile_id: i64, sql: &str) -> Gate {
+        let read_only = self.read_only(profile_id);
+        let override_on = self.override_on(profile_id);
+        let confirm_writes = self.confirm_writes_on(profile_id);
+        if self.link(profile_id).is_some_and(|link| link.is_kv()) {
+            return decide_kv(sql, read_only, override_on, confirm_writes);
+        }
+        decide(sql, read_only, override_on, confirm_writes)
     }
     /// Starts `sql` as a plan request for the tab on screen. An estimated plan runs nothing, so no
     /// question is asked of it; an actual plan runs the script and goes through the same gate as a
@@ -170,6 +181,10 @@ impl App {
             return;
         }
         if self.refused_while_running(profile_id) {
+            return;
+        }
+        if self.link(profile_id).is_some_and(|link| link.is_kv()) {
+            self.run_error = Some(NO_PLAN_FOR_REDIS.to_owned());
             return;
         }
         if !actual {
@@ -316,6 +331,17 @@ impl App {
         self.record(profile_id, &sql);
         self.clear_results();
         self.query_sql = Some(sql.clone());
+        if self.link(profile_id).is_some_and(|link| link.is_kv()) {
+            self.send_kv(
+                profile_id,
+                KvCommand::Execute {
+                    query_id,
+                    script: sql,
+                    allow_write,
+                },
+            );
+            return;
+        }
         self.send_to(
             profile_id,
             Command::Execute {

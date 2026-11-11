@@ -3,7 +3,9 @@
 
 use super::App;
 use crate::conn::config::DbKey;
+use crate::db::catalog::CatalogObject;
 use crate::db::protocol::Command;
+use crate::kv::reply::view_command;
 use crate::sql::table_query::TableQuery;
 use crate::store::db::StoreError;
 use crate::store::favorites::TableRef;
@@ -15,6 +17,7 @@ use crate::ui::history::HistoryAction;
 use crate::ui::profiles::profile_color;
 
 use super::{byte_at, cached_objects, editor_caret, named};
+use super::run::NO_PLAN_FOR_REDIS;
 
 /// Queries the history panel asks the store for; the list is scrolled, never searched.
 pub(super) const HISTORY_LIMIT: usize = 500;
@@ -110,6 +113,20 @@ impl App {
         self.tabs
             .open_table(profile_id, TableQuery::new(database, schema, name));
         self.run_table_query();
+    }
+    /// A click on a key: its value gets a tab of its own, bound to the connection the tree hangs
+    /// under, running the command that shows a key of the kind the server reported for it.
+    pub(super) fn open_key_tab(&mut self, profile_id: i64, key: &str) {
+        let kind = self
+            .key_kinds
+            .get(&profile_id)
+            .and_then(|kinds| kinds.get(key))
+            .cloned()
+            .unwrap_or_default();
+        let command = view_command(key, &kind);
+        self.tabs.open_key(profile_id, key);
+        self.tabs.active().editor.set_text(command.clone());
+        self.run(command);
     }
     /// Stars or un-stars `table` in `database` of the server `profile_id` is connected to, then reads
     /// the stars back so the tree shows what the store now holds; the tree names the database, which
@@ -235,13 +252,26 @@ impl App {
         });
         self.sync_active_tab();
         self.show_editor_bar(ui);
-        let objects = cached_objects(self.active, &self.links);
+        // A Redis tab completes nothing and plans nothing: its buffer holds Redis commands, and the
+        // objects of a SQL database would only offer names that cannot run there.
+        let redis = self.tab_is_kv();
+        let objects: &[CatalogObject] = if redis {
+            &[]
+        } else {
+            cached_objects(self.active, &self.links)
+        };
         let tab = self.tabs.active();
         let asked = tab.editor.show(ui, objects);
         let (caret, range) = editor_caret(ui, &tab.editor.text);
         self.insert_at = caret;
         self.editor_selection = range;
-        asked
+        match asked {
+            Some(EditorAction::Explain { .. }) if redis => {
+                self.run_error = Some(NO_PLAN_FOR_REDIS.to_owned());
+                None
+            }
+            asked => asked,
+        }
     }
     /// The database the tab on screen runs its queries in, which is the one its search's objects
     /// came from.

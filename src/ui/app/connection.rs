@@ -7,10 +7,12 @@ use super::App;
 use crate::conn::config::ConnConfig;
 use crate::db::catalog::Node;
 use crate::db::protocol::Command;
+use crate::kv::protocol::{KvCommand, KvConfig};
 use crate::store::db::Store;
 use crate::store::profiles::{Environment, Kind, Profile};
 use crate::ui::conn_tree::TreeAction;
 use crate::ui::explorer::Explorer;
+use crate::ui::key_tree::KeyTree;
 use crate::ui::link::{Backend, Link};
 use crate::ui::profiles::{FormAction, ProfileForm};
 use crate::ui::session::{Session, Status};
@@ -70,6 +72,18 @@ impl App {
         self.link_mut(profile_id)
     }
 
+    /// Whether the tab on screen runs on a Redis connection: what its open link says, or, while the
+    /// connection is closed, the profile the tab is bound to.
+    pub(super) fn tab_is_kv(&self) -> bool {
+        let Some(profile_id) = self.active else {
+            return false;
+        };
+        self.link(profile_id).is_some_and(|link| link.is_kv())
+            || self.profiles.iter().any(|profile| {
+                profile.id == Some(profile_id) && profile.kind == Kind::Redis
+            })
+    }
+
     /// Brings the `active` mirror up to date with the tab on screen and returns the connection that
     /// tab belongs to, None for a tab that belongs to none: whoever runs something against a
     /// connection, or draws what a connection holds, asks here first.
@@ -92,16 +106,20 @@ impl App {
             .is_some_and(|link| link.session.context.is_some())
     }
 
-    /// Opens a connection for `profile` on a DB thread of its own: every connection runs one
-    /// command at a time, and two connections run side by side.
+    /// Opens a connection for `profile` on a thread of its own: every connection runs one command
+    /// at a time, and two connections run side by side. A Redis profile gets a Redis thread.
     fn open_link(&mut self, profile: Profile) -> i64 {
-        let handle = (self.spawn_worker)();
+        let backend = match profile.kind {
+            Kind::Mssql => Backend::Sql((self.spawn_worker)()),
+            Kind::Redis => Backend::Kv((self.spawn_kv)()),
+        };
         let profile_id = profile.id.unwrap_or(NO_PROFILE);
         self.links.push(Link {
             profile,
-            backend: Backend::Sql(handle),
+            backend,
             session: Session::default(),
             explorer: Explorer::new(),
+            keys: KeyTree::new(),
             favorites: BTreeMap::new(),
             confirm_writes: BTreeMap::new(),
             catalog: HashMap::new(),
@@ -112,9 +130,10 @@ impl App {
         profile_id
     }
 
-    /// Opens the connection `profile` describes on a worker of its own, taking its password from
+    /// Opens the connection `profile` describes on a thread of its own, taking its password from
     /// its keychain entry and keeping none of it; false when a keychain that cannot be read stops
-    /// it. The connection of a profile that is already open is left as it is.
+    /// it, or when a Redis profile describes a database its server cannot have. The connection of a
+    /// profile that is already open is left as it is.
     fn open_connection(&mut self, profile: Profile) -> bool {
         let profile_id = profile.id.unwrap_or(NO_PROFILE);
         let password = match profile.id {
@@ -128,17 +147,32 @@ impl App {
             // A profile that was never saved has no id, so no keychain entry to read.
             None => String::new(),
         };
+        let mut cfg = profile.cfg.clone();
+        cfg.password = password;
+        let redis = match profile.kind {
+            Kind::Mssql => None,
+            Kind::Redis => match KvConfig::from_conn(&cfg) {
+                Ok(cfg) => Some(cfg),
+                Err(message) => {
+                    self.profile_error = Some(message.clone());
+                    self.connect_error.insert(profile_id, message);
+                    return false;
+                }
+            },
+        };
         self.profile_error = None;
+        self.connect_error.remove(&profile_id);
         if self.link(profile_id).is_some() {
             return true;
         }
 
-        let mut cfg = profile.cfg.clone();
-        cfg.password = password;
         let mut connected = profile;
         connected.cfg.password.clear();
         self.open_link(connected);
-        self.send_to(profile_id, Command::Connect(cfg));
+        match redis {
+            Some(cfg) => self.send_kv(profile_id, KvCommand::Connect(cfg)),
+            None => self.send_to(profile_id, Command::Connect(cfg)),
+        }
         true
     }
 
@@ -190,13 +224,21 @@ impl App {
     /// Closes the connection of `profile_id`: its thread is asked to hang up and the link goes with
     /// it, so the bar and the tree stop naming a server the user left.
     pub(super) fn disconnect_link(&mut self, profile_id: i64) {
-        self.send_to(profile_id, Command::Disconnect);
+        if self.link(profile_id).is_some_and(|link| link.is_kv()) {
+            self.send_kv(profile_id, KvCommand::Disconnect);
+        } else {
+            self.send_to(profile_id, Command::Disconnect);
+        }
         self.close_link(profile_id);
     }
 
     /// Asks the connection of `profile_id` for the databases of its server; the tree marks that node
-    /// loading, so a connection costs one catalog query however long it stays open.
+    /// loading, so a connection costs one catalog query however long it stays open. A Redis
+    /// connection has no databases to list.
     pub(super) fn request_databases(&mut self, profile_id: i64) {
+        if self.link(profile_id).is_some_and(|link| link.is_kv()) {
+            return;
+        }
         let command = self
             .link_mut(profile_id)
             .and_then(|link| link.explorer.request(Node::Databases));
@@ -216,14 +258,34 @@ impl App {
     }
 
     /// Sends `command` to the DB thread of `profile_id`; a closed channel means that thread stopped,
-    /// which ends the query it was running in its session and in the tab that ran it.
+    /// which ends the query it was running in its session and in the tab that ran it. A Redis link
+    /// takes no SQL command.
     pub(super) fn send_to(&mut self, profile_id: i64, command: Command) {
-        let sent = self.link_mut(profile_id).map(|link| match &link.backend {
-            Backend::Sql(handle) => handle.commands.send(command),
+        let stopped = self.link_mut(profile_id).is_some_and(|link| match &link.backend {
+            Backend::Sql(handle) => handle.commands.send(command).is_err(),
+            Backend::Kv(_) => false,
         });
-        let Some(Err(_)) = sent else {
-            return;
-        };
+        if stopped {
+            self.thread_stopped(profile_id);
+        }
+    }
+
+    /// Sends `command` to the Redis thread of `profile_id`; a closed channel means that thread
+    /// stopped, which ends the query it was running in its session and in the tab that ran it. A SQL
+    /// link takes no Redis command.
+    pub(super) fn send_kv(&mut self, profile_id: i64, command: KvCommand) {
+        let stopped = self.link_mut(profile_id).is_some_and(|link| match &link.backend {
+            Backend::Kv(handle) => handle.commands.send(command).is_err(),
+            Backend::Sql(_) => false,
+        });
+        if stopped {
+            self.thread_stopped(profile_id);
+        }
+    }
+
+    /// What a stopped thread leaves behind: the session of its connection says so, and so does the
+    /// tab that was running its query.
+    fn thread_stopped(&mut self, profile_id: i64) {
         let message = "the database thread stopped";
         let query_id = match self.link_mut(profile_id) {
             Some(link) => {
@@ -335,8 +397,9 @@ impl App {
                 self.apply_explorer_action(profile_id, action);
             }
             TreeAction::OpenKey { profile_id, key } => {
-                self.tabs.open_key(profile_id, &key);
+                self.open_key_tab(profile_id, &key);
             }
+            TreeAction::Kv { profile_id, command } => self.send_kv(profile_id, command),
         }
     }
     /// The form the tree opened for New, Edit or Duplicate; what it saves goes to the store and its

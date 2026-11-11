@@ -8,9 +8,11 @@ use eframe::CreationContext;
 
 use crate::ai::runner::{self, AiCommand, AiHandle};
 use crate::conn::config::DbKey;
-use crate::db::catalog::{CatalogObject, Node};
+use crate::db::catalog::{CatalogObject, Item, Node};
 use crate::db::protocol::{Command, Event};
 use crate::db::worker::{self, WorkerHandle};
+use crate::kv::protocol::KvCommand;
+use crate::kv::worker::KvHandle;
 use crate::model::plan::parse_showplan;
 use crate::model::result::{CapacityError, ColumnMeta, ResultSet};
 use crate::store::ai::AiProvider;
@@ -118,6 +120,8 @@ pub struct App {
     /// Starts the DB thread of a connection the app opens: one per link, so two connections run
     /// their queries side by side.
     spawn_worker: Box<dyn FnMut() -> WorkerHandle>,
+    /// Starts the Redis thread of a Redis connection the app opens, one per link.
+    spawn_kv: Box<dyn FnMut() -> KvHandle>,
     /// The AI thread: the commands it takes and the answers streaming back.
     ai: AiHandle,
     /// The editor tabs: each holds its own buffer, result sets, plans and pinned sets, and is
@@ -152,6 +156,11 @@ pub struct App {
     tree_filter: String,
     /// The databases each open connection listed, for the selector in its bar.
     databases: HashMap<i64, Vec<String>>,
+    /// The type each open Redis connection reported for its keys, as the key tree showed them: what
+    /// a click on a key turns into the command that shows that kind of key.
+    key_kinds: HashMap<i64, HashMap<String, String>>,
+    /// Why the connection of a profile could not be opened, shown under its row in the tree.
+    connect_error: HashMap<i64, String>,
     /// The query log of the connection the tab on screen belongs to.
     history: HistoryPanel,
     /// The request the gate wants asked about, while its dialog is open.
@@ -242,12 +251,19 @@ impl App {
     pub fn new(cc: &CreationContext<'_>) -> Self {
         theme::install(&cc.egui_ctx);
         let ctx = cc.egui_ctx.clone();
+        let kv_ctx = cc.egui_ctx.clone();
         let ai_ctx = cc.egui_ctx.clone();
         let (store, store_error) = open_store(Store::open_default);
         Self::with_worker(
             Box::new(move || {
                 worker::spawn({
                     let ctx = ctx.clone();
+                    move || ctx.request_repaint()
+                })
+            }),
+            Box::new(move || {
+                crate::kv::worker::spawn({
+                    let ctx = kv_ctx.clone();
                     move || ctx.request_repaint()
                 })
             }),
@@ -258,10 +274,12 @@ impl App {
     }
 
     /// The app around the `ai` thread, on `store` and the reason it is not the file, spawning every
-    /// connection it opens on a DB thread of its own. Its tabs and providers are the ones the store
-    /// saved; none of its connections is open yet.
+    /// connection it opens on a DB thread of its own, or on a Redis thread when its profile is a
+    /// Redis profile. Its tabs and providers are the ones the store saved; none of its connections
+    /// is open yet.
     fn with_worker(
         spawn_worker: Box<dyn FnMut() -> WorkerHandle>,
+        spawn_kv: Box<dyn FnMut() -> KvHandle>,
         ai: AiHandle,
         store: Option<Store>,
         store_error: Option<String>,
@@ -275,6 +293,7 @@ impl App {
         let mut app = Self {
             links: Vec::new(),
             spawn_worker,
+            spawn_kv,
             ai,
             tabs,
             store,
@@ -287,6 +306,8 @@ impl App {
             deleting: None,
             tree_filter: String::new(),
             databases: HashMap::new(),
+            key_kinds: HashMap::new(),
+            connect_error: HashMap::new(),
             history: HistoryPanel::new(),
             favorites_error: None,
             use_error: None,
@@ -446,11 +467,13 @@ impl App {
             }
             Event::ConnectFailed { ref message } => {
                 self.profile_error = Some(message.clone());
+                self.connect_error.insert(profile_id, message.clone());
                 self.close_link(profile_id);
                 return;
             }
             Event::Connected { .. } => {
                 self.profile_error = None;
+                self.connect_error.remove(&profile_id);
                 if self.is_active(profile_id) {
                     self.use_error = None;
                     self.settings_error = None;
@@ -459,8 +482,10 @@ impl App {
                 self.retire_run_state(profile_id);
                 if let Some(link) = self.link_mut(profile_id) {
                     link.explorer.reset();
+                    link.keys.reset();
                 }
                 self.databases.remove(&profile_id);
+                self.key_kinds.remove(&profile_id);
                 self.request_databases(profile_id);
             }
             Event::Disconnected => {
@@ -526,7 +551,21 @@ impl App {
             } => {
                 self.finish_tab(profile_id, query_id, Status::Failed(message.clone()));
             }
-            Event::KeysScanned { .. } | Event::ScanFailed { .. } => {}
+            // A scan answer belongs to the key tree of its own connection; the kinds it carries
+            // are what a click on a key turns into the command that shows that kind of key.
+            Event::KeysScanned { ref keys, .. } => {
+                self.note_key_kinds(profile_id, keys);
+                if let Some(link) = self.link_mut(profile_id) {
+                    link.keys.apply(&event);
+                }
+                return;
+            }
+            Event::ScanFailed { .. } => {
+                if let Some(link) = self.link_mut(profile_id) {
+                    link.keys.apply(&event);
+                }
+                return;
+            }
         }
         if let Some(link) = self.link_mut(profile_id) {
             link.session.apply(event);
@@ -536,6 +575,15 @@ impl App {
         }
         if names_itself {
             self.run_pending();
+        }
+    }
+
+    /// Files the type of every key a scan answer brought back under the connection it was read
+    /// from, so a click on one of those keys can ask for it the way its kind is read.
+    fn note_key_kinds(&mut self, profile_id: i64, keys: &[Item]) {
+        let kinds = self.key_kinds.entry(profile_id).or_default();
+        for key in keys {
+            kinds.insert(key.name.clone(), key.detail.clone());
         }
     }
 
@@ -939,6 +987,9 @@ impl eframe::App for App {
             match &link.backend {
                 Backend::Sql(handle) => {
                     let _ = handle.commands.send(Command::Shutdown);
+                }
+                Backend::Kv(handle) => {
+                    let _ = handle.commands.send(KvCommand::Shutdown);
                 }
             }
         }
