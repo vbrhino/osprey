@@ -19,6 +19,7 @@ use crate::ui::tabs::Tab;
 use crate::ui::theme;
 
 use super::now_ms;
+use super::plan_file::OPEN_PLAN;
 use super::run::TAB_GONE;
 use super::sort::order_of;
 use super::{App, Asked, ResultsTab, Side, link_id, set_of, slot_count, slot_index};
@@ -157,6 +158,17 @@ impl App {
             MIN_SAMPLED_WIDTH,
             MAX_SAMPLED_WIDTH,
         );
+    }
+    /// The menu bar: File, with the entry that opens a plan file.
+    pub(super) fn show_menu(&mut self, ui: &mut egui::Ui) {
+        egui::MenuBar::new().ui(ui, |ui| {
+            ui.menu_button("File", |ui| {
+                if ui.button(OPEN_PLAN).clicked() {
+                    ui.close();
+                    self.open_plan_dialog();
+                }
+            });
+        });
     }
     /// The bar of an open connection: where it is — the environment as a pill in the profile's
     /// colour, the profile, the database its queries run in — whether it may write, what the server

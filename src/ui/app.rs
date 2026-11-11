@@ -228,6 +228,8 @@ pub struct App {
     append_limit: usize,
     /// Why a plan of the tab on screen could not be read.
     plan_error: Option<String>,
+    /// The showplan documents behind the plans on screen, and the dialogs of the plan files.
+    plan_files: plan_file::PlanFiles,
     /// The script the result sets of the tab on screen came from; an `INSERT` export names its
     /// table after it.
     query_sql: Option<String>,
@@ -383,6 +385,7 @@ impl App {
             widths: Vec::new(),
             append_limit: ARENA_LIMIT,
             plan_error: None,
+            plan_files: plan_file::PlanFiles::default(),
             query_sql: None,
             cell: Vec::new(),
             filter_focus: None,
@@ -777,6 +780,13 @@ impl App {
             }
         }
         tab.plans = parsed;
+        let id = tab.id;
+        self.plan_files.keep(
+            id,
+            xml.iter()
+                .map(|document| document.as_bytes().to_vec())
+                .collect(),
+        );
         if !on_screen {
             return;
         }
@@ -1042,6 +1052,8 @@ impl eframe::App for App {
         self.save_tabs_when_due();
         self.tick_health(ui.ctx());
 
+        self.open_dropped_plans(ui.ctx());
+        egui::Panel::top("menu").show(ui, |ui| self.show_menu(ui));
         egui::Panel::top("connection").show(ui, |ui| self.show_connection(ui));
         egui::Panel::bottom("status").show(ui, |ui| self.show_status(ui));
         self.show_cell_viewer(ui);
@@ -1085,6 +1097,7 @@ mod diag;
 mod export;
 mod health;
 mod panels;
+mod plan_file;
 mod run;
 mod search;
 mod sort;
