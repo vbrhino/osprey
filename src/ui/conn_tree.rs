@@ -109,7 +109,7 @@ pub fn show_tree(
             for (label, members) in listed(profiles, filter) {
                 let folder = members
                     .first()
-                    .map_or_else(String::new, |(_, profile)| profile.folder.clone());
+                    .map_or("", |(_, profile)| profile.folder.as_str());
                 let response = egui::CollapsingHeader::new(format!("{} {label}", icons::FOLDER))
                     .id_salt(("folder", label))
                     .default_open(true)
@@ -120,7 +120,9 @@ pub fn show_tree(
                     });
                 response.header_response.context_menu(|ui| {
                     if ui.button(NEW_IN_FOLDER).clicked() {
-                        actions.push(TreeAction::New { folder });
+                        actions.push(TreeAction::New {
+                            folder: folder.to_owned(),
+                        });
                         ui.close();
                     }
                 });
@@ -153,7 +155,7 @@ fn show_profile(
         let name = ui.add(egui::Label::new(&profile.name).sense(egui::Sense::click()));
         theme::pill(ui, profile.environment.label(), profile_color(profile));
         if profile.cfg.read_only {
-            ui.label(egui::RichText::new(icons::LOCK));
+            ui.label(icons::LOCK);
         }
         ui.label(if open {
             icons::PLUGS_CONNECTED
@@ -437,29 +439,33 @@ mod tests {
                 .collect()
         }
 
-        /// The profiles a frame asked a single store action for.
+        /// The profiles a frame asked a single profile action for.
         fn profile_actions(&self) -> Vec<(TreeActionKind, i64)> {
             self.actions
                 .iter()
                 .filter_map(|action| match action {
+                    TreeAction::Connect(id) => Some((TreeActionKind::Connect, *id)),
+                    TreeAction::Disconnect(id) => Some((TreeActionKind::Disconnect, *id)),
+                    TreeAction::NewQuery(id) => Some((TreeActionKind::NewQuery, *id)),
                     TreeAction::Edit(id) => Some((TreeActionKind::Edit, *id)),
                     TreeAction::Duplicate(id) => Some((TreeActionKind::Duplicate, *id)),
                     TreeAction::Delete(id) => Some((TreeActionKind::Delete, *id)),
-                    TreeAction::Disconnect(id) => Some((TreeActionKind::Disconnect, *id)),
                     _ => None,
                 })
                 .collect()
         }
     }
 
-    /// Which store action a frame asked for, so a test can name it without needing `Debug` on the
-    /// action itself.
+    /// Which store or connection action a frame asked for, so a test can name it without needing
+    /// `Debug` on the action itself.
     #[derive(PartialEq, Eq, Debug)]
     enum TreeActionKind {
+        Connect,
+        Disconnect,
+        NewQuery,
         Edit,
         Duplicate,
         Delete,
-        Disconnect,
     }
 
     /// One frame of the panel in `ctx`, with `events` as its only input.
@@ -564,6 +570,27 @@ mod tests {
         frame(profiles, links, filter, ctx, typed.collect());
     }
 
+    /// Right-click the row named `row` and press its menu entry `entry`: the frame that answers.
+    fn menu(
+        profiles: &[Profile],
+        links: &mut [Link],
+        filter: &mut String,
+        ctx: &egui::Context,
+        row: &str,
+        entry: &str,
+    ) -> Drawn {
+        let drawn = frame(profiles, links, filter, ctx, Vec::new());
+        frame(
+            profiles,
+            links,
+            filter,
+            ctx,
+            right_click_at(drawn.center(row)),
+        );
+        let drawn = frame(profiles, links, filter, ctx, Vec::new());
+        frame(profiles, links, filter, ctx, click_at(drawn.center(entry)))
+    }
+
     /// The panel opened on `profiles`, with `links` open, at the frame that draws them.
     fn panel(profiles: &[Profile], links: &mut [Link], ctx: &egui::Context) -> Drawn {
         let mut filter = String::new();
@@ -572,7 +599,8 @@ mod tests {
 
     // The panel is built from this list: a filter that leaves a folder with nothing in it paints a
     // header over an empty branch, a case-sensitive one hides "orders" from someone typing
-    // "Orders", and an unsorted one splits a folder in two pieces.
+    // "Orders", one that only looks at the start of a name hides "orders dev" from "dev", and an
+    // unsorted one splits a folder in two pieces.
     #[test]
     fn the_panel_groups_saved_profiles_by_folder_and_filters_their_names() {
         let profiles = [
@@ -600,8 +628,14 @@ mod tests {
             ["clients: billing orders dev orders tst", "ops: cache",]
         );
         assert_eq!(folders("ORDER"), ["clients: orders dev orders tst"]);
+        assert_eq!(folders("rders"), ["clients: orders dev orders tst"]);
+        assert_eq!(folders("dev"), ["clients: orders dev"]);
         assert_eq!(folders("cache"), ["ops: cache"]);
         assert!(folders("nothing").is_empty());
+        assert!(
+            folders("orders dev and more").is_empty(),
+            "a filter longer than the name matches nothing"
+        );
     }
 
     // Every action the panel asks for names a profile by id: a profile the store has no row for
@@ -646,8 +680,29 @@ mod tests {
         assert!(drawn.queries().is_empty(), "a single click opens no tab");
     }
 
-    // a double-click is the fast way to a query on a server: a row that answers the second click
-    // with a connect, or that never sees the double at all, leaves the user one click short.
+    // a click on a profile that is already connected only selects it: without the guard on the open
+    // state, clicking to collapse an open tree sends a reconnect for a server that is already there.
+    #[test]
+    fn a_click_on_an_open_profile_asks_for_nothing() {
+        let ctx = ctx_without_animation();
+        let profiles = [profile(1, "clients", "acerta", Environment::Acceptance)];
+        let mut links = [link(&profiles[0])];
+        let mut filter = String::new();
+
+        let drawn = panel(&profiles, &mut links, &ctx);
+        let name = drawn.center("acerta");
+        let arrow = drawn.arrow_of(&ctx, "acerta");
+
+        let drawn = frame(&profiles, &mut links, &mut filter, &ctx, click_at(name));
+        assert!(drawn.connects().is_empty(), "the name of an open profile");
+
+        let drawn = frame(&profiles, &mut links, &mut filter, &ctx, click_at(arrow));
+        assert!(drawn.connects().is_empty(), "the arrow of an open profile");
+    }
+
+    // a double-click is the fast way to a query on a server, open or not: a row that answers the
+    // second click with a connect, or that never sees the double at all, leaves the user one click
+    // short of a tab.
     #[test]
     fn a_double_click_on_a_profile_asks_for_a_query_on_it() {
         let ctx = ctx_without_animation();
@@ -665,6 +720,26 @@ mod tests {
         assert!(
             drawn.connects().is_empty(),
             "the double-click asks for no connect"
+        );
+
+        // a context of its own: egui counts clicks over the frames of one context, so the pair of
+        // clicks above would make the pair below a third click and no double at all.
+        let fresh = ctx_without_animation();
+        let closed = [profile(3, "clients", "gamma", Environment::Local)];
+        let drawn = panel(&closed, &mut [], &fresh);
+        let name = drawn.center("gamma");
+        let drawn = frame(&closed, &mut [], &mut filter, &fresh, click_at(name));
+        assert_eq!(
+            drawn.connects(),
+            [3],
+            "the first click of the pair connects it"
+        );
+
+        let drawn = frame(&closed, &mut [], &mut filter, &fresh, click_at(name));
+        assert_eq!(drawn.queries(), [3], "the second asks for a query on it");
+        assert!(
+            drawn.connects().is_empty(),
+            "a closed profile is not asked for twice"
         );
     }
 
@@ -704,6 +779,30 @@ mod tests {
         assert!(
             drawn.texts().contains(&"Databases"),
             "the branch opened itself"
+        );
+    }
+
+    // a branch the user collapsed stays collapsed: one that forces itself open every frame it is
+    // connected takes the tree away from a user who is done looking at it.
+    #[test]
+    fn a_branch_the_user_collapses_stays_collapsed() {
+        let ctx = ctx_without_animation();
+        let profiles = [profile(1, "clients", "acerta", Environment::Acceptance)];
+        let mut filter = String::new();
+
+        panel(&profiles, &mut [], &ctx);
+        let mut links = [link(&profiles[0])];
+        let drawn = frame(&profiles, &mut links, &mut filter, &ctx, Vec::new());
+        let arrow = drawn.arrow_of(&ctx, "acerta");
+
+        let drawn = frame(&profiles, &mut links, &mut filter, &ctx, click_at(arrow));
+        assert!(drawn.connects().is_empty(), "collapsing connects nothing");
+
+        let drawn = frame(&profiles, &mut links, &mut filter, &ctx, Vec::new());
+        assert!(
+            !drawn.texts().contains(&"Databases"),
+            "the collapse stays: {:?}",
+            drawn.texts()
         );
     }
 
@@ -773,6 +872,32 @@ mod tests {
         assert_eq!(drawn.profile_actions(), [(TreeActionKind::Disconnect, 2)]);
     }
 
+    // every entry has to answer with its own action: one arm wired to the wrong variant copies a
+    // profile the user meant to edit, or opens a tab where a connection was asked for.
+    #[test]
+    fn each_menu_entry_asks_its_own_action() {
+        let ctx = ctx_without_animation();
+        let closed = profile(1, "clients", "alpha", Environment::Acceptance);
+        let open = profile(2, "clients", "beta", Environment::Acceptance);
+        let profiles = [closed, open.clone()];
+        let mut links = [link(&open)];
+        let mut filter = String::new();
+
+        for (entry, asked) in [
+            (NEW_QUERY, TreeActionKind::NewQuery),
+            (CONNECT, TreeActionKind::Connect),
+            (EDIT, TreeActionKind::Edit),
+            (DUPLICATE, TreeActionKind::Duplicate),
+            (DELETE, TreeActionKind::Delete),
+        ] {
+            let drawn = menu(&profiles, &mut links, &mut filter, &ctx, "alpha", entry);
+            assert_eq!(drawn.profile_actions(), [(asked, 1)], "{entry}");
+        }
+
+        let drawn = menu(&profiles, &mut links, &mut filter, &ctx, "beta", DISCONNECT);
+        assert_eq!(drawn.profile_actions(), [(TreeActionKind::Disconnect, 2)]);
+    }
+
     // a folder knows which folder a new connection belongs in: a menu that never opens, or one
     // that asks without the folder, drops every new profile out of the folder it was made from.
     #[test]
@@ -816,6 +941,56 @@ mod tests {
         assert_eq!(drawn.news(), [String::new()]);
     }
 
+    // the folderless profiles are labelled "(no folder)" but a new connection beside them belongs
+    // in no folder: asking for a folder named after the label invents a folder the form never shows.
+    #[test]
+    fn the_folderless_menu_asks_for_a_connection_in_no_folder() {
+        let ctx = ctx_without_animation();
+        let profiles = [profile(1, "", "acerta", Environment::Acceptance)];
+        let mut filter = String::new();
+
+        let drawn = panel(&profiles, &mut [], &ctx);
+        let header = format!("{} (no folder)", icons::FOLDER);
+        frame(
+            &profiles,
+            &mut [],
+            &mut filter,
+            &ctx,
+            right_click_at(drawn.center(&header)),
+        );
+        let drawn = frame(&profiles, &mut [], &mut filter, &ctx, Vec::new());
+        let drawn = frame(
+            &profiles,
+            &mut [],
+            &mut filter,
+            &ctx,
+            click_at(drawn.center(NEW_IN_FOLDER)),
+        );
+        assert_eq!(drawn.news(), [String::new()]);
+    }
+
+    // the folders are how a long list of connections is put away: a header that never collapses
+    // leaves every folder open at once, and one that starts closed hides the connections under it.
+    #[test]
+    fn a_folder_hides_its_profiles_when_collapsed() {
+        let ctx = ctx_without_animation();
+        let profiles = [profile(1, "clients", "acerta", Environment::Acceptance)];
+        let mut filter = String::new();
+
+        let drawn = panel(&profiles, &mut [], &ctx);
+        let header = drawn.center(&format!("{} clients", icons::FOLDER));
+
+        let drawn = frame(&profiles, &mut [], &mut filter, &ctx, click_at(header));
+        assert!(
+            !drawn.texts().contains(&"acerta"),
+            "the header closed the folder: {:?}",
+            drawn.texts()
+        );
+
+        let drawn = frame(&profiles, &mut [], &mut filter, &ctx, click_at(header));
+        assert!(drawn.texts().contains(&"acerta"), "and opened it again");
+    }
+
     // the box feeds the list below it: text typed into a filter the panel never reads leaves
     // every profile on screen while the user believes the list is narrowed down.
     #[test]
@@ -836,8 +1011,8 @@ mod tests {
     }
 
     // the row says what it is before anything is clicked: plugs that stay closed on an open
-    // connection, a missing lock on a read-only one, or a dot in the environment colour instead of
-    // the profile's own hides what the row points at.
+    // connection, a missing lock on a read-only one, a row that never names its environment, or a
+    // dot in the environment colour instead of the profile's own hides what the row points at.
     #[test]
     fn a_row_carries_its_colour_its_lock_and_its_plugs() {
         let ctx = ctx_without_animation();
@@ -853,6 +1028,12 @@ mod tests {
         assert!(drawn.texts().contains(&icons::LOCK), "read only");
         assert!(drawn.texts().contains(&icons::PLUGS_CONNECTED), "open");
         assert!(drawn.texts().contains(&icons::PLUGS), "closed");
+        assert!(
+            drawn.texts().contains(&Environment::Production.label())
+                && drawn.texts().contains(&Environment::Local.label()),
+            "every row carries its environment pill: {:?}",
+            drawn.texts()
+        );
         assert_eq!(
             drawn
                 .texts()
