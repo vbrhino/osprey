@@ -3,6 +3,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use crate::model::copy_as::{CopyAs, copy_as};
 use crate::model::export::{Format, export};
 use crate::model::result::ResultSet;
 use crate::sql::batch::split_batches;
@@ -151,6 +152,28 @@ impl App {
     /// Puts the whole set on screen on the clipboard in `format`, in the tab's row order; a set too
     /// big for a clipboard is sent to Export instead of being attempted.
     pub(super) fn copy_set(&mut self, ctx: &egui::Context, format: Format) {
+        self.copy_text_of(ctx, |set, order, table| {
+            let mut out = Vec::new();
+            export(set, None, order, format, table, &mut out)
+                .map(|()| text_of(out))
+                .map_err(|error| format!("the set is not on the clipboard: {error}"))
+        });
+    }
+    /// Puts the whole set on screen on the clipboard as `kind`, in the tab's row order; an `IN (...)`
+    /// list reads column `col`. A set too big for a clipboard is sent to Export instead.
+    pub(super) fn copy_set_as(&mut self, ctx: &egui::Context, kind: CopyAs, col: usize) {
+        self.copy_text_of(ctx, |set, order, table| {
+            copy_as(set, order, kind, col, table)
+                .ok_or_else(|| "the set is not on the clipboard".to_owned())
+        });
+    }
+    /// Copies what `text` makes of the set on screen, its row order and the `INSERT` table; a set
+    /// above [`COPY_MAX_ROWS`] is refused, and `copy_error` says why nothing was copied.
+    fn copy_text_of(
+        &mut self,
+        ctx: &egui::Context,
+        text: impl FnOnce(&ResultSet, Option<&[u32]>, &str) -> Result<String, String>,
+    ) {
         let tab = self.tabs.active();
         let Some(set) = set_of(tab, self.tab) else {
             return;
@@ -164,15 +187,12 @@ impl App {
             return;
         }
         let table = insert_table(self.query_sql.as_deref().unwrap_or_default());
-        let mut out = Vec::new();
-        match export(set, None, order, format, &table, &mut out) {
-            Ok(()) => {
+        match text(set, order, &table) {
+            Ok(text) => {
                 self.copy_error = None;
-                ctx.copy_text(text_of(out));
+                ctx.copy_text(text);
             }
-            Err(error) => {
-                self.copy_error = Some(format!("the set is not on the clipboard: {error}"));
-            }
+            Err(error) => self.copy_error = Some(error),
         }
     }
     /// The viewer of the selected cell: a bottom panel the user resizes and closes, showing the cell

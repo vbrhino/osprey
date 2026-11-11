@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use super::super::export::{CLOSE, COPY, COPY_MAX_ROWS, Dialog, EXPORT, Export, export_name};
 use super::*;
+use crate::model::copy_as::CopyAs;
 use crate::model::export::Format;
 use crate::ui::icons;
 
@@ -504,4 +505,50 @@ fn a_new_query_forgets_the_cells_and_the_copy_failure() {
     connected_query(&mut app, "SELECT * FROM orders");
     assert!(app.cell.is_empty(), "a new query starts without cells");
     assert_eq!(app.copy_error, None, "and without a copy failure");
+}
+
+/// The text Copy as `kind` of column `col` puts on the clipboard for set 0.
+fn copy_as_of(app: &mut App, kind: CopyAs, col: usize) -> String {
+    let ctx = egui::Context::default();
+    copied(ctx.run_ui(window_input(Vec::new()), |ui| {
+        app.copy_set_as(ui.ctx(), kind, col);
+    }))
+}
+
+// the Copy as menu reading the wrong column, or ignoring the clicked one, pastes values of another
+// column; a stale error would keep saying the copy failed.
+#[test]
+fn copy_as_in_list_reads_the_clicked_column() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    app.tabs.active().sets = vec![sample_set()];
+    app.copy_error = Some("the set is not on the clipboard".to_owned());
+    assert_eq!(
+        copy_as_of(&mut app, CopyAs::InList, 1),
+        "IN (N'two', N'four')"
+    );
+    assert_eq!(app.copy_error, None);
+}
+
+// above the guard a huge set would be built on the UI thread: Copy as must refuse like Copy does.
+#[test]
+fn copy_as_above_the_guard_copies_nothing_and_says_why() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    app.tabs.active().sets = vec![chunk(1, COPY_MAX_ROWS + 1, "x")];
+    assert_eq!(copy_as_of(&mut app, CopyAs::Insert, 0), "");
+    let drawn = texts(|ui| app.show_status(ui));
+    assert!(
+        drawn
+            .iter()
+            .any(|text| text.contains("export the set instead")),
+        "{drawn:?}"
+    );
+}
+
+// an INSERT copied from the grid names the table of the query, like the Copy menu does.
+#[test]
+fn copy_as_insert_names_the_table_of_the_query() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    app.tabs.active().sets = vec![sample_set()];
+    app.query_sql = Some("SELECT * FROM orders".to_owned());
+    assert!(copy_as_of(&mut app, CopyAs::Insert, 0).starts_with("INSERT INTO orders ("));
 }

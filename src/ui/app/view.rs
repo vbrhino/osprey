@@ -630,6 +630,7 @@ impl App {
                     }
                 }
             }
+            GridAction::CopyAs { kind, col } => self.copy_set_as(ctx, kind, col),
             GridAction::FilterValue { col, row, exclude } => {
                 if let Some((column, type_name, value)) = self.cell_of(slot, row, col) {
                     if index {

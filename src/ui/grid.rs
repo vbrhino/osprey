@@ -2,6 +2,7 @@
 
 use egui::RichText;
 
+use crate::model::copy_as::CopyAs;
 use crate::model::export::{Format, export};
 use crate::model::result::ResultSet;
 use crate::ui::icons;
@@ -38,6 +39,9 @@ const FILTER_ON_VALUE: &str = "Filter on this value";
 /// Menu entry of a cell that drops the rows with the clicked value.
 const EXCLUDE_VALUE: &str = "Exclude this value";
 
+/// Submenu of a cell that copies the rows in another form.
+const COPY_AS: &str = "Copy as";
+
 /// The cell the user picked: what a copy takes and what the arrow keys move.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Selection {
@@ -72,6 +76,8 @@ pub enum GridAction {
         row: usize,
         exclude: bool,
     },
+    /// An entry of the `Copy as` menu of a cell in column `col`.
+    CopyAs { kind: CopyAs, col: usize },
 }
 
 /// Width per column: the widest of the header and the first `sample_rows` cells, `char_width` per character, clamped to `[min, max]`.
@@ -248,8 +254,8 @@ pub fn show_grid(
                         if response.clicked() {
                             selection = Some(cell);
                         }
-                        if view.filterable {
-                            response.context_menu(|ui| {
+                        response.context_menu(|ui| {
+                            if view.filterable {
                                 if ui.button(FILTER_ON_VALUE).clicked() {
                                     asked = Some(GridAction::FilterValue {
                                         col,
@@ -266,8 +272,16 @@ pub fn show_grid(
                                     });
                                     ui.close();
                                 }
+                            }
+                            ui.menu_button(COPY_AS, |ui| {
+                                for kind in CopyAs::ALL {
+                                    if ui.button(kind.label()).clicked() {
+                                        asked = Some(GridAction::CopyAs { kind, col });
+                                        ui.close();
+                                    }
+                                }
                             });
-                        }
+                        });
                         if moved == Some(cell) {
                             moved_cell = Some(response.rect);
                         }
