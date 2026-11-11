@@ -1,5 +1,8 @@
 //! Editor tabs, each keeping its own results and plans.
 
+use std::collections::BTreeMap;
+
+use crate::es::index_query::IndexQuery;
 use crate::model::plan::Plan;
 use crate::model::result::ResultSet;
 use crate::sql::table_query::TableQuery;
@@ -56,8 +59,9 @@ pub struct Tab {
     pub table: Option<TableQuery>,
     /// The key this tab shows, None for a tab that is not a key tab.
     pub key: Option<String>,
-    /// The index this tab searches, None for a tab that is not an index tab.
-    pub index: Option<String>,
+    /// The search this tab runs on an index; None for a tab that is not an index tab or whose
+    /// console text was typed by hand.
+    pub index: Option<IndexQuery>,
     /// How this tab shows its rows: the column it sorts on, whether that descends, and the order
     /// the rows of its sets are drawn and copied and exported in.
     pub order: Option<(usize, bool, Vec<u32>)>,
@@ -65,8 +69,15 @@ pub struct Tab {
 
 impl Tab {
     /// Turns the tab into a free query tab when its editor no longer holds exactly the SQL of the
-    /// table it browses.
+    /// table it browses, or the console request of the index search it holds.
     pub fn sync_table(&mut self) {
+        if let Some(query) = &self.index
+            && query
+                .console(&BTreeMap::new())
+                .is_ok_and(|text| self.editor.text != text)
+        {
+            self.index = None;
+        }
         // A query with a filter that is not finished typing has no SQL to compare against: the tab
         // keeps its table, because the editor cannot have been edited into that SQL.
         let Some(sql) = self.table.as_ref().and_then(|table| table.sql().ok()) else {
@@ -248,19 +259,21 @@ impl Tabs {
 
     /// Shows the tab of `profile_id` for `index`, adding one titled with the index and holding a
     /// search of its first 1000 documents when no tab of that connection shows it yet; returns the
-    /// index of the tab shown.
+    /// index of the tab shown. A tab already searching the index keeps its search, filters and
+    /// order.
     pub fn open_index(&mut self, profile_id: i64, index: &str) -> usize {
         if let Some(position) = self.tabs.iter().position(|tab| {
-            tab.profile_id == Some(profile_id) && tab.index.as_deref() == Some(index)
+            tab.profile_id == Some(profile_id)
+                && tab.index.as_ref().is_some_and(|query| query.index == index)
         }) {
             self.select(position);
             return position;
         }
         let position = self.tabs.len();
-        let script =
-            format!("GET /{index}/_search\n{{\"size\": 1000, \"query\": {{\"match_all\": {{}}}}}}");
+        let query = IndexQuery::new(index);
+        let script = query.console(&BTreeMap::new()).unwrap_or_default();
         let mut tab = self.fresh_tab(index.to_owned(), script, Some(profile_id));
-        tab.index = Some(index.to_owned());
+        tab.index = Some(query);
         self.tabs.push(tab);
         self.active = position;
         position
@@ -1118,15 +1131,46 @@ mod tests {
         assert_eq!(tabs.tabs.len(), 4);
         assert_eq!(tabs.tabs[first].title, "orders");
         assert_eq!(tabs.tabs[first].profile_id, Some(PROFILE));
-        assert_eq!(tabs.tabs[first].index.as_deref(), Some("orders"));
+        let fresh = IndexQuery::new("orders");
+        assert_eq!(tabs.tabs[first].index, Some(fresh.clone()));
         assert_eq!(
             tabs.tabs[first].editor.text,
-            "GET /orders/_search\n{\"size\": 1000, \"query\": {\"match_all\": {}}}"
+            fresh
+                .console(&BTreeMap::new())
+                .expect("a plain search builds")
         );
         let selected = tabs.open_index(PROFILE, "customers");
         assert_eq!(tabs.open_index(PROFILE, "orders"), first);
         assert_ne!(selected, first);
         assert_eq!(tabs.active, first, "reuse selects the tab it found");
+    }
+
+    // Rebuilding the tab on reopen throws away the search the user refined.
+    #[test]
+    fn reopening_an_index_tab_keeps_its_search_filters_and_order() {
+        let mut tabs = Tabs::new(Vec::new());
+        let first = tabs.open_index(PROFILE, "orders");
+        let query = tabs.active().index.as_mut().expect("an index tab");
+        query.search = "paid".to_owned();
+        query.order = Some(("total".to_owned(), true));
+        let refined = query.clone();
+
+        assert_eq!(tabs.open_index(PROFILE, "orders"), first);
+        assert_eq!(tabs.tabs[first].index, Some(refined));
+    }
+
+    // An edited console text left bound to the query would be overwritten by the generated request
+    // on the next apply.
+    #[test]
+    fn editing_the_console_text_of_an_index_tab_makes_it_a_free_console_tab() {
+        let mut tabs = Tabs::new(Vec::new());
+        tabs.open_index(PROFILE, "orders");
+        tabs.active().sync_table();
+        assert!(tabs.active().index.is_some(), "untouched text stays bound");
+
+        tabs.active().editor.text.push_str("\n ");
+        tabs.active().sync_table();
+        assert_eq!(tabs.active().index, None);
     }
 
     // A key tab reused across connections, or a new tab for every click on the same key, either

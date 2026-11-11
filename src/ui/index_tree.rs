@@ -96,6 +96,15 @@ impl IndexTree {
         Some(EsCommand::ListIndices { request_id })
     }
 
+    /// The loaded fields of `index` (dotted names, type in `detail`); None until their listing
+    /// answered.
+    pub fn fields(&self, index: &str) -> Option<&[Item]> {
+        match self.fields.get(index) {
+            Some(Loaded::Ready(items)) => Some(items),
+            _ => None,
+        }
+    }
+
     /// Stores the answer of an `EsListed` or `EsListFailed` this tree awaits; false, and nothing
     /// stored, when its request id is not the one pending for what it answers.
     pub fn apply(&mut self, ev: &Event) -> bool {
@@ -821,6 +830,31 @@ mod tests {
             .count();
         assert_eq!(fields_drawn, 1, "only a is answered: {:?}", drawn.texts());
         assert!(drawn.texts().contains(&LOADING), "b still loads");
+    }
+
+    // fields() answering from a pending or failed listing, or under another index's name, hands the
+    // filter bar fields that are not the index's.
+    #[test]
+    fn fields_are_known_only_after_their_own_listing_answered() {
+        let (mut tree, ctx, drawn) = listed(&[item("a", "index"), item("b", "index")]);
+        let opened = frame(
+            &mut tree,
+            &ctx,
+            click_at(drawn.centers(icons::CARET_RIGHT)[0]),
+        );
+        assert!(tree.fields("a").is_none(), "still loading");
+
+        let (request_id, _) = opened.field_requests()[0];
+        assert!(tree.apply(&Event::EsListed {
+            request_id,
+            index: Some("a".to_owned()),
+            items: vec![item("customer.name", "text")],
+        }));
+        let fields = tree.fields("a").expect("a is answered");
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].name, "customer.name");
+        assert_eq!(fields[0].detail, "text");
+        assert!(tree.fields("b").is_none(), "b was never asked");
     }
 
     // a stale failure must not replace a stored listing, and a failed listing shows its message
