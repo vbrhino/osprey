@@ -563,3 +563,89 @@ fn a_plan_of_another_tab_leaves_the_results_on_screen() {
     app.tabs.select(0);
     assert_eq!(app.tabs.active().plans.len(), 1, "it waits in its own tab");
 }
+
+/// A path in the temp dir that no other test of this run uses.
+fn plan_path(name: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("mssql-ui-plan-{}-{name}", std::process::id()))
+}
+
+// a saved plan is the document the server sent: a writer that went through the parsed tree would
+// drop the whitespace, the attributes the tree does not model, and the bytes the DBA's tools diff.
+#[test]
+fn a_saved_plan_is_the_xml_as_received() {
+    let (mut app, _sent, events) = app_on_test_channels();
+    let query_id = connected_query(&mut app, "SELECT id FROM dbo.orders");
+    let document = format!(
+        "{}\n<!-- kept -->\n",
+        showplan("SELECT id FROM dbo.orders", "Table Scan", "orders")
+    );
+    events
+        .send(Event::Plan {
+            query_id,
+            xml: vec![document.clone()],
+        })
+        .unwrap();
+    app.drain_events();
+    let path = plan_path("saved.sqlplan");
+
+    assert!(app.plan_is_savable());
+    app.save_plan_to(&path);
+
+    let saved = std::fs::read(&path).expect("the saved file");
+    std::fs::remove_file(&path).ok();
+    assert_eq!(saved, document.as_bytes());
+}
+
+// SSMS writes UTF-16 with a byte order mark; reading it as UTF-8 would refuse every file a DBA mails.
+#[test]
+fn a_utf16_plan_file_opens_without_a_connection_and_saves_back_as_it_was() {
+    let (mut app, sent, _events) = app_on_test_channels();
+    let document = showplan("SELECT id FROM dbo.orders", "Table Scan", "orders");
+    let mut bytes = vec![0xFF, 0xFE];
+    bytes.extend(document.encode_utf16().flat_map(u16::to_le_bytes));
+    let path = plan_path("mailed.sqlplan");
+    std::fs::write(&path, &bytes).expect("the plan file");
+
+    app.open_plan_file(&path);
+    std::fs::remove_file(&path).ok();
+
+    assert_eq!(app.tab, ResultsTab::Plan);
+    assert_eq!(app.tabs.active().plans.len(), 1);
+    assert_eq!(
+        app.tabs.active().title,
+        path.file_name().unwrap().to_string_lossy()
+    );
+    assert!(sent_commands(&sent).is_empty(), "opening asks no server");
+    let copy = plan_path("copy.sqlplan");
+    app.save_plan_to(&copy);
+    let saved = std::fs::read(&copy).expect("the saved file");
+    std::fs::remove_file(&copy).ok();
+    assert_eq!(saved, bytes);
+}
+
+// a file that is not a plan must say so and leave the tabs as they were; a panic or an empty plan
+// tab would lose the user's work or hide the reason.
+#[test]
+fn a_malformed_plan_file_shows_a_message_and_opens_no_tab() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    let tabs_before = app.tabs.saved().len();
+    let path = plan_path("broken.sqlplan");
+    std::fs::write(&path, "<ShowPlanXML><BatchSequence>").expect("the plan file");
+
+    app.open_plan_file(&path);
+    std::fs::remove_file(&path).ok();
+
+    assert_eq!(app.tabs.saved().len(), tabs_before);
+    assert!(app.tabs.active().plans.is_empty());
+    let message = app.plan_error.clone().expect("a message");
+    assert!(message.contains("broken.sqlplan"), "{message}");
+
+    let missing = plan_path("missing.sqlplan");
+    app.open_plan_file(&missing);
+    assert!(
+        app.plan_error
+            .as_deref()
+            .is_some_and(|text| text.contains("missing.sqlplan")),
+        "a file that cannot be read says so too"
+    );
+}
