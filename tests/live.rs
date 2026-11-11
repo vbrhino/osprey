@@ -1827,6 +1827,35 @@ fn an_actual_plan_streams_its_rows_and_adds_one_plan() {
     );
 }
 
+// Comparing a varchar column with an nvarchar literal converts the column: the actual plan carries
+// a `PlanAffectingConvert` on the operator, and the parser hands it on for the plan view's badge.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn an_actual_plan_with_an_implicit_conversion_carries_the_warning() {
+    let worker = connected_worker();
+
+    let events = run_plan(
+        &worker,
+        "CREATE TABLE #converted (id int NOT NULL, v varchar(20) NOT NULL); \
+         CREATE INDEX ix_converted_v ON #converted (v); \
+         SELECT id FROM #converted WHERE v = N'x'",
+        true,
+    );
+
+    let warned = plan_xml(&events)
+        .into_iter()
+        .flat_map(|xml| mssql_ui::model::plan::parse_showplan(xml).unwrap())
+        .flat_map(|plan| plan.roots)
+        .any(|root| has_warning(&root, "PlanAffectingConvert"));
+    assert!(warned, "no PlanAffectingConvert in {events:?}");
+}
+
+/// Whether `node` or an operator below it carries the warning `name`.
+fn has_warning(node: &mssql_ui::model::plan::PlanNode, name: &str) -> bool {
+    node.warnings.iter().any(|warning| warning == name)
+        || node.children.iter().any(|child| has_warning(child, name))
+}
+
 // A plan set is no set in the grid's numbering and no statement loses its plan: with two statements
 // the second result set is still set 1, and both statements come back planned.
 #[test]

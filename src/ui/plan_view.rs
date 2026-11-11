@@ -29,9 +29,89 @@ pub fn show_plan(ui: &mut egui::Ui, plan: &Plan) {
     for hint in &plan.missing_indexes {
         show_missing_index(ui, hint);
     }
-    for root in &plan.roots {
-        show_node(ui, root, plan.total_cost);
+    let key = ui.scope_id().with(("plan-selection", &plan.statement));
+    let mut selected = ui.data(|data| data.get_temp::<usize>(key));
+    let findings = findings(&plan.roots);
+    let clicked = show_findings(ui, &findings, selected);
+    if let Some(index) = clicked {
+        selected = Some(index);
+        ui.data_mut(|data| data.insert_temp(key, index));
     }
+    let mut index = 0;
+    for root in &plan.roots {
+        let view = View {
+            total: plan.total_cost,
+            selected,
+            scroll_to: clicked,
+        };
+        show_node(ui, root, index, &view);
+        index += size(root);
+    }
+}
+
+/// One thing wrong with one operator, for the list above the tree.
+struct Finding {
+    /// Position of the operator in a depth-first walk of the tree.
+    index: usize,
+    /// The warning's name, or the skew in words.
+    what: String,
+    /// The operator it sits on.
+    operator: String,
+}
+
+/// The findings of every operator, numbering operators depth first across the roots.
+fn findings(roots: &[PlanNode]) -> Vec<Finding> {
+    fn walk(node: &PlanNode, next: &mut usize, findings: &mut Vec<Finding>) {
+        let index = *next;
+        *next += 1;
+        let operator = match &node.object {
+            Some(object) => format!("{} on {object}", node.physical_op),
+            None => node.physical_op.clone(),
+        };
+        let skew = node
+            .actual_rows
+            .and_then(|actual| skew(node.estimated_rows, actual));
+        for what in node.warnings.iter().cloned().chain(skew.map(skew_text)) {
+            findings.push(Finding {
+                index,
+                what,
+                operator: operator.clone(),
+            });
+        }
+        for child in &node.children {
+            walk(child, next, findings);
+        }
+    }
+    let mut found = Vec::new();
+    let mut next = 0;
+    for root in roots {
+        walk(root, &mut next, &mut found);
+    }
+    found
+}
+
+/// The list of findings, one clickable line each; returns the operator index that was clicked.
+fn show_findings(
+    ui: &mut egui::Ui,
+    findings: &[Finding],
+    selected: Option<usize>,
+) -> Option<usize> {
+    if findings.is_empty() {
+        return None;
+    }
+    let mut clicked = None;
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        for finding in findings {
+            let text = format!("{} {} — {}", icons::WARNING, finding.what, finding.operator);
+            if ui
+                .selectable_label(selected == Some(finding.index), text)
+                .clicked()
+            {
+                clicked = Some(finding.index);
+            }
+        }
+    });
+    clicked
 }
 
 /// A banner with the optimiser's estimated gain and the `CREATE INDEX` it asks for; the button copies
@@ -53,17 +133,47 @@ fn show_missing_index(ui: &mut egui::Ui, hint: &MissingIndex) {
     });
 }
 
-/// Draws one operator: its line, the share of the cost it spent itself, then the operators below it.
-fn show_node(ui: &mut egui::Ui, node: &PlanNode, total: f64) {
-    let share = cost_share(node, total);
-    egui::CollapsingHeader::new(operator_line(ui, node, share))
-        .default_open(true)
-        .show(ui, |ui| {
-            ui.add(egui::ProgressBar::new(share).text(percent(share)));
-            for child in &node.children {
-                show_node(ui, child, total);
-            }
-        });
+/// What every operator of one statement needs to draw itself.
+struct View {
+    /// Total cost of the statement.
+    total: f64,
+    /// The operator the user picked, by depth-first position.
+    selected: Option<usize>,
+    /// The operator to bring into view in this frame: set only on the frame of the click.
+    scroll_to: Option<usize>,
+}
+
+/// The number of operators in `node` and below.
+fn size(node: &PlanNode) -> usize {
+    1 + node.children.iter().map(size).sum::<usize>()
+}
+
+/// Draws the operator at depth-first position `index`: its line, the share of the cost it spent
+/// itself, then the operators below it.
+fn show_node(ui: &mut egui::Ui, node: &PlanNode, index: usize, view: &View) {
+    let share = cost_share(node, view.total);
+    let is_selected = view.selected == Some(index);
+    let fill = if is_selected {
+        ui.visuals().selection.bg_fill
+    } else {
+        egui::Color32::TRANSPARENT
+    };
+    let response = egui::Frame::new().fill(fill).show(ui, |ui| {
+        egui::CollapsingHeader::new(operator_line(ui, node, share))
+            .id_salt(index)
+            .default_open(true)
+            .show(ui, |ui| {
+                ui.add(egui::ProgressBar::new(share).text(percent(share)));
+                let mut child_index = index + 1;
+                for child in &node.children {
+                    show_node(ui, child, child_index, view);
+                    child_index += size(child);
+                }
+            });
+    });
+    if view.scroll_to == Some(index) {
+        response.response.scroll_to_me(None);
+    }
 }
 
 /// The operator's line: op, logical op in weak text when it differs, object, rows, warnings.
@@ -115,6 +225,16 @@ fn operator_line(ui: &egui::Ui, node: &PlanNode, share: f32) -> egui::text::Layo
             text_format(&body, normal),
         );
     }
+    if let Some(factor) = node
+        .actual_rows
+        .and_then(|actual| skew(node.estimated_rows, actual))
+    {
+        job.append(
+            &format!("  {} {}", icons::WARNING, skew_text(factor)),
+            0.0,
+            text_format(&body, ROWS_OFF),
+        );
+    }
     job
 }
 
@@ -131,6 +251,30 @@ fn text_format(font_id: &egui::FontId, color: egui::Color32) -> egui::TextFormat
 fn rows_are_off(estimated: f64, actual: u64) -> bool {
     let actual = actual as f64;
     actual > estimated * ROWS_OFF_BY || actual < estimated / ROWS_OFF_BY
+}
+
+/// How many times the actual rows differ from the estimate, when `rows_are_off`; infinite when
+/// one side is zero.
+fn skew(estimated: f64, actual: u64) -> Option<f64> {
+    if !rows_are_off(estimated, actual) {
+        return None;
+    }
+    let actual = actual as f64;
+    let (high, low) = if actual > estimated {
+        (actual, estimated)
+    } else {
+        (estimated, actual)
+    };
+    Some(if low > 0.0 { high / low } else { f64::INFINITY })
+}
+
+/// The skew as a finding: `estimate off 100×`, or `estimate off, one side is zero rows` for an infinite one.
+fn skew_text(factor: f64) -> String {
+    if factor.is_finite() {
+        format!("estimate off {factor:.0}×")
+    } else {
+        "estimate off, one side is zero rows".to_owned()
+    }
 }
 
 /// A row count: one decimal while it is small, whole from ten up.
@@ -196,12 +340,12 @@ mod tests {
         ctx
     }
 
-    /// One frame of the plan view: every run of text it drew, its format and where it was drawn.
-    fn frame(
+    /// One frame of the plan view as the shapes it painted.
+    fn paint(
         ctx: &egui::Context,
         plan: &Plan,
         events: &[egui::Event],
-    ) -> Vec<(String, egui::TextFormat, egui::Rect)> {
+    ) -> Vec<egui::epaint::ClippedShape> {
         let mut output = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_max(
@@ -214,8 +358,16 @@ mod tests {
             |ui| show_plan(ui, plan),
         );
         output.textures_delta.clear();
-        output
-            .shapes
+        output.shapes
+    }
+
+    /// One frame of the plan view: every run of text it drew, its format and where it was drawn.
+    fn frame(
+        ctx: &egui::Context,
+        plan: &Plan,
+        events: &[egui::Event],
+    ) -> Vec<(String, egui::TextFormat, egui::Rect)> {
+        paint(ctx, plan, events)
             .iter()
             .flat_map(|clipped| match &clipped.shape {
                 egui::Shape::Text(text) => text
@@ -234,6 +386,23 @@ mod tests {
                 _ => Vec::new(),
             })
             .collect()
+    }
+
+    /// A press and release of the primary button at `pos`, with the pointer moved there first.
+    fn click(ctx: &egui::Context, plan: &Plan, pos: egui::Pos2) {
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for events in [
+            vec![egui::Event::PointerMoved(pos)],
+            vec![button(true)],
+            vec![button(false)],
+        ] {
+            paint(ctx, plan, &events);
+        }
     }
 
     /// The format the view drew `text` in.
@@ -573,5 +742,199 @@ mod tests {
             );
         }
         assert_eq!(copied, hinted.missing_indexes[0].ddl());
+    }
+
+    /// An actual plan as the server returns it for `WHERE varchar_col = N'x'`: the scan carries a
+    /// `PlanAffectingConvert`.
+    const IMPLICIT_CONVERT: &str = r#"<ShowPlanXML xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Version="1.6">
+  <BatchSequence><Batch><Statements>
+    <StmtSimple StatementText="SELECT * FROM dbo.t WHERE varchar_col = N'x'" StatementSubTreeCost="1">
+      <QueryPlan>
+        <Warnings>
+          <PlanAffectingConvert ConvertIssue="Seek Plan" Expression="CONVERT_IMPLICIT(nvarchar(4000),[t].[varchar_col],0)=[@1]" />
+        </Warnings>
+        <RelOp NodeId="0" PhysicalOp="Table Scan" LogicalOp="Table Scan" EstimateRows="1" EstimatedTotalSubtreeCost="1">
+          <Object Database="[example]" Schema="[dbo]" Table="[t]" />
+        </RelOp>
+      </QueryPlan>
+    </StmtSimple>
+  </Statements></Batch></BatchSequence>
+</ShowPlanXML>"#;
+
+    // the implicit conversion is why the seek became a scan: the list has to name it and the operator
+    // it sits on
+    #[test]
+    fn the_conversion_warning_is_listed_with_its_operator() {
+        let plans = crate::model::plan::parse_showplan(IMPLICIT_CONVERT).expect("fixture parses");
+        let drawn = frame(&context(), &plans[0], &[]);
+        let listed = format!(
+            "{} PlanAffectingConvert — Table Scan on [example].[dbo].[t]",
+            icons::WARNING
+        );
+        assert!(drawn.iter().any(|(run, _, _)| *run == listed), "{drawn:?}");
+    }
+
+    // a list that cannot lead to the operator is no better than the tree alone: a click selects the
+    // operator it names and no other
+    #[test]
+    fn clicking_a_listed_warning_selects_its_operator() {
+        let mut scan = operator("Table Scan");
+        scan.warnings = vec!["SpillToTempDb".to_owned()];
+        let mut join = operator("Hash Match");
+        join.warnings = vec!["NoJoinPredicate".to_owned()];
+        let plan = plan(vec![scan, join]);
+        let ctx = context();
+        let fill = ctx.style_of(egui::Theme::Dark).visuals.selection.bg_fill;
+        let filled = |ctx: &egui::Context| -> Vec<egui::Rect> {
+            paint(ctx, &plan, &[])
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(rect) if rect.fill == fill => Some(rect.rect),
+                    _ => None,
+                })
+                .collect()
+        };
+        let drawn = frame(&ctx, &plan, &[]);
+        let before = filled(&ctx);
+        for name in ["Table Scan", "Hash Match"] {
+            let rect = drawn
+                .iter()
+                .find(|(run, _, _)| run.starts_with(name))
+                .expect(name)
+                .2;
+            assert!(
+                !before.iter().any(|fill| fill.contains_rect(rect)),
+                "{name} selected before any click"
+            );
+        }
+
+        let entry = drawn
+            .iter()
+            .find(|(run, _, _)| run.contains("NoJoinPredicate —"))
+            .expect("list entry")
+            .2
+            .center();
+        click(&ctx, &plan, entry);
+
+        let drawn = frame(&ctx, &plan, &[]);
+        let line = |name: &str| {
+            drawn
+                .iter()
+                .find(|(run, _, _)| run.starts_with(name))
+                .unwrap_or_else(|| panic!("{name} not drawn: {drawn:?}"))
+                .2
+        };
+        let filled = filled(&ctx);
+        assert!(
+            filled
+                .iter()
+                .any(|rect| rect.contains_rect(line("Hash Match"))),
+            "the join is not selected: {filled:?}"
+        );
+        assert!(
+            !filled
+                .iter()
+                .any(|rect| rect.intersects(line("Table Scan"))),
+            "the scan is selected too: {filled:?}"
+        );
+    }
+
+    // an estimated plan has no actual rows to compare, so a flag there would be invented
+    #[test]
+    fn skew_is_flagged_on_actual_plans_only() {
+        let mut estimated = operator("Table Scan");
+        estimated.estimated_rows = 10.0;
+        let mut actual = operator("Index Seek");
+        actual.estimated_rows = 10.0;
+        actual.actual_rows = Some(1000);
+        let ctx = context();
+
+        let drawn = frame(&ctx, &plan(vec![estimated]), &[]);
+        assert!(
+            !drawn.iter().any(|(run, _, _)| run.contains("estimate off")),
+            "{drawn:?}"
+        );
+
+        let drawn = frame(&ctx, &plan(vec![actual]), &[]);
+        let listed = format!("{} estimate off 100× — Index Seek", icons::WARNING);
+        assert!(drawn.iter().any(|(run, _, _)| *run == listed), "{drawn:?}");
+    }
+
+    // the factor is the bigger over the smaller whichever way the estimate missed, a zero side has
+    // no factor, and exactly ten times is still an estimate worth accepting
+    #[test]
+    fn skew_is_a_rounded_factor_either_way_and_never_at_exactly_ten_times() {
+        let operator_with = |op: &str, estimated: f64, actual: u64| {
+            let mut node = operator(op);
+            node.estimated_rows = estimated;
+            node.actual_rows = Some(actual);
+            node
+        };
+        let plan = plan(vec![
+            operator_with("Index Seek", 1000.0, 10),
+            operator_with("Table Scan", 3.0, 100),
+            operator_with("Key Lookup", 0.0, 5),
+            operator_with("Hash Match", 10.0, 100),
+        ]);
+        let drawn = frame(&context(), &plan, &[]);
+        let list = |text: &str| format!("{} {text}", icons::WARNING);
+        for listed in [
+            list("estimate off 100× — Index Seek"),
+            list("estimate off 33× — Table Scan"),
+            list("estimate off, one side is zero rows — Key Lookup"),
+        ] {
+            assert!(
+                drawn.iter().any(|(run, _, _)| *run == listed),
+                "{listed}: {drawn:?}"
+            );
+        }
+        assert!(
+            !drawn.iter().any(|(run, _, _)| run.contains("— Hash Match")),
+            "{drawn:?}"
+        );
+    }
+
+    // the list numbers operators on its own and the tree numbers them again: in a nested tree with
+    // several roots a click must still land on the operator it names, not its parent or sibling
+    #[test]
+    fn clicking_a_warning_deep_in_the_tree_selects_exactly_that_operator() {
+        let mut seek = operator("Index Seek");
+        seek.warnings = vec!["SpillToTempDb".to_owned()];
+        let mut loops = operator("Nested Loops");
+        loops.children = vec![seek];
+        let mut join = operator("Hash Match");
+        join.children = vec![operator("Table Scan"), loops];
+        let plan = plan(vec![operator("Sort"), join]);
+        let ctx = context();
+        let drawn = frame(&ctx, &plan, &[]);
+        let entry = drawn
+            .iter()
+            .find(|(run, _, _)| run.contains("SpillToTempDb —"))
+            .expect("list entry")
+            .2
+            .center();
+        click(&ctx, &plan, entry);
+
+        let fill = ctx.style_of(egui::Theme::Dark).visuals.selection.bg_fill;
+        let filled: Vec<egui::Rect> = paint(&ctx, &plan, &[])
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) if rect.fill == fill => Some(rect.rect),
+                _ => None,
+            })
+            .collect();
+        let drawn = frame(&ctx, &plan, &[]);
+        let selected = |name: &str| {
+            let line = drawn
+                .iter()
+                .find(|(run, _, _)| run.starts_with(name))
+                .unwrap_or_else(|| panic!("{name} not drawn: {drawn:?}"))
+                .2;
+            filled.iter().any(|rect| rect.contains_rect(line))
+        };
+        assert!(selected("Index Seek"), "{filled:?}");
+        for other in ["Sort", "Hash Match", "Table Scan", "Nested Loops"] {
+            assert!(!selected(other), "{other} selected too: {filled:?}");
+        }
     }
 }
