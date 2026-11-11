@@ -1114,12 +1114,14 @@ fn opening_a_hit_asks_for_its_definition_and_stops_the_search() {
     events
         .send(Event::Definition {
             request_id,
-            text: "SELECT 'a needle'".to_owned(),
+            text: "SELECT 'é needle'".to_owned(),
         })
         .unwrap();
     app.drain_events();
     assert_eq!(app.definition_find, None);
-    assert_eq!(app.tabs.active().editor.text, "SELECT 'a needle'");
+    let editor = &app.tabs.active().editor;
+    assert_eq!(editor.text, "SELECT 'é needle'");
+    assert_eq!(editor.revealing(), Some(10), "the cursor goes to the match");
 }
 
 // The match is found whatever its case, at its first occurrence, counted in characters; an absent

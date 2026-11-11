@@ -153,6 +153,12 @@ impl Editor {
         self.reveal = Some(index);
     }
 
+    /// The character the next frame will reveal, if any.
+    #[cfg(test)]
+    pub(crate) fn revealing(&self) -> Option<usize> {
+        self.reveal
+    }
+
     /// Show the editor and the buttons below its bar.
     ///
     /// Cmd/Ctrl+Enter or Run gives [`EditorAction::Run`], Ctrl+L and the Explain button
