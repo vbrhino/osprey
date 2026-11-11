@@ -42,3 +42,4 @@ As the owner, I want one page with every UAT scenario, its steps and screenshots
 - 2026-11-11 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-12 00:45 kanban-flow: implement on sonnet
+- 2026-11-12 00:50 kanban-flow: STOPPED for the overseer: implement ended rc=3 (no report)
