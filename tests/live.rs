@@ -4,9 +4,10 @@
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use mssql_ui::conn::config::ConnConfig;
@@ -18,6 +19,11 @@ use mssql_ui::model::result::{ColumnMeta, ResultSet};
 /// How long the server may take for one query, and how long it is given to stay silent.
 const QUERY_WITHIN: Duration = Duration::from_secs(30);
 const SILENCE: Duration = Duration::from_millis(500);
+/// How a command that lost its connection ends its message; it reopens on the next command, never
+/// inside this one.
+const LOST: &str = "the connection was lost, reconnecting on the next run";
+/// What a health poll says while the connection waits to be reopened by the next run.
+const HEALTH_LOST: &str = "the connection was lost";
 /// How long the 40-second query is given: past tiberius's 30-second default, with room to finish.
 const LONG_QUERY_WITHIN: Duration = Duration::from_secs(60);
 /// A whole TDS packet, header only, of a packet type no server sends: the driver can only fail to
@@ -443,13 +449,14 @@ enum Break {
 }
 
 /// A proxy for one connection to the live server that breaks it as `how` says once `trigger` is
-/// set. Returns the port it listens on.
+/// set. Returns the port it listens on, which refuses every connection after the first.
 fn breaking_proxy(how: Break, trigger: Arc<AtomicBool>) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = live_server();
     std::thread::spawn(move || {
         let (mut to_client, _) = listener.accept().unwrap();
+        drop(listener);
         let mut from_server = TcpStream::connect((server.host.as_str(), server.port)).unwrap();
         let mut from_client = to_client.try_clone().unwrap();
         let mut to_server = from_server.try_clone().unwrap();
@@ -505,8 +512,9 @@ fn behind_proxy(how: Break, config: ConnConfig) -> (WorkerHandle, Arc<AtomicBool
 }
 
 /// Breaks the connection once the query sent before has started, and returns the message the query
-/// failed with, after checking the UI is told the connection is gone, once and with nothing after it,
-/// and that the next run finds no connection.
+/// failed with, after checking it says the connection was lost and the next run reconnects. The
+/// proxy takes no second connection, so that next run fails to reopen it: it says why, the UI is
+/// told the connection is gone, and the run after it finds no connection.
 fn break_and_expect_lost(worker: &WorkerHandle, trigger: &AtomicBool) -> String {
     std::thread::sleep(STARTED);
     trigger.store(true, Ordering::Relaxed);
@@ -516,27 +524,126 @@ fn break_and_expect_lost(worker: &WorkerHandle, trigger: &AtomicBool) -> String 
         panic!("the broken query did not fail: {events:?}");
     };
     assert!(
-        message.ends_with("the connection was lost"),
+        message.ends_with(LOST),
         "the failure is not reported as a lost connection: {message}"
+    );
+    assert_silent(worker, "the lost query");
+
+    let next = run_query(worker, "SELECT 1 AS one");
+    assert!(
+        matches!(next.last(), Some(Event::QueryFailed { message, .. })
+            if message.starts_with("reconnecting failed: ") && message.len() > "reconnecting failed: ".len()),
+        "the failed reopen does not say why: {next:?}"
     );
     let event = worker.events.recv_timeout(QUERY_WITHIN).unwrap();
     assert!(
         matches!(event, Event::Disconnected),
         "the UI is not told its connection is gone: {event:?}"
     );
+    assert_silent(worker, "Disconnected");
+    let after = run_query(worker, "SELECT 1 AS one");
     assert!(
-        matches!(
-            worker.events.recv_timeout(SILENCE),
-            Err(RecvTimeoutError::Timeout)
-        ),
-        "something arrives after Disconnected"
-    );
-    let next = run_query(worker, "SELECT 1 AS one");
-    assert!(
-        matches!(next.last(), Some(Event::QueryFailed { message, .. }) if message == "not connected"),
-        "the worker kept a client out of step with the server: {next:?}"
+        matches!(after.last(), Some(Event::QueryFailed { message, .. }) if message == "not connected"),
+        "the worker kept trying a connection it could not reopen: {after:?}"
     );
     message.clone()
+}
+
+/// A proxy on a fixed local port to the live server that can be killed — every connection it carries
+/// closed and its port no longer listening, as a dropped VPN leaves it — and started again on the
+/// same port, as the network that comes back.
+struct KillableProxy {
+    port: u16,
+    running: Option<ProxyRun>,
+}
+
+/// One life of a [`KillableProxy`]: the flag that stops its accept loop, that loop, and the sockets of
+/// every connection it carries.
+struct ProxyRun {
+    stop: Arc<AtomicBool>,
+    acceptor: JoinHandle<()>,
+    sockets: Arc<Mutex<Vec<TcpStream>>>,
+}
+
+impl KillableProxy {
+    /// A proxy to the live server on a free local port.
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        KillableProxy {
+            port,
+            running: Some(serve(listener)),
+        }
+    }
+
+    /// Closes every connection the proxy carries and stops listening on its port.
+    fn kill(&mut self) {
+        if let Some(run) = self.running.take() {
+            run.stop.store(true, Ordering::Relaxed);
+            run.acceptor.join().unwrap();
+            for socket in run.sockets.lock().unwrap().drain(..) {
+                let _ = socket.shutdown(Shutdown::Both);
+            }
+        }
+    }
+
+    /// Listens on the same port again.
+    fn revive(&mut self) {
+        assert!(self.running.is_none(), "the proxy is still running");
+        self.running = Some(serve(TcpListener::bind(("127.0.0.1", self.port)).unwrap()));
+    }
+}
+
+impl Drop for KillableProxy {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+/// Accepts connections on `listener` until stopped, piping each to the live server.
+fn serve(listener: TcpListener) -> ProxyRun {
+    let server = live_server();
+    let stop = Arc::new(AtomicBool::new(false));
+    let sockets = Arc::new(Mutex::new(Vec::new()));
+    listener.set_nonblocking(true).unwrap();
+    let acceptor = {
+        let stop = Arc::clone(&stop);
+        let sockets = Arc::clone(&sockets);
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((client, _)) => {
+                        client.set_nonblocking(false).unwrap();
+                        let upstream =
+                            TcpStream::connect((server.host.as_str(), server.port)).unwrap();
+                        let mut open = sockets.lock().unwrap();
+                        open.push(client.try_clone().unwrap());
+                        open.push(upstream.try_clone().unwrap());
+                        pipe(client.try_clone().unwrap(), upstream.try_clone().unwrap());
+                        pipe(upstream, client);
+                    }
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("the proxy stopped accepting: {error}"),
+                }
+            }
+        })
+    };
+    ProxyRun {
+        stop,
+        acceptor,
+        sockets,
+    }
+}
+
+/// Copies `from` into `to` on a thread of its own until either side closes, then closes both.
+fn pipe(mut from: TcpStream, mut to: TcpStream) {
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut from, &mut to);
+        let _ = to.shutdown(Shutdown::Both);
+        let _ = from.shutdown(Shutdown::Both);
+    });
 }
 
 /// Makes `login` fresh on the server, with the server's own test password, so no login the server
@@ -2027,10 +2134,10 @@ fn a_query_longer_than_thirty_seconds_returns_every_set() {
 }
 
 // A client that read a broken answer is out of step with the server and fails every later query
-// with "left out of sync"; the worker drops it and tells the UI.
+// with "left out of sync"; the worker drops it, and a reopen that fails tells the UI.
 #[test]
 #[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
-fn a_protocol_error_drops_the_connection_and_reports_disconnected() {
+fn a_protocol_error_drops_the_connection_and_a_failed_reopen_disconnects() {
     let (worker, trigger) = behind_proxy(Break::Header, live_server());
 
     send_query(&worker, "WAITFOR DELAY '00:00:05'; SELECT 1 AS one", false);
@@ -2041,7 +2148,7 @@ fn a_protocol_error_drops_the_connection_and_reports_disconnected() {
 // the dead client stays in its slot and every later run fails on it.
 #[test]
 #[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
-fn a_closed_socket_drops_the_connection_and_reports_disconnected() {
+fn a_closed_socket_drops_the_connection_and_a_failed_reopen_disconnects() {
     let (worker, trigger) = behind_proxy(Break::Close, live_server());
 
     send_query(&worker, "WAITFOR DELAY '00:00:05'; SELECT 1 AS one", false);
@@ -2069,5 +2176,170 @@ fn a_lost_read_only_plan_query_sends_no_plan_off_and_no_rollback() {
     assert!(
         !message.contains("plan request") && !message.contains("rollback"),
         "the broken client was asked for more: {message}"
+    );
+}
+
+/// A DB thread connected through `proxy`.
+fn through(proxy: &KillableProxy) -> WorkerHandle {
+    connected(ConnConfig {
+        host: "127.0.0.1".to_owned(),
+        port: proxy.port,
+        ..live_server()
+    })
+}
+
+/// Checks nothing arrives within [`SILENCE`]: a lost connection waits for the next command.
+fn assert_silent(worker: &WorkerHandle, after: &str) {
+    let next = worker.events.recv_timeout(SILENCE);
+    assert!(
+        matches!(next, Err(RecvTimeoutError::Timeout)),
+        "something arrives after {after}: {next:?}"
+    );
+}
+
+// A dropped network left the dead client in its slot, or closed the link: either way the user had
+// to reconnect by hand, and a reopened connection landed in the login's default database.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn a_dropped_connection_reopens_on_the_next_run_in_the_database_it_was_in() {
+    let mut proxy = KillableProxy::start();
+    let worker = through(&proxy);
+    assert!(matches!(
+        use_database(&worker, "tempdb"),
+        Event::ContextChanged(key) if key.database == "tempdb"
+    ));
+
+    proxy.kill();
+    let failed = run_query(&worker, "SELECT 1 AS one");
+    assert!(
+        matches!(failed.last(), Some(Event::QueryFailed { message, .. }) if message.ends_with(LOST)),
+        "the run on the dropped connection does not say it reconnects: {failed:?}"
+    );
+    assert_silent(&worker, "the lost run");
+
+    proxy.revive();
+    let events = run_query(&worker, "SELECT DB_NAME() AS db");
+    assert!(
+        matches!(&events[0], Event::Connected { .. }),
+        "the UI is not told the connection reopened, so its tree stays stale: {events:?}"
+    );
+    assert!(
+        matches!(&events[1], Event::ContextChanged(key) if key.database == "tempdb"),
+        "the reopened connection is not back in tempdb: {events:?}"
+    );
+    assert!(
+        matches!(events.last(), Some(Event::QueryDone { .. })),
+        "the run after the network came back failed: {events:?}"
+    );
+    assert_eq!(chunk_of(&events, 0).cell(0, 0), Some("tempdb"));
+}
+
+// The explorer reads the catalog, whose failures come back as text: a dead socket found there stayed
+// in the slot and failed every later command with "inconsistent state".
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn a_dropped_connection_found_by_the_explorer_reopens_on_the_next_command() {
+    let mut proxy = KillableProxy::start();
+    let worker = through(&proxy);
+
+    proxy.kill();
+    let failed = explore(&worker, 1, &Node::Databases);
+    assert!(
+        matches!(&failed, Event::ExploreFailed { message, .. } if message.ends_with(LOST)),
+        "the explorer does not find the connection lost: {failed:?}"
+    );
+    assert_silent(&worker, "the failed listing");
+
+    proxy.revive();
+    let events = run_query(&worker, "SELECT 1 AS one");
+    assert!(
+        matches!(events.first(), Some(Event::Connected { .. }))
+            && matches!(events.last(), Some(Event::QueryDone { .. })),
+        "the run after the network came back did not reopen the connection: {events:?}"
+    );
+}
+
+/// Sends one `Health` and returns the message of the `HealthFailed` that answers it.
+fn health_failure(worker: &WorkerHandle) -> String {
+    worker.commands.send(Command::Health).unwrap();
+    match worker.events.recv_timeout(QUERY_WITHIN).unwrap() {
+        Event::HealthFailed(message) => message,
+        other => panic!("the health poll answered {other:?}"),
+    }
+}
+
+// An idle user's connection is found dead by the health poll first: a poll that left the dead
+// client in its slot failed every later run, and one that reopened kept reconnecting, or closed the
+// link, while the network was still down.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn a_health_poll_marks_a_dropped_connection_lost_without_reopening_it() {
+    let mut proxy = KillableProxy::start();
+    let worker = through(&proxy);
+
+    proxy.kill();
+    let found = health_failure(&worker);
+    assert!(
+        found.ends_with(LOST),
+        "the poll does not find the connection lost: {found}"
+    );
+    assert_eq!(health_failure(&worker), HEALTH_LOST);
+    assert_silent(&worker, "the polls");
+
+    proxy.revive();
+    let events = run_query(&worker, "SELECT 1 AS one");
+    assert!(
+        matches!(events.first(), Some(Event::Connected { .. }))
+            && matches!(events.last(), Some(Event::QueryDone { .. })),
+        "the run after the network came back did not reopen the connection: {events:?}"
+    );
+}
+
+// A USE fails on its own path, not through the query: falling back to the open slot there kept the
+// dead client, and every later run failed on it.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn a_database_switch_on_a_dropped_connection_marks_it_lost() {
+    let mut proxy = KillableProxy::start();
+    let worker = through(&proxy);
+
+    proxy.kill();
+    let failed = use_database(&worker, "tempdb");
+    assert!(
+        matches!(&failed, Event::UseFailed { message, .. } if message.ends_with(LOST)),
+        "the switch does not find the connection lost: {failed:?}"
+    );
+    assert_silent(&worker, "the failed switch");
+
+    proxy.revive();
+    let events = run_query(&worker, "SELECT 1 AS one");
+    assert!(
+        matches!(events.first(), Some(Event::Connected { .. }))
+            && matches!(events.last(), Some(Event::QueryDone { .. })),
+        "the run after the network came back did not reopen the connection: {events:?}"
+    );
+}
+
+// A link the user closed has to stay closed: a lost slot kept across Disconnect reconnected it on
+// the next command behind the user's back.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn disconnecting_a_lost_connection_does_not_reopen_it() {
+    let mut proxy = KillableProxy::start();
+    let worker = through(&proxy);
+
+    proxy.kill();
+    run_query(&worker, "SELECT 1 AS one");
+    worker.commands.send(Command::Disconnect).unwrap();
+    assert!(matches!(
+        worker.events.recv_timeout(QUERY_WITHIN).unwrap(),
+        Event::Disconnected
+    ));
+
+    proxy.revive();
+    let events = run_query(&worker, "SELECT 1 AS one");
+    assert!(
+        matches!(events.as_slice(), [Event::QueryFailed { message, .. }] if message == "not connected"),
+        "the closed link reopened: {events:?}"
     );
 }
