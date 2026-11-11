@@ -65,11 +65,10 @@ impl App {
             slot,
             from,
             to,
-            sorted: order.and(
-                tab.order
-                    .as_ref()
-                    .map(|&(col, descending, _)| (col, descending)),
-            ),
+            sorted: match (order, &tab.order) {
+                (Some(_), Some((col, descending, _))) => Some((*col, *descending)),
+                _ => None,
+            },
         };
         if self
             .aggregate

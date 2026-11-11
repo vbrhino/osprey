@@ -1,6 +1,7 @@
 //! Count, distinct, sum, average, minimum and maximum of a block of cells in a result set.
 
 use std::collections::HashSet;
+use std::fmt::Write;
 use std::ops::Range;
 
 use crate::model::result::ResultSet;
@@ -67,13 +68,16 @@ pub fn aggregate(
             };
             out.count += 1;
             seen.insert(text);
+            if !numeric {
+                continue;
+            }
             match number(text) {
-                Some(n) if numeric => {
+                Some(n) => {
                     sum += n;
                     min = min.min(n);
                     max = max.max(n);
                 }
-                _ => numeric = false,
+                None => numeric = false,
             }
         }
     }
@@ -96,10 +100,11 @@ pub fn describe(aggregate: &Aggregate) -> String {
         aggregate.count, aggregate.distinct
     );
     if let Some(n) = aggregate.numbers {
-        out.push_str(&format!(
+        let _ = write!(
+            out,
             " · sum {} · avg {} · min {} · max {}",
             n.sum, n.avg, n.min, n.max
-        ));
+        );
     }
     out
 }
@@ -135,6 +140,46 @@ mod tests {
         assert_eq!((got.count, got.nulls, got.distinct), (3, 1, 2));
         let n = got.numbers.unwrap();
         assert_eq!((n.sum, n.avg, n.min, n.max), (4.5, 1.5, 1.0, 2.5));
+    }
+
+    // a block is a rectangle: reading one column, or one column too many or few, gives another sum.
+    #[test]
+    fn a_block_spans_its_rows_and_columns() {
+        let mut rs = ResultSet::new(
+            ["a", "b", "c"]
+                .map(|name| ColumnMeta {
+                    name: name.to_owned(),
+                    type_name: "int".to_owned(),
+                })
+                .to_vec(),
+        );
+        for value in ["1", "2", "4", "8", "16", "32", "64", "128", "256"] {
+            rs.push_cell(|text| {
+                text.push_str(value);
+                true
+            })
+            .unwrap();
+        }
+        let got = aggregate(&rs, None, 1..3, 1..3);
+        assert_eq!(got.numbers.unwrap().sum, 16.0 + 32.0 + 128.0 + 256.0);
+        assert_eq!(got.count, 4);
+    }
+
+    // min and max start from infinities and the sign must survive; padding around a number is not text;
+    // a text cell before the numbers must still switch the arithmetic off.
+    #[test]
+    fn negatives_and_padding_are_numbers_and_early_text_wins() {
+        let rs = table(&[Some(" -5 "), Some("-2"), Some("-9")]);
+        let n = aggregate(&rs, None, 0..3, 0..1).numbers.unwrap();
+        assert_eq!((n.min, n.max, n.sum), (-9.0, -2.0, -16.0));
+        assert_eq!(
+            describe(&aggregate(&rs, None, 0..3, 0..1)),
+            "count 3 · distinct 3 · sum -16 · avg -5.333333333333333 · min -9 · max -2"
+        );
+
+        let rs = table(&[Some("x"), Some("1"), Some("1")]);
+        let got = aggregate(&rs, None, 0..3, 0..1);
+        assert_eq!((got.numbers, got.count, got.distinct), (None, 3, 2));
     }
 
     // one text cell among numbers must not produce a sum of the numbers that happen to parse.

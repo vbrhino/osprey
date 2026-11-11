@@ -151,7 +151,7 @@ pub fn show_grid(
     if ui.rect_contains_pointer(ui.available_rect_before_wrap())
         && let Some(current) = selection
     {
-        let step = ui.input_mut(|input| arrow_move(input, extent.unwrap_or(current), rows, cols));
+        let step = ui.input_mut(|input| arrow_move(input, current, extent, rows, cols));
         if let Some((target, extend)) = step {
             moved = Some(target);
             if extend {
@@ -375,20 +375,27 @@ fn in_block(a: Option<Selection>, b: Option<Selection>, cell: Selection) -> bool
         && (a.col.min(b.col)..=a.col.max(b.col)).contains(&cell.col)
 }
 
-/// The cell one arrow key moves `current` to, staying inside a grid of `rows` rows and `cols`
-/// columns, and whether Shift was held: then the move extends the block instead of moving the cell.
+/// The cell one arrow key moves to, staying inside a grid of `rows` rows and `cols` columns, and
+/// whether Shift was held: then the move starts from the far corner `extent` of the block and
+/// extends it, otherwise it starts from the selected cell `current`.
 fn arrow_move(
     input: &mut egui::InputState,
     current: Selection,
+    extent: Option<Selection>,
     rows: usize,
     cols: usize,
 ) -> Option<(Selection, bool)> {
     let shift = input.modifiers.shift;
+    let base = if shift {
+        extent.unwrap_or(current)
+    } else {
+        current
+    };
     for (key, row, col) in ARROW_KEYS {
         if input.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::NONE, key)) {
             let target = Selection {
-                row: current.row.saturating_add_signed(row).min(rows - 1),
-                col: current.col.saturating_add_signed(col).min(cols - 1),
+                row: base.row.saturating_add_signed(row).min(rows - 1),
+                col: base.col.saturating_add_signed(col).min(cols - 1),
             };
             return Some((target, shift));
         }
@@ -1092,5 +1099,52 @@ mod tests {
             drawn.asked,
             Some(GridAction::Extend(Some(Selection { row: 1, col: 1 })))
         );
+    }
+
+    // Shift+arrow with a block already selected grows it from the far corner: growing from the
+    // selected cell again never gets past one step. A plain arrow moves the selected cell itself.
+    #[test]
+    fn arrows_with_a_block_start_from_the_right_corner() {
+        let ctx = egui::Context::default();
+        let cells: Vec<Option<&str>> = (0..9).map(|_| Some("1")).collect();
+        let rs = table(&["a", "b", "c"], &cells);
+        let widths = vec![40.0; 3];
+        let view = GridView {
+            extent: Some(Selection { row: 1, col: 1 }),
+            ..GridView::default()
+        };
+        let first = Some(Selection { row: 0, col: 0 });
+
+        let drawn = frame_of(
+            &ctx,
+            &rs,
+            &widths,
+            first,
+            &view,
+            &[
+                egui::Event::ModifiersChanged(egui::Modifiers::SHIFT),
+                hover(),
+                key(egui::Key::ArrowDown, egui::Modifiers::SHIFT),
+            ],
+        );
+        assert_eq!(
+            drawn.asked,
+            Some(GridAction::Extend(Some(Selection { row: 2, col: 1 })))
+        );
+
+        let drawn = frame_of(
+            &ctx,
+            &rs,
+            &widths,
+            first,
+            &view,
+            &[
+                egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+                hover(),
+                key(egui::Key::ArrowRight, egui::Modifiers::NONE),
+            ],
+        );
+        assert_eq!(drawn.selected, Some(Selection { row: 0, col: 1 }));
+        assert_eq!(drawn.asked, Some(GridAction::Extend(None)));
     }
 }
