@@ -45,3 +45,4 @@ As a user who is no Elasticsearch expert, I want to search an index by typing wo
 - 2026-11-11 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-11 21:45 kanban-flow: implement on opus
+- 2026-11-11 22:13 kanban-flow: facets accept after 2 round(s) on opus; merged; functional review: overseer
