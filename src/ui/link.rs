@@ -27,7 +27,7 @@ pub enum Backend {
     Kv(KvHandle),
 }
 
-/// A request the engine of a connection cannot take, worded `"<what> is not available on <engine>"`.
+/// Why a connection could not be asked to open: the engine's own words for a config it cannot use.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Unsupported(pub String);
 
@@ -57,18 +57,23 @@ impl Backend {
     }
 
     /// Asks the thread to open the connection `cfg` describes; a config the engine cannot use
-    /// (a Redis database index it cannot have) comes back as the engine's connect failure text.
-    pub fn connect(&self, cfg: &ConnConfig) -> Result<(), Unsupported> {
+    /// (a Redis database index it cannot have) or a thread that has stopped comes back as the
+    /// connect failure text.
+    pub fn connect(&self, cfg: ConnConfig) -> Result<(), Unsupported> {
+        let stopped = || Unsupported("the connection thread stopped".to_owned());
         match self {
-            Backend::Sql(handle) => {
-                let _ = handle.commands.send(Command::Connect(cfg.clone()));
-            }
+            Backend::Sql(handle) => handle
+                .commands
+                .send(Command::Connect(cfg))
+                .map_err(|_| stopped()),
             Backend::Kv(handle) => {
-                let config = KvConfig::from_conn(cfg).map_err(Unsupported)?;
-                let _ = handle.commands.send(KvCommand::Connect(config));
+                let config = KvConfig::from_conn(&cfg).map_err(Unsupported)?;
+                handle
+                    .commands
+                    .send(KvCommand::Connect(config))
+                    .map_err(|_| stopped())
             }
         }
-        Ok(())
     }
 
     /// Runs `script` as one query under `query_id`; false when the thread has stopped.

@@ -381,6 +381,38 @@ fn a_plan_sent_to_a_redis_connection_fails_the_tab() {
     assert!(no_kv_run_sent(&sent), "nothing reached the Redis thread");
 }
 
+// A Redis command that reaches a SQL Server connection must fail the tab with the engine named:
+// a dropped command leaves the tab on Running for good.
+#[test]
+fn a_redis_command_sent_to_a_sql_connection_fails_the_tab() {
+    let (mut app, workers) = app_on_workers(
+        Some(Store::open_in_memory().expect("in memory store")),
+        None,
+    );
+    let (sent, _events) = open_connection(
+        &mut app,
+        &workers,
+        profile(Some(7), "", "acerta", Environment::Test, false),
+    );
+
+    connected_query(&mut app, "SELECT 1");
+    sent.try_iter().for_each(drop);
+
+    app.send_kv(
+        7,
+        KvCommand::Scan {
+            request_id: 1,
+            prefix: String::new(),
+        },
+    );
+
+    assert_eq!(
+        app.tabs.active().status,
+        Status::Failed("Redis commands is not available on SQL Server".to_owned())
+    );
+    assert!(sent.try_recv().is_err(), "nothing reached the SQL thread");
+}
+
 /// The text the quick search draws after Ctrl+P: the frame that carries the key, then the frame
 /// that draws the window, because egui paints a fresh window one frame late.
 fn pressed_ctrl_p(ctx: &egui::Context, app: &mut App) -> Vec<String> {
@@ -486,6 +518,7 @@ fn a_fixed_profile_stops_complaining_in_the_tree() {
         tree_says(&mut app, "database must be a number from 0 to 15"),
         "the bad index is said under the profile"
     );
+    // The thread the refused connection was given; the fixed profile gets the next one.
     drop(workers.last());
 
     open_redis(&mut app, &workers, redis_profile(7, true, "1"));

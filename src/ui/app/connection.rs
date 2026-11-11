@@ -172,7 +172,7 @@ impl App {
         self.open_link(connected);
         let refused = self
             .link(profile_id)
-            .and_then(|link| link.backend.connect(&cfg).err());
+            .and_then(|link| link.backend.connect(cfg).err());
         match refused {
             Some(Unsupported(message)) => {
                 self.connect_failed(profile_id, message);
@@ -287,7 +287,7 @@ impl App {
             Backend::Kv(_) => {
                 let what = match command {
                     Command::Explain { .. } => "Explain",
-                    _ => "SQL commands",
+                    _ => "This command",
                 };
                 self.fail_unsupported(profile_id, what);
             }
@@ -315,8 +315,7 @@ impl App {
     /// the one its connection runs on.
     pub(super) fn fail_unsupported(&mut self, profile_id: i64, what: &str) {
         let engine = self.kind(profile_id).display();
-        let Unsupported(message) = Unsupported(format!("{what} is not available on {engine}"));
-        self.fail_link(profile_id, message);
+        self.fail_link(profile_id, format!("{what} is not available on {engine}"));
     }
 
     /// What a stopped thread leaves behind: the session of its connection says so, and so does the
