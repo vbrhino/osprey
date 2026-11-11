@@ -531,11 +531,20 @@ mod tests {
     /// A one-shot HTTP server on a free loopback port answering every request with `status` and `body`;
     /// the requests it read come back over the returned channel.
     fn fake_cluster(answers: Vec<(u16, String)>) -> (EsConfig, Receiver<String>) {
+        fake_cluster_holding(answers, None)
+    }
+
+    /// [`fake_cluster`] that, with `hold` as `(n, release)`, reports request `n` and then waits for
+    /// `release` before it answers it.
+    fn fake_cluster_holding(
+        answers: Vec<(u16, String)>,
+        hold: Option<(usize, Receiver<()>)>,
+    ) -> (EsConfig, Receiver<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let (seen_tx, seen) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            for (status, body) in answers {
+            for (number, (status, body)) in answers.into_iter().enumerate() {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut request = Vec::new();
                 let mut buf = [0u8; 4096];
@@ -563,11 +572,19 @@ mod tests {
                 seen_tx
                     .send(String::from_utf8_lossy(&request).into_owned())
                     .unwrap();
-                let reply = format!(
-                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                if let Some((held, release)) = &hold
+                    && *held == number
+                {
+                    release.recv().unwrap();
+                }
+                let head = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
                 );
-                stream.write_all(reply.as_bytes()).unwrap();
+                // A client that stops reading part way (the body limit) closes the socket under us.
+                let _ = stream
+                    .write_all(head.as_bytes())
+                    .and_then(|()| stream.write_all(body.as_bytes()));
             }
         });
         let config = EsConfig {
@@ -772,6 +789,133 @@ mod tests {
             seen.recv_timeout(Duration::from_millis(200)),
             Err(RecvTimeoutError::Timeout)
         ));
+    }
+
+    // The single-use override must send the write on a read-only profile: a gate that ignores
+    // allow_write leaves the user no way to run the write they confirmed.
+    #[test]
+    fn allow_write_sends_a_write_on_a_read_only_profile() {
+        let (mut config, seen) = fake_cluster(vec![
+            (200, r#"{"version":{"number":"9"}}"#.to_owned()),
+            (200, r#"{"acknowledged":true}"#.to_owned()),
+        ]);
+        config.read_only = true;
+        let worker = spawn(|| {});
+        worker.commands.send(EsCommand::Connect(config)).unwrap();
+        events_until(&worker, |e| matches!(e, Event::ContextChanged(_)));
+        seen.recv_timeout(ANSWER_WITHIN).unwrap();
+
+        worker
+            .commands
+            .send(EsCommand::Execute {
+                query_id: 2,
+                script: "DELETE /orders".to_owned(),
+                allow_write: true,
+            })
+            .unwrap();
+        let events = events_until(&worker, ended);
+        assert!(
+            matches!(events.last().unwrap(), Event::QueryDone { query_id: 2, .. }),
+            "{events:?}"
+        );
+        assert!(
+            seen.recv_timeout(ANSWER_WITHIN)
+                .unwrap()
+                .starts_with("DELETE /orders ")
+        );
+    }
+
+    // A cancel raised while a request is out must stop the script before the next request: a
+    // cancelled script that keeps going sends the writes the user tried to stop.
+    #[test]
+    fn cancel_stops_the_script_before_the_next_request() {
+        let (release_tx, release) = std::sync::mpsc::channel();
+        let (config, seen) = fake_cluster_holding(
+            vec![
+                (200, r#"{"version":{"number":"9"}}"#.to_owned()),
+                (200, r#"{"count":1}"#.to_owned()),
+                (200, r#"{"count":2}"#.to_owned()),
+            ],
+            Some((1, release)),
+        );
+        let worker = spawn(|| {});
+        worker.commands.send(EsCommand::Connect(config)).unwrap();
+        events_until(&worker, |e| matches!(e, Event::ContextChanged(_)));
+        seen.recv_timeout(ANSWER_WITHIN).unwrap();
+
+        worker
+            .commands
+            .send(EsCommand::Execute {
+                query_id: 4,
+                script: "GET /a/_count\nGET /b/_count".to_owned(),
+                allow_write: false,
+            })
+            .unwrap();
+        assert!(
+            seen.recv_timeout(ANSWER_WITHIN)
+                .unwrap()
+                .starts_with("GET /a/_count ")
+        );
+        worker.cancel.store(true, Ordering::Relaxed);
+        release_tx.send(()).unwrap();
+
+        let events = events_until(&worker, ended);
+        assert!(
+            matches!(events.last().unwrap(), Event::QueryFailed { query_id: 4, message }
+                if message == CANCELLED),
+            "{events:?}"
+        );
+        assert!(matches!(
+            seen.recv_timeout(Duration::from_millis(200)),
+            Err(RecvTimeoutError::Timeout)
+        ));
+    }
+
+    // A response over the limit must fail the query with its own message, not fill the UI's memory
+    // or surface as a bare transport error.
+    #[test]
+    fn a_response_over_the_limit_fails_the_query() {
+        let huge = "a".repeat(BODY_LIMIT as usize + 1);
+        let (worker, _seen) = connected(vec![(200, huge.as_str())]);
+        worker
+            .commands
+            .send(EsCommand::Execute {
+                query_id: 7,
+                script: "GET /_search".to_owned(),
+                allow_write: false,
+            })
+            .unwrap();
+        let events = events_until(&worker, ended);
+        assert!(
+            matches!(&events[..], [Event::QueryFailed { query_id: 7, message }] if message == TOO_LARGE),
+            "{events:?}"
+        );
+    }
+
+    // `format=json` goes on a `_cat` path only when it names no format: a path without a query
+    // string needs `?`, and a format the user chose must not get a second one.
+    #[test]
+    fn cat_paths_get_format_json_only_when_they_name_none() {
+        let (worker, seen) = connected(vec![(200, "[]"), (200, "[]")]);
+        worker
+            .commands
+            .send(EsCommand::Execute {
+                query_id: 1,
+                script: "GET _cat/health\nGET _cat/nodes?v&format=yaml".to_owned(),
+                allow_write: false,
+            })
+            .unwrap();
+        events_until(&worker, ended);
+        assert!(
+            seen.recv()
+                .unwrap()
+                .starts_with("GET /_cat/health?format=json ")
+        );
+        assert!(
+            seen.recv()
+                .unwrap()
+                .starts_with("GET /_cat/nodes?v&format=yaml ")
+        );
     }
 
     // A non-2xx answer fails the query with the cluster's own words, and nothing after it is sent.
