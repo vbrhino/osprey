@@ -19,7 +19,7 @@ use mssql_ui::kv::protocol::KvCommand;
 use mssql_ui::model::result::{ColumnMeta, ResultSet};
 use mssql_ui::ui::explorer::{Explorer, ExplorerAction};
 use mssql_ui::ui::grid::{GridView, column_widths, show_grid};
-use mssql_ui::ui::key_tree::KeyTree;
+use mssql_ui::ui::key_tree::{KeyTree, KeyTreeAction};
 
 /// Rows of the wide grid.
 const WIDE_ROWS: usize = 100_000;
@@ -35,8 +35,8 @@ const BIG_CELL_BYTES: usize = 1_000_000;
 const KEYS: usize = 10_000;
 /// Tables in the schema of the object tree.
 const TABLES: usize = 10_000;
-/// Points the wheel moves the grid per frame.
-const WHEEL_POINTS: f32 = 300.0;
+/// Points the wide grid scrolls down per frame.
+const SCROLL_POINTS: f32 = 300.0;
 /// Rows the column widths are sampled from.
 const SAMPLE_ROWS: usize = 100;
 /// Width of one character in points, for the column widths.
@@ -95,6 +95,12 @@ struct Stats {
     median_ms: f64,
     p95_ms: f64,
     max_ms: f64,
+}
+
+/// What the key tree harness keeps between frames: the tree and what its frames asked for.
+struct KeyTreeState {
+    tree: KeyTree,
+    actions: Vec<KeyTreeAction>,
 }
 
 /// What the object tree harness keeps between frames: the tree and what its last frames asked for.
@@ -203,7 +209,7 @@ fn json_line(scenario: &Scenario, stats: &Stats, over: bool) -> String {
     .to_string()
 }
 
-/// A grid of `rows` × `columns` short cells scrolled down by the wheel, one wheel event per frame.
+/// A grid of `rows` × `columns` short cells scrolled down [`SCROLL_POINTS`] per frame.
 /// Fails when the last frame still shows the first rows: a grid that did not scroll is not the scenario.
 fn grid_wide_scroll(
     rows: usize,
@@ -213,21 +219,21 @@ fn grid_wide_scroll(
     let rs = wide_set(rows, columns)?;
     let widths = column_widths(&rs, SAMPLE_ROWS, CHAR_WIDTH, MIN_WIDTH, MAX_WIDTH);
     let view = GridView::default();
-    let mut harness = Harness::builder().with_size(WINDOW).build_ui(|ui| {
-        show_grid(ui, &rs, &widths, None, &view);
-    });
+    let mut harness = Harness::builder().with_size(WINDOW).build_ui_state(
+        |ui, scrolling: &mut bool| {
+            if *scrolling {
+                ui.scroll_with_delta_animation(
+                    egui::vec2(0.0, -SCROLL_POINTS),
+                    egui::style::ScrollAnimation::none(),
+                );
+            }
+            show_grid(ui, &rs, &widths, None, &view);
+        },
+        false,
+    );
     harness.step();
-    harness.hover_at(egui::pos2(WINDOW[0] / 2.0, WINDOW[1] / 2.0));
-    harness.step();
-    let timings = time_frames(&mut harness, frames, |harness| {
-        harness.event(egui::Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Point,
-            delta: egui::vec2(0.0, -WHEEL_POINTS),
-            phase: egui::TouchPhase::Move,
-            source: egui::MouseWheelSource::Wheel,
-            modifiers: egui::Modifiers::NONE,
-        });
-    });
+    *harness.state_mut() = true;
+    let timings = time_frames(&mut harness, frames);
     let first_row = painted(&harness)
         .iter()
         .filter_map(|(text, _)| text.parse::<usize>().ok())
@@ -261,7 +267,7 @@ fn grid_big_cells(
         show_grid(ui, &rs, &widths, None, &view);
     });
     harness.step();
-    let timings = time_frames(&mut harness, frames, |_| {});
+    let timings = time_frames(&mut harness, frames);
     if painted(&harness)
         .iter()
         .any(|(shown, _)| shown.starts_with(FILLER))
@@ -276,13 +282,20 @@ fn grid_big_cells(
 /// Fails when the first key is not on screen.
 fn key_tree(keys: usize, frames: usize) -> Result<Vec<Duration>, Box<dyn Error>> {
     let mut harness = Harness::builder().with_size(WINDOW).build_ui_state(
-        |ui, tree: &mut KeyTree| {
-            tree.show(ui);
+        |ui, state: &mut KeyTreeState| {
+            let shown = state.tree.show(ui);
+            state.actions.extend(shown);
         },
-        KeyTree::new(),
+        KeyTreeState {
+            tree: KeyTree::new(),
+            actions: Vec::new(),
+        },
     );
-    let Some(KvCommand::Scan { request_id, prefix }) = harness.state_mut().request("") else {
-        return Err("a new key tree asks for its root".into());
+    let asked = std::mem::take(&mut harness.state_mut().actions);
+    let Some(KeyTreeAction::Send(KvCommand::Scan { request_id, prefix })) =
+        asked.into_iter().next()
+    else {
+        return Err("a new key tree asks for the scan of its root".into());
     };
     let answer = Event::KeysScanned {
         request_id,
@@ -290,11 +303,11 @@ fn key_tree(keys: usize, frames: usize) -> Result<Vec<Duration>, Box<dyn Error>>
         keys: names("key", keys),
         complete: true,
     };
-    if !harness.state_mut().apply(&answer) {
+    if !harness.state_mut().tree.apply(&answer) {
         return Err("the key tree did not take the scan".into());
     }
     harness.step();
-    let timings = time_frames(&mut harness, frames, |_| {});
+    let timings = time_frames(&mut harness, frames);
     if painted(&harness)
         .iter()
         .any(|(shown, _)| shown == &name("key", 0))
@@ -329,7 +342,7 @@ fn explorer(tables: usize, frames: usize) -> Result<Vec<Duration>, Box<dyn Error
         click(&mut harness, header)?;
         settle(&mut harness, &table_items)?;
     }
-    let timings = time_frames(&mut harness, frames, |_| {});
+    let timings = time_frames(&mut harness, frames);
     if painted(&harness)
         .iter()
         .any(|(shown, _)| shown.contains(&name("table", 0)))
@@ -340,15 +353,10 @@ fn explorer(tables: usize, frames: usize) -> Result<Vec<Duration>, Box<dyn Error
     }
 }
 
-/// Steps `harness` `frames` times, calling `before` ahead of each step; returns the time of each step.
-fn time_frames<S>(
-    harness: &mut Harness<'_, S>,
-    frames: usize,
-    mut before: impl FnMut(&Harness<'_, S>),
-) -> Vec<Duration> {
+/// Steps `harness` `frames` times; returns the time of each step.
+fn time_frames<S>(harness: &mut Harness<'_, S>, frames: usize) -> Vec<Duration> {
     (0..frames)
         .map(|_| {
-            before(harness);
             let started = Instant::now();
             harness.step();
             started.elapsed()
@@ -483,7 +491,7 @@ fn names_of(names: &[&str]) -> Vec<Item> {
 mod tests {
     use super::*;
 
-    // a wheel that never reaches the grid times a grid at the top, and the scenario would pass with
+    // a scroll that never reaches the grid times a grid at the top, and the scenario would pass with
     // cheap frames; the scenario fails on it, so a green run proves the rows moved.
     #[test]
     fn the_wide_grid_scenario_scrolls_down() {
