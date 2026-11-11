@@ -148,7 +148,7 @@ impl App {
         if !tab.plans.is_empty() {
             slots.push((ResultsTab::Plan, PLAN_TAB.to_owned()));
         }
-        if tab.table.is_some() {
+        if tab.table.is_some() || tab.index.is_some() {
             slots.push((ResultsTab::Details, DETAILS_TAB.to_owned()));
         }
         slots
@@ -520,12 +520,20 @@ impl App {
             if slot == ResultsTab::Details && matches!(tab.details, Some(Details::Failed(_))) {
                 tab.details = None;
             }
+            if slot == ResultsTab::Details
+                && let (Some(profile_id), Some(query)) = (tab.profile_id, tab.index.as_ref())
+            {
+                let index = query.index.clone();
+                self.index_details.retry_failed(profile_id, &index);
+            }
         }
-        if self.tab == ResultsTab::Details && self.tabs.active().table.is_none() {
+        let tab = self.tabs.active();
+        if self.tab == ResultsTab::Details && tab.table.is_none() && tab.index.is_none() {
             self.tab = ResultsTab::Set(0);
         }
         if self.tab == ResultsTab::Details {
             self.load_details();
+            self.load_index_details();
         }
         if let Some(index) = unpinned {
             self.tabs.active().pinned.remove(index);
@@ -561,6 +569,7 @@ impl App {
                     self.explain_plan_with_ai(&plan);
                 }
             }
+            ResultsTab::Details if self.tabs.active().index.is_some() => self.show_index_details(ui),
             ResultsTab::Details => match &self.tabs.active().details {
                 Some(Details::Ready(details)) => show_details(ui, details),
                 Some(Details::Failed(message)) => {
