@@ -8,13 +8,13 @@ use crate::conn::config::ConnConfig;
 use crate::db::catalog::Node;
 use crate::db::protocol::Command;
 use crate::engine::Caps;
-use crate::kv::protocol::{KvCommand, KvConfig};
+use crate::kv::protocol::KvCommand;
 use crate::store::db::Store;
 use crate::store::profiles::{Environment, Kind, Profile};
 use crate::ui::conn_tree::TreeAction;
 use crate::ui::explorer::Explorer;
 use crate::ui::key_tree::KeyTree;
-use crate::ui::link::{Backend, Link};
+use crate::ui::link::{Backend, Link, Unsupported};
 use crate::ui::profiles::{FormAction, ProfileForm};
 use crate::ui::session::{Session, Status};
 
@@ -161,17 +161,6 @@ impl App {
         };
         let mut cfg = profile.cfg.clone();
         cfg.password = password;
-        let redis = match profile.kind {
-            Kind::Mssql => None,
-            Kind::Redis => match KvConfig::from_conn(&cfg) {
-                Ok(cfg) => Some(cfg),
-                Err(message) => {
-                    self.profile_error = Some(message.clone());
-                    self.connect_error.insert(profile_id, message);
-                    return false;
-                }
-            },
-        };
         self.profile_error = None;
         self.connect_error.remove(&profile_id);
         if self.link(profile_id).is_some() {
@@ -181,11 +170,24 @@ impl App {
         let mut connected = profile;
         connected.cfg.password.clear();
         self.open_link(connected);
-        match redis {
-            Some(cfg) => self.send_kv(profile_id, KvCommand::Connect(cfg)),
-            None => self.send_to(profile_id, Command::Connect(cfg)),
+        let refused = self
+            .link(profile_id)
+            .and_then(|link| link.backend.connect(&cfg).err());
+        match refused {
+            Some(Unsupported(message)) => {
+                self.connect_failed(profile_id, message);
+                false
+            }
+            None => true,
         }
-        true
+    }
+
+    /// What a connection that could not open leaves behind: the message in the status line and under
+    /// the profile row, and no link.
+    pub(super) fn connect_failed(&mut self, profile_id: i64, message: String) {
+        self.profile_error = Some(message.clone());
+        self.connect_error.insert(profile_id, message);
+        self.close_link(profile_id);
     }
 
     /// Shows a tab of `profile_id`: the tab on screen when it belongs to that connection or to none
@@ -238,9 +240,8 @@ impl App {
     /// it, so the bar and the tree stop naming a server the user left. Hanging up is the engine's
     /// own command.
     pub(super) fn disconnect_link(&mut self, profile_id: i64) {
-        match self.kind(profile_id) {
-            Kind::Redis => self.send_kv(profile_id, KvCommand::Disconnect),
-            _ => self.send_to(profile_id, Command::Disconnect),
+        if let Some(link) = self.link(profile_id) {
+            link.backend.disconnect();
         }
         self.close_link(profile_id);
     }
@@ -271,45 +272,70 @@ impl App {
     }
 
     /// Sends `command` to the DB thread of `profile_id`; a closed channel means that thread stopped,
-    /// which ends the query it was running in its session and in the tab that ran it.
+    /// which ends the query it was running in its session and in the tab that ran it. A connection
+    /// on another engine fails the tab instead.
     pub(super) fn send_to(&mut self, profile_id: i64, command: Command) {
-        let stopped = self
-            .link_mut(profile_id)
-            .is_some_and(|link| match &link.backend {
-                Backend::Sql(handle) => handle.commands.send(command).is_err(),
-                Backend::Kv(_) => misrouted("SQL", "Redis"),
-            });
-        if stopped {
-            self.thread_stopped(profile_id);
+        let Some(link) = self.link(profile_id) else {
+            return;
+        };
+        match &link.backend {
+            Backend::Sql(handle) => {
+                if handle.commands.send(command).is_err() {
+                    self.thread_stopped(profile_id);
+                }
+            }
+            Backend::Kv(_) => {
+                let what = match command {
+                    Command::Explain { .. } => "Explain",
+                    _ => "SQL commands",
+                };
+                self.fail_unsupported(profile_id, what);
+            }
         }
     }
 
     /// Sends `command` to the Redis thread of `profile_id`; a closed channel means that thread
-    /// stopped, which ends the query it was running in its session and in the tab that ran it.
+    /// stopped, which ends the query it was running in its session and in the tab that ran it. A
+    /// connection on another engine fails the tab instead.
     pub(super) fn send_kv(&mut self, profile_id: i64, command: KvCommand) {
-        let stopped = self
-            .link_mut(profile_id)
-            .is_some_and(|link| match &link.backend {
-                Backend::Kv(handle) => handle.commands.send(command).is_err(),
-                Backend::Sql(_) => misrouted("Redis", "SQL"),
-            });
-        if stopped {
-            self.thread_stopped(profile_id);
+        let Some(link) = self.link(profile_id) else {
+            return;
+        };
+        match &link.backend {
+            Backend::Kv(handle) => {
+                if handle.commands.send(command).is_err() {
+                    self.thread_stopped(profile_id);
+                }
+            }
+            Backend::Sql(_) => self.fail_unsupported(profile_id, "Redis commands"),
         }
+    }
+
+    /// Fails the tab of `profile_id` with `"<what> is not available on <engine>"`, the engine being
+    /// the one its connection runs on.
+    pub(super) fn fail_unsupported(&mut self, profile_id: i64, what: &str) {
+        let engine = self.kind(profile_id).display();
+        let Unsupported(message) = Unsupported(format!("{what} is not available on {engine}"));
+        self.fail_link(profile_id, message);
     }
 
     /// What a stopped thread leaves behind: the session of its connection says so, and so does the
     /// tab that was running its query.
-    fn thread_stopped(&mut self, profile_id: i64) {
-        let message = "the connection thread stopped";
+    pub(super) fn thread_stopped(&mut self, profile_id: i64) {
+        self.fail_link(profile_id, "the connection thread stopped".to_owned());
+    }
+
+    /// Ends the query the connection of `profile_id` was running as failed with `message`, in its
+    /// session and in the tab that ran it.
+    fn fail_link(&mut self, profile_id: i64, message: String) {
         let query_id = match self.link_mut(profile_id) {
             Some(link) => {
-                link.session.status = Status::Failed(message.to_owned());
+                link.session.status = Status::Failed(message.clone());
                 link.session.query_id
             }
             None => return,
         };
-        self.finish_tab(profile_id, query_id, Status::Failed(message.to_owned()));
+        self.finish_tab(profile_id, query_id, Status::Failed(message));
     }
 
     /// Writes the profile, then its password when the form typed one, and shows the tree again.
@@ -473,13 +499,6 @@ impl App {
             None => {}
         }
     }
-}
-
-/// A command sent to the wrong kind of thread: nothing runs, and a debug build stops on the
-/// routing mistake instead of letting a tab wait for an answer that can never come.
-fn misrouted(command: &str, backend: &str) -> bool {
-    debug_assert!(false, "{command} never runs on a {backend} connection");
-    false
 }
 
 /// A profile as the tree's New leaves it: nothing filled in, the safe settings on, in `folder`.
