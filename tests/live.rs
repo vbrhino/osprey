@@ -1650,31 +1650,31 @@ fn an_estimated_plan_on_a_read_only_connection_is_not_refused_and_writes_nothing
 }
 
 // A script that changes the plan request itself would have its later batches run for real, with the
-// gate skipped because an estimated plan runs nothing: on a read-only connection such a script is
-// refused before a byte of it goes out.
+// gate skipped because an estimated plan runs nothing: such a script is refused before a byte of it
+// goes out, on a writable connection as on a read-only one.
 #[test]
 #[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
-fn an_estimated_plan_that_changes_showplan_on_a_read_only_connection_is_refused() {
-    let worker = read_only_worker();
+fn an_estimated_plan_that_changes_showplan_is_refused_on_any_connection() {
+    for worker in [read_only_worker(), connected_worker()] {
+        let events = run_plan(
+            &worker,
+            "SET SHOWPLAN_XML OFF\nGO\nSELECT 1 AS x INTO #planned",
+            false,
+        );
+        assert_eq!(sequence(&events), ["failed"], "no plan came back");
+        assert!(
+            matches!(events.last(), Some(Event::QueryFailed { message, .. })
+                if message.starts_with("an estimated plan may not change")),
+            "the user sees why the plan was refused: {events:?}"
+        );
 
-    let events = run_plan(
-        &worker,
-        "SET SHOWPLAN_XML OFF\nGO\nSELECT 1 AS x INTO #planned",
-        false,
-    );
-    assert_eq!(sequence(&events), ["failed"], "no plan came back");
-    assert!(
-        matches!(events.last(), Some(Event::QueryFailed { message, .. })
-            if message.starts_with("read-only connection:")),
-        "the user sees the gate's own words: {events:?}"
-    );
-
-    let events = run_query(&worker, "SELECT OBJECT_ID('tempdb..#planned') AS t");
-    assert_eq!(
-        chunk_of(&events, 0).cell(0, 0),
-        None,
-        "the refused script still ran its SELECT INTO"
-    );
+        let events = run_query(&worker, "SELECT OBJECT_ID('tempdb..#planned') AS t");
+        assert_eq!(
+            chunk_of(&events, 0).cell(0, 0),
+            None,
+            "the refused script still ran its SELECT INTO"
+        );
+    }
 }
 
 // Every batch of the script is planned for itself: an XML list started over per batch would leave the

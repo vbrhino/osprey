@@ -21,7 +21,7 @@ use crate::model::cell::write_cell;
 use crate::model::result::{CapacityError, ColumnMeta};
 use crate::sql::batch::split_batches;
 use crate::sql::lex::{TokenKind, tokenize};
-use crate::sql::readonly::{Refused, check_read_only};
+use crate::sql::readonly::check_read_only;
 
 /// How long one connect attempt may take before the UI is told it timed out.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -552,19 +552,21 @@ async fn query(
     };
     // Refused before a single byte of the script goes out: a batch that ran already wrote. An
     // estimated plan is not a run, so the gate is not asked about it — except in a script that
-    // changes the plan request itself, which would run with nothing gating it.
-    let refused = if !guarded {
-        None
-    } else if plans.runs() {
-        check_read_only(&sql).err()
-    } else {
+    // changes the plan request itself, which would run with nothing gating it, on any connection.
+    let refused = if !plans.runs() {
         check_estimated_script(&sql).err()
+    } else if guarded {
+        check_read_only(&sql)
+            .err()
+            .map(|refused| refused.to_string())
+    } else {
+        None
     };
     if let Some(refused) = refused {
         *slot = Slot::Open(Box::new(open));
         return uplink.send(Event::QueryFailed {
             query_id,
-            message: refused.to_string(),
+            message: refused,
         });
     }
     match execute(&mut open, query_id, sql, guarded, plans, uplink).await {
@@ -587,17 +589,17 @@ async fn query(
     }
 }
 
-/// Why an estimated plan of `sql` may not be asked for on a read-only connection: the script changes
+/// Why an estimated plan of `sql` may not be asked for: the script changes
 /// the plan request itself, so its batches run for real with nothing gating them. A script that does
 /// not tokenize is refused with it, as the gate refuses it.
-fn check_estimated_script(sql: &str) -> Result<(), Refused> {
-    for token in tokenize(sql).map_err(|error| Refused(error.to_string()))? {
+fn check_estimated_script(sql: &str) -> Result<(), String> {
+    for token in tokenize(sql).map_err(|error| error.to_string())? {
         if !matches!(token.kind, TokenKind::Word | TokenKind::QuotedIdent) {
             continue;
         }
         let word = unquoted(token.text);
         if word.to_uppercase().starts_with(SHOWPLAN_WORD) {
-            return Err(Refused(format!("an estimated plan may not change {word}")));
+            return Err(format!("an estimated plan may not change {word}"));
         }
     }
     Ok(())

@@ -173,6 +173,33 @@ fn sorting_orders_newest_first() {
     uat.shot("sorted-newest-first");
 }
 
+// Explain on a writable production profile must not run the script behind the plan: a script that
+// switches SHOWPLAN off would execute its later batches for real.
+#[test]
+#[ignore]
+fn a_writable_production_profile_refuses_an_estimated_plan_that_changes_showplan() {
+    let Some(profile) = demo_profile("Demo prod", Environment::Production, false) else {
+        return;
+    };
+    let mut uat = Uat::start(
+        "a_writable_production_profile_refuses_an_estimated_plan_that_changes_showplan",
+        &[profile],
+    );
+
+    uat.right_click("Demo prod");
+    uat.click("New query");
+    uat.wait_for("Disconnect", ANSWER);
+    uat.wait_for_health(ANSWER);
+
+    uat.click_editor();
+    uat.type_text("SET SHOWPLAN_XML OFF\nGO\nSELECT @@SPID AS spid");
+    uat.key(egui::Key::Escape);
+
+    uat.click("Explain");
+    uat.wait_for("an estimated plan may not change", ANSWER);
+    uat.shot("explain-refused");
+}
+
 // a tab runs on the connection it was made for: a bar that followed the last profile clicked in
 // the tree instead of the tab on screen would let a query run against the server the user is not
 // looking at.
