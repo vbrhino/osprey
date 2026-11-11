@@ -1,7 +1,9 @@
 //! The key tree of an open Redis connection: its keys grouped into folders on ':', a folder listed
 //! from a complete scan above it when there is one and scanned with a SCAN of its own otherwise.
+//! The children of a prefix are cut when a scan answer changes what lists them, and a frame lays
+//! out only the rows its viewport shows.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::db::catalog::Item;
 use crate::db::protocol::Event;
@@ -15,6 +17,10 @@ const INCOMPLETE: &str = "more keys exist — narrow the prefix";
 
 /// Shown where a scan this frame asked for has not come back yet.
 const LOADING: &str = "loading…";
+
+/// The width the type of a key keeps at the right of its row, so the name is cut at a width that
+/// always leaves room for it.
+const KIND_WIDTH: f32 = 70.0;
 
 /// What the tree makes of one part of a key name.
 #[derive(Clone, Debug, PartialEq)]
@@ -89,6 +95,16 @@ enum Loaded {
 pub struct KeyTree {
     /// What each prefix the tree asked for knows, including the request pending for it.
     scans: HashMap<String, Loaded>,
+    /// The children of every prefix the tree lists, cut from the scans the last time one of them
+    /// changed; a frame that lists a prefix again takes them from here.
+    listed: HashMap<String, Vec<KeyNode>>,
+    /// The folders last drawn open: a closed folder is one row a frame can count, an open one has
+    /// children of its own to draw.
+    open: HashSet<String>,
+    /// How many times the tree cut the children of a prefix; a frame that lists a prefix it already
+    /// has cuts none. Counted while testing.
+    #[cfg(test)]
+    cuts: usize,
     next_id: u64,
     /// The prefix the root of the tree lists, as the filter box last asked for it.
     root: String,
@@ -102,6 +118,20 @@ struct Frame<'a> {
     wanted: &'a mut Vec<String>,
     /// What the app should do, filled in while the tree is drawn.
     actions: &'a mut Vec<KeyTreeAction>,
+    /// The children of the prefixes on screen, held out of the map while their level is drawn.
+    listed: &'a mut HashMap<String, Vec<KeyNode>>,
+    /// The folders this frame leaves open, so the next one knows their row is more than a row.
+    open: &'a mut HashSet<String>,
+    /// Where this frame counts the children it cut.
+    #[cfg(test)]
+    cuts: &'a mut usize,
+    /// The band of rows this frame shows, in the same coordinates as the cursor of its ui.
+    visible: egui::Rangef,
+    /// The height of one key row including the space behind it, measured on the first key drawn.
+    row: Option<f32>,
+    /// The height of one closed folder row including the space behind it, measured on the first
+    /// folder drawn.
+    header: Option<f32>,
 }
 
 impl KeyTree {
@@ -109,6 +139,10 @@ impl KeyTree {
     pub fn new() -> Self {
         Self {
             scans: HashMap::new(),
+            listed: HashMap::new(),
+            open: HashSet::new(),
+            #[cfg(test)]
+            cuts: 0,
             next_id: 0,
             root: String::new(),
             filter: String::new(),
@@ -137,6 +171,9 @@ impl KeyTree {
     /// Forgets every scan, every pending request and the narrowed prefix: the tree starts over with
     /// a new connection.
     pub fn reset(&mut self) {
+        // `listed` goes with the first answer of the new connection, in [`KeyTree::store`], and
+        // `open` mirrors what egui still holds open for these prefixes: neither is read before a
+        // scan answers again.
         self.scans.clear();
         self.root.clear();
         self.filter.clear();
@@ -185,10 +222,23 @@ impl KeyTree {
         let mut frame = Frame {
             wanted: &mut wanted,
             actions: &mut actions,
+            listed: &mut self.listed,
+            open: &mut self.open,
+            #[cfg(test)]
+            cuts: &mut self.cuts,
+            visible: egui::Rangef::EVERYTHING,
+            row: None,
+            header: None,
         };
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
-            .show(ui, |ui| show_level(ui, &self.scans, &self.root, &mut frame));
+            .show_viewport(ui, |ui, viewport| {
+                // The viewport is where the scroll area looks at its content, measured from the top
+                // of that content; content y is ui y `top + y`.
+                let top = ui.max_rect().top();
+                frame.visible = egui::Rangef::new(top + viewport.min.y, top + viewport.max.y);
+                show_level(ui, &self.scans, &self.root, &mut frame);
+            });
         for prefix in wanted {
             actions.extend(self.request(&prefix).map(KeyTreeAction::Send));
         }
@@ -204,6 +254,9 @@ impl KeyTree {
         );
         if awaited {
             self.scans.insert(prefix.to_owned(), loaded());
+            // What the tree lists of every prefix comes from these scans: an answer makes the
+            // children it kept cut from them stale.
+            self.listed.clear();
         }
         awaited
     }
@@ -224,8 +277,24 @@ fn show_level(
 ) {
     match source(scans, prefix) {
         Some(Loaded::Ready { keys, complete }) => {
-            for node in children(keys, prefix) {
-                show_node(ui, scans, node, frame);
+            // What a prefix lists is cut when a scan answer changes it, not when a frame lists it:
+            // the list is taken out of its slot in the map for the level and handed back after it.
+            let nodes = match frame.listed.get_mut(prefix) {
+                Some(slot) => std::mem::take(slot),
+                None => {
+                    #[cfg(test)]
+                    {
+                        *frame.cuts += 1;
+                    }
+                    children(keys, prefix)
+                }
+            };
+            show_children(ui, scans, &nodes, frame);
+            match frame.listed.get_mut(prefix) {
+                Some(slot) => *slot = nodes,
+                None => {
+                    frame.listed.insert(prefix.to_owned(), nodes);
+                }
             }
             if !complete {
                 ui.weak(INCOMPLETE);
@@ -263,12 +332,60 @@ fn covering<'a>(scans: &'a HashMap<String, Loaded>, prefix: &str) -> Option<&'a 
         .map(|(_, loaded)| loaded)
 }
 
+/// The rows of one level: a frame draws the rows its viewport shows and keeps the space of the
+/// rows outside it, counted at the height of the rows it drew. A folder that is open is always
+/// drawn: what hangs under it has no height to count until it is.
+fn show_children(
+    ui: &mut egui::Ui,
+    scans: &HashMap<String, Loaded>,
+    nodes: &[KeyNode],
+    frame: &mut Frame<'_>,
+) {
+    let spacing = ui.spacing().item_spacing.y;
+    let mut kept = 0.0;
+    let mut next = 0;
+    while next < nodes.len() {
+        let pitch = match &nodes[next] {
+            KeyNode::Key { .. } => frame.row,
+            KeyNode::Folder { prefix, .. } => {
+                if frame.open.contains(prefix.as_str()) {
+                    None
+                } else {
+                    frame.header
+                }
+            }
+        };
+        if let Some(pitch) = pitch.filter(|pitch| *pitch > 0.0) {
+            let top = ui.cursor().top() + kept;
+            if top >= frame.visible.max || top + pitch <= frame.visible.min {
+                kept += pitch;
+                next += 1;
+                continue;
+            }
+        }
+        if kept > 0.0 {
+            ui.allocate_space(egui::vec2(0.0, kept - spacing));
+            kept = 0.0;
+        }
+        let before = ui.cursor().top();
+        show_node(ui, scans, &nodes[next], frame);
+        match &nodes[next] {
+            KeyNode::Key { .. } => frame.row = Some(ui.cursor().top() - before),
+            KeyNode::Folder { .. } => frame.header = Some(ui.cursor().top() - before),
+        }
+        next += 1;
+    }
+    if kept > 0.0 {
+        ui.allocate_space(egui::vec2(0.0, kept - spacing));
+    }
+}
+
 /// One row of the tree: a folder opens into its own children, a key shows its type and a click on
 /// its name opens the key.
 fn show_node(
     ui: &mut egui::Ui,
     scans: &HashMap<String, Loaded>,
-    node: KeyNode,
+    node: &KeyNode,
     frame: &mut Frame<'_>,
 ) {
     match node {
@@ -277,23 +394,48 @@ fn show_node(
             prefix,
             count,
         } => {
-            let response = egui::CollapsingHeader::new(folder_label(ui, &name, count))
-                .id_salt(("keys", &prefix))
-                .show(ui, |ui| show_level(ui, scans, &prefix, frame));
+            let response = egui::CollapsingHeader::new(folder_label(ui, name, *count))
+                .id_salt(("keys", prefix))
+                .show(ui, |ui| show_level(ui, scans, prefix, frame));
+            if response.fully_closed() {
+                frame.open.remove(prefix);
+            } else if !frame.open.contains(prefix.as_str()) {
+                frame.open.insert(prefix.clone());
+            }
             if response.header_response.changed()
-                && matches!(scans.get(&prefix), Some(Loaded::Failed(_)))
+                && matches!(scans.get(prefix), Some(Loaded::Failed(_)))
             {
-                frame.wanted.push(prefix);
+                frame.wanted.push(prefix.clone());
             }
         }
         KeyNode::Key { name, key, kind } => {
+            // One row per key, never a second one: the rows a frame skips take the height of the
+            // rows it drew, which only holds while every key row has that height. The name gets
+            // the width left of the type and is cut there, so nothing wraps under the row.
+            let kind_width = if kind.is_empty() { 0.0 } else { KIND_WIDTH };
+            let name_width = (ui.available_width() - kind_width).max(0.0);
+            let row = ui.text_style_height(&egui::TextStyle::Body);
             ui.horizontal(|ui| {
-                let response = ui.add(egui::Label::new(name).sense(egui::Sense::click()));
-                if response.clicked() {
-                    frame.actions.push(KeyTreeAction::Open(key));
+                let mut opened = None;
+                ui.allocate_ui_with_layout(
+                    egui::vec2(name_width, row),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        let response = ui.add(
+                            egui::Label::new(name)
+                                .truncate()
+                                .sense(egui::Sense::click()),
+                        );
+                        if response.clicked() {
+                            opened = Some(key);
+                        }
+                    },
+                );
+                if let Some(key) = opened {
+                    frame.actions.push(KeyTreeAction::Open(key.clone()));
                 }
                 if !kind.is_empty() {
-                    ui.weak(kind);
+                    ui.weak(kind.as_str());
                 }
             });
         }
@@ -857,6 +999,271 @@ mod tests {
         assert!(
             drawn.texts().contains(&NARROW),
             "the box is empty again: {:?}",
+            drawn.texts()
+        );
+    }
+
+    /// A mouse wheel over the tree: the scroll area moves its content by `delta`.
+    fn wheel(delta: egui::Vec2) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(egui::pos2(100.0, 200.0)),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta,
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    }
+
+    /// The frame after the scroll area stopped moving what [`wheel`] started: a wheel leaves
+    /// momentum behind and the content keeps moving over the frames that follow it.
+    fn scrolled(tree: &mut KeyTree, ctx: &egui::Context, delta: egui::Vec2) -> Drawn {
+        let mut drawn = frame(tree, ctx, wheel(delta));
+        for _ in 0..8 {
+            drawn = frame(tree, ctx, Vec::new());
+        }
+        drawn
+    }
+
+    /// The keys one frame drew, in the order it drew them.
+    fn drawn_keys(drawn: &Drawn) -> Vec<u32> {
+        drawn
+            .texts()
+            .iter()
+            .filter_map(|text| text.strip_prefix("key"))
+            .filter_map(|digits| digits.parse().ok())
+            .collect()
+    }
+
+    // the card's cache: a frame that lists a prefix again takes its children from the map instead
+    // of cutting them out of every key again, and a scan answer makes the next frame cut again.
+    #[test]
+    fn a_listed_prefix_is_cut_once_until_a_scan_answer_changes_it() {
+        let ctx = ctx_without_animation();
+        let mut tree = KeyTree::new();
+        let asked = frame(&mut tree, &ctx, Vec::new());
+        answer(&mut tree, &asked, &[key("user:1", "string")], true);
+
+        frame(&mut tree, &ctx, Vec::new());
+        assert_eq!(tree.cuts, 1, "the root is cut once after its answer");
+        frame(&mut tree, &ctx, Vec::new());
+        assert_eq!(
+            tree.cuts, 1,
+            "a frame that lists the root again cuts nothing"
+        );
+
+        let listed = frame(&mut tree, &ctx, Vec::new());
+        let opened = frame(&mut tree, &ctx, click_at(listed.center("user 1")));
+        assert!(opened.texts().contains(&"1"), "{:?}", opened.texts());
+        assert_eq!(tree.cuts, 2, "the opened folder is cut once");
+        frame(&mut tree, &ctx, Vec::new());
+        assert_eq!(tree.cuts, 2, "both levels list from the map now");
+
+        let (request_id, prefix) = scan(tree.request("user:"));
+        assert!(tree.apply(&Event::KeysScanned {
+            request_id,
+            prefix,
+            keys: vec![key("user:2:cart", "hash")],
+            complete: true,
+        }));
+        frame(&mut tree, &ctx, Vec::new());
+        assert!(tree.cuts > 2, "an answer makes the next frame cut again");
+    }
+
+    // a scan answer replaces what a prefix lists: the children kept for it from the answer before
+    // would list keys that are gone and hide the keys that came with this one.
+    #[test]
+    fn a_new_scan_answer_for_a_prefix_replaces_its_cached_children() {
+        let ctx = ctx_without_animation();
+        let mut tree = KeyTree::new();
+        let asked = frame(&mut tree, &ctx, Vec::new());
+        answer(&mut tree, &asked, &[key("user:1", "string")], true);
+
+        let listed = frame(&mut tree, &ctx, Vec::new());
+        let opened = frame(&mut tree, &ctx, click_at(listed.center("user 1")));
+        assert!(opened.texts().contains(&"1"), "{:?}", opened.texts());
+
+        let asked = narrow(&mut tree, &ctx, &opened, "user:");
+        assert_eq!(asked.asked(), ["user:"]);
+        answer(&mut tree, &asked, &[key("user:2:cart", "hash")], true);
+
+        let drawn = frame(&mut tree, &ctx, Vec::new());
+        assert!(drawn.texts().contains(&"2 1"), "{:?}", drawn.texts());
+        assert!(
+            !drawn.texts().contains(&"1"),
+            "the key of the answer this one replaces is gone: {:?}",
+            drawn.texts()
+        );
+    }
+
+    // rows outside the viewport keep the space of a row without being drawn: without that space
+    // the keys at the bottom of a long list never come on screen, and a wrong space lands them
+    // somewhere else.
+    #[test]
+    fn scrolling_down_a_long_list_of_keys_reaches_its_last_row() {
+        let ctx = ctx_without_animation();
+        let keys: Vec<Item> = (0..400)
+            .map(|number| key(&format!("key{number:03}"), "string"))
+            .collect();
+        let mut tree = KeyTree::new();
+        let asked = frame(&mut tree, &ctx, Vec::new());
+        answer(&mut tree, &asked, &keys, true);
+
+        let drawn = frame(&mut tree, &ctx, Vec::new());
+        assert!(drawn.texts().contains(&"key000"), "{:?}", drawn.texts());
+        assert!(
+            !drawn.texts().contains(&"key399"),
+            "the list is longer than the viewport: {:?}",
+            drawn.texts()
+        );
+
+        let drawn = scrolled(&mut tree, &ctx, egui::vec2(0.0, -300.0));
+        let shown = drawn_keys(&drawn);
+        assert!(
+            shown.len() > 1 && shown.windows(2).all(|pair| pair[1] == pair[0] + 1),
+            "halfway down the rows on screen follow each other, no gap and none twice: {shown:?}"
+        );
+        assert!(
+            shown[0] > 0 && shown[shown.len() - 1] < 399,
+            "the view sits in the middle of the list: {shown:?}"
+        );
+
+        let drawn = scrolled(&mut tree, &ctx, egui::vec2(0.0, -10_000.0));
+        assert!(
+            drawn.texts().contains(&"key399"),
+            "the last key is at the bottom of the space the list kept: {:?}",
+            drawn.texts()
+        );
+        assert!(
+            !drawn.texts().contains(&"key000"),
+            "the top of the list is out of view now: {:?}",
+            drawn.texts()
+        );
+    }
+
+    // a key row stays one row high: a long name that wraps or widens the row, or a missing type,
+    // makes the rows a frame skips differ from the rows it drew and lands the keys wrong.
+    #[test]
+    fn long_and_typeless_keys_keep_the_rows_of_a_long_list_in_place() {
+        let ctx = ctx_without_animation();
+        let keys: Vec<Item> = (0..400)
+            .map(|number| {
+                let long = if number % 7 == 0 {
+                    "x".repeat(400)
+                } else {
+                    String::new()
+                };
+                let kind = if number % 5 == 0 { "" } else { "string" };
+                key(&format!("key{number:03}{long}"), kind)
+            })
+            .collect();
+        let mut tree = KeyTree::new();
+        let asked = frame(&mut tree, &ctx, Vec::new());
+        answer(&mut tree, &asked, &keys, true);
+
+        let numbers = |drawn: &Drawn| -> Vec<u32> {
+            drawn
+                .texts()
+                .iter()
+                .filter_map(|text| text.strip_prefix("key"))
+                .filter_map(|rest| rest.get(..3)?.parse().ok())
+                .collect()
+        };
+
+        frame(&mut tree, &ctx, Vec::new());
+        let drawn = scrolled(&mut tree, &ctx, egui::vec2(0.0, -300.0));
+        let shown = numbers(&drawn);
+        assert!(
+            shown.len() > 1 && shown.windows(2).all(|pair| pair[1] == pair[0] + 1),
+            "halfway down the rows on screen follow each other: {shown:?}"
+        );
+        assert!(shown[0] > 0, "the view left the top: {shown:?}");
+
+        let drawn = scrolled(&mut tree, &ctx, egui::vec2(0.0, -10_000.0));
+        let shown = numbers(&drawn);
+        assert_eq!(
+            shown.last(),
+            Some(&399),
+            "the last key is reachable: {shown:?}"
+        );
+        assert!(
+            shown.windows(2).all(|pair| pair[1] == pair[0] + 1),
+            "the rows at the bottom follow each other: {shown:?}"
+        );
+    }
+
+    // a closed folder is one row like a key: drawing all the folders of a long list, also the ones
+    // out of view, is the frame cost this tree does not pay, and a folder row counted at the wrong
+    // height lands the last one somewhere else.
+    #[test]
+    fn scrolling_down_a_long_list_of_folders_reaches_its_last_one() {
+        let ctx = ctx_without_animation();
+        let keys: Vec<Item> = (0..400)
+            .map(|number| key(&format!("fold{number:03}:1"), "string"))
+            .collect();
+        let mut tree = KeyTree::new();
+        let asked = frame(&mut tree, &ctx, Vec::new());
+        answer(&mut tree, &asked, &keys, true);
+
+        let drawn = frame(&mut tree, &ctx, Vec::new());
+        assert!(drawn.texts().contains(&"fold000 1"), "{:?}", drawn.texts());
+        assert!(
+            !drawn.texts().contains(&"fold399 1"),
+            "the folders out of view are not drawn: {:?}",
+            drawn.texts()
+        );
+
+        let drawn = scrolled(&mut tree, &ctx, egui::vec2(0.0, -10_000.0));
+        assert!(
+            drawn.texts().contains(&"fold399 1"),
+            "the last folder is at the bottom of the space the list kept: {:?}",
+            drawn.texts()
+        );
+    }
+
+    // an open folder is drawn even when its own row is out of view: what hangs under it has no
+    // height to count. A frame that skips it loses its children and the space they take.
+    #[test]
+    fn an_open_folder_out_of_view_keeps_its_children() {
+        let ctx = ctx_without_animation();
+        let mut keys: Vec<Item> = (0..400)
+            .map(|number| key(&format!("fold{number:03}:1"), "string"))
+            .collect();
+        keys.extend((0..50).map(|number| key(&format!("fold002:{number}"), "string")));
+        let mut tree = KeyTree::new();
+        let asked = frame(&mut tree, &ctx, Vec::new());
+        answer(&mut tree, &asked, &keys, true);
+
+        let listed = frame(&mut tree, &ctx, Vec::new());
+        assert!(
+            listed.texts().contains(&"fold002 51"),
+            "{:?}",
+            listed.texts()
+        );
+        let opened = frame(&mut tree, &ctx, click_at(listed.center("fold002 51")));
+        assert!(opened.texts().contains(&"0"), "{:?}", opened.texts());
+        assert!(
+            !opened.texts().iter().any(|text| text.starts_with("fold3")),
+            "the folders under it are out of view: {:?}",
+            opened.texts()
+        );
+
+        let drawn = scrolled(&mut tree, &ctx, egui::vec2(0.0, -600.0));
+        let children = drawn
+            .texts()
+            .iter()
+            .filter(|text| !text.is_empty() && text.chars().all(|c| c.is_ascii_digit()))
+            .count();
+        assert!(
+            children > 5,
+            "the open folder is still drawn, so its children are: {:?}",
+            drawn.texts()
+        );
+        assert!(
+            !drawn.texts().iter().any(|text| text.starts_with("fold")),
+            "its children, not the folders below it: {:?}",
             drawn.texts()
         );
     }
