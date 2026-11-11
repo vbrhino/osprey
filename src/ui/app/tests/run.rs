@@ -10,9 +10,9 @@ fn a_query_starts_only_when_connected_and_idle() {
 
     app.run("SELECT 1".to_owned());
     assert!(sent.try_recv().is_err(), "not connected: nothing to run on");
-    assert_eq!(app.link.session.status, Status::Idle);
+    assert_eq!(link_mut(&mut app).session.status, Status::Idle);
 
-    app.link.session.server = Some("Microsoft SQL Server 2022".to_owned());
+    link_mut(&mut app).session.server = Some("Microsoft SQL Server 2022".to_owned());
     app.tab = ResultsTab::Set(2);
     app.run("SELECT 1".to_owned());
     let command = sent
@@ -23,7 +23,7 @@ fn a_query_starts_only_when_connected_and_idle() {
     };
     assert_eq!(query_id, 1);
     assert_eq!(sql, "SELECT 1");
-    assert!(app.link.session.is_running());
+    assert!(link_mut(&mut app).session.is_running());
     assert_eq!(
         app.tab,
         ResultsTab::Set(0),
@@ -45,7 +45,7 @@ fn a_command_to_a_stopped_db_thread_fails_the_query() {
     drop(sent);
 
     connected_query(&mut app, "SELECT 1");
-    assert!(matches!(app.link.session.status, Status::Failed(_)));
+    assert!(matches!(link_mut(&mut app).session.status, Status::Failed(_)));
 }
 
 // a run whose tab belongs to another connection would run this server's query in that other tab
@@ -59,7 +59,7 @@ fn a_run_in_a_tab_of_another_connection_is_refused() {
         rows: 3,
         elapsed: Duration::from_millis(10),
     };
-    app.link.session.status = last.clone();
+    link_mut(&mut app).session.status = last.clone();
     app.tabs.add_for(Some(5));
     let history = store(&app)
         .history(&test_key("shop"), "", 10)
@@ -69,7 +69,7 @@ fn a_run_in_a_tab_of_another_connection_is_refused() {
 
     assert!(sent.try_recv().is_err(), "nothing goes out");
     assert_eq!(
-        app.link.session.status, last,
+        link_mut(&mut app).session.status, last,
         "the session keeps its last query"
     );
     assert_eq!(
@@ -100,14 +100,14 @@ fn a_plan_request_in_a_tab_of_another_connection_is_refused() {
         rows: 1,
         elapsed: Duration::from_millis(2),
     };
-    app.link.session.status = last.clone();
+    link_mut(&mut app).session.status = last.clone();
     app.tabs.add_for(Some(5));
 
     app.explain("SELECT id FROM dbo.orders".to_owned(), false);
 
     assert!(no_run_sent(&sent), "no plan request goes out");
     assert_eq!(
-        app.link.session.status, last,
+        link_mut(&mut app).session.status, last,
         "the session keeps its last query"
     );
     assert!(
@@ -148,7 +148,7 @@ fn one_drain_hands_over_every_queued_event() {
 
     assert_eq!(app.tabs.active().sets[0].row_count(), 3);
     assert_eq!(
-        app.link.session.status,
+        link_mut(&mut app).session.status,
         Status::Done {
             rows: 3,
             elapsed: Duration::from_millis(1_500)
@@ -279,30 +279,38 @@ fn the_status_line_counts_rows_and_shows_two_decimal_seconds() {
     );
 }
 
-// the DB thread ends on `Shutdown`, not by itself: without it on exit the thread, and the
-// connection it holds, outlive the window.
+// every open connection's thread ends on `Shutdown`, not only the last one the window looked at:
+// a thread left behind keeps its server connection open after the window is gone.
 #[test]
-fn on_exit_ends_the_db_thread() {
+fn on_exit_ends_every_db_thread() {
     let ctx = egui::Context::default();
-    let worker = worker::spawn({
-        let ctx = ctx.clone();
-        move || ctx.request_repaint()
-    });
-    let mut app = App::with_worker(
-        worker,
-        ai_without_a_thread(),
+    let (mut app, _workers) = app_on_workers(
         Some(Store::open_in_memory().expect("in memory store")),
         None,
     );
+    let threads: Vec<Sender<Command>> = [801, 802]
+        .iter()
+        .map(|id| {
+            let handle = worker::spawn({
+                let ctx = ctx.clone();
+                move || ctx.request_repaint()
+            });
+            let commands = handle.commands.clone();
+            app.links
+                .push(new_link(handle, profile(Some(*id), "", "acerta", Environment::Test, false)));
+            commands
+        })
+        .collect();
 
     eframe::App::on_exit(&mut app, None);
 
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let Backend::Sql(handle) = &app.link.backend;
-    while handle.commands.send(Command::Disconnect).is_ok() {
-        if Instant::now() >= deadline {
-            panic!("the DB thread still takes commands after on_exit");
+    for commands in threads {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while commands.send(Command::Disconnect).is_ok() {
+            if Instant::now() >= deadline {
+                panic!("a DB thread still takes commands after on_exit");
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
-        std::thread::sleep(Duration::from_millis(10));
     }
 }

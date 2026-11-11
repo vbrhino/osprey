@@ -232,10 +232,13 @@ impl App {
             Some(actual) => self.explain(held.sql, actual),
         }
     }
-    /// Whether nothing can start on `profile_id` now: a question is open, or its connection does not
-    /// yet know the database queries run in.
+    /// Whether nothing can start on `profile_id` now: a question is open, or its connection has no
+    /// server to run on.
     fn blocked(&self, profile_id: i64) -> bool {
-        self.confirm.is_some() || !self.link_ready(profile_id)
+        self.confirm.is_some()
+            || !self
+                .link(profile_id)
+                .is_some_and(|link| link.session.server.is_some())
     }
     /// Whether a run or a plan request is refused because a query already runs on `profile_id`: the
     /// reason goes in the status line, and a request that may go through clears the reason of the

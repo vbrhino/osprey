@@ -110,6 +110,7 @@ impl App {
                 self.tabs.add_for(Some(profile_id));
             }
         }
+        self.active = Some(profile_id);
     }
 
     /// Closes the connection of `profile_id`: its tabs stay with the results they have, a query it
@@ -120,6 +121,9 @@ impl App {
         }
         self.tabs.disconnected(profile_id);
         self.drop_question_of(profile_id);
+        // What the window says about this connection describes a server the user is no longer on.
+        self.use_error = None;
+        self.definition_error = None;
         if self
             .pending
             .as_ref()

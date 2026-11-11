@@ -421,9 +421,9 @@ impl App {
                 self.with_link(profile_id, |_, link| link.explorer.reset());
                 self.request_databases(profile_id);
                 self.run_pending();
-                return;
             }
             Event::Disconnected => {
+                self.profiles.set_error(None);
                 self.close_link(profile_id);
                 return;
             }

@@ -302,7 +302,10 @@ impl App {
         let Some(profile_id) = self.active_profile_id() else {
             return;
         };
-        if self.link(profile_id).is_none() {
+        if !self
+            .link(profile_id)
+            .is_some_and(|link| link.session.server.is_some())
+        {
             return;
         }
 
@@ -576,23 +579,26 @@ impl App {
     }
     /// What the query on screen is doing: the tab that runs it says, whichever tab the user is
     /// looking at; once none runs, the session of its connection says what its last query did.
+    /// What the query on screen is doing: the tab that runs it says, whichever tab the user is
+    /// looking at; once none runs, the session of its connection says what its last query did, and a
+    /// tab whose connection has closed says what its own last query did.
     fn query_status(&mut self) -> Status {
+        let active = self.tabs.active().status.clone();
         let Some(profile_id) = self.active_profile_id() else {
-            return Status::Idle;
+            return active;
         };
-        let Some(link) = self.link(profile_id) else {
-            return Status::Idle;
+        let Some(query_id) = self.link(profile_id).map(|link| link.session.query_id) else {
+            return active;
         };
-        let query_id = link.session.query_id;
-        let running = self
+        match self
             .tabs
             .running(profile_id, query_id)
-            .map(|tab| tab.status.clone());
-        match running {
+            .map(|tab| tab.status.clone())
+        {
             Some(status) => status,
             None => self
                 .link(profile_id)
-                .map_or(Status::Idle, |link| link.session.status.clone()),
+                .map_or(active, |link| link.session.status.clone()),
         }
     }
     /// The status line: why nothing is saved, what a panel could not read or write, why the last

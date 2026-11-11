@@ -70,7 +70,7 @@ fn rows_land_in_the_tab_that_ran_them_and_the_status_line_follows_them() {
 
     // the session counts the same rows, so only a count it does not agree on tells whether the
     // status line reads the tab or the session.
-    app.link.session.status = Status::Running { rows: 99 };
+    link_mut(&mut app).session.status = Status::Running { rows: 99 };
     app.tabs.select(1);
     let drawn = texts(|ui| app.show_status(ui));
     assert!(
@@ -86,6 +86,7 @@ fn rows_land_in_the_tab_that_ran_them_and_the_status_line_follows_them() {
 fn the_status_line_falls_back_to_the_session_while_no_tab_runs_the_query() {
     let (mut app, _sent, events) = app_on_test_channels();
     let query_id = connected_query(&mut app, "SELECT id FROM dbo.orders");
+    app.tabs.add();
     events
         .send(Event::ResultStarted {
             query_id,
@@ -740,7 +741,7 @@ fn the_app_starts_with_the_tabs_the_store_saved() {
         .save_tabs(&[saved("orders", "SELECT 1"), saved("lines", "SELECT 2")])
         .expect("tabs saved");
 
-    let (app, _sent, _events) = app_on_channels(Some(store), None);
+    let (app, _workers) = app_on_workers(Some(store), None);
 
     assert_eq!(
         app.tabs.saved(),
@@ -752,7 +753,7 @@ fn the_app_starts_with_the_tabs_the_store_saved() {
 // is the last moment the user's typing still exists.
 #[test]
 fn on_exit_saves_the_open_tabs() {
-    let (mut app, _sent, _events) = app_on_test_channels();
+    let (mut app, _workers) = app_on_test_workers();
     app.tabs.active().editor.set_text("SELECT 1".to_owned());
     app.tabs.add();
     app.tabs.active().editor.set_text("SELECT 2".to_owned());
@@ -769,7 +770,7 @@ fn on_exit_saves_the_open_tabs() {
 // frame, and never writing them loses the work of a window that dies without an exit.
 #[test]
 fn the_open_tabs_reach_the_store_after_the_interval_and_only_when_they_changed() {
-    let (mut app, _sent, _events) = app_on_test_channels();
+    let (mut app, _workers) = app_on_test_workers();
     app.tabs.active().editor.set_text("SELECT 1".to_owned());
 
     app.save_tabs_when_due();
@@ -808,7 +809,7 @@ fn tabs_the_store_cannot_be_read_from_are_said_and_leave_a_buffer() {
         .execute("DROP TABLE tabs", [])
         .expect("tabs gone");
 
-    let (mut app, _sent, _events) = app_on_channels(Some(store), None);
+    let (mut app, _workers) = app_on_workers(Some(store), None);
 
     assert_eq!(app.tabs.saved(), [saved("Query 1", "")]);
     let drawn = texts(|ui| app.show_status(ui));
@@ -829,7 +830,7 @@ fn tabs_the_store_will_not_take_are_said_and_stay_unsaved() {
         .conn()
         .execute("DROP TABLE tabs", [])
         .expect("tabs gone");
-    let (mut app, _sent, _events) = app_on_channels(Some(store), None);
+    let (mut app, _workers) = app_on_workers(Some(store), None);
     app.tabs.active().editor.set_text("SELECT 1".to_owned());
 
     app.save_tabs();
@@ -860,7 +861,7 @@ fn tabs_the_store_will_not_take_are_said_and_stay_unsaved() {
 // an app with no store has nothing to save to and still has to leave a buffer to type in.
 #[test]
 fn an_app_without_a_store_starts_with_one_empty_tab_and_saves_nothing() {
-    let (mut app, _sent, _events) = app_on_channels(None, Some(NOT_SAVED.to_owned()));
+    let (mut app, _workers) = app_on_workers(None, Some(NOT_SAVED.to_owned()));
 
     assert_eq!(app.tabs.saved(), [saved("Query 1", "")]);
     app.tabs.active().editor.set_text("SELECT 1".to_owned());
@@ -912,7 +913,7 @@ fn a_refusal_is_forgotten_by_the_next_request_that_goes_through() {
 fn a_refusal_is_forgotten_by_a_run_that_goes_through_the_gate() {
     let (mut app, sent, events) = app_on_test_channels();
     connect_as(&mut app, Environment::Production, false, "reporting");
-    app.link.confirm_writes.insert("reporting".to_owned(), true);
+    link_mut(&mut app).confirm_writes.insert("reporting".to_owned(), true);
     connected_query(&mut app, "SELECT 1");
     sent_execute(&sent);
     app.tabs.add();
@@ -1204,7 +1205,7 @@ fn a_set_that_grows_past_the_app_limit_fails_the_query_in_its_tab() {
     );
     assert_eq!(tab.sets[0].row_count(), 1, "the rows that fit stay");
     assert_eq!(
-        app.link.session.status,
+        link_mut(&mut app).session.status,
         Status::Failed("result too large".to_owned()),
         "and so does the status line"
     );

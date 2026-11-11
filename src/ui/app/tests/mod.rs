@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -22,23 +22,27 @@ use crate::store::ai::AiProvider;
 use crate::store::profiles::Profile;
 use crate::store::profiles::{Environment, Kind};
 use crate::ui::ai_panel::AiAction;
-use crate::ui::explorer::ExplorerAction;
+use crate::ui::explorer::{Explorer, ExplorerAction};
 use crate::ui::history::HistoryAction;
 use crate::ui::icons;
 use crate::ui::profiles::{ProfileAction, environment_color, profile_color};
 use crate::ui::run_gate::ConfirmKind;
-use crate::ui::session::Status;
+use crate::ui::session::{Session, Status};
 use crate::ui::settings::SettingsAction;
 
 /// How wide a character is taken to be while sampling; the grid only has to agree with itself.
 const CHAR_WIDTH: f32 = 8.0;
 
-/// The connection a test app runs its tabs on: it connects without a stored profile, so its tabs
-/// carry no profile id and the app names that connection `NO_PROFILE`.
-const APP_PROFILE: i64 = NO_PROFILE;
+/// The connection a test app runs its tabs on: the stored profile it is opened from, id
+/// [`STORED_PROFILE`].
+const APP_PROFILE: i64 = 1;
 
-/// The id of the stored profile `connect_as` connects the app from.
+/// The id of the stored profile a test app is connected from, and the one `connect_as` gives the
+/// open connection.
 const STORED_PROFILE: i64 = 1;
+
+/// The server line every fake worker reports.
+const SERVER: &str = "Microsoft SQL Server 2022";
 
 /// Why a test app has no store, as `open_store` would have written it.
 const NOT_SAVED: &str =
@@ -117,27 +121,144 @@ fn seed_password(id: i64, password: &str) {
         .insert(id, password.to_owned());
 }
 
-/// An app on channels the test holds instead of a DB thread: its sent commands and its event
-/// sender, on a fake keychain so no test reaches this machine's. Its AI thread is not there: an
-/// app that is never asked to send anything to it does not notice.
-fn app_on_channels(
-    store: Option<Store>,
-    store_error: Option<String>,
-) -> (App, Receiver<Command>, Sender<Event>) {
-    let (commands, sent) = mpsc::channel();
-    let (events, received) = mpsc::channel();
-    let mut app = App::with_worker(
+/// What a fake worker answers with: the commands it was sent, and the channel to answer on.
+type WorkerEnds = (Receiver<Command>, Sender<Event>);
+
+/// The fake workers an app spawns: it hands a new one to every connection the app opens, so a test
+/// can watch two connections run side by side.
+#[derive(Default)]
+struct Workers(Arc<Mutex<VecDeque<WorkerEnds>>>);
+
+impl Workers {
+    /// The ends of the connection the app opened last; None when it opened none.
+    fn last(&self) -> Option<WorkerEnds> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop_front()
+    }
+}
+
+/// A spawner that queues the ends of every DB thread the app starts.
+fn queued_spawner(workers: &Workers) -> Box<dyn FnMut() -> WorkerHandle> {
+    let queue = Arc::clone(&workers.0);
+    Box::new(move || {
+        let (commands, sent) = mpsc::channel();
+        let (events, received) = mpsc::channel();
+        queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push_back((sent, events));
         WorkerHandle {
             commands,
             events: received,
             cancel: Arc::new(AtomicBool::new(false)),
-        },
+        }
+    })
+}
+
+/// An app that spawns every connection it opens on a fake worker of its own, on `store` and the
+/// reason it is not the file; it has no connection open yet.
+fn app_on_workers(
+    store: Option<Store>,
+    store_error: Option<String>,
+) -> (App, Workers) {
+    let workers = Workers::default();
+    let mut app = App::with_worker(
+        queued_spawner(&workers),
         ai_without_a_thread(),
         store,
         store_error,
     );
     app.keychain = fake_keychain();
+    (app, workers)
+}
+
+/// An app with one open connection on a fake worker: the stored profile of `STORED_PROFILE`, asked
+/// for with `Command::Connect` and not yet answered. The `Connect` that opened it is already spent,
+/// so what the test reads is what the app asks afterwards.
+fn app_on_channels(
+    store: Option<Store>,
+    store_error: Option<String>,
+) -> (App, Receiver<Command>, Sender<Event>) {
+    let (mut app, workers) = app_on_workers(store, store_error);
+    app.connect(stored_profile(Environment::Test, false));
+    let (sent, events) = workers.last().expect("the worker of the open connection");
+    sent.try_iter().for_each(drop);
     (app, sent, events)
+}
+
+/// Opens a second connection for `profile` through the app, on a fake worker of its own, and lets
+/// that worker report it is on `example.test` in `database`; returns the ends of that worker.
+fn connect(
+    app: &mut App,
+    workers: &Workers,
+    profile: Profile,
+    database: &str,
+) -> WorkerEnds {
+    app.connect(profile);
+    let (sent, events) = workers.last().expect("the worker of the new connection");
+    events
+        .send(Event::Connected {
+            server: SERVER.to_owned(),
+        })
+        .unwrap();
+    if !database.is_empty() {
+        events.send(Event::ContextChanged(test_key(database))).unwrap();
+    }
+    app.drain_events();
+    (sent, events)
+}
+
+/// A link for `profile` on `handle`: nothing has been asked of that thread yet.
+fn new_link(handle: WorkerHandle, profile: Profile) -> Link {
+    Link {
+        profile,
+        backend: Backend::Sql(handle),
+        session: Session::default(),
+        explorer: Explorer::new(),
+        favorites: BTreeMap::new(),
+        confirm_writes: BTreeMap::new(),
+        catalog: HashMap::new(),
+        catalog_pending: None,
+        override_on: false,
+        cancelling: false,
+    }
+}
+
+/// Opens a connection for `profile` on a fake worker of the test's own making, with a tab showing
+/// it, its server line reported and its queries running in `database` (none when empty); returns
+/// the ends of that worker.
+fn open_link(app: &mut App, profile: Profile, database: &str) -> WorkerEnds {
+    let (commands, sent) = mpsc::channel();
+    let (events, received) = mpsc::channel();
+    let profile_id = profile.id.unwrap_or(NO_PROFILE);
+    app.links.push(new_link(
+        WorkerHandle {
+            commands,
+            events: received,
+            cancel: Arc::new(AtomicBool::new(false)),
+        },
+        profile,
+    ));
+    app.tabs.active().profile_id = Some(profile_id);
+    app.active = Some(profile_id);
+    let link = app.link_mut(profile_id).expect("the link just opened");
+    link.session.server = Some(SERVER.to_owned());
+    if !database.is_empty() {
+        link.session.context = Some(test_key(database));
+    }
+    (sent, events)
+}
+
+/// The connection the tab on screen runs its queries on: what a single-connection test works on.
+fn link(app: &App) -> &Link {
+    app.active_link().expect("the connection of the tab on screen")
+}
+
+/// The connection the tab on screen runs its queries on, to change.
+fn link_mut(app: &mut App) -> &mut Link {
+    app.active_link_mut().expect("the connection of the tab on screen")
 }
 
 /// An AI thread that is not there: its commands go nowhere and it answers nothing, which is what
@@ -164,6 +285,14 @@ fn hold_ai(app: &mut App) -> (Receiver<AiCommand>, Sender<AiEvent>) {
 /// An app on a store of its own.
 fn app_on_test_channels() -> (App, Receiver<Command>, Sender<Event>) {
     app_on_channels(
+        Some(Store::open_in_memory().expect("in memory store")),
+        None,
+    )
+}
+
+/// An app on a store of its own, opening every connection it makes on a fake worker of its own.
+fn app_on_test_workers() -> (App, Workers) {
+    app_on_workers(
         Some(Store::open_in_memory().expect("in memory store")),
         None,
     )
@@ -252,9 +381,9 @@ fn chunk(count: usize, rows: usize, value: &str) -> ResultSet {
 
 /// Connects `app` and starts one query on it, returning the id the worker reports under.
 fn connected_query(app: &mut App, sql: &str) -> u64 {
-    app.link.session.server = Some("Microsoft SQL Server 2022".to_owned());
+    link_mut(app).session.server = Some(SERVER.to_owned());
     app.run(sql.to_owned());
-    app.link.session.query_id
+    link(app).session.query_id
 }
 
 /// The shapes `pane` draws: the second of two frames, because a window lays out its contents
@@ -451,10 +580,10 @@ fn item(name: &str) -> Item {
     }
 }
 
-/// Connects the test app to `server` with its queries running in `database`.
+/// Puts the test app's connection on `server` with its queries running in `database`.
 fn connect_to(app: &mut App, server: &str, database: &str) {
-    app.link.session.server = Some("Microsoft SQL Server 2022".to_owned());
-    app.link.session.context = Some(DbKey {
+    link_mut(app).session.server = Some(SERVER.to_owned());
+    link_mut(app).session.context = Some(DbKey {
         server_name: server.to_owned(),
         database: database.to_owned(),
     });
@@ -485,24 +614,23 @@ fn store_that_takes_no_settings(store: &Store) {
         .expect("db_settings back, refusing every insert");
 }
 
-/// Connects the test app from a saved profile of `environment` whose `read_only` is as given,
+/// Gives the test app's connection a stored profile of `environment` whose `read_only` is as given,
 /// with its queries running in `database`.
 fn connect_as(app: &mut App, environment: Environment, read_only: bool, database: &str) {
-    app.link.profile = Some(profile(
-        Some(STORED_PROFILE),
-        "",
-        "acerta",
-        environment,
-        read_only,
-    ));
+    link_mut(app).profile = stored_profile(environment, read_only);
     connect_to(app, "example.test", database);
+}
+
+/// A stored profile as the app holds an open connection from it: id `STORED_PROFILE`, no password.
+fn stored_profile(environment: Environment, read_only: bool) -> Profile {
+    profile(Some(STORED_PROFILE), "", "acerta", environment, read_only)
 }
 
 /// Ends the query the session is running, the way the DB thread does, and lets the app take it.
 fn finish_query(app: &mut App, events: &Sender<Event>) {
     events
         .send(Event::QueryDone {
-            query_id: app.link.session.query_id,
+            query_id: link(app).session.query_id,
             elapsed: Duration::from_millis(1),
             total_rows: 0,
         })
