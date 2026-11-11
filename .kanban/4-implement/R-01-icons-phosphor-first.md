@@ -42,3 +42,4 @@ As a user, I want every icon to show its real glyph, so that the gear, carets, f
 - 2026-11-11 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-11 09:38 kanban-flow: implement on local
+- 2026-11-11 09:44 kanban-flow: implement on local
