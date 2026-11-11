@@ -15,6 +15,10 @@ use super::{App, Asked, Question, ResultsTab};
 /// What the status line says about a run the app refused because a query already runs.
 pub(super) const ANOTHER_RUNNING: &str = "another query is running";
 
+/// What the status line says about a run the app refused because its tab belongs to another
+/// connection.
+pub(super) const TAB_OF_ANOTHER_CONNECTION: &str = "this tab belongs to another connection";
+
 impl App {
     /// The run state a connection leaves behind: its open question, the override that was ticked
     /// for it, and the setting of the database it ran in belong to that connection, not the next.
@@ -170,14 +174,29 @@ impl App {
             asked,
         });
     }
+    /// Starts the query of a run or a plan request in the tab on screen, under the id the session
+    /// hands out: None when that tab belongs to another connection, which leaves the session on what
+    /// it said about its last query and puts the reason in the status line.
+    fn start_query_in_tab(&mut self) -> Option<u64> {
+        let last = self.session.status.clone();
+        let query_id = self.session.start_query();
+        if self.tabs.start(self.tab_profile_id(), query_id) {
+            return Some(query_id);
+        }
+        self.session.status = last;
+        self.run_error = Some(TAB_OF_ANOTHER_CONNECTION.to_owned());
+        None
+    }
     /// Sends the run the gate allowed: the override is spent by it, the script is filed under the
-    /// database it runs in, and the tab on screen is the one its rows belong to.
+    /// database it runs in, and the tab on screen is the one its rows belong to. A tab of another
+    /// connection gets the refusal in the status line and sends nothing.
     pub(super) fn send_run(&mut self, sql: String, allow_write: bool) {
         self.override_on = false;
         self.run_error = None;
+        let Some(query_id) = self.start_query_in_tab() else {
+            return;
+        };
         self.record(&sql);
-        let query_id = self.session.start_query();
-        self.tabs.start(query_id);
         self.clear_results();
         self.query_sql = Some(sql.clone());
         self.send(Command::Execute {
@@ -196,8 +215,9 @@ impl App {
             self.override_on = false;
         }
         self.run_error = None;
-        let query_id = self.session.start_query();
-        self.tabs.start(query_id);
+        let Some(query_id) = self.start_query_in_tab() else {
+            return;
+        };
         self.clear_results();
         self.query_sql = Some(sql.clone());
         self.send(Command::Explain {

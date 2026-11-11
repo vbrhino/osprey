@@ -113,7 +113,7 @@ fn the_status_line_falls_back_to_the_session_while_no_tab_runs_the_query() {
     app.drain_events();
 
     assert!(
-        app.tabs.running(query_id).is_none(),
+        app.tabs.running(APP_PROFILE, query_id).is_none(),
         "the tab that ran the query is gone"
     );
     assert!(app.tabs.active().sets.is_empty(), "it took no rows");
@@ -288,7 +288,10 @@ fn a_query_that_finishes_ends_in_the_tab_that_ran_it_whichever_tab_is_on_screen(
         .unwrap();
     app.drain_events();
 
-    assert!(app.tabs.running(query_id).is_none(), "no tab runs it");
+    assert!(
+        app.tabs.running(APP_PROFILE, query_id).is_none(),
+        "no tab runs it"
+    );
     app.tabs.select(0);
     assert_eq!(
         app.tabs.active().status,
@@ -325,7 +328,10 @@ fn a_query_that_fails_fails_the_tab_that_ran_it_whichever_tab_is_on_screen() {
         .unwrap();
     app.drain_events();
 
-    assert!(app.tabs.running(query_id).is_none(), "no tab runs it");
+    assert!(
+        app.tabs.running(APP_PROFILE, query_id).is_none(),
+        "no tab runs it"
+    );
     app.tabs.select(0);
     assert_eq!(
         app.tabs.active().status,
@@ -363,7 +369,7 @@ fn disconnecting_ends_the_query_in_the_tab_that_ran_it() {
     app.drain_events();
 
     assert!(
-        app.tabs.running(query_id).is_none(),
+        app.tabs.running(APP_PROFILE, query_id).is_none(),
         "the tab stops running its query"
     );
     assert_eq!(
@@ -372,6 +378,74 @@ fn disconnecting_ends_the_query_in_the_tab_that_ran_it() {
     );
     let drawn = texts(|ui| app.show_status(ui));
     assert!(names(&drawn, "disconnected"), "{drawn:?}");
+}
+
+// a run made on a stored profile is registered under that profile's id: looking its tab up under
+// the id of a connection with no stored profile drops its rows and its row count.
+#[test]
+fn a_run_on_a_stored_profile_reports_under_its_own_id() {
+    let (mut app, _sent, events) = app_on_test_channels();
+    connect_as(&mut app, Environment::Test, false, "shop");
+    let query_id = connected_query(&mut app, "SELECT id FROM dbo.orders");
+    events
+        .send(Event::ResultStarted {
+            query_id,
+            set_index: 0,
+            columns: columns(1),
+        })
+        .unwrap();
+    events
+        .send(Event::Rows {
+            query_id,
+            set_index: 0,
+            rows: chunk(1, 3, "x"),
+        })
+        .unwrap();
+    app.drain_events();
+
+    assert_eq!(
+        app.tabs
+            .running(STORED_PROFILE, query_id)
+            .map(|tab| tab.title.clone()),
+        Some("Query 1".to_owned()),
+        "the run is held under the profile's id"
+    );
+    assert_eq!(app.tabs.active().sets[0].row_count(), 3, "its rows arrive");
+    let drawn = texts(|ui| app.show_status(ui));
+    assert!(
+        names(&drawn, "3 rows…"),
+        "the line follows the tab: {drawn:?}"
+    );
+}
+
+// a disconnect ends the run of the profile that went down: ending the run of another connection
+// leaves this tab spinning on a query its server will never answer.
+#[test]
+fn disconnecting_ends_the_run_of_the_stored_profile() {
+    let (mut app, _sent, events) = app_on_test_channels();
+    connect_as(&mut app, Environment::Test, false, "shop");
+    let query_id = connected_query(&mut app, "SELECT id FROM dbo.orders");
+    events
+        .send(Event::Rows {
+            query_id,
+            set_index: 0,
+            rows: chunk(1, 3, "x"),
+        })
+        .unwrap();
+    app.drain_events();
+
+    events.send(Event::Disconnected).unwrap();
+    app.drain_events();
+
+    assert!(
+        app.tabs.running(STORED_PROFILE, query_id).is_none(),
+        "the run of that profile is over"
+    );
+    assert_eq!(
+        app.tabs.active().status,
+        Status::Failed("disconnected".to_owned())
+    );
+    assert_eq!(app.tabs.active().sets[0].row_count(), 3, "its rows stay");
 }
 
 // a DB thread that closed its channel answers nothing: the tab in flight has to say so, where a
@@ -395,7 +469,7 @@ fn a_stopped_database_thread_ends_the_query_in_flight() {
     });
 
     assert!(
-        app.tabs.running(query_id).is_none(),
+        app.tabs.running(APP_PROFILE, query_id).is_none(),
         "the tab stops running its query"
     );
     assert_eq!(
@@ -1135,7 +1209,7 @@ fn a_set_that_grows_past_the_app_limit_fails_the_query_in_its_tab() {
         "and so does the status line"
     );
     assert!(
-        app.tabs.running(query_id).is_none(),
+        app.tabs.running(APP_PROFILE, query_id).is_none(),
         "the tab stops taking this query's events"
     );
 

@@ -1,3 +1,4 @@
+use super::super::run::TAB_OF_ANOTHER_CONNECTION;
 use super::*;
 
 // a run request while a query runs, or with nothing to run it on, would leave the worker
@@ -45,6 +46,68 @@ fn a_command_to_a_stopped_db_thread_fails_the_query() {
 
     connected_query(&mut app, "SELECT 1");
     assert!(matches!(app.session.status, Status::Failed(_)));
+}
+
+// a run whose tab belongs to another connection would run this server's query in that other tab
+// and file a script the user never ran in the log: the app refuses it, sends nothing, and leaves
+// the session and the tab as they were.
+#[test]
+fn a_run_in_a_tab_of_another_connection_is_refused() {
+    let (mut app, sent, _events) = app_on_test_channels();
+    connect_to(&mut app, "example.test", "shop");
+    let last = Status::Done {
+        rows: 3,
+        elapsed: Duration::from_millis(10),
+    };
+    app.session.status = last.clone();
+    app.tabs.add_for(Some(5));
+    let history = store(&app)
+        .history(&test_key("shop"), "", 10)
+        .expect("the log reads");
+
+    app.run("SELECT id FROM dbo.orders".to_owned());
+
+    assert!(sent.try_recv().is_err(), "nothing goes out");
+    assert_eq!(app.session.status, last, "the session keeps its last query");
+    assert_eq!(
+        app.tabs.active().status,
+        Status::Idle,
+        "the tab is left alone"
+    );
+    assert!(
+        names(&texts(|ui| app.show_status(ui)), TAB_OF_ANOTHER_CONNECTION),
+        "the refusal is on the status line"
+    );
+    assert_eq!(
+        store(&app)
+            .history(&test_key("shop"), "", 10)
+            .expect("the log reads"),
+        history,
+        "a refused run is not filed in the log"
+    );
+}
+
+// a plan request for a tab of another connection is refused the same way: an estimated plan runs
+// nothing, so it is the request the worker would answer with a plan no tab holds.
+#[test]
+fn a_plan_request_in_a_tab_of_another_connection_is_refused() {
+    let (mut app, sent, _events) = app_on_test_channels();
+    connect_to(&mut app, "example.test", "shop");
+    let last = Status::Done {
+        rows: 1,
+        elapsed: Duration::from_millis(2),
+    };
+    app.session.status = last.clone();
+    app.tabs.add_for(Some(5));
+
+    app.explain("SELECT id FROM dbo.orders".to_owned(), false);
+
+    assert!(no_run_sent(&sent), "no plan request goes out");
+    assert_eq!(app.session.status, last, "the session keeps its last query");
+    assert!(
+        names(&texts(|ui| app.show_status(ui)), TAB_OF_ANOTHER_CONNECTION),
+        "the refusal is on the status line"
+    );
 }
 
 // the worker answers a whole query between two frames: draining one event per frame leaves
