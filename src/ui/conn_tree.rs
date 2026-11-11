@@ -368,10 +368,10 @@ mod tests {
     use crate::db::worker::WorkerHandle;
     use crate::store::profiles::{Environment, Kind};
     use crate::ui::explorer::Explorer;
-    use crate::ui::link::HealthPoll;
     use crate::ui::index_tree::IndexTree;
     use crate::ui::key_tree::KeyTree;
     use crate::ui::link::Backend;
+    use crate::ui::link::HealthPoll;
     use crate::ui::profiles::environment_color;
     use crate::ui::session::Session;
 

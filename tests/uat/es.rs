@@ -52,6 +52,7 @@ fn an_index_opens_as_hits_and_a_delete_is_refused() {
     uat.click("Search");
     uat.wait_for("Elasticsearch", ANSWER);
     uat.wait_for("shop-orders-", ANSWER);
+    uat.wait_for_health(ANSWER);
     uat.shot("index-tree");
 
     uat.click(&format!("{} shop-orders-2026", icons::TABLE));

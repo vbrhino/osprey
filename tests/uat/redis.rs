@@ -30,6 +30,7 @@ fn open_cache(uat: &mut Uat) {
     uat.click("Cache");
     uat.wait_for("Disconnect", ANSWER);
     uat.wait_for("shop", ANSWER);
+    uat.wait_for_health(ANSWER);
 }
 
 // a key of the tree is a value the user wants to read: a click that only selects it, or opens it as
