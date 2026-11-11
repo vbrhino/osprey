@@ -9,7 +9,6 @@ const MODAL: &str = "password-prompt";
 const NOTE: &str = "Not stored: no keychain on this system";
 
 /// What the user did with the prompt in this frame.
-#[derive(PartialEq)]
 pub(crate) enum PromptAction {
     /// Enter: connect with this password.
     Connect(String),

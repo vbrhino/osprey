@@ -164,16 +164,16 @@ impl App {
     fn open_connection(&mut self, profile: Profile) -> bool {
         let profile_id = profile.id.unwrap_or(NO_PROFILE);
         let password = match profile.id {
-            Some(id) => match self.session_passwords.get(&id) {
-                Some(typed) => typed.clone(),
-                None => match (self.keychain.password)(id) {
-                    Ok(password) => password.unwrap_or_default(),
-                    Err(error) => {
-                        self.profile_error = Some(error.to_string());
-                        self.password_prompt = Some(PasswordPrompt::new(profile));
-                        return false;
-                    }
-                },
+            Some(id) if self.session_passwords.contains_key(&id) => {
+                self.session_passwords[&id].clone()
+            }
+            Some(id) => match (self.keychain.password)(id) {
+                Ok(password) => password.unwrap_or_default(),
+                Err(error) => {
+                    self.profile_error = Some(error.to_string());
+                    self.password_prompt = Some(PasswordPrompt::new(profile));
+                    return false;
+                }
             },
             // A profile that was never saved has no id, so no keychain entry to read.
             None => String::new(),
@@ -206,6 +206,7 @@ impl App {
     pub(super) fn connect_failed(&mut self, profile_id: i64, message: String) {
         self.profile_error = Some(message.clone());
         self.connect_error.insert(profile_id, message);
+        self.session_passwords.remove(&profile_id);
         self.close_link(profile_id);
     }
 
@@ -387,6 +388,9 @@ impl App {
                 return;
             }
         };
+        if password.is_some() {
+            self.session_passwords.remove(&id);
+        }
         let keychain = match (password, self.store_error.is_none()) {
             (Some(password), true) => (self.keychain.set_password)(id, &password)
                 .err()
@@ -412,6 +416,13 @@ impl App {
         }
         self.close_link(id);
         self.session_passwords.remove(&id);
+        if self
+            .password_prompt
+            .as_ref()
+            .is_some_and(|prompt| prompt.profile.id == Some(id))
+        {
+            self.password_prompt = None;
+        }
         let keychain = if self.store_error.is_none() {
             (self.keychain.delete_password)(id)
                 .err()
@@ -520,6 +531,7 @@ impl App {
         let Some(prompt) = self.password_prompt.take() else {
             return;
         };
+        self.profile_error = None;
         if let PromptAction::Connect(password) = answer
             && let Some(id) = prompt.profile.id
         {
