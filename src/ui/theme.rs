@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use egui::text::LayoutJob;
 use egui::{
-    Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Response, Sense, Stroke,
-    StrokeKind, TextStyle, Ui, vec2,
+    Button, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Response, Sense, Stroke,
+    StrokeKind, TextStyle, Ui, WidgetInfo, vec2,
 };
 
 /// Body text, and everything that is not code.
@@ -117,6 +117,13 @@ pub fn install(ctx: &egui::Context) {
     ctx.style_mut_of(egui::Theme::Dark, apply_style);
 }
 
+/// A button showing only `icon`, named `name` for screen readers and tests, with `name` as hover text.
+pub fn icon_button(ui: &mut Ui, icon: &str, name: &str) -> Response {
+    let response = ui.add(Button::new(icon).small()).on_hover_text(name);
+    response.widget_info(|| WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name));
+    response
+}
+
 /// A rounded label with a fill tinted from `color` and text readable on it.
 pub fn pill(ui: &mut Ui, text: &str, color: Color32) -> Response {
     let text_color = pill_text_color(ui, color);
@@ -163,6 +170,7 @@ mod tests {
     use super::*;
     use crate::ui::icons;
     use egui::FontId;
+    use egui_kittest::kittest::Queryable;
 
     /// A screen of a fixed size at clock `t`, from a machine that prefers a light theme: the clock
     /// has to move or egui keeps the window it opens faded, and the light preference is what shows
@@ -422,5 +430,48 @@ mod tests {
         let output = pill_frame(Color32::from_rgb(0xf2, 0xf2, 0xf2), "tst", yellow);
         let text = drawn_text(&output, "tst");
         assert!(luminance(text) < 0.5, "{text:?}");
+    }
+
+    /// The text `output` draws.
+    fn drawn_texts(output: &egui::FullOutput) -> Vec<String> {
+        output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    // A button of a bare glyph is read out as that glyph and has nothing to hover: its name belongs
+    // in the accessibility tree and in the tooltip, not on the face it shows.
+    #[test]
+    fn icon_button_shows_the_glyph_and_carries_its_name() {
+        let mut harness = egui_kittest::Harness::builder()
+            .with_context_setup(install)
+            .build_ui(|ui| {
+                icon_button(ui, icons::GEAR, "Settings");
+            });
+        harness.run_steps(2);
+        let shown = drawn_texts(harness.output());
+        assert!(
+            shown.iter().any(|text| text == icons::GEAR),
+            "the glyph is what the button shows: {shown:?}"
+        );
+        assert!(
+            !shown.iter().any(|text| text == "Settings"),
+            "the name is not on the face of the button: {shown:?}"
+        );
+
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Settings")
+            .hover();
+        harness.run_steps(4);
+        let shown = drawn_texts(harness.output());
+        assert!(
+            shown.iter().any(|text| text == "Settings"),
+            "the name is the hover text: {shown:?}"
+        );
     }
 }

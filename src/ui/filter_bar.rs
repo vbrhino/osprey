@@ -3,9 +3,13 @@
 use crate::model::sort::ValueKind;
 use crate::sql::table_query::{Filter, FilterOp};
 use crate::ui::icons;
+use crate::ui::theme;
 
 /// Button that runs the query with the filters as they stand.
 const APPLY: &str = "Apply";
+
+/// What the mark that drops one chip is called.
+const REMOVE_FILTER: &str = "Remove filter";
 
 /// Button that drops every filter.
 const CLEAR: &str = "Clear";
@@ -124,11 +128,7 @@ fn chip(
                     asked = Some(FilterBarAction::Apply);
                 }
             }
-            if ui
-                .add(egui::Button::new(icons::X).small())
-                .on_hover_text("drop this filter")
-                .clicked()
-            {
+            if theme::icon_button(ui, icons::X, REMOVE_FILTER).clicked() {
                 asked = Some(FilterBarAction::Remove(index));
             }
         });

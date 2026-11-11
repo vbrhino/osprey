@@ -7,12 +7,19 @@ use crate::store::tabs::SavedTab;
 use crate::ui::editor::Editor;
 use crate::ui::icons;
 use crate::ui::session::Status;
+use crate::ui::theme;
 
 /// Start of the name of a tab the user has not renamed.
 const QUERY: &str = "Query";
 
 /// Button that opens a tab.
 const ADD: &str = "+";
+
+/// What the mark that closes a tab is called.
+const CLOSE_TAB: &str = "Close tab";
+
+/// What the button that opens a tab is called.
+const NEW_TAB: &str = "New tab";
 
 /// Characters a tab title may hold.
 const TITLE_LIMIT: usize = 40;
@@ -356,20 +363,12 @@ impl Tabs {
                         self.draft = tab.title.clone();
                         self.draft_focused = false;
                         self.renaming = Some(index);
-                    } else if ui
-                        .add(egui::Button::new(icons::X).small())
-                        .on_hover_text("close this tab")
-                        .clicked()
-                    {
+                    } else if theme::icon_button(ui, icons::X, CLOSE_TAB).clicked() {
                         closed = Some(index);
                     }
                 }
             }
-            if ui
-                .add(egui::Button::new(ADD).small())
-                .on_hover_text("new tab")
-                .clicked()
-            {
+            if theme::icon_button(ui, ADD, NEW_TAB).clicked() {
                 opened = true;
             }
         });
