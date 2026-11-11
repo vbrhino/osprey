@@ -55,8 +55,8 @@ fn live_server() -> KvConfig {
     }
 }
 
-/// A Redis thread with a live connection, set up as asked; None when no server was named. A connect
-/// that fails is a failing test: the server was named.
+/// A Redis thread with a live connection, set up as asked. A connect that fails is a failing test:
+/// these tests only run against a server that was named.
 fn connected(setup: impl FnOnce(&mut KvConfig)) -> KvHandle {
     let mut cfg = live_server();
     setup(&mut cfg);
@@ -309,6 +309,32 @@ fn a_wrong_password_ends_the_connect() {
     assert!(
         words.contains("PASS") || words.contains("AUTH"),
         "the server's own words never reached the UI: {message}"
+    );
+}
+
+// A login no password was sent for is refused by the first command rather than by AUTH, so it is a
+// different error than the wrong password above and has to be recognised as one: a connection that
+// answers every command with NOAUTH is not a connection.
+#[test]
+#[ignore]
+fn a_missing_password_ends_the_connect() {
+    let cfg = live_server();
+    let worker = spawn(|| {});
+    worker
+        .commands
+        .send(KvCommand::Connect(KvConfig {
+            password: String::new(),
+            ..cfg
+        }))
+        .unwrap();
+
+    let event = worker.events.recv_timeout(QUERY_WITHIN).unwrap();
+    let Event::ConnectFailed { message } = event else {
+        panic!("the server asked for a password and the UI was told {event:?}");
+    };
+    assert!(
+        message.to_uppercase().contains("NOAUTH"),
+        "the server's refusal is not in its own words: {message}"
     );
 }
 
