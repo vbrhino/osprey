@@ -190,6 +190,10 @@ pub fn show_grid(
                     };
                     let mut header_cell = None;
                     header.col(|ui| {
+                        if !ui.is_rect_visible(ui.max_rect()) {
+                            ui.allocate_space(ui.available_size());
+                            return;
+                        }
                         header_cell = Some(
                             ui.add(
                                 egui::Button::new(label)
