@@ -3,7 +3,7 @@ id: R-09
 title: UAT: filter, sort, two connections, Redis
 type: build
 complexity: standard
-depends_on: [R-08]
+depends_on: [R-08, R-25, R-26]
 reviews:
   architecture: pending
   code-guidelines: pending
@@ -46,3 +46,4 @@ As the owner, I want the main daily flows covered by business scenarios, so that
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-11 11:55 kanban-flow: implement on local
 - 2026-11-11 12:15 kanban-flow: STOPPED for the overseer: implement ended rc=4 (blocked)
+- 2026-11-11 overseer: block accepted: product bug (SQL type names) → R-25; pill without accessible name → R-26; R-09 resumes after both (four scenarios already green).
