@@ -2406,15 +2406,20 @@ fn value<'a>(row: &'a [(String, Option<String>)], column: &str) -> Option<&'a st
         .as_deref()
 }
 
-/// Runs the diagnostic `script` on `worker` until a row of session `spid` shows up; its rows then.
+/// Runs the diagnostic `script` on `worker` until a row of session `spid` shows up with `command`
+/// (any command when None); its rows then.
 fn run_until_listed(
     worker: &WorkerHandle,
     script: &str,
     spid: &str,
+    command: Option<&str>,
 ) -> Vec<Vec<(String, Option<String>)>> {
     for _ in 0..DIAGNOSTIC_TRIES {
         let rows = rows_of(&run_query(worker, script));
-        if rows.iter().any(|row| value(row, "session") == Some(spid)) {
+        if rows.iter().any(|row| {
+            value(row, "session") == Some(spid)
+                && command.is_none_or(|command| value(row, "command") == Some(command))
+        }) {
             return rows;
         }
         std::thread::sleep(DIAGNOSTIC_PAUSE);
@@ -2434,7 +2439,12 @@ fn activity_lists_a_waiting_session_and_marks_its_own() {
     let reader_spid = spid_of(&reader);
     send_query(&waiter, "WAITFOR DELAY '00:00:05'", false);
 
-    let rows = run_until_listed(&reader, &diagnostic("Activity"), &waiter_spid);
+    let rows = run_until_listed(
+        &reader,
+        &diagnostic("Activity"),
+        &waiter_spid,
+        Some("WAITFOR"),
+    );
     collect(&waiter, QUERY_WITHIN);
 
     let waiting = rows
@@ -2442,7 +2452,6 @@ fn activity_lists_a_waiting_session_and_marks_its_own() {
         .find(|row| value(row, "session") == Some(waiter_spid.as_str()))
         .expect("the waiting session");
     assert_eq!(value(waiting, "wait_type"), Some("WAITFOR"));
-    assert_eq!(value(waiting, "command"), Some("WAITFOR"));
     assert!(
         value(waiting, "statement_text").is_some_and(|text| text.contains("WAITFOR DELAY")),
         "{waiting:?}"
@@ -2488,7 +2497,7 @@ fn blocking_puts_the_sleeping_head_blocker_first_and_its_waiter_under_it() {
     );
 
     let reader = read_only_worker();
-    let rows = run_until_listed(&reader, &diagnostic("Blocking"), &blocked_spid);
+    let rows = run_until_listed(&reader, &diagnostic("Blocking"), &blocked_spid, None);
     run_query(&holder, "ROLLBACK");
     collect(&blocked, QUERY_WITHIN);
     run_query(&holder, &format!("DROP TABLE {BLOCKING_TABLE}"));
