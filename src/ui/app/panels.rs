@@ -1,8 +1,6 @@
 //! The panels and the editor: the query log and the starred tables of the connection a tab runs on,
 //! the objects its server listed, and what the tree, the log and the buffer ask for.
 
-use std::collections::HashMap;
-
 use super::App;
 use crate::conn::config::DbKey;
 use crate::db::protocol::Command;
@@ -17,14 +15,6 @@ use crate::ui::history::HistoryAction;
 use crate::ui::profiles::profile_color;
 
 use super::{byte_at, cached_objects, editor_caret, named};
-
-/// The colour every saved profile is drawn in, by its id.
-fn profile_colours(profiles: &[Profile]) -> HashMap<i64, egui::Color32> {
-    profiles
-        .iter()
-        .filter_map(|profile| Some((profile.id?, profile_color(profile))))
-        .collect()
-}
 
 /// Queries the history panel asks the store for; the list is scrolled, never searched.
 pub(super) const HISTORY_LIMIT: usize = 500;
@@ -86,11 +76,15 @@ impl App {
         }
     }
     /// Carries out what the object tree of `profile_id` asked for: its catalog queries, its SELECTs,
-    /// and its stars. They go to that connection, whichever tab is on screen.
+    /// and its stars. They go to that connection, whichever tab is on screen, and the SQL it offers
+    /// is typed into a tab that runs there.
     pub(super) fn apply_explorer_action(&mut self, profile_id: i64, action: ExplorerAction) {
         match action {
             ExplorerAction::Send(command) => self.send_to(profile_id, command),
-            ExplorerAction::InsertSql(sql) => self.tabs.active().editor.set_text(sql),
+            ExplorerAction::InsertSql(sql) => {
+                self.focus_link(profile_id);
+                self.tabs.active().editor.set_text(sql);
+            }
             ExplorerAction::OpenTable {
                 database,
                 schema,
@@ -229,9 +223,15 @@ impl App {
         {
             self.tabs.add();
         }
-        let colours = profile_colours(&self.profiles);
-        self.tabs.show_bar(ui, |profile_id| {
-            profile_id.and_then(|profile_id| colours.get(&profile_id).copied())
+        let Self { tabs, profiles, .. } = self;
+        let profiles: &[Profile] = profiles;
+        tabs.show_bar(ui, |profile_id| {
+            profile_id.and_then(|profile_id| {
+                profiles
+                    .iter()
+                    .find(|profile| profile.id == Some(profile_id))
+                    .map(profile_color)
+            })
         });
         self.sync_active_tab();
         self.show_editor_bar(ui);
@@ -309,11 +309,11 @@ impl App {
             },
         );
     }
-    /// Shows the source of an object in a new tab titled after it, leaving the buffer the user was
-    /// typing where it was.
-    pub(super) fn show_definition(&mut self, text: String) {
+    /// Shows the source of an object in a new tab of `profile_id`, titled after it, leaving the
+    /// buffer the user was typing where it was.
+    pub(super) fn show_definition(&mut self, profile_id: i64, text: String) {
         self.definition_error = None;
-        self.tabs.add();
+        self.tabs.add_for(Some(profile_id));
         let tab = self.tabs.active();
         if let Some(title) = self.definition_title.take() {
             tab.title = title;

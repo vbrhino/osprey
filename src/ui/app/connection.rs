@@ -22,7 +22,8 @@ use super::{NO_PROFILE, link_id};
 pub(super) const PASSWORD_NOT_TOUCHED: &str =
     "the password is not touched: the store is not the file on disk";
 
-/// The port a new profile starts on, before the user says what it points at.
+/// The port a new profile starts on, before the user says what it points at; the same the profile
+/// form pre-fills for a SQL Server connection.
 const DEFAULT_PORT: u16 = 1433;
 
 /// Names the modal that asks about removing a profile, so its state survives across frames.
@@ -143,7 +144,7 @@ impl App {
 
     /// Shows a tab of `profile_id`: the tab on screen when it belongs to that connection or to none
     /// yet, a new tab bound to it when the tab on screen runs on another connection.
-    fn focus_link(&mut self, profile_id: i64) {
+    pub(super) fn focus_link(&mut self, profile_id: i64) {
         match self.tabs.active().profile_id {
             None => self.tabs.active().profile_id = Some(profile_id),
             Some(owner) if owner == profile_id => {}

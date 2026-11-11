@@ -407,7 +407,7 @@ impl App {
             }
             Event::Definition { request_id, text } => {
                 if request_id == self.definition_id {
-                    self.show_definition(text);
+                    self.show_definition(profile_id, text);
                 }
                 return;
             }

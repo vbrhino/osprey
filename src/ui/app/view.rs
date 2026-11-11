@@ -183,7 +183,11 @@ impl App {
             .map(|context| context.database.clone());
         let profile_id = link_id(link);
         let writes_confirmed = self.confirm_writes_on(profile_id);
-        let databases = self.databases.get(&profile_id).cloned().unwrap_or_default();
+        let databases: &[String] = self
+            .databases
+            .get(&profile_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let read_only = profile.cfg.read_only;
         let production = profile.environment == Environment::Production;
         let name = profile_label(profile);
@@ -205,7 +209,7 @@ impl App {
                         read_only_chip(ui, color);
                     }
                     if let Some(current) = database.as_deref() {
-                        switched = database_picker(ui, current, &databases);
+                        switched = database_picker(ui, current, databases);
                         if ui
                             .selectable_label(
                                 writes_confirmed,
@@ -335,6 +339,8 @@ impl App {
     pub(super) fn show_panels(&mut self, ui: &mut egui::Ui) {
         self.sync_active_tab();
         self.sync_shown_link();
+        // The tree draws the object trees of its open links, so it holds them mutably; the database
+        // each one runs in comes to it as a list read beforehand.
         let current: HashMap<i64, String> = self
             .links
             .iter()
