@@ -1308,4 +1308,29 @@ mod tests {
             "result too large"
         );
     }
+
+    // A broken socket or an unreadable answer kept as "in step" leaves a dead client in its slot; a
+    // value the driver could not convert counted as lost drops a healthy connection. A server error
+    // cannot be built outside tiberius: the live tests that run on after a failed batch pin it.
+    #[test]
+    fn only_a_broken_socket_or_answer_loses_the_connection() {
+        use tiberius::error::Error;
+        for lost in [
+            Error::Io {
+                kind: std::io::ErrorKind::UnexpectedEof,
+                message: "eof".to_owned(),
+            },
+            Error::Protocol("header: invalid packet type: 255".into()),
+            Error::Tls("handshake".to_owned()),
+        ] {
+            assert!(loses_connection(&lost), "{lost}");
+        }
+        for kept in [
+            Error::Conversion("not an int".into()),
+            Error::Encoding("unknown collation".into()),
+            Error::Utf16,
+        ] {
+            assert!(!loses_connection(&kept), "{kept}");
+        }
+    }
 }

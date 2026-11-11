@@ -433,9 +433,18 @@ fn collect_until_rows(worker: &WorkerHandle) -> Vec<Event> {
     }
 }
 
-/// A proxy for one connection to the live server; once `corrupt` is set, it sends the client
-/// [`BROKEN_HEADER`] ahead of whatever the server says next. Returns the port it listens on.
-fn corrupting_proxy(corrupt: Arc<AtomicBool>) -> u16 {
+/// How [`breaking_proxy`] breaks the connection it carries.
+#[derive(Clone, Copy)]
+enum Break {
+    /// Sends the client [`BROKEN_HEADER`] ahead of whatever the server says next.
+    Header,
+    /// Closes both sockets, as a network that drops the connection does.
+    Close,
+}
+
+/// A proxy for one connection to the live server that breaks it as `how` says once `trigger` is
+/// set. Returns the port it listens on.
+fn breaking_proxy(how: Break, trigger: Arc<AtomicBool>) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = live_server();
@@ -453,10 +462,19 @@ fn corrupting_proxy(corrupt: Arc<AtomicBool>) -> u16 {
             .unwrap();
         let mut buffer = [0; 8192];
         loop {
-            if corrupt.swap(false, Ordering::Relaxed)
-                && to_client.write_all(&BROKEN_HEADER).is_err()
-            {
-                return;
+            if trigger.swap(false, Ordering::Relaxed) {
+                match how {
+                    Break::Header => {
+                        if to_client.write_all(&BROKEN_HEADER).is_err() {
+                            return;
+                        }
+                    }
+                    Break::Close => {
+                        let _ = to_client.shutdown(Shutdown::Both);
+                        let _ = from_server.shutdown(Shutdown::Both);
+                        return;
+                    }
+                }
             }
             match from_server.read(&mut buffer) {
                 Ok(0) => return,
@@ -472,6 +490,53 @@ fn corrupting_proxy(corrupt: Arc<AtomicBool>) -> u16 {
         }
     });
     port
+}
+
+/// A DB thread connected with `config` through a [`breaking_proxy`], and the trigger that breaks it.
+fn behind_proxy(how: Break, config: ConnConfig) -> (WorkerHandle, Arc<AtomicBool>) {
+    let trigger = Arc::new(AtomicBool::new(false));
+    let port = breaking_proxy(how, Arc::clone(&trigger));
+    let worker = connected(ConnConfig {
+        host: "127.0.0.1".to_owned(),
+        port,
+        ..config
+    });
+    (worker, trigger)
+}
+
+/// Breaks the connection once the query sent before has started, and returns the message the query
+/// failed with, after checking the UI is told the connection is gone, once and with nothing after it,
+/// and that the next run finds no connection.
+fn break_and_expect_lost(worker: &WorkerHandle, trigger: &AtomicBool) -> String {
+    std::thread::sleep(STARTED);
+    trigger.store(true, Ordering::Relaxed);
+    let events = collect(worker, QUERY_WITHIN);
+
+    let Some(Event::QueryFailed { message, .. }) = events.last() else {
+        panic!("the broken query did not fail: {events:?}");
+    };
+    assert!(
+        message.ends_with("the connection was lost"),
+        "the failure is not reported as a lost connection: {message}"
+    );
+    let event = worker.events.recv_timeout(QUERY_WITHIN).unwrap();
+    assert!(
+        matches!(event, Event::Disconnected),
+        "the UI is not told its connection is gone: {event:?}"
+    );
+    assert!(
+        matches!(
+            worker.events.recv_timeout(SILENCE),
+            Err(RecvTimeoutError::Timeout)
+        ),
+        "something arrives after Disconnected"
+    );
+    let next = run_query(worker, "SELECT 1 AS one");
+    assert!(
+        matches!(next.last(), Some(Event::QueryFailed { message, .. }) if message == "not connected"),
+        "the worker kept a client out of step with the server: {next:?}"
+    );
+    message.clone()
 }
 
 /// Makes `login` fresh on the server, with the server's own test password, so no login the server
@@ -1961,37 +2026,48 @@ fn a_query_longer_than_thirty_seconds_returns_every_set() {
     assert_eq!(chunk_of(&events, 1).cell(0, 0), Some("2"));
 }
 
-// A client that read a broken answer is out of step with the server; kept in its slot, it failed
-// every later query with "left out of sync". The worker has to let it go and tell the UI.
+// A client that read a broken answer is out of step with the server and fails every later query
+// with "left out of sync"; the worker drops it and tells the UI.
 #[test]
 #[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
 fn a_protocol_error_drops_the_connection_and_reports_disconnected() {
-    let corrupt = Arc::new(AtomicBool::new(false));
-    let port = corrupting_proxy(Arc::clone(&corrupt));
-    let worker = connected(ConnConfig {
-        host: "127.0.0.1".to_owned(),
-        port,
-        ..live_server()
-    });
+    let (worker, trigger) = behind_proxy(Break::Header, live_server());
 
     send_query(&worker, "WAITFOR DELAY '00:00:05'; SELECT 1 AS one", false);
-    std::thread::sleep(STARTED);
-    corrupt.store(true, Ordering::Relaxed);
-    let events = collect(&worker, QUERY_WITHIN);
+    break_and_expect_lost(&worker, &trigger);
+}
+
+// A socket the network closed fails as an I/O error, not a protocol one; treated as a server error,
+// the dead client stays in its slot and every later run fails on it.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn a_closed_socket_drops_the_connection_and_reports_disconnected() {
+    let (worker, trigger) = behind_proxy(Break::Close, live_server());
+
+    send_query(&worker, "WAITFOR DELAY '00:00:05'; SELECT 1 AS one", false);
+    break_and_expect_lost(&worker, &trigger);
+}
+
+// A lost read-only plan query still owes a plan-off and a rollback; sent on the broken client they
+// fail too and bury the cause under their own errors. Closing the session undoes both.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn a_lost_read_only_plan_query_sends_no_plan_off_and_no_rollback() {
+    let mut config = live_server();
+    config.read_only = true;
+    let (worker, trigger) = behind_proxy(Break::Header, config);
+
+    // Silent until it ends: no row or plan is on its way when the broken header goes in.
+    send_plan(
+        &worker,
+        "SELECT COUNT_BIG(*) AS n FROM sys.all_objects a CROSS JOIN sys.all_objects b \
+         CROSS JOIN sys.all_objects c",
+        true,
+    );
+    let message = break_and_expect_lost(&worker, &trigger);
 
     assert!(
-        matches!(events.last(), Some(Event::QueryFailed { message, .. })
-            if message.ends_with("the connection was lost")),
-        "the broken answer is not reported as a lost connection: {events:?}"
-    );
-    let event = worker.events.recv_timeout(QUERY_WITHIN).unwrap();
-    assert!(
-        matches!(event, Event::Disconnected),
-        "the UI is not told its connection is gone: {event:?}"
-    );
-    let events = run_query(&worker, "SELECT 1 AS one");
-    assert!(
-        matches!(events.last(), Some(Event::QueryFailed { message, .. }) if message == "not connected"),
-        "the worker kept a client out of step with the server: {events:?}"
+        !message.contains("plan request") && !message.contains("rollback"),
+        "the broken client was asked for more: {message}"
     );
 }
