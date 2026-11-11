@@ -199,6 +199,14 @@ pub struct App {
     export: Option<export::Export>,
     export_tx: Sender<export::Export>,
     export_rx: Receiver<export::Export>,
+    /// The local sort the app waits on: what it asked for, and the channel its thread reports back
+    /// on.
+    sort: Option<sort::Asking>,
+    sort_tx: Sender<sort::Answer>,
+    sort_rx: Receiver<sort::Answer>,
+    /// Which set the row order of a tab belongs to: the tab that was sorted and the result tab it
+    /// was sorted in. A tab keeps one order, so its other sets are drawn as they came.
+    sorted_slot: Option<(u64, ResultsTab)>,
     /// Where the app asks for the file an export writes to.
     dialog: export::Dialog,
     /// Why a copy did not put the set on the clipboard.
@@ -230,6 +238,7 @@ impl App {
         store_error: Option<String>,
     ) -> Self {
         let (export_tx, export_rx) = std::sync::mpsc::channel();
+        let (sort_tx, sort_rx) = std::sync::mpsc::channel();
         let (mut tabs, tabs_error) = open_tabs(store.as_ref());
         let (ai_providers, ai_error) = open_ai_providers(store.as_ref());
         let saved_tabs = tabs.saved();
@@ -286,6 +295,10 @@ impl App {
             export: None,
             export_tx,
             export_rx,
+            sort: None,
+            sort_tx,
+            sort_rx,
+            sorted_slot: None,
             dialog: export::Dialog::default(),
             copy_error: None,
         };
@@ -933,6 +946,7 @@ impl eframe::App for App {
         self.drain_events();
         self.drain_ai_events();
         self.drain_exports();
+        self.drain_sorts();
         self.save_tabs_when_due();
 
         egui::Panel::top("connection").show(ui, |ui| self.show_connection(ui));
@@ -974,6 +988,7 @@ mod connection;
 mod export;
 mod panels;
 mod run;
+mod sort;
 mod view;
 
 #[cfg(test)]
