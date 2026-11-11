@@ -39,3 +39,4 @@ As a user, I want `GET /_all/_search` and `GET /_all/_mapping` to work on a read
 - 2026-11-11 `1-requirement` — follow-up from the functional review of R-14.
 - 2026-11-11 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
+- 2026-11-11 14:14 kanban-flow: implement on local
