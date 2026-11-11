@@ -1,16 +1,8 @@
----
-id: R-19
-title: Elasticsearch in the connections tree; index tabs
-type: build
-complexity: standard
-depends_on: [R-17, R-18]
-reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
----
+# Review brief R-19 — facet: code-guidelines
 
+You review ONE facet of card R-19. You do not fix anything; you do not commit.
+
+## The card
 ## Story
 
 As a user, I want to browse an open Elasticsearch connection in the tree and open an index with one click, so that it works like the SQL and Redis connections.
@@ -33,15 +25,17 @@ As a user, I want to browse an open Elasticsearch connection in the tree and ope
 - [ ] `TreeAction` gains what it needs following the existing `OpenKey` pattern (tested on the action handler)
 - [ ] the table of hits sorts locally on header click like any free query tab
 
-## Artifacts
 
-- brief (= plan): `.kanban/briefs/R-19.md`
-- design: `.kanban/architecture.md`
-- reports: `.kanban/reports/R-19-*.md`
+## What to judge (only this facet)
 
-## Log
+Judge only this card's commits: `git diff build...HEAD`, against `## Standards` above and the brief's
+Standards section. Idiomatic Rust: borrow instead of clone, no needless `String` allocation on hot paths,
+`match` over chains of `if let`, no dead code, no `#[allow(..)]` to silence clippy.
 
-- 2026-11-11 `1-requirement` — card written from the user's fourth request (Elasticsearch engine, modularity review, performance suite, UAT suite).
-- 2026-11-11 `2-plan` — brief written by the overseer (plan = brief).
-- 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
-- 2026-11-11 15:21 kanban-flow: implement on sonnet
+## How
+- The change is on this branch: `git log --oneline -5`, `git diff main...HEAD`.
+- You may run `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test -q`.
+
+## Report
+Findings as a short list: file:line — problem — why it matters. Only actionable findings; no praise.
+Then one line exactly: `VERDICT: accept` or `VERDICT: rework` (rework only for real defects in this facet, not taste).
