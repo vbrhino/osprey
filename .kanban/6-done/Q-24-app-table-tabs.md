@@ -5,10 +5,10 @@ type: build
 complexity: hard
 depends_on: [Q-06, Q-09, Q-10, Q-11, Q-12]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -26,11 +26,11 @@ As a user, I want a clicked table to open in its own tab where header clicks sor
 
 ## Acceptance criteria
 
-- [ ] `OpenTable` → `tabs.open_table(TableQuery::new(..))` and runs it through the normal run gate (tested: one `Execute` with the generated SQL)
-- [ ] a table tab shows the filter bar; `Apply` regenerates the SQL into the editor and runs; a filter that `predicate()` refuses shows its message and sends nothing (tested)
-- [ ] `FilterColumn(col)` adds `Filter::new(column, type_name)` and focuses its value box, sends nothing; `FilterValue` adds `Filter::on_value(..)` from the source cell and runs at once (tested)
-- [ ] `Sort(col)` on a table tab calls `cycle_order` and re-runs (tested: the `Execute` SQL ends in `ORDER BY [c];` then `ORDER BY [c] DESC;`)
-- [ ] the grid of a table tab is `filterable` and shows the sorted column from `TableQuery.order`
+- [x] `OpenTable` → `tabs.open_table(TableQuery::new(..))` and runs it through the normal run gate (tested: one `Execute` with the generated SQL)
+- [x] a table tab shows the filter bar; `Apply` regenerates the SQL into the editor and runs; a filter that `predicate()` refuses shows its message and sends nothing (tested)
+- [x] `FilterColumn(col)` adds `Filter::new(column, type_name)` and focuses its value box, sends nothing; `FilterValue` adds `Filter::on_value(..)` from the source cell and runs at once (tested)
+- [x] `Sort(col)` on a table tab calls `cycle_order` and re-runs (tested: the `Execute` SQL ends in `ORDER BY [c];` then `ORDER BY [c] DESC;`)
+- [x] the grid of a table tab is `filterable` and shows the sorted column from `TableQuery.order`
 
 ## Artifacts
 
@@ -45,3 +45,4 @@ As a user, I want a clicked table to open in its own tab where header clicks sor
 - 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-11 01:33 kanban-flow: implement on local
 - 2026-11-11 01:57 kanban-flow: facets accept after 1 round(s) on local; merged; functional review: overseer
+- 2026-11-11 03:42 overseer: functional accept — open/filter/sort through run gate; refused filter sends nothing → 6-done
