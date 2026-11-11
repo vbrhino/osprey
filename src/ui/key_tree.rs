@@ -377,11 +377,8 @@ mod tests {
         }
 
         /// The prefixes this frame asked the Redis thread to scan.
-        fn asked(&self) -> Vec<&str> {
-            self.scans()
-                .iter()
-                .map(|(_, prefix)| prefix.as_str())
-                .collect()
+        fn asked(&self) -> Vec<String> {
+            self.scans().into_iter().map(|(_, prefix)| prefix).collect()
         }
 
         /// The scans this frame asked for, as request id and prefix.
@@ -592,11 +589,12 @@ mod tests {
         };
         assert!(!tree.apply(&other_prefix));
 
-        assert!(
-            !tree.apply(&Event::Disconnected),
-            "not an answer at all"
+        assert!(!tree.apply(&Event::Disconnected), "not an answer at all");
+        assert_eq!(
+            scanned(&tree, "user:"),
+            None,
+            "a refused answer stores nothing"
         );
-        assert_eq!(scanned(&tree, "user:"), None, "a refused answer stores nothing");
         assert_eq!(scanned(&tree, "order:"), None);
 
         let failure = Event::ScanFailed {
@@ -617,7 +615,11 @@ mod tests {
         let mut tree = KeyTree::new();
         let keys = [key("user:1", "string"), key("user:2:cart", "hash")];
         let drawn = root_scanned(&mut tree, &ctx, &keys);
-        assert_eq!(drawn.asked(), Vec::<&str>::new(), "the root lists what it has");
+        assert_eq!(
+            drawn.asked(),
+            Vec::<&str>::new(),
+            "the root lists what it has"
+        );
         assert!(drawn.texts().contains(&"user 2"), "{:?}", drawn.texts());
 
         let drawn = frame(&mut tree, &ctx, click_at(drawn.center("user 2")));
@@ -675,7 +677,11 @@ mod tests {
         assert_eq!(drawn.asked(), [""], "the root is scanned at first");
 
         let drawn = frame(&mut tree, &ctx, click_at(drawn.center(NARROW)));
-        assert_eq!(drawn.asked(), Vec::<&str>::new(), "a click is not a request");
+        assert_eq!(
+            drawn.asked(),
+            Vec::<&str>::new(),
+            "a click is not a request"
+        );
 
         let mut events = typed("user:");
         events.push(press(egui::Key::Enter));
