@@ -2,6 +2,7 @@
 //! seeded demo data (`demo_shop` on SQL Server, `shop:*` on Redis), leaving a screenshot per step
 //! under `target/uat/`.
 
+mod es;
 mod redis;
 mod sql;
 mod support;

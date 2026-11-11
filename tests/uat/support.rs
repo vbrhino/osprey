@@ -179,7 +179,13 @@ impl Uat {
     /// header carries its arrow, a key-tree folder carries the number of keys under it.
     pub fn click_containing(&mut self, text: &str) {
         let deadline = Instant::now() + FIND;
-        while self.harness.query_by_label_contains(text).is_none() && Instant::now() < deadline {
+        while self
+            .harness
+            .query_all_by_label_contains(text)
+            .next()
+            .is_none()
+            && Instant::now() < deadline
+        {
             self.harness.step();
             std::thread::sleep(TICK);
         }
