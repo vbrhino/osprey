@@ -41,3 +41,4 @@ As a developer, I want warnings and bad estimates marked on the plan, so that th
 - 2026-11-11 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-11 23:39 kanban-flow: implement on sonnet
+- 2026-11-11 23:49 kanban-flow: facets accept after 2 round(s) on sonnet; merged; functional review: overseer
