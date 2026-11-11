@@ -4,9 +4,12 @@
 //! to name a scratch server, never the default one.
 
 use std::fmt::Write as _;
-use std::sync::Arc;
+use std::io::ErrorKind;
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use mssql_ui::conn::config::DbKey;
@@ -198,6 +201,121 @@ fn clear(worker: &KvHandle, keys: &[&str]) {
             Some(Event::QueryDone { .. })
         ),
         "{script} did not delete"
+    );
+}
+
+/// A proxy on a fixed local port to the scratch server that can be killed — every connection it
+/// carries closed and its port no longer listening, as a dropped VPN leaves it — and started again
+/// on the same port, as the network that comes back.
+struct KillableProxy {
+    port: u16,
+    running: Option<ProxyRun>,
+}
+
+/// One life of a [`KillableProxy`]: the flag that stops its accept loop, that loop, and the sockets of
+/// every connection it carries.
+struct ProxyRun {
+    stop: Arc<AtomicBool>,
+    acceptor: JoinHandle<()>,
+    sockets: Arc<Mutex<Vec<TcpStream>>>,
+}
+
+impl KillableProxy {
+    /// A proxy to the scratch server on a free local port.
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        KillableProxy {
+            port,
+            running: Some(serve(listener)),
+        }
+    }
+
+    /// Closes every connection the proxy carries and stops listening on its port.
+    fn kill(&mut self) {
+        if let Some(run) = self.running.take() {
+            run.stop.store(true, Ordering::Relaxed);
+            run.acceptor.join().unwrap();
+            for socket in run.sockets.lock().unwrap().drain(..) {
+                let _ = socket.shutdown(Shutdown::Both);
+            }
+        }
+    }
+
+    /// Listens on the same port again.
+    fn revive(&mut self) {
+        assert!(self.running.is_none(), "the proxy is still running");
+        self.running = Some(serve(TcpListener::bind(("127.0.0.1", self.port)).unwrap()));
+    }
+}
+
+impl Drop for KillableProxy {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+/// Accepts connections on `listener` until stopped, piping each to the scratch server.
+fn serve(listener: TcpListener) -> ProxyRun {
+    let server = live_server();
+    let stop = Arc::new(AtomicBool::new(false));
+    let sockets = Arc::new(Mutex::new(Vec::new()));
+    listener.set_nonblocking(true).unwrap();
+    let acceptor = {
+        let stop = Arc::clone(&stop);
+        let sockets = Arc::clone(&sockets);
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((client, _)) => {
+                        client.set_nonblocking(false).unwrap();
+                        let upstream =
+                            TcpStream::connect((server.host.as_str(), server.port)).unwrap();
+                        let mut open = sockets.lock().unwrap();
+                        open.push(client.try_clone().unwrap());
+                        open.push(upstream.try_clone().unwrap());
+                        pipe(client.try_clone().unwrap(), upstream.try_clone().unwrap());
+                        pipe(upstream, client);
+                    }
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("the proxy stopped accepting: {error}"),
+                }
+            }
+        })
+    };
+    ProxyRun {
+        stop,
+        acceptor,
+        sockets,
+    }
+}
+
+/// Copies `from` into `to` on a thread of its own until either side closes, then closes both.
+fn pipe(mut from: TcpStream, mut to: TcpStream) {
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut from, &mut to);
+        let _ = to.shutdown(Shutdown::Both);
+        let _ = from.shutdown(Shutdown::Both);
+    });
+}
+
+/// A Redis thread connected through `proxy`.
+fn through(proxy: &KillableProxy) -> KvHandle {
+    let port = proxy.port;
+    connected(|cfg| {
+        cfg.host = "127.0.0.1".to_owned();
+        cfg.port = port;
+    })
+}
+
+/// Checks nothing arrives within [`SILENCE`]: a lost connection waits for the next command.
+fn assert_silent(worker: &KvHandle, after: &str) {
+    let next = worker.events.recv_timeout(SILENCE);
+    assert!(
+        matches!(next, Err(RecvTimeoutError::Timeout)),
+        "something arrives after {after}: {next:?}"
     );
 }
 
@@ -803,4 +921,66 @@ fn health_reports_memory_clients_uptime_persistence_and_keys() {
             health.items
         );
     }
+}
+
+// A dropped network left a socket answering "Broken pipe" to every command while the UI showed it
+// connected, and a reopened connection landed in the profile's database, not the one SELECT chose.
+#[test]
+#[ignore]
+fn a_dropped_connection_reopens_on_the_next_run_in_the_database_it_was_in() {
+    let mut proxy = KillableProxy::start();
+    let worker = through(&proxy);
+    run_moved(&worker, "SELECT 3", false);
+
+    proxy.kill();
+    let lost = failure(&run(&worker, "PING", false));
+    assert!(
+        lost.contains("reconnecting"),
+        "the run on the dropped connection does not say it reconnects: {lost}"
+    );
+    assert_silent(&worker, "the lost run");
+
+    proxy.revive();
+    let events = run(&worker, "PING", false);
+    assert!(
+        matches!(events.first(), Some(Event::Connected { .. })),
+        "the UI is not told the connection reopened, so its key tree stays stale: {events:?}"
+    );
+    let lines = outline(&events[1..]);
+    assert_eq!(
+        lines.first().map(String::as_str),
+        Some("context 3"),
+        "the reopened connection is not back in database 3: {lines:?}"
+    );
+    assert_eq!(
+        lines.last().map(String::as_str),
+        Some("done 1"),
+        "the run after the network came back failed: {lines:?}"
+    );
+}
+
+// A reopen that fails has to close the link with its reason: a slot left lost would retry on every
+// command, and one closed without a word leaves the user guessing why.
+#[test]
+#[ignore]
+fn a_reopen_that_fails_says_why_and_disconnects() {
+    let mut proxy = KillableProxy::start();
+    let worker = through(&proxy);
+
+    proxy.kill();
+    failure(&run(&worker, "PING", false));
+    let reason = failure(&run(&worker, "PING", false));
+    assert!(
+        reason.starts_with("reconnecting failed: ") && reason.len() > "reconnecting failed: ".len(),
+        "the failed reopen does not say why: {reason}"
+    );
+    assert!(
+        matches!(
+            worker.events.recv_timeout(QUERY_WITHIN),
+            Ok(Event::Disconnected)
+        ),
+        "the UI is not told its connection is gone"
+    );
+    assert_silent(&worker, "Disconnected");
+    assert_eq!(failure(&run(&worker, "PING", false)), "not connected");
 }
