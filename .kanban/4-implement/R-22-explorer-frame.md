@@ -42,3 +42,6 @@ As a user of databases with thousands of tables, I want the object tree to stay 
 - 2026-11-11 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-11 12:15 kanban-flow: implement on local
+- 2026-11-11 14:07 kanban-flow: implement on local
+- 2026-11-11 14:12 kanban-flow: STOPPED for the overseer: implement ended rc=1 (no report)
+- 2026-11-11 overseer: local session never started (rc=1); back to implement (this run on sonnet).

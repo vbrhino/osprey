@@ -15,6 +15,8 @@ use mssql_ui::ui::app::{App, Keychain};
 
 /// The port of a SQL Server tunnel to a real server: no scenario connects to it.
 const FORBIDDEN_PORT: u16 = 1433;
+/// The port of the Redis server of this machine's other apps: no scenario writes to it.
+const FORBIDDEN_REDIS_PORT: u16 = 6379;
 /// The window every scenario runs in: large enough for the tree, the editor and the grid.
 const WINDOW: egui::Vec2 = egui::vec2(1400.0, 900.0);
 /// How long a click waits for its widget to be drawn.
@@ -57,6 +59,22 @@ pub fn mssql_server() -> Option<ConnConfig> {
         host: std::env::var("MSSQL_TEST_HOST").unwrap_or_else(|_| "127.0.0.1".to_owned()),
         port,
         user: "sa".to_owned(),
+        trust_cert: true,
+        ..ConnConfig::default()
+    })
+}
+
+/// The Redis test server named by `REDIS_TEST_*`, None when `REDIS_TEST_PORT` is unset: the
+/// scenario then has nothing to run against. Panics on port 6379.
+pub fn redis_server() -> Option<ConnConfig> {
+    let port: u16 = std::env::var("REDIS_TEST_PORT").ok()?.parse().ok()?;
+    assert_ne!(
+        port, FORBIDDEN_REDIS_PORT,
+        "port {FORBIDDEN_REDIS_PORT} is not a scratch Redis server: UAT refuses it"
+    );
+    Some(ConnConfig {
+        host: std::env::var("REDIS_TEST_HOST").unwrap_or_else(|_| "127.0.0.1".to_owned()),
+        port,
         trust_cert: true,
         ..ConnConfig::default()
     })
@@ -156,6 +174,24 @@ impl Uat {
         }
     }
 
+    /// Clicks the first widget whose label contains `text`, once one is drawn: a sorted column
+    /// header carries its arrow, a key-tree folder carries the number of keys under it.
+    pub fn click_containing(&mut self, text: &str) {
+        let deadline = Instant::now() + FIND;
+        while self.harness.query_by_label_contains(text).is_none() && Instant::now() < deadline {
+            self.harness.step();
+            std::thread::sleep(TICK);
+        }
+        match self.harness.query_all_by_label_contains(text).next() {
+            Some(node) => node.click(),
+            None => panic!(
+                "{}: nothing labelled `{text}` within {FIND:?}",
+                self.scenario
+            ),
+        }
+        self.harness.run_steps(2);
+    }
+
     /// Clicks into the query editor of the open tab: the only multi-line text box of the window,
     /// which carries no label.
     pub fn click_editor(&mut self) {
@@ -203,6 +239,88 @@ impl Uat {
     /// status line.
     pub fn sees_exactly(&self, text: &str) -> bool {
         self.texts().iter().any(|shown| shown == text)
+    }
+
+    /// Steps the app until the query editor holds `text`; panics with what it holds when `timeout`
+    /// passes first.
+    pub fn wait_for_editor(&mut self, text: &str, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while !self.editor_text().contains(text) {
+            if Instant::now() > deadline {
+                panic!(
+                    "{}: the editor never held `{text}` within {timeout:?}; it holds `{}`",
+                    self.scenario,
+                    self.editor_text()
+                );
+            }
+            self.harness.step();
+            std::thread::sleep(TICK);
+        }
+    }
+
+    /// What the query editor holds: the rows of its text box joined, so a wrapped line still reads
+    /// as one.
+    pub fn editor_text(&self) -> String {
+        self.harness
+            .query_by_role(egui::accesskit::Role::MultilineTextInput)
+            .map(|editor| {
+                editor
+                    .children()
+                    .filter_map(|row| {
+                        let row = row.accesskit_node();
+                        (row.role() == egui::accesskit::Role::TextRun)
+                            .then(|| row.value())
+                            .flatten()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The labels and values of the connection bar: everything drawn on the row of its `Disconnect`
+    /// button. Two connections can be open at once, so only the bar says which one the tab on
+    /// screen runs in.
+    pub fn bar_texts(&self) -> Vec<String> {
+        let Some(row) = self
+            .harness
+            .query_by_label("Disconnect")
+            .and_then(|node| node.accesskit_node().bounding_box())
+            .map(|bar| (bar.y0 + bar.y1) / 2.0)
+        else {
+            return Vec::new();
+        };
+        self.harness
+            .root()
+            .children_recursive()
+            .filter(|node| {
+                node.accesskit_node()
+                    .bounding_box()
+                    .is_some_and(|box_| box_.y0 <= row && row <= box_.y1)
+            })
+            .flat_map(|node| {
+                let node = node.accesskit_node();
+                [node.label(), node.value()]
+            })
+            .flatten()
+            .filter(|text| !text.is_empty())
+            .collect()
+    }
+
+    /// The topmost visible text starting with `prefix`: the first cell of a column of the grid.
+    pub fn first_text_starting_with(&self, prefix: &str) -> Option<String> {
+        self.harness
+            .root()
+            .children_recursive()
+            .filter_map(|node| {
+                let node = node.accesskit_node();
+                let top = node.bounding_box()?.y0;
+                node.value()
+                    .or_else(|| node.label())
+                    .filter(|text| text.starts_with(prefix))
+                    .map(|text| (top, text))
+            })
+            .min_by(|(top, _), (other, _)| top.total_cmp(other))
+            .map(|(_, text)| text)
     }
 
     /// Every label and value of the window's accessibility tree.

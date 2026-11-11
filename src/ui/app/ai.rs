@@ -26,9 +26,9 @@ pub(super) const NO_AI_FOR_REDIS: &str = "the AI works on SQL, not on Redis comm
 impl App {
     /// The AI panel: the providers this profile may ask, and whether the tab on screen has an
     /// error for `Fix error` to answer; what the panel asks for is carried out against the AI
-    /// thread, the buffer and the run gate. A Redis tab has no AI to ask.
+    /// thread, the buffer and the run gate. A tab of an engine without AI has none to ask.
     pub(super) fn show_ai_panel(&mut self, ui: &mut egui::Ui) {
-        if self.tab_is_kv() {
+        if !self.tab_caps().ai {
             ui.weak(NO_AI_FOR_REDIS);
             return;
         }

@@ -8,7 +8,7 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use futures_util::TryStreamExt;
-use tiberius::{Client, Column, QueryItem, Row};
+use tiberius::{Client, Column, ColumnType, QueryItem, Row};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
@@ -835,13 +835,50 @@ async fn run_batch(
     streamed
 }
 
+/// The T-SQL name of a column type, the vocabulary `value_kind` and the filter builder key on.
+fn sql_type_name(ty: ColumnType) -> &'static str {
+    match ty {
+        ColumnType::Int1 => "tinyint",
+        ColumnType::Int2 => "smallint",
+        ColumnType::Int4 | ColumnType::Intn => "int",
+        ColumnType::Int8 => "bigint",
+        ColumnType::Bit | ColumnType::Bitn => "bit",
+        ColumnType::Float4 => "real",
+        ColumnType::Float8 | ColumnType::Floatn => "float",
+        ColumnType::Money => "money",
+        ColumnType::Money4 => "smallmoney",
+        ColumnType::Decimaln => "decimal",
+        ColumnType::Numericn => "numeric",
+        ColumnType::Datetime | ColumnType::Datetimen => "datetime",
+        ColumnType::Datetime4 => "smalldatetime",
+        ColumnType::Daten => "date",
+        ColumnType::Timen => "time",
+        ColumnType::Datetime2 => "datetime2",
+        ColumnType::DatetimeOffsetn => "datetimeoffset",
+        ColumnType::Guid => "uniqueidentifier",
+        ColumnType::BigVarChar => "varchar",
+        ColumnType::BigChar => "char",
+        ColumnType::Text => "text",
+        ColumnType::NVarchar => "nvarchar",
+        ColumnType::NChar => "nchar",
+        ColumnType::NText => "ntext",
+        ColumnType::BigVarBin => "varbinary",
+        ColumnType::BigBinary => "binary",
+        ColumnType::Image => "image",
+        ColumnType::Xml => "xml",
+        ColumnType::Udt => "udt",
+        ColumnType::SSVariant => "sql_variant",
+        ColumnType::Null => "null",
+    }
+}
+
 /// The columns of a result set as the UI sees them.
 fn columns_of(columns: &[Column]) -> Vec<ColumnMeta> {
     columns
         .iter()
         .map(|column| ColumnMeta {
             name: column.name().to_owned(),
-            type_name: format!("{:?}", column.column_type()),
+            type_name: sql_type_name(column.column_type()).to_owned(),
         })
         .collect()
 }
@@ -862,6 +899,65 @@ mod tests {
 
     /// How long the DB thread may take to answer a command that needs no server.
     const ANSWER_WITHIN: Duration = Duration::from_secs(5);
+
+    // A type name the filter builder or sort does not know turns a number column into text: every
+    // driver type must name a T-SQL type, and the plain value types one `value_kind` classifies.
+    #[test]
+    fn every_driver_type_names_a_sql_type_the_value_kind_knows() {
+        use crate::model::sort::{ValueKind, value_kind};
+        let opaque = [
+            ColumnType::Udt,
+            ColumnType::Null,
+            ColumnType::SSVariant,
+            ColumnType::BigVarBin,
+            ColumnType::BigBinary,
+            ColumnType::Image,
+            ColumnType::Guid,
+        ];
+        let all = [
+            (ColumnType::Int1, "tinyint"),
+            (ColumnType::Int2, "smallint"),
+            (ColumnType::Int4, "int"),
+            (ColumnType::Int8, "bigint"),
+            (ColumnType::Intn, "int"),
+            (ColumnType::Bit, "bit"),
+            (ColumnType::Bitn, "bit"),
+            (ColumnType::Float4, "real"),
+            (ColumnType::Float8, "float"),
+            (ColumnType::Floatn, "float"),
+            (ColumnType::Money, "money"),
+            (ColumnType::Money4, "smallmoney"),
+            (ColumnType::Decimaln, "decimal"),
+            (ColumnType::Numericn, "numeric"),
+            (ColumnType::Datetime, "datetime"),
+            (ColumnType::Datetimen, "datetime"),
+            (ColumnType::Datetime4, "smalldatetime"),
+            (ColumnType::Daten, "date"),
+            (ColumnType::Timen, "time"),
+            (ColumnType::Datetime2, "datetime2"),
+            (ColumnType::DatetimeOffsetn, "datetimeoffset"),
+            (ColumnType::Guid, "uniqueidentifier"),
+            (ColumnType::BigVarChar, "varchar"),
+            (ColumnType::BigChar, "char"),
+            (ColumnType::Text, "text"),
+            (ColumnType::NVarchar, "nvarchar"),
+            (ColumnType::NChar, "nchar"),
+            (ColumnType::NText, "ntext"),
+            (ColumnType::BigVarBin, "varbinary"),
+            (ColumnType::BigBinary, "binary"),
+            (ColumnType::Image, "image"),
+            (ColumnType::Xml, "xml"),
+            (ColumnType::Udt, "udt"),
+            (ColumnType::SSVariant, "sql_variant"),
+            (ColumnType::Null, "null"),
+        ];
+        for (ty, name) in all {
+            assert_eq!(sql_type_name(ty), name, "{ty:?}");
+            if !opaque.contains(&ty) {
+                assert_ne!(value_kind(name), ValueKind::Other, "{ty:?} -> {name}");
+            }
+        }
+    }
 
     fn config_to(port: u16) -> ConnConfig {
         ConnConfig {
