@@ -1,4 +1,4 @@
-use super::es::{es_profile, open_es};
+use super::es::{answer_listing, es_profile, open_es};
 use super::sort::rows_of;
 use super::table_tabs::{click_in_results, results_at, right_click_in, typed, typed_set};
 use super::*;
@@ -98,18 +98,31 @@ fn index_tab(app: &mut App, sent: &Receiver<EsCommand>, events: &Sender<Event>) 
         .send(Event::EsListed {
             request_id: *request_id,
             index: Some(INDEX.to_owned()),
-            items: MAPPING
-                .iter()
-                .map(|(name, detail)| Item {
-                    name: (*name).to_owned(),
-                    detail: (*detail).to_owned(),
-                })
-                .collect(),
+            items: mapping_items(),
         })
         .expect("the mapping answer");
     app.drain_events();
     rows_of(app, events, hits());
     finish_query(app, events);
+}
+
+/// The mapping of [`INDEX`] as a listing answers it.
+fn mapping_items() -> Vec<Item> {
+    MAPPING
+        .iter()
+        .map(|(name, detail)| Item {
+            name: (*name).to_owned(),
+            detail: (*detail).to_owned(),
+        })
+        .collect()
+}
+
+/// A click on [`INDEX`] in the tree.
+fn open_index(app: &mut App) {
+    app.apply_tree_action(TreeAction::OpenIndex {
+        profile_id: PROFILE,
+        index: INDEX.to_owned(),
+    });
 }
 
 /// An app connected to a fake ES thread, on the index tab of [`INDEX`].
@@ -219,6 +232,18 @@ fn a_header_click_orders_the_search_on_the_server() {
     frame_of(|ui| app.show_results(ui), &ctx, click_in(header));
     expected.order = Some(("total".to_owned(), true));
     assert_eq!(sent_since(&sent).0, [request(&expected)]);
+    rows_of(&mut app, &events, hits());
+    finish_query(&mut app, &events);
+
+    let header = results_at(&mut app, &ctx, &format!("{} total", icons::SORT_DESCENDING));
+    frame_of(|ui| app.show_results(ui), &ctx, click_in(header));
+    let (scripts, _) = sent_since(&sent);
+    assert_eq!(
+        scripts,
+        [request(&IndexQuery::new(INDEX))],
+        "the third click drops the order"
+    );
+    assert!(!scripts[0].contains("\"sort\""), "{}", scripts[0]);
 }
 
 // a full-text field has no order the server can sort on: kept on the tab, that order would refuse
@@ -287,4 +312,149 @@ fn exclude_this_value_runs_the_cell_as_must_not() {
     let (scripts, _) = sent_since(&sent);
     assert_eq!(scripts, [request(&expected)]);
     assert!(scripts[0].contains("must_not"), "{}", scripts[0]);
+}
+
+// a number cell reads `42` in the grid, which calls it a double: a chip typed by the grid would send
+// `42.0` or `"42"`, and Filter on this value wired to Exclude would hide the very customer.
+#[test]
+fn filter_on_this_value_runs_the_cell_typed_by_the_mapping() {
+    let (mut app, sent, _events) = on_index_tab();
+    let ctx = egui::Context::default();
+
+    let cell = results_at(&mut app, &ctx, "42");
+    frame_of(|ui| app.show_results(ui), &ctx, right_click_in(cell));
+    click_in_results(&mut app, &ctx, "Filter on this value");
+
+    let mut expected = IndexQuery::new(INDEX);
+    expected.filters.push(Filter::on_value(
+        "customer_id",
+        "integer",
+        Some("42"),
+        false,
+    ));
+    assert_eq!(search_of(&mut app), expected);
+    let (scripts, _) = sent_since(&sent);
+    assert_eq!(scripts, [request(&expected)]);
+    assert!(
+        scripts[0].contains("\"customer_id\": 42\n"),
+        "{}",
+        scripts[0]
+    );
+    assert!(!scripts[0].contains("must_not"), "{}", scripts[0]);
+}
+
+// `_id` is in no mapping: a chip that took the grid's `keyword` would default to contains, which
+// the translator refuses for a field it has no type for, so the first column could never filter.
+#[test]
+fn a_chip_on_a_field_the_mapping_lacks_runs() {
+    let (mut app, sent, _events) = on_index_tab();
+    let ctx = egui::Context::default();
+    chip_typed(&mut app, &ctx, "_id", "1");
+
+    click_in_results(&mut app, &ctx, "Apply");
+
+    let mut expected = IndexQuery::new(INDEX);
+    let mut chip = Filter::new("_id", "");
+    chip.value = "1".to_owned();
+    expected.filters.push(chip);
+    assert_eq!(sent_since(&sent).0, [request(&expected)]);
+}
+
+// an index expanded in the tree already has its mapping: asking again lists it twice, and a tab
+// that ignored the tree's listing would send `"42"` until its own answer came.
+#[test]
+fn an_index_the_tree_listed_is_typed_by_the_trees_mapping() {
+    let (mut app, workers) = app_on_es_workers();
+    let (sent, events, _cancel) = open_es(&mut app, &workers, es_profile(PROFILE, true));
+    answer_listing(&mut app, &sent, &events, INDEX);
+    let ctx = egui::Context::default();
+    frame_of(|ui| app.show_panels(ui), &ctx, Vec::new());
+    let caret = text_center(&ctx, |ui| app.show_panels(ui), icons::CARET_RIGHT);
+    frame_of(|ui| app.show_panels(ui), &ctx, click_in(caret));
+    let (_, fields) = sent_since(&sent);
+    let [(request_id, _)] = fields.as_slice() else {
+        panic!("the tree asks for the mapping: {fields:?}");
+    };
+    events
+        .send(Event::EsListed {
+            request_id: *request_id,
+            index: Some(INDEX.to_owned()),
+            items: mapping_items(),
+        })
+        .expect("the mapping answer");
+    app.drain_events();
+
+    open_index(&mut app);
+    assert_eq!(sent_since(&sent).1, [], "the tree's mapping is used");
+    rows_of(&mut app, &events, hits());
+    finish_query(&mut app, &events);
+    chip_typed(&mut app, &ctx, "customer_id", "42");
+    click_in_results(&mut app, &ctx, "Apply");
+
+    let (scripts, _) = sent_since(&sent);
+    assert_eq!(scripts.len(), 1);
+    assert!(
+        scripts[0].contains("\"customer_id\": 42\n"),
+        "{}",
+        scripts[0]
+    );
+}
+
+// a failed listing kept as pending is never asked again, and the tab sends grid types for good.
+#[test]
+fn a_failed_mapping_is_asked_again_on_the_next_open() {
+    let (mut app, workers) = app_on_es_workers();
+    let (sent, events, _cancel) = open_es(&mut app, &workers, es_profile(PROFILE, true));
+    open_index(&mut app);
+    let (_, fields) = sent_since(&sent);
+    let [(request_id, _)] = fields.as_slice() else {
+        panic!("one mapping asked for: {fields:?}");
+    };
+    events
+        .send(Event::EsListFailed {
+            request_id: *request_id,
+            index: Some(INDEX.to_owned()),
+            message: "boom".to_owned(),
+        })
+        .expect("the failure");
+    app.drain_events();
+    finish_query(&mut app, &events);
+
+    open_index(&mut app);
+
+    assert_eq!(sent_since(&sent).1.len(), 1, "the mapping is asked again");
+}
+
+// a reconnect may reach another cluster or a remapped index: a mapping kept across it types the
+// chips by fields that are no longer there.
+#[test]
+fn a_reconnect_forgets_the_mapping() {
+    let (mut app, sent, events) = on_index_tab();
+    events
+        .send(Event::Connected {
+            server: "Elasticsearch 8.15.0".to_owned(),
+        })
+        .expect("the connected answer");
+    app.drain_events();
+
+    open_index(&mut app);
+
+    assert_eq!(sent_since(&sent).1.len(), 1, "the mapping is asked again");
+}
+
+// Clear is the way back to every document: a Clear that kept the search text, or touched no chip
+// of an index tab, runs the narrowed request again.
+#[test]
+fn clear_drops_the_chips_and_the_search_and_runs_the_bare_request() {
+    let (mut app, sent, _events) = on_index_tab();
+    let ctx = egui::Context::default();
+    chip_typed(&mut app, &ctx, "customer_id", "42");
+    if let Some(query) = app.tabs.active().index.as_mut() {
+        query.search = "paid".to_owned();
+    }
+
+    click_in_results(&mut app, &ctx, "Clear");
+
+    assert_eq!(search_of(&mut app), IndexQuery::new(INDEX));
+    assert_eq!(sent_since(&sent).0, [request(&IndexQuery::new(INDEX))]);
 }

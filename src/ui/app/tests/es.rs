@@ -161,7 +161,12 @@ fn disconnect_and_cancel_reach_the_es_thread() {
 
 /// Draws one frame so the index tree asks for its listing, answers it with a single index `name`,
 /// and lets the app take the answer; returns the listing's request id.
-fn answer_listing(app: &mut App, sent: &Receiver<EsCommand>, events: &Sender<Event>, name: &str) {
+pub(super) fn answer_listing(
+    app: &mut App,
+    sent: &Receiver<EsCommand>,
+    events: &Sender<Event>,
+    name: &str,
+) {
     frame(app, &egui::Context::default(), Vec::new());
     let Some(EsCommand::ListIndices { request_id }) = sent
         .try_iter()
