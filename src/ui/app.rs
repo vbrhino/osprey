@@ -526,6 +526,7 @@ impl App {
             } => {
                 self.finish_tab(profile_id, query_id, Status::Failed(message.clone()));
             }
+            Event::KeysScanned { .. } | Event::ScanFailed { .. } => {}
         }
         if let Some(link) = self.link_mut(profile_id) {
             link.session.apply(event);
