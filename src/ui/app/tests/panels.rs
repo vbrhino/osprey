@@ -655,24 +655,6 @@ fn a_tree_select_lands_in_the_editor() {
     );
 }
 
-// a click on a table name is the tree's one-click way in: an OpenTable the app drops leaves the
-// user with an empty editor after a name that looked like it worked.
-#[test]
-fn a_clicked_table_name_lands_its_select_in_the_editor() {
-    let (mut app, _sent, _events) = app_on_test_channels();
-
-    app.apply_explorer_action(ExplorerAction::OpenTable {
-        database: "reporting".to_owned(),
-        schema: "dbo".to_owned(),
-        name: "Invoice".to_owned(),
-    });
-
-    assert_eq!(
-        app.tabs.active().editor.text,
-        "SELECT TOP (1000) * FROM [reporting].[dbo].[Invoice];"
-    );
-}
-
 // the log is where the next re-run comes from: without a read after the store took the query, it
 // only shows up after a database switch or an edit of the filter.
 #[test]

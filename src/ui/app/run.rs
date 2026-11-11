@@ -4,6 +4,7 @@ use std::sync::atomic::Ordering;
 
 use crate::conn::config::DbKey;
 use crate::db::protocol::Command;
+use crate::sql::table_query::Filter;
 use crate::store::profiles::Environment;
 use crate::ui::profiles::ProfileAction;
 use crate::ui::run_gate::{ConfirmDialog, ConfirmKind, Gate, decide};
@@ -234,6 +235,59 @@ impl App {
         self.cell.clear();
         self.copy_error = None;
         self.plan_error = None;
+    }
+    /// Writes the SQL the table tab on screen stands for into its editor and runs it. The query is
+    /// a SELECT, so it goes through the same gate as typed SQL; a filter whose value the query
+    /// will not take says so in the status line and sends nothing.
+    pub(super) fn run_table_query(&mut self) {
+        let Some(table) = self.tabs.active().table.clone() else {
+            return;
+        };
+        match table.sql() {
+            Ok(sql) => {
+                self.tabs.active().editor.set_text(sql.clone());
+                self.run(sql);
+            }
+            Err(message) => self.run_error = Some(message),
+        }
+    }
+    /// A click on a column header of a table tab: the order cycles in its query and the tab runs
+    /// again, because sorting the rows the server already trimmed would lie about the rest. A tab
+    /// with no table has no query to order and sends nothing.
+    pub(super) fn sort_table_tab(&mut self, column: &str) {
+        let Some(mut table) = self.tabs.active().table.clone() else {
+            return;
+        };
+        table.cycle_order(column);
+        self.tabs.active().table = Some(table);
+        self.run_table_query();
+    }
+    /// `Filter on column` in a header's menu: a chip for that column with its type's default
+    /// operator, its value box taking the keyboard next frame. Nothing runs: an empty value
+    /// filters on nothing.
+    pub(super) fn add_column_filter(&mut self, column: &str, type_name: &str) {
+        let Some(table) = self.tabs.active().table.as_mut() else {
+            return;
+        };
+        table.filters.push(Filter::new(column, type_name));
+        self.filter_focus = Some(table.filters.len() - 1);
+    }
+    /// `Filter on this value` or `Exclude this value` in a cell's menu: the chip comes from the
+    /// clicked cell and the tab runs at once, because its value is already known.
+    pub(super) fn add_value_filter(
+        &mut self,
+        column: &str,
+        type_name: &str,
+        value: Option<&str>,
+        exclude: bool,
+    ) {
+        let Some(table) = self.tabs.active().table.as_mut() else {
+            return;
+        };
+        table
+            .filters
+            .push(Filter::on_value(column, type_name, value, exclude));
+        self.run_table_query();
     }
     /// Files `sql` under the database it runs in and shows it in the log; a query with no database
     /// yet is not recorded, and a store that will not take it says so in the status line.
