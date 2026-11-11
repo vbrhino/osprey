@@ -89,6 +89,9 @@ enum Loaded {
 pub struct KeyTree {
     /// What each prefix the tree asked for knows, including the request pending for it.
     scans: HashMap<String, Loaded>,
+    /// The children of every prefix the tree lists, cut from the scans the last time one of them
+    /// changed; a frame that lists a prefix again takes them from here.
+    listed: HashMap<String, Vec<KeyNode>>,
     next_id: u64,
     /// The prefix the root of the tree lists, as the filter box last asked for it.
     root: String,
@@ -102,6 +105,12 @@ struct Frame<'a> {
     wanted: &'a mut Vec<String>,
     /// What the app should do, filled in while the tree is drawn.
     actions: &'a mut Vec<KeyTreeAction>,
+    /// The children of the prefixes on screen, held out of the map while their level is drawn.
+    listed: &'a mut HashMap<String, Vec<KeyNode>>,
+    /// The band of rows this frame shows, in the same coordinates as the cursor of its ui.
+    visible: egui::Rangef,
+    /// The height of one key row including the space behind it, measured on the first key drawn.
+    row: Option<f32>,
 }
 
 impl KeyTree {
@@ -109,6 +118,7 @@ impl KeyTree {
     pub fn new() -> Self {
         Self {
             scans: HashMap::new(),
+            listed: HashMap::new(),
             next_id: 0,
             root: String::new(),
             filter: String::new(),
@@ -138,6 +148,7 @@ impl KeyTree {
     /// a new connection.
     pub fn reset(&mut self) {
         self.scans.clear();
+        self.listed.clear();
         self.root.clear();
         self.filter.clear();
     }
@@ -185,10 +196,19 @@ impl KeyTree {
         let mut frame = Frame {
             wanted: &mut wanted,
             actions: &mut actions,
+            listed: &mut self.listed,
+            visible: egui::Rangef::EVERYTHING,
+            row: None,
         };
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
-            .show(ui, |ui| show_level(ui, &self.scans, &self.root, &mut frame));
+            .show_viewport(ui, |ui, viewport| {
+                // The viewport is where the scroll area looks at its content, measured from the top
+                // of that content; content y is ui y `top + y`.
+                let top = ui.max_rect().top();
+                frame.visible = egui::Rangef::new(top + viewport.min.y, top + viewport.max.y);
+                show_level(ui, &self.scans, &self.root, &mut frame);
+            });
         for prefix in wanted {
             actions.extend(self.request(&prefix).map(KeyTreeAction::Send));
         }
@@ -204,6 +224,9 @@ impl KeyTree {
         );
         if awaited {
             self.scans.insert(prefix.to_owned(), loaded());
+            // What the tree lists of every prefix comes from these scans: an answer makes the
+            // children it kept cut from them stale.
+            self.listed.clear();
         }
         awaited
     }
@@ -224,9 +247,14 @@ fn show_level(
 ) {
     match source(scans, prefix) {
         Some(Loaded::Ready { keys, complete }) => {
-            for node in children(keys, prefix) {
-                show_node(ui, scans, node, frame);
-            }
+            // The children of a prefix are cut once, when a scan changes what lists it, and live in
+            // the frame between the levels drawn around them.
+            let nodes = frame
+                .listed
+                .remove(prefix)
+                .unwrap_or_else(|| children(keys, prefix));
+            show_children(ui, scans, &nodes, frame);
+            frame.listed.insert(prefix.to_owned(), nodes);
             if !complete {
                 ui.weak(INCOMPLETE);
             }
@@ -263,12 +291,63 @@ fn covering<'a>(scans: &'a HashMap<String, Loaded>, prefix: &str) -> Option<&'a 
         .map(|(_, loaded)| loaded)
 }
 
+/// The rows of one level: a frame draws the rows inside its viewport and keeps only the space of
+/// the rows outside it. A folder is always drawn: what hangs under an open one has no height to
+/// count, and folders are the branches a user walks, not the list they scroll past.
+fn show_children(
+    ui: &mut egui::Ui,
+    scans: &HashMap<String, Loaded>,
+    nodes: &[KeyNode],
+    frame: &mut Frame<'_>,
+) {
+    let spacing = ui.spacing().item_spacing.y;
+    let mut next = 0;
+    while next < nodes.len() {
+        if let KeyNode::Folder { .. } = &nodes[next] {
+            show_node(ui, scans, &nodes[next], frame);
+            next += 1;
+            continue;
+        }
+        let end = key_run_end(nodes, next);
+        let mut at = next;
+        while at < end {
+            let top = ui.cursor().top();
+            if let Some(row) = frame.row.filter(|row| *row > 0.0) {
+                if top >= frame.visible.max {
+                    ui.allocate_space(egui::vec2(0.0, (end - at) as f32 * row - spacing));
+                    break;
+                }
+                if top + row <= frame.visible.min {
+                    let above = (((frame.visible.min - top) / row).ceil() as usize).min(end - at);
+                    ui.allocate_space(egui::vec2(0.0, above as f32 * row - spacing));
+                    at += above;
+                    continue;
+                }
+            }
+            let before = ui.cursor().top();
+            show_node(ui, scans, &nodes[at], frame);
+            frame.row = Some(ui.cursor().top() - before);
+            at += 1;
+        }
+        next = end;
+    }
+}
+
+/// The index just past the run of keys that starts at `first`: a run has rows of one height, so
+/// the frame can keep their space in one step instead of walking them.
+fn key_run_end(nodes: &[KeyNode], first: usize) -> usize {
+    nodes[first..]
+        .iter()
+        .position(|node| !matches!(node, KeyNode::Key { .. }))
+        .map_or(nodes.len(), |past| first + past)
+}
+
 /// One row of the tree: a folder opens into its own children, a key shows its type and a click on
 /// its name opens the key.
 fn show_node(
     ui: &mut egui::Ui,
     scans: &HashMap<String, Loaded>,
-    node: KeyNode,
+    node: &KeyNode,
     frame: &mut Frame<'_>,
 ) {
     match node {
@@ -277,23 +356,29 @@ fn show_node(
             prefix,
             count,
         } => {
-            let response = egui::CollapsingHeader::new(folder_label(ui, &name, count))
-                .id_salt(("keys", &prefix))
-                .show(ui, |ui| show_level(ui, scans, &prefix, frame));
+            let response = egui::CollapsingHeader::new(folder_label(ui, name, *count))
+                .id_salt(("keys", prefix))
+                .show(ui, |ui| show_level(ui, scans, prefix, frame));
             if response.header_response.changed()
-                && matches!(scans.get(&prefix), Some(Loaded::Failed(_)))
+                && matches!(scans.get(prefix), Some(Loaded::Failed(_)))
             {
-                frame.wanted.push(prefix);
+                frame.wanted.push(prefix.clone());
             }
         }
         KeyNode::Key { name, key, kind } => {
             ui.horizontal(|ui| {
-                let response = ui.add(egui::Label::new(name).sense(egui::Sense::click()));
+                // One line per key: the rows a frame skips take the height of the rows it drew,
+                // which only holds while every key row has that height.
+                let response = ui.add(
+                    egui::Label::new(name)
+                        .truncate()
+                        .sense(egui::Sense::click()),
+                );
                 if response.clicked() {
-                    frame.actions.push(KeyTreeAction::Open(key));
+                    frame.actions.push(KeyTreeAction::Open(key.clone()));
                 }
                 if !kind.is_empty() {
-                    ui.weak(kind);
+                    ui.weak(kind.as_str());
                 }
             });
         }
