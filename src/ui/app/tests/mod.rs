@@ -905,6 +905,7 @@ mod aggregate;
 mod ai;
 mod catalog;
 mod connection;
+mod details;
 mod diag;
 mod env;
 mod es;

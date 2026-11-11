@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use crate::conn::config::{ConnConfig, DbKey};
-use crate::db::catalog::{CatalogObject, Item, Node};
+use crate::db::catalog::{CatalogObject, Item, Node, TableDetails};
 use crate::engine::health::Health;
 use crate::model::result::{ColumnMeta, ResultSet};
 
@@ -48,6 +48,18 @@ pub enum Command {
         schema: String,
         /// The object itself.
         object: String,
+    },
+    /// Ask for the columns, indexes, keys, triggers and size of one table, answered under
+    /// `request_id`.
+    TableDetails {
+        /// Identifies this request so the UI can match its answer to the tab that asked.
+        request_id: u64,
+        /// The database the table lives in, named the way the server names it.
+        database: String,
+        /// The schema of the table.
+        schema: String,
+        /// The table itself.
+        table: String,
     },
     /// Ask for every object and column of a database, for completion and quick search.
     LoadCatalog {
@@ -158,6 +170,20 @@ pub enum Event {
     },
     /// Asking for the source of one object failed.
     DefinitionFailed {
+        /// Request this answers.
+        request_id: u64,
+        /// Message to show the user.
+        message: String,
+    },
+    /// The details of one table.
+    TableDetails {
+        /// Request this answers.
+        request_id: u64,
+        /// What the server knows of the table.
+        details: Box<TableDetails>,
+    },
+    /// Asking for the details of one table failed.
+    TableDetailsFailed {
         /// Request this answers.
         request_id: u64,
         /// Message to show the user.

@@ -562,8 +562,7 @@ fn detail_triggers_query(database: &str) -> String {
 }
 
 /// Whether the login may read `sys.dm_db_partition_stats` of the database in `@P1`: `1` or `0`.
-const SIZE_PERMISSION: &str =
-    "SELECT CAST(ISNULL(HAS_PERMS_BY_NAME(@P1, 'DATABASE', 'VIEW DATABASE STATE'), 0) \
+const SIZE_PERMISSION: &str = "SELECT CAST(ISNULL(HAS_PERMS_BY_NAME(@P1, 'DATABASE', 'VIEW DATABASE STATE'), 0) \
      AS nvarchar(1))";
 
 /// Rows, data megabytes and index megabytes of the object in `@P1`, from the partition statistics.

@@ -23,6 +23,7 @@ use crate::store::profiles::Profile;
 use crate::store::secrets::{self, SecretError};
 use crate::store::tabs::SavedTab;
 use crate::ui::ai_panel::AiPanel;
+use crate::ui::details_view::Details;
 use crate::ui::editor::EditorAction;
 use crate::ui::explorer::select_top_sql;
 use crate::ui::grid::Selection;
@@ -75,6 +76,8 @@ enum ResultsTab {
     Pinned(usize),
     /// The plans of the query the tab ran.
     Plan,
+    /// The details of the table the tab browses.
+    Details,
 }
 
 /// What the open run-gate question was asked for: a run, or the plan of a run that really happens.
@@ -211,6 +214,8 @@ pub struct App {
     /// The part of the buffer of the tab on screen its cursor selects: a range of characters, as
     /// egui held its cursor for the last frame the editor was drawn.
     editor_selection: Option<(usize, usize)>,
+    /// Id of the table details the app last asked for.
+    details_id: u64,
     /// Id of the definition the app last asked for; an answer under another id is stale.
     definition_id: u64,
     /// What the tab the last definition asked for is titled after.
@@ -407,6 +412,7 @@ impl App {
             diagnostics_dir: None,
             insert_at: 0,
             editor_selection: None,
+            details_id: 0,
             definition_id: 0,
             definition_title: None,
             definition_error: None,
@@ -547,6 +553,20 @@ impl App {
                 if request_id == self.definition_id {
                     self.definition_error = Some(message);
                 }
+                return;
+            }
+            Event::TableDetails {
+                request_id,
+                details,
+            } => {
+                self.file_details(request_id, Details::Ready(details));
+                return;
+            }
+            Event::TableDetailsFailed {
+                request_id,
+                message,
+            } => {
+                self.file_details(request_id, Details::Failed(message));
                 return;
             }
             // A result set belongs to the tab that ran the query: it opens there whichever tab the
@@ -1001,7 +1021,7 @@ fn set_of(tab: &Tab, slot: ResultsTab) -> Option<&ResultSet> {
     match slot {
         ResultsTab::Set(index) => tab.sets.get(index),
         ResultsTab::Pinned(index) => tab.pinned.get(index).map(|(_, set)| set),
-        ResultsTab::Plan => None,
+        ResultsTab::Plan | ResultsTab::Details => None,
     }
 }
 
@@ -1012,7 +1032,7 @@ fn slot_index(tab: &Tab, slot: ResultsTab) -> usize {
     match slot {
         ResultsTab::Set(index) => index,
         ResultsTab::Pinned(index) => tab.sets.len() + index,
-        ResultsTab::Plan => 0,
+        ResultsTab::Plan | ResultsTab::Details => 0,
     }
 }
 
@@ -1138,6 +1158,7 @@ impl eframe::App for App {
 mod aggregate;
 mod ai;
 mod connection;
+mod details;
 mod diag;
 mod export;
 mod filter;

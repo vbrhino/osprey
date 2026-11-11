@@ -266,6 +266,10 @@ fn failure_of(cmd: &Command, message: String) -> Option<Event> {
             request_id: *request_id,
             message,
         }),
+        Command::TableDetails { request_id, .. } => Some(Event::TableDetailsFailed {
+            request_id: *request_id,
+            message,
+        }),
         Command::UseDatabase(database) | Command::LoadCatalog { database } => {
             Some(Event::UseFailed {
                 database: database.clone(),
@@ -540,6 +544,35 @@ async fn handle(
                 let answer = match read {
                     Ok(text) => Event::Definition { request_id, text },
                     Err(message) => Event::DefinitionFailed {
+                        request_id,
+                        message: checked(slot, message).await,
+                    },
+                };
+                uplink.send(answer)
+            }
+        },
+        Command::TableDetails {
+            request_id,
+            database,
+            schema,
+            table,
+        } => match slot.open() {
+            None => uplink.send(Event::TableDetailsFailed {
+                request_id,
+                message: "not connected".to_owned(),
+            }),
+            Some(connection) => {
+                let read = match reader(connection).await {
+                    Ok(client) => catalog::table_details(client, &database, &schema, &table).await,
+                    Err(message) => Err(message),
+                };
+                forget_failed_reader(connection, &read);
+                let answer = match read {
+                    Ok(details) => Event::TableDetails {
+                        request_id,
+                        details: Box::new(details),
+                    },
+                    Err(message) => Event::TableDetailsFailed {
                         request_id,
                         message: checked(slot, message).await,
                     },

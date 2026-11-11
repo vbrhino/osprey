@@ -11,7 +11,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use mssql_ui::conn::config::ConnConfig;
-use mssql_ui::db::catalog::{CatalogObject, Item, Node, ObjectKind};
+use mssql_ui::db::catalog::{CatalogObject, Item, Node, ObjectKind, TableDetails};
 use mssql_ui::db::protocol::{Command, Event};
 use mssql_ui::db::worker::{WorkerHandle, spawn};
 use mssql_ui::diag;
@@ -38,6 +38,8 @@ const CANCEL_WITHIN: Duration = Duration::from_secs(2);
 const STARTED: Duration = Duration::from_millis(250);
 /// The login the failed-reconnect test disconnects from the server while its query runs.
 const CANCEL_DISCONNECT_LOGIN: &str = "mssql_ui_live_cancel_disconnect";
+/// The login without `VIEW DATABASE STATE` that reads the details of a table.
+const DETAILS_LOGIN: &str = "mssql_ui_live_details";
 /// The login the reconnect test shuts out of the database its query ran in.
 const CANCEL_CONTEXT_LOGIN: &str = "mssql_ui_live_cancel_context";
 /// The chunk size the worker batches at, `CHUNK_ROWS` in `db::worker`.
@@ -193,6 +195,43 @@ fn definition(
         })
         .unwrap();
     worker.events.recv_timeout(QUERY_WITHIN).unwrap()
+}
+
+/// Sends one `TableDetails` and returns what answers it, checked to answer the request it was asked
+/// under: the tab files an answer under the request id it waits for.
+fn table_details(
+    worker: &WorkerHandle,
+    request_id: u64,
+    database: &str,
+    schema: &str,
+    table: &str,
+) -> Result<TableDetails, String> {
+    worker
+        .commands
+        .send(Command::TableDetails {
+            request_id,
+            database: database.to_owned(),
+            schema: schema.to_owned(),
+            table: table.to_owned(),
+        })
+        .unwrap();
+    match worker.events.recv_timeout(QUERY_WITHIN).unwrap() {
+        Event::TableDetails {
+            request_id: id,
+            details,
+        } => {
+            assert_eq!(id, request_id, "answered under another request id");
+            Ok(*details)
+        }
+        Event::TableDetailsFailed {
+            request_id: id,
+            message,
+        } => {
+            assert_eq!(id, request_id, "failed under another request id");
+            Err(message)
+        }
+        other => panic!("expected TableDetails, got {other:?}"),
+    }
 }
 
 /// The source a `Definition` carries, checked to answer the request it was asked under: the pane
@@ -2668,4 +2707,103 @@ fn blocking_puts_the_sleeping_head_blocker_first_and_its_waiter_under_it() {
         Some(format!("    {blocked_spid}").as_str())
     );
     assert_eq!(value(waiter, "blocked_by"), Some(holder_spid.as_str()));
+}
+
+// The details of the demo table are read from the server, not guessed: its identity column, its
+// index, the key it has and the key a table has on it, and a row count that is there.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD, and examples/seed_fixtures"]
+fn the_details_of_demo_shop_orders_come_from_the_catalog() {
+    let worker = connected_worker();
+
+    let details = table_details(&worker, 4, "demo_shop", "sales", "orders").unwrap();
+
+    let columns: Vec<_> = details.columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(columns, ["id", "customer_id", "ordered_at", "status"]);
+    assert!(details.columns[0].identity && !details.columns[1].identity);
+    assert!(
+        details
+            .indexes
+            .iter()
+            .any(|index| index.name == "ix_orders_customer" && index.keys == ["customer_id"]),
+        "indexes: {:?}",
+        details.indexes
+    );
+    assert_eq!(details.references.len(), 1);
+    assert_eq!(details.references[0].table, "sales.customers");
+    assert_eq!(
+        details.references[0].pairs,
+        [("customer_id".to_owned(), "id".to_owned())]
+    );
+    assert!(
+        details
+            .referenced_by
+            .iter()
+            .any(|key| key.table == "sales.order_lines"),
+        "referenced by: {:?}",
+        details.referenced_by
+    );
+    assert!(details.size.rows.is_some_and(|rows| rows > 0));
+    assert!(details.size.data_mb.is_some(), "sa may view database state");
+}
+
+// A composite key shown as one pair, or an included column shown as a key, misdescribes the table;
+// a login without VIEW DATABASE STATE gets a row count and no sizes instead of an error.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn a_composite_key_keeps_every_pair_and_a_login_without_database_state_still_gets_a_row_count() {
+    let worker = connected_worker();
+    create_live_database(&worker);
+    scratch_login(&worker, DETAILS_LOGIN);
+    for sql in [
+        "IF OBJECT_ID('dbo.d_child') IS NOT NULL BEGIN DROP TABLE dbo.d_child END",
+        "IF OBJECT_ID('dbo.d_parent') IS NOT NULL BEGIN DROP TABLE dbo.d_parent END",
+        "CREATE TABLE dbo.d_parent (a int not null, b int not null, PRIMARY KEY (a, b))",
+        "CREATE TABLE dbo.d_child (x int not null, y int not null, z int null, \
+         FOREIGN KEY (x, y) REFERENCES dbo.d_parent (a, b))",
+        "CREATE INDEX ix_d_child ON dbo.d_child (x) INCLUDE (z)",
+        "INSERT dbo.d_parent VALUES (1, 1), (2, 2)",
+        &format!("IF USER_ID('{DETAILS_LOGIN}') IS NOT NULL BEGIN DROP USER [{DETAILS_LOGIN}] END"),
+        &format!("CREATE USER [{DETAILS_LOGIN}] FOR LOGIN [{DETAILS_LOGIN}]"),
+        &format!("GRANT SELECT ON dbo.d_parent TO [{DETAILS_LOGIN}]"),
+    ] {
+        let events = run_query(&worker, sql);
+        assert!(
+            matches!(events.last(), Some(Event::QueryDone { .. })),
+            "could not prepare {sql}: {events:?}"
+        );
+    }
+
+    let details = table_details(&worker, 1, LIVE_DATABASE, "dbo", "d_child").unwrap();
+    assert_eq!(details.references.len(), 1, "{:?}", details.references);
+    assert_eq!(
+        details.references[0].pairs,
+        [
+            ("x".to_owned(), "a".to_owned()),
+            ("y".to_owned(), "b".to_owned())
+        ]
+    );
+    let index = details
+        .indexes
+        .iter()
+        .find(|index| index.name == "ix_d_child")
+        .unwrap();
+    assert_eq!(
+        (index.keys.as_slice(), index.includes.as_slice()),
+        (["x".to_owned()].as_slice(), ["z".to_owned()].as_slice())
+    );
+    let parent = table_details(&worker, 2, LIVE_DATABASE, "dbo", "d_parent").unwrap();
+    assert_eq!(parent.size.rows, Some(2));
+    assert_eq!(parent.referenced_by[0].pairs.len(), 2);
+
+    let mut config = live_server();
+    config.user = DETAILS_LOGIN.to_owned();
+    let limited = connected(config);
+    let limited_details = table_details(&limited, 3, LIVE_DATABASE, "dbo", "d_parent").unwrap();
+    assert_eq!(limited_details.size.rows, Some(2));
+    assert_eq!(limited_details.size.data_mb, None);
+    assert_eq!(limited_details.size.index_mb, None);
+    drop(limited);
+    run_query(&worker, &format!("DROP USER [{DETAILS_LOGIN}]"));
+    drop_scratch_login(&worker, DETAILS_LOGIN);
 }

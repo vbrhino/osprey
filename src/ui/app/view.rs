@@ -7,6 +7,7 @@ use egui::RichText;
 use crate::db::protocol::Command;
 use crate::store::profiles::{Environment, Profile};
 use crate::ui::conn_tree;
+use crate::ui::details_view::{Details, show_details};
 use crate::ui::filter_bar::{FilterBarAction, show_filter_bar};
 use crate::ui::grid::{GridAction, GridView, column_widths, show_grid};
 use crate::ui::health_widget::show_health;
@@ -81,6 +82,9 @@ pub(super) const CANCEL: &str = "Cancel";
 /// Tab of the results area that shows the execution plans of the query.
 pub(super) const PLAN_TAB: &str = "Plan";
 
+/// Label of the tab that shows the details of a table.
+const DETAILS_TAB: &str = "Details";
+
 /// What the status line says about a query whose cancel the DB thread has not answered yet.
 pub(super) const CANCELLING: &str = "cancelling…";
 
@@ -136,6 +140,9 @@ impl App {
         }));
         if !tab.plans.is_empty() {
             slots.push((ResultsTab::Plan, PLAN_TAB.to_owned()));
+        }
+        if tab.table.is_some() {
+            slots.push((ResultsTab::Details, DETAILS_TAB.to_owned()));
         }
         slots
     }
@@ -493,6 +500,12 @@ impl App {
         if let Some(slot) = chosen {
             self.tab = slot;
         }
+        if self.tab == ResultsTab::Details && self.tabs.active().table.is_none() {
+            self.tab = ResultsTab::Set(0);
+        }
+        if self.tab == ResultsTab::Details {
+            self.load_details();
+        }
         if let Some(index) = unpinned {
             self.tabs.active().pinned.remove(index);
             // Every pinned set after the one gone shifts its slot, and with it its widths and its
@@ -527,6 +540,15 @@ impl App {
                     self.explain_plan_with_ai(&plan);
                 }
             }
+            ResultsTab::Details => match &self.tabs.active().details {
+                Some(Details::Ready(details)) => show_details(ui, details),
+                Some(Details::Failed(message)) => {
+                    ui.colored_label(ui.visuals().error_fg_color, message);
+                }
+                Some(Details::Loading(_)) | None => {
+                    ui.spinner();
+                }
+            },
             ResultsTab::Set(_) | ResultsTab::Pinned(_) => self.show_slot(ui, self.tab),
         }
     }

@@ -7,6 +7,7 @@ use crate::model::plan::Plan;
 use crate::model::result::ResultSet;
 use crate::sql::table_query::TableQuery;
 use crate::store::tabs::SavedTab;
+use crate::ui::details_view::Details;
 use crate::ui::editor::Editor;
 use crate::ui::icons;
 use crate::ui::session::Status;
@@ -65,6 +66,9 @@ pub struct Tab {
     /// How this tab shows its rows: the column it sorts on, whether that descends, and the order
     /// the rows of its sets are drawn and copied and exported in.
     pub order: Option<(usize, bool, Vec<u32>)>,
+    /// What the details view of this table tab holds; None until the view is opened for the first
+    /// time.
+    pub details: Option<Details>,
 }
 
 impl Tab {
@@ -220,6 +224,7 @@ impl Tabs {
             key: None,
             index: None,
             order: None,
+            details: None,
         }
     }
 
@@ -320,6 +325,13 @@ impl Tabs {
             .find(|(owner, _, running)| *owner == profile_id && *running == query_id)?
             .1;
         self.tabs.get_mut(index)
+    }
+
+    /// The tab waiting for the details it asked for under `request_id`.
+    pub fn awaiting_details(&mut self, request_id: u64) -> Option<&mut Tab> {
+        self.tabs
+            .iter_mut()
+            .find(|tab| tab.details == Some(Details::Loading(request_id)))
     }
 
     /// The query `profile_id` runs is over: no tab of that connection runs.
