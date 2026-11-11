@@ -11,6 +11,7 @@ use crate::sql::lex::{Token, TokenKind, tokenize};
 use crate::ui::cell_view::show_cell;
 use crate::ui::icons;
 
+use super::plan_file::SAVE_PLAN;
 use super::sort::{display_rows, order_of, source_row};
 use super::{App, ResultsTab, set_of, slot_index};
 
@@ -75,6 +76,12 @@ impl App {
     /// the menus are not drawn.
     pub(super) fn show_result_menus(&mut self, ui: &mut egui::Ui) {
         if set_of(self.tabs.active(), self.tab).is_none() {
+            if self.tab == ResultsTab::Plan
+                && self.plan_is_savable()
+                && ui.button(SAVE_PLAN).clicked()
+            {
+                self.save_plan_dialog();
+            }
             return;
         }
         let mut asked_export = None;
