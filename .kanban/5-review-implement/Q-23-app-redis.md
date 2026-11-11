@@ -47,3 +47,4 @@ As a user, I want Redis profiles next to my SQL Server profiles, browsing keys a
 - 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-11 07:13 kanban-flow: implement on local
 - 2026-11-11 07:38 kanban-flow: facets accept after 3 round(s) on local; merged; functional review: overseer
+- 2026-11-11 overseer: code-level functional review ok (851 unit, 43 live SQL, 16 live Redis green); waits for the live GUI check with the user (AC 6).
