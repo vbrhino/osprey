@@ -163,6 +163,26 @@ pub enum Event {
         /// Its objects, in the order the server listed them.
         objects: Vec<CatalogObject>,
     },
+    /// The keys under one prefix of a key-value store.
+    KeysScanned {
+        /// Request this answers.
+        request_id: u64,
+        /// The prefix these keys share.
+        prefix: String,
+        /// The keys, sorted by name; `detail` is the type of the key.
+        keys: Vec<Item>,
+        /// Whether the scan walked the whole keyspace to get here.
+        complete: bool,
+    },
+    /// Listing the keys under one prefix failed.
+    ScanFailed {
+        /// Request this answers.
+        request_id: u64,
+        /// The prefix that could not be listed.
+        prefix: String,
+        /// Message to show the user.
+        message: String,
+    },
 }
 
 /// Collects rows into chunks; a chunk is ready at `max_rows` rows or `max_age` after its first row.
