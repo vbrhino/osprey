@@ -14,6 +14,8 @@ use mssql_ui::conn::config::ConnConfig;
 use mssql_ui::db::catalog::{CatalogObject, Item, Node, ObjectKind};
 use mssql_ui::db::protocol::{Command, Event};
 use mssql_ui::db::worker::{WorkerHandle, spawn};
+use mssql_ui::diag;
+use mssql_ui::engine::Kind;
 use mssql_ui::model::result::{ColumnMeta, ResultSet};
 
 /// How long the server may take for one query, and how long it is given to stay silent.
@@ -2342,4 +2344,169 @@ fn disconnecting_a_lost_connection_does_not_reopen_it() {
         matches!(events.as_slice(), [Event::QueryFailed { message, .. }] if message == "not connected"),
         "the closed link reopened: {events:?}"
     );
+}
+
+/// The table the blocking test holds a row lock on.
+const BLOCKING_TABLE: &str = "tempdb.dbo.mssql_ui_live_blocking";
+/// How often a diagnostic is run before the session it looks for is given up on.
+const DIAGNOSTIC_TRIES: usize = 10;
+/// How long to wait between two runs of a diagnostic.
+const DIAGNOSTIC_PAUSE: Duration = Duration::from_millis(300);
+
+/// The text of the bundled SQL Server diagnostic titled `title`.
+fn diagnostic(title: &str) -> String {
+    diag::load(Kind::Mssql, None)
+        .into_iter()
+        .find(|script| script.title == title)
+        .map(|script| script.text)
+        .unwrap_or_else(|| panic!("no bundled diagnostic titled {title}"))
+}
+
+/// The session id the server gave `worker`'s connection.
+fn spid_of(worker: &WorkerHandle) -> String {
+    let events = run_query(worker, "SELECT @@SPID AS spid");
+    chunk_of(&events, 0)
+        .cell(0, 0)
+        .expect("a session id")
+        .to_owned()
+}
+
+/// The rows of the first set of `events`, each as (column name, cell) pairs; none when the query
+/// returned no row.
+fn rows_of(events: &[Event]) -> Vec<Vec<(String, Option<String>)>> {
+    assert!(
+        matches!(events.last(), Some(Event::QueryDone { .. })),
+        "the diagnostic ran: {events:?}"
+    );
+    let Some(rows) = events.iter().find_map(|event| match event {
+        Event::Rows {
+            set_index: 0, rows, ..
+        } => Some(rows),
+        _ => None,
+    }) else {
+        return Vec::new();
+    };
+    (0..rows.row_count())
+        .map(|row| {
+            rows.columns()
+                .iter()
+                .enumerate()
+                .map(|(col, meta)| (meta.name.clone(), rows.cell(row, col).map(str::to_owned)))
+                .collect()
+        })
+        .collect()
+}
+
+/// The cell of `column` in `row`.
+fn value<'a>(row: &'a [(String, Option<String>)], column: &str) -> Option<&'a str> {
+    row.iter()
+        .find(|(name, _)| name == column)
+        .unwrap_or_else(|| panic!("no column {column} in {row:?}"))
+        .1
+        .as_deref()
+}
+
+/// Runs the diagnostic `script` on `worker` until a row of session `spid` shows up; its rows then.
+fn run_until_listed(
+    worker: &WorkerHandle,
+    script: &str,
+    spid: &str,
+) -> Vec<Vec<(String, Option<String>)>> {
+    for _ in 0..DIAGNOSTIC_TRIES {
+        let rows = rows_of(&run_query(worker, script));
+        if rows.iter().any(|row| value(row, "session") == Some(spid)) {
+            return rows;
+        }
+        std::thread::sleep(DIAGNOSTIC_PAUSE);
+    }
+    panic!("session {spid} never showed up");
+}
+
+// Activity has to see the other sessions, with what they wait on, and mark the app's own: a
+// script reading only its own request, or `is_me` on the wrong row, shows the DBA nothing useful.
+// It runs on a read-only connection, as a diagnostic does on a read-only profile.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn activity_lists_a_waiting_session_and_marks_its_own() {
+    let waiter = connected_worker();
+    let waiter_spid = spid_of(&waiter);
+    let reader = read_only_worker();
+    let reader_spid = spid_of(&reader);
+    send_query(&waiter, "WAITFOR DELAY '00:00:05'", false);
+
+    let rows = run_until_listed(&reader, &diagnostic("Activity"), &waiter_spid);
+    collect(&waiter, QUERY_WITHIN);
+
+    let waiting = rows
+        .iter()
+        .find(|row| value(row, "session") == Some(waiter_spid.as_str()))
+        .expect("the waiting session");
+    assert_eq!(value(waiting, "wait_type"), Some("WAITFOR"));
+    assert_eq!(value(waiting, "command"), Some("WAITFOR"));
+    assert!(
+        value(waiting, "statement_text").is_some_and(|text| text.contains("WAITFOR DELAY")),
+        "{waiting:?}"
+    );
+    assert_eq!(value(waiting, "is_me"), Some("0"));
+    let mine: Vec<Option<&str>> = rows
+        .iter()
+        .filter(|row| value(row, "is_me") == Some("1"))
+        .map(|row| value(row, "session"))
+        .collect();
+    assert_eq!(mine, [Some(reader_spid.as_str())]);
+}
+
+// Blocking has to put the head blocker first and its waiter under it, indented: a head blocker
+// that sleeps with its transaction open has no request, so without its input buffer the row that
+// matters most says nothing about what it sent.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn blocking_puts_the_sleeping_head_blocker_first_and_its_waiter_under_it() {
+    let holder = connected_worker();
+    let holder_spid = spid_of(&holder);
+    run_query(
+        &holder,
+        &format!(
+            "IF OBJECT_ID('{BLOCKING_TABLE}') IS NULL \
+             BEGIN CREATE TABLE {BLOCKING_TABLE} (id int); INSERT {BLOCKING_TABLE} VALUES (1); END"
+        ),
+    );
+    let held = run_query(
+        &holder,
+        &format!("BEGIN TRAN; UPDATE {BLOCKING_TABLE} SET id = id + 1;"),
+    );
+    assert!(
+        matches!(held.last(), Some(Event::QueryDone { .. })),
+        "{held:?}"
+    );
+    let blocked = connected_worker();
+    let blocked_spid = spid_of(&blocked);
+    send_query(
+        &blocked,
+        &format!("SET LOCK_TIMEOUT 20000; SELECT id FROM {BLOCKING_TABLE}"),
+        false,
+    );
+
+    let reader = read_only_worker();
+    let rows = run_until_listed(&reader, &diagnostic("Blocking"), &blocked_spid);
+    run_query(&holder, "ROLLBACK");
+    collect(&blocked, QUERY_WITHIN);
+    run_query(&holder, &format!("DROP TABLE {BLOCKING_TABLE}"));
+
+    let head = &rows[0];
+    assert_eq!(value(head, "chain"), Some(holder_spid.as_str()));
+    assert_eq!(value(head, "blocked_by"), None);
+    assert_eq!(value(head, "status"), Some("sleeping"));
+    // the input buffer holds the last batch the session sent, here the worker's own context probe
+    // after the UPDATE; the request-only text of a sleeping session is NULL.
+    assert!(value(head, "statement_text").is_some(), "{head:?}");
+    let waiter = rows
+        .iter()
+        .find(|row| value(row, "session") == Some(blocked_spid.as_str()))
+        .expect("the blocked session");
+    assert_eq!(
+        value(waiter, "chain"),
+        Some(format!("    {blocked_spid}").as_str())
+    );
+    assert_eq!(value(waiter, "blocked_by"), Some(holder_spid.as_str()));
 }
