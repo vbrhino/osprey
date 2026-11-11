@@ -7,6 +7,7 @@ use crate::conn::config::DbKey;
 use crate::db::catalog::Item;
 use crate::db::protocol::Command;
 use crate::engine::Kind;
+use crate::es::profile::with_profile;
 use crate::kv::memory::DEFAULT_SAMPLE;
 use crate::kv::protocol::KvCommand;
 use crate::sql::table_query::Filter;
@@ -342,9 +343,14 @@ impl App {
         }
         self.clear_results();
         self.query_sql = Some(sql.clone());
+        let sent = if self.profile_search && self.kind(profile_id) == Kind::Elastic {
+            with_profile(&sql)
+        } else {
+            sql
+        };
         let stopped = self
             .link(profile_id)
-            .is_some_and(|link| !link.backend.execute(query_id, sql, allow_write));
+            .is_some_and(|link| !link.backend.execute(query_id, sent, allow_write));
         if stopped {
             self.thread_stopped(profile_id);
         }

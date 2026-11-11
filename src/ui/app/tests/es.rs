@@ -386,3 +386,30 @@ fn the_es_bar_names_the_default_index_without_a_database_picker() {
         "no picker opens: {drawn:?}"
     );
 }
+
+// The Profile toggle changes what is sent, never what the user typed: the editor text and the log keep the
+// request as written, and only an Elasticsearch connection offers the toggle.
+#[test]
+fn the_profile_toggle_profiles_the_sent_search_and_leaves_the_editor_text() {
+    let (mut app, workers) = app_on_es_workers();
+    let (sent, _events, _cancel) = open_es(&mut app, &workers, es_profile(31, true));
+    app.tabs.active().editor.text = "GET /orders/_search".to_owned();
+    let drawn = texts(|ui| app.show_editor_bar(ui));
+    assert!(drawn.iter().any(|shown| shown == "Profile"), "{drawn:?}");
+
+    app.profile_search = true;
+    app.run("GET /orders/_search".to_owned());
+
+    let (script, _) = sent_es_execute(&sent).expect("the search reached the thread");
+    let requests = crate::es::console::parse_console(&script).expect("a console script");
+    assert_eq!(requests[0].body.as_deref(), Some("{\"profile\":true}"));
+    assert_eq!(app.tabs.active().editor.text, "GET /orders/_search");
+    let entries = store(&app)
+        .history(&es_key(), "", 10)
+        .expect("the query log");
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry.sql == "GET /orders/_search")
+    );
+}

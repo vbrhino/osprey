@@ -5,11 +5,21 @@ use std::fmt::Write as _;
 use serde_json::{Map, Value};
 
 use crate::es::console::EsRequest;
+use crate::es::profile::{asks_profile, profile_set};
 use crate::model::result::{ColumnMeta, ResultSet};
 
 /// The JSON response to `req` as result sets: hits, one set per aggregation, `_cat` arrays,
 /// SQL / ES|QL columnar answers, else `path`,`value` leaves.
-pub fn shape(_req: &EsRequest, body: &Value) -> Vec<ResultSet> {
+pub fn shape(req: &EsRequest, body: &Value) -> Vec<ResultSet> {
+    let mut sets = shape_body(body);
+    if asks_profile(req) {
+        sets.push(profile_set(body));
+    }
+    sets
+}
+
+/// The sets of a JSON response, whatever asked for it.
+fn shape_body(body: &Value) -> Vec<ResultSet> {
     match body {
         Value::Object(fields) => object_sets(body, fields),
         Value::Array(items) if items.iter().any(Value::is_object) => vec![object_rows(items)],
@@ -593,6 +603,22 @@ mod tests {
         assert_eq!(names(&sets[0]), [("a", "long"), ("o", "keyword")]);
         assert_eq!(sets[0].cell(0, 1), Some(r#"{"k":[1]}"#));
         assert_eq!(sets[0].cell(1, 0), None);
+    }
+
+    // A search that asked for its profile gets the profile set after its hits; one that did not gets no
+    // extra set, so ordinary searches look as before.
+    #[test]
+    fn a_profiled_search_adds_the_profile_set_after_the_hits() {
+        let req = |body: Option<&str>| EsRequest {
+            method: Method::Post,
+            path: "/orders/_search".to_owned(),
+            body: body.map(str::to_owned),
+        };
+        let body = json!({"hits": {"hits": [{"_id": "1"}]}});
+        assert_eq!(shape(&req(Some("{\"profile\":true}")), &body).len(), 2);
+        let sets = shape(&req(Some("{\"profile\":true}")), &body);
+        assert_eq!(sets[1].columns()[0].name, "message");
+        assert_eq!(shape(&req(Some("{}")), &body).len(), 1);
     }
 
     /// The 400 body a live Elasticsearch 9.5 sends when nothing is unassigned.
