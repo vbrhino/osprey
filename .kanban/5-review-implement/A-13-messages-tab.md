@@ -42,3 +42,4 @@ As a developer, I want PRINT output and row counts, so that I see what a script 
 - 2026-11-11 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-11 23:23 kanban-flow: implement on sonnet
+- 2026-11-11 23:28 kanban-flow: STOPPED for the overseer: implement ended rc=4 (blocked)
