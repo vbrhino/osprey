@@ -428,6 +428,7 @@ mod tests {
             (40.0, Level::Ok),
             (80.0, Level::Ok),
             (85.0, Level::Warn),
+            (95.0, Level::Warn),
             (96.0, Level::Bad),
         ] {
             let mut raw = healthy();
@@ -475,19 +476,115 @@ mod tests {
         assert_eq!(level_of(&assess(&raw), "Blocked"), Level::Warn);
     }
 
-    // The pill shows the most severe item, and the free space of the fullest volume when nothing
-    // is wrong; a headline that showed the first warning would hide a bad figure behind it.
-    #[test]
-    fn the_headline_is_the_most_severe_item_else_the_disk() {
-        assert_eq!(assess(&healthy()).headline, "disk 72 % free");
+    fn volume(mount: &str, free_gb: u64) -> Volume {
+        Volume {
+            mount: mount.to_owned(),
+            total: 100 * GB,
+            free: free_gb * GB,
+        }
+    }
 
+    // The pill shows the most severe item, not the first one at warn or worse: the warn disk comes
+    // before the bad log in display order and must lose to it.
+    #[test]
+    fn the_headline_is_the_most_severe_item() {
         let mut raw = healthy();
-        raw.blocked = Ok(2);
+        raw.volumes = Ok(vec![volume("/data", 15)]);
+        assert_eq!(assess(&raw).headline, "disk /data 15 % free of 100,0 GB");
+
         raw.log = Ok(LogUsage {
             total: GB,
             used_percent: 96.0,
         });
         assert_eq!(assess(&raw).headline, "log 96 % used of 1,0 GB");
+    }
+
+    // With nothing wrong the pill shows the fullest volume, whatever its place in the list; the
+    // volumes are listed by mount point.
+    #[test]
+    fn the_healthy_headline_is_the_least_free_volume_and_volumes_list_in_order() {
+        let mut raw = healthy();
+        raw.volumes = Ok(vec![volume("/a", 90), volume("/b", 40), volume("/c", 60)]);
+        let health = assess(&raw);
+
+        assert_eq!(health.headline, "disk 40 % free");
+        assert_eq!(health.items[1].label, "Disk /a");
+        assert_eq!(health.items[3].label, "Disk /c");
+    }
+
+    // A server that cannot say where its files live or what was backed up must not hide the other
+    // figures, nor invent a disk figure for the pill.
+    #[test]
+    fn refused_disk_and_backups_leave_the_other_items_and_say_so_in_the_headline() {
+        let mut raw = healthy();
+        raw.volumes = Err("needs VIEW SERVER STATE".to_owned());
+        raw.backups = Err("needs SELECT".to_owned());
+        let health = assess(&raw);
+
+        assert_eq!(health.headline, "disk n/a");
+        assert_eq!(level_of(&health, "Disk"), Level::Unknown);
+        assert_eq!(level_of(&health, "Backups"), Level::Unknown);
+        assert_eq!(level_of(&health, "Log"), Level::Ok);
+        assert_eq!(level_of(&health, "Recovery model"), Level::Ok);
+    }
+
+    // Without a known recovery model a stale log backup cannot be judged, and a database never
+    // backed up says "never" instead of a number.
+    #[test]
+    fn backup_ages_read_as_hours_days_or_never_and_wait_for_the_recovery_model() {
+        let mut raw = healthy();
+        raw.recovery = Err("needs VIEW ANY DEFINITION".to_owned());
+        raw.backups = Ok(Backups {
+            full_hours_ago: None,
+            log_hours_ago: Some(30),
+        });
+        let health = assess(&raw);
+        let value_of = |label: &str| {
+            health
+                .items
+                .iter()
+                .find(|item| item.label == label)
+                .map(|item| item.value.clone())
+        };
+        assert_eq!(value_of("Last full backup").as_deref(), Some("never"));
+        assert_eq!(value_of("Last log backup").as_deref(), Some("30 h ago"));
+        assert_eq!(level_of(&health, "Last log backup"), Level::Ok);
+
+        raw.backups = Ok(Backups {
+            full_hours_ago: Some(72),
+            log_hours_ago: Some(1),
+        });
+        let health = assess(&raw);
+        assert_eq!(
+            health
+                .items
+                .iter()
+                .find(|item| item.label == "Last full backup")
+                .map(|item| item.value.as_str()),
+            Some("3 d ago")
+        );
+    }
+
+    // The uptime and an empty volume are shown to the user: a wrong unit step reads as the wrong
+    // age, and a volume of size 0 must not divide by zero into a bad level.
+    #[test]
+    fn uptime_steps_from_minutes_to_hours_to_days_and_an_empty_volume_is_not_bad() {
+        let uptime = |seconds: u64| {
+            let mut raw = healthy();
+            raw.uptime_seconds = Ok(seconds);
+            assess(&raw).items[0].value.clone()
+        };
+        assert_eq!(uptime(59 * 60), "59m");
+        assert_eq!(uptime(3 * 3_600 + 5 * 60), "3h 5m");
+        assert_eq!(uptime(2 * 86_400 + 4 * 3_600), "2d 4h");
+
+        let mut raw = healthy();
+        raw.volumes = Ok(vec![Volume {
+            mount: "/empty".to_owned(),
+            total: 0,
+            free: 0,
+        }]);
+        assert_eq!(level_of(&assess(&raw), "Disk"), Level::Ok);
     }
 
     // A figure the login may not read is an item of its own, and the other figures still report.

@@ -1135,6 +1135,17 @@ mod tests {
         );
     }
 
+    // A health pill waiting for an answer that never comes stays grey without a reason: without a
+    // connection the request has to be answered with a failure.
+    #[test]
+    fn health_without_a_connection_says_not_connected() {
+        let worker = spawn(|| {});
+        worker.commands.send(Command::Health).unwrap();
+
+        let event = worker.events.recv_timeout(ANSWER_WITHIN).unwrap();
+        assert!(matches!(event, Event::HealthFailed(message) if message == "not connected"));
+    }
+
     // Completion and quick search wait for a catalog that never arrives: a load that cannot be read
     // has no event of its own to fail with, so the database it could not read has to reach the UI.
     #[test]
