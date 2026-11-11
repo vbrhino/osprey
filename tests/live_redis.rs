@@ -3,6 +3,9 @@
 //! `cargo test --test live_redis -- --ignored`. These tests write and delete keys, so the port has
 //! to name a scratch server, never the default one.
 
+use std::fmt::Write as _;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::Duration;
 
@@ -11,7 +14,6 @@ use mssql_ui::db::catalog::Item;
 use mssql_ui::db::protocol::Event;
 use mssql_ui::kv::protocol::{KvCommand, KvConfig};
 use mssql_ui::kv::worker::{KvHandle, spawn};
-use mssql_ui::model::result::ResultSet;
 
 /// How long the server may take for one command.
 const QUERY_WITHIN: Duration = Duration::from_secs(10);
@@ -20,26 +22,44 @@ const QUERY_WITHIN: Duration = Duration::from_secs(10);
 const SILENCE: Duration = Duration::from_millis(300);
 /// The port Redis listens on by default: these tests write, so they never run against it.
 const DEFAULT_PORT: u16 = 6379;
+/// Keys one `MSET` or `UNLINK` line moves.
+const SEED_BATCH: usize = 1_000;
+/// Keys under one prefix for the scan that has to stop at the worker's limit of 10 000: enough that
+/// the limit is passed well before the cursor runs out.
+const SEED_LIMIT: usize = 12_000;
+/// Lines of `PING` the cancel test runs: enough that the flag lands long before the last one.
+const CANCEL_LINES: usize = 1_000;
+/// Keys under one prefix for the cancelled scan: enough rounds of `SCAN` that the flag lands between
+/// two of them.
+const SEED_CANCEL: usize = 5_000;
+/// Query ids: every query of this suite gets its own, so an event can be traced back to its query.
+static QUERY_ID: AtomicU64 = AtomicU64::new(1);
 
 /// The server these tests run against, named by the environment; None when they were not told which.
 fn live_server() -> Option<KvConfig> {
-    let port = std::env::var("REDIS_TEST_PORT").ok()?.parse::<u16>().ok()?;
-    if port == DEFAULT_PORT {
-        eprintln!("REDIS_TEST_PORT names the default Redis port, which is not a scratch server");
+    let Ok(port) = std::env::var("REDIS_TEST_PORT") else {
+        eprintln!("REDIS_TEST_PORT names no scratch Redis server: skipping");
         return None;
-    }
+    };
+    let port = port.parse::<u16>().expect("REDIS_TEST_PORT is not a port");
+    assert_ne!(
+        port, DEFAULT_PORT,
+        "REDIS_TEST_PORT names the default Redis port, which is not a scratch server"
+    );
     Some(KvConfig {
         host: std::env::var("REDIS_TEST_HOST").unwrap_or_else(|_| "127.0.0.1".to_owned()),
         port,
-        password: std::env::var("REDIS_TEST_PASSWORD").unwrap_or_default(),
+        password: std::env::var("REDIS_TEST_PASSWORD")
+            .expect("REDIS_TEST_PASSWORD names the password of the scratch server"),
         ..KvConfig::default()
     })
 }
 
-/// A Redis thread with a live connection, read-only as asked; None when no server was named.
-fn connected(read_only: bool) -> Option<KvHandle> {
+/// A Redis thread with a live connection, set up as asked; None when no server was named. A connect
+/// that fails is a failing test: the server was named.
+fn connected(setup: impl FnOnce(&mut KvConfig)) -> Option<KvHandle> {
     let mut cfg = live_server()?;
-    cfg.read_only = read_only;
+    setup(&mut cfg);
     let worker = spawn(|| {});
     worker.commands.send(KvCommand::Connect(cfg)).unwrap();
 
@@ -56,12 +76,12 @@ fn connected(read_only: bool) -> Option<KvHandle> {
     Some(worker)
 }
 
-/// Runs `script` and returns its events, which end in `QueryDone` or `QueryFailed`.
-fn run(worker: &KvHandle, query_id: u64, script: &str, allow_write: bool) -> Vec<Event> {
+/// Runs `script` as one query and returns its events, which end in `QueryDone` or `QueryFailed`.
+fn run(worker: &KvHandle, script: &str, allow_write: bool) -> Vec<Event> {
     worker
         .commands
         .send(KvCommand::Execute {
-            query_id,
+            query_id: QUERY_ID.fetch_add(1, Ordering::Relaxed),
             script: script.to_owned(),
             allow_write,
         })
@@ -85,12 +105,51 @@ fn run(worker: &KvHandle, query_id: u64, script: &str, allow_write: bool) -> Vec
 
 /// Runs `script` and keeps reading after it ended: a query that moved the session reports that
 /// behind its end event.
-fn run_moved(worker: &KvHandle, query_id: u64, script: &str, allow_write: bool) -> Vec<Event> {
-    let mut events = run(worker, query_id, script, allow_write);
+fn run_moved(worker: &KvHandle, script: &str, allow_write: bool) -> Vec<Event> {
+    let mut events = run(worker, script, allow_write);
     while let Ok(event) = worker.events.recv_timeout(SILENCE) {
         events.push(event);
     }
     events
+}
+
+/// The events of a query as one line each: the set it opens with its columns, the rows it ships with
+/// their cells, and the end with its total. One comparison pins the order of the events, the numbers
+/// of the sets, the columns of each set and the rows the query counted.
+fn outline(events: &[Event]) -> Vec<String> {
+    events.iter().map(line_of).collect()
+}
+
+/// One event as the line [`outline`] draws it.
+fn line_of(event: &Event) -> String {
+    match event {
+        Event::ResultStarted {
+            set_index, columns, ..
+        } => format!(
+            "set {set_index} {}",
+            columns
+                .iter()
+                .map(|c| format!("{}:{}", c.name, c.type_name))
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        Event::Rows {
+            set_index, rows, ..
+        } => format!(
+            "rows {set_index} {}",
+            (0..rows.row_count())
+                .map(|row| (0..rows.columns().len())
+                    .map(|col| rows.cell(row, col).unwrap_or("<nil>"))
+                    .collect::<Vec<_>>()
+                    .join(","))
+                .collect::<Vec<_>>()
+                .join(" | ")
+        ),
+        Event::QueryDone { total_rows, .. } => format!("done {total_rows}"),
+        Event::QueryFailed { message, .. } => format!("failed {message}"),
+        Event::ContextChanged(DbKey { database, .. }) => format!("context {database}"),
+        other => format!("{other:?}"),
+    }
 }
 
 /// The message of the failure a query ended with; a query that ended any other way fails the test.
@@ -101,46 +160,49 @@ fn failure(events: &[Event]) -> String {
     }
 }
 
-/// The result sets a query produced, in the order it produced them.
-fn sets(events: Vec<Event>) -> Vec<ResultSet> {
-    events
-        .into_iter()
-        .filter_map(|event| match event {
-            Event::Rows { rows, .. } => Some(rows),
-            _ => None,
-        })
-        .collect()
+/// Puts `count` string keys under `prefix`, in lines of [`SEED_BATCH`] pairs.
+fn seed(worker: &KvHandle, prefix: &str, count: usize) {
+    for start in (0..count).step_by(SEED_BATCH) {
+        let mut line = String::from("MSET");
+        for n in start..(start + SEED_BATCH).min(count) {
+            let _ = write!(line, " {prefix}key{n} v");
+        }
+        assert!(
+            matches!(
+                run(worker, &line, true).last(),
+                Some(Event::QueryDone { .. })
+            ),
+            "{count} keys did not go in"
+        );
+    }
 }
 
-/// Every cell of `set`, row by row; `None` is a NULL cell.
-fn rows(set: &ResultSet) -> Vec<Vec<Option<&str>>> {
-    (0..set.row_count())
-        .map(|row| {
-            (0..set.columns().len())
-                .map(|col| set.cell(row, col))
-                .collect()
-        })
-        .collect()
+/// Deletes what [`seed`] put under `prefix`.
+fn unseed(worker: &KvHandle, prefix: &str, count: usize) {
+    for start in (0..count).step_by(SEED_BATCH) {
+        let mut line = String::from("UNLINK");
+        for n in start..(start + SEED_BATCH).min(count) {
+            let _ = write!(line, " {prefix}key{n}");
+        }
+        run(worker, &line, true);
+    }
 }
 
-/// Column names of `set`.
-fn names(set: &ResultSet) -> Vec<&str> {
-    set.columns().iter().map(|c| c.name.as_str()).collect()
-}
-
-/// Deletes the keys a test made, so the next run starts on an empty prefix.
+/// Deletes the keys a test made by name, so the next run starts on an empty prefix.
 fn clear(worker: &KvHandle, keys: &[&str]) {
     let script = format!("DEL {}", keys.join(" "));
-    let events = run(worker, u64::MAX, &script, true);
     assert!(
-        matches!(events.last(), Some(Event::QueryDone { .. })),
-        "{script}: {}",
-        failure(&events)
+        matches!(
+            run(worker, &script, true).last(),
+            Some(Event::QueryDone { .. })
+        ),
+        "{script} did not delete"
     );
 }
 
 /// The answer of one scan of `prefix`.
-fn scan(worker: &KvHandle, request_id: u64, prefix: &str) -> (Vec<Item>, bool) {
+fn scan(worker: &KvHandle, prefix: &str) -> (Vec<Item>, bool) {
+    let request_id = QUERY_ID.fetch_add(1, Ordering::Relaxed);
     worker
         .commands
         .send(KvCommand::Scan {
@@ -169,11 +231,13 @@ fn scan(worker: &KvHandle, request_id: u64, prefix: &str) -> (Vec<Item>, bool) {
 }
 
 // The status bar and the history key come from these two events: a version read from the wrong INFO
-// line, or a database named something other than `redis://host:port`, files every query elsewhere.
+// line, or a database named something other than `redis://host:port` and the index the URL opened,
+// files every query somewhere else.
 #[test]
 #[ignore]
 fn connect_names_the_server_and_the_database_it_opened() {
     let Some(cfg) = live_server() else { return };
+    let cfg = KvConfig { db: 2, ..cfg };
     let worker = spawn(|| {});
     worker
         .commands
@@ -194,23 +258,66 @@ fn connect_names_the_server_and_the_database_it_opened() {
         }
     }
 
-    let server = server.expect("the connect brought no Connected event");
-    assert!(server.starts_with("Redis "), "{server}");
+    let info = info_server(&cfg);
+    let version = info
+        .split("redis_version:")
+        .nth(1)
+        .and_then(|rest| rest.lines().next())
+        .expect("the scratch server reports no redis_version")
+        .trim();
+    assert_eq!(
+        server.as_deref(),
+        Some(format!("Redis {version}").as_str()),
+        "the version line of an INFO reply carries other redis_ lines around it: {info}"
+    );
     assert_eq!(
         context,
         Some(DbKey {
             server_name: format!("redis://{}:{}", cfg.host, cfg.port),
-            database: cfg.db.to_string(),
+            database: "2".to_owned(),
         })
     );
 }
 
-// A GET and an HGETALL in one script are two sets: one cell for the string, field/value rows for the
-// hash, each announced before its rows arrive.
+/// The `INFO server` reply of the scratch server, read without the worker.
+fn info_server(cfg: &KvConfig) -> String {
+    let client = redis::Client::open(cfg.url()).unwrap();
+    let mut con = client.get_connection().unwrap();
+    redis::cmd("INFO").arg("server").query(&mut con).unwrap()
+}
+
+// A server that answers the first command with an error is not a connection: reporting it connected
+// leaves the bar saying one thing and every command answering NOAUTH.
+#[test]
+#[ignore]
+fn a_wrong_password_ends_the_connect() {
+    let Some(cfg) = live_server() else { return };
+    let worker = spawn(|| {});
+    worker
+        .commands
+        .send(KvCommand::Connect(KvConfig {
+            password: "not the password".to_owned(),
+            ..cfg
+        }))
+        .unwrap();
+
+    let event = worker.events.recv_timeout(QUERY_WITHIN).unwrap();
+    let Event::ConnectFailed { message } = event else {
+        panic!("the server took a wrong password and the UI was told {event:?}");
+    };
+    let words = message.to_uppercase();
+    assert!(
+        words.contains("PASS") || words.contains("AUTH"),
+        "the server's own words never reached the UI: {message}"
+    );
+}
+
+// A GET and an HGETALL in one script are two sets, announced before their rows and numbered in order;
+// a blank line is no command, so it opens no set and costs the numbering nothing.
 #[test]
 #[ignore]
 fn get_and_hgetall_come_back_as_their_own_tables() {
-    let Some(worker) = connected(false) else {
+    let Some(worker) = connected(|_| {}) else {
         return;
     };
     let key = "mssql-ui-test:get-and-hgetall:name";
@@ -218,55 +325,121 @@ fn get_and_hgetall_come_back_as_their_own_tables() {
 
     run(
         &worker,
-        1,
         &format!("SET {key} ada\nHSET {hash} name ada\nHSET {hash} city gent"),
         true,
     );
-    let tables = sets(run(
-        &worker,
-        2,
-        &format!("GET {key}\nHGETALL {hash}"),
-        false,
-    ));
-    assert_eq!(tables.len(), 2, "one set per line of the script");
-
-    assert_eq!(names(&tables[0]), ["value"]);
-    assert_eq!(rows(&tables[0]), [vec![Some("ada")]]);
-
-    assert_eq!(names(&tables[1]), ["field", "value"]);
-    let mut hash_rows = rows(&tables[1]);
-    hash_rows.sort();
     assert_eq!(
-        hash_rows,
+        outline(&run(
+            &worker,
+            &format!("GET {key}\n\n   \nHGETALL {hash}"),
+            false
+        )),
         [
-            vec![Some("city"), Some("gent")],
-            vec![Some("name"), Some("ada")],
+            "set 0 value:",
+            "rows 0 ada",
+            "set 1 field:,value:",
+            "rows 1 name,ada | city,gent",
+            "done 3",
         ]
     );
 
     clear(&worker, &[key, hash]);
 }
 
-// The gate is the only line Redis has: a refused SET has to say so, and the key it was aimed at has
-// to hold what it held before.
+// A line the parser refuses ends the script: the user reading the grid cannot tell which of the
+// lines behind it ran, so none of them may.
 #[test]
 #[ignore]
-fn a_read_only_connection_refuses_set_and_leaves_the_key_as_it_was() {
-    let Some(worker) = connected(false) else {
+fn a_parse_error_ends_the_query_and_skips_the_rest_of_the_script() {
+    let Some(worker) = connected(|_| {}) else {
+        return;
+    };
+    let key = "mssql-ui-test:parse-error:key";
+
+    let lines = outline(&run(
+        &worker,
+        &format!("SET {key} one\nGET \"oops\nSET {key} two"),
+        true,
+    ));
+    assert_eq!(&lines[..2], ["set 0 value:", "rows 0 OK"], "line 1 ran");
+    assert!(lines[2].starts_with("failed"), "{}", lines[2]);
+    assert_eq!(
+        lines.len(),
+        3,
+        "a line behind the parse error ran: {lines:?}"
+    );
+
+    assert_eq!(
+        outline(&run(&worker, &format!("GET {key}"), false)),
+        ["set 0 value:", "rows 0 one", "done 1"],
+        "the line behind the parse error wrote anyway"
+    );
+    clear(&worker, &[key]);
+}
+
+// The gate is the only line Redis has: a refused command has to end the script, say so, and leave
+// the key it was aimed at as it was.
+#[test]
+#[ignore]
+fn a_read_only_refusal_skips_the_rest_of_the_script() {
+    let Some(worker) = connected(|_| {}) else {
         return;
     };
     let key = "mssql-ui-test:read-only-refuses:key";
-    run(&worker, 1, &format!("SET {key} before"), true);
+    run(&worker, &format!("SET {key} before"), true);
 
-    let Some(guarded) = connected(true) else {
+    let Some(guarded) = connected(|cfg| cfg.read_only = true) else {
         return;
     };
-    let message = failure(&run(&guarded, 2, &format!("SET {key} after"), false));
-    assert!(message.contains("read-only"), "{message}");
+    let lines = outline(&run(
+        &guarded,
+        &format!("GET {key}\nSET {key} after\nGET {key}"),
+        false,
+    ));
+    assert_eq!(
+        &lines[..2],
+        ["set 0 value:", "rows 0 before"],
+        "the line before the refusal ran"
+    );
+    assert!(lines[2].starts_with("failed read-only"), "{}", lines[2]);
+    assert_eq!(lines.len(), 3, "a line behind the refusal ran: {lines:?}");
 
-    let tables = sets(run(&guarded, 3, &format!("GET {key}"), false));
-    assert_eq!(rows(&tables[0]), [vec![Some("before")]]);
+    assert_eq!(
+        outline(&run(&guarded, &format!("GET {key}"), false)),
+        ["set 0 value:", "rows 0 before", "done 1"],
+        "the refused SET changed the key"
+    );
+    clear(&worker, &[key]);
+}
 
+// A command the gate lets through, answered by the server with an error, ends the script too, and
+// carries the server's own words to the UI rather than the driver's name for the kind of error.
+#[test]
+#[ignore]
+fn a_server_error_skips_the_rest_of_the_script() {
+    let Some(worker) = connected(|_| {}) else {
+        return;
+    };
+    let key = "mssql-ui-test:server-error:key";
+
+    let lines = outline(&run(
+        &worker,
+        &format!("SET {key} one\nGET\nSET {key} two"),
+        true,
+    ));
+    assert_eq!(&lines[..2], ["set 0 value:", "rows 0 OK"], "line 1 ran");
+    assert!(
+        lines[2].starts_with("failed ERR wrong number of arguments"),
+        "{}",
+        lines[2]
+    );
+    assert_eq!(lines.len(), 3, "a line behind the error ran: {lines:?}");
+
+    assert_eq!(
+        outline(&run(&worker, &format!("GET {key}"), false)),
+        ["set 0 value:", "rows 0 one", "done 1"],
+        "the line behind the error wrote anyway"
+    );
     clear(&worker, &[key]);
 }
 
@@ -275,95 +448,208 @@ fn a_read_only_connection_refuses_set_and_leaves_the_key_as_it_was() {
 #[test]
 #[ignore]
 fn the_write_override_lets_one_set_through() {
-    let Some(worker) = connected(true) else {
+    let Some(worker) = connected(|cfg| cfg.read_only = true) else {
         return;
     };
     let key = "mssql-ui-test:write-override:key";
 
-    run(&worker, 1, &format!("SET {key} written"), true);
-    let tables = sets(run(&worker, 2, &format!("GET {key}"), false));
-    assert_eq!(rows(&tables[0]), [vec![Some("written")]]);
-
-    let message = failure(&run(&worker, 3, &format!("SET {key} again"), false));
+    assert_eq!(
+        outline(&run(&worker, &format!("SET {key} written"), true)),
+        ["set 0 value:", "rows 0 OK", "done 1"]
+    );
+    let message = failure(&run(&worker, &format!("SET {key} again"), false));
     assert!(message.contains("read-only"), "{message}");
+    assert_eq!(
+        outline(&run(&worker, &format!("GET {key}"), false)),
+        ["set 0 value:", "rows 0 written", "done 1"]
+    );
 
     clear(&worker, &[key]);
 }
 
-// A command the gate lets through, answered by the server with an error, has to carry the server's
-// own words to the UI rather than the driver's name for the kind of error.
-#[test]
-#[ignore]
-fn a_server_error_reaches_the_ui_as_the_server_worded_it() {
-    let Some(worker) = connected(false) else {
-        return;
-    };
-    let message = failure(&run(&worker, 1, "GET", false));
-    assert!(message.contains("wrong number of arguments"), "{message}");
-}
-
-// A SELECT moves the session: the database the tab shows, and the database its next command runs
-// in, have to follow it, and the database left behind keeps its own keys.
+// A SELECT moves the session: the database the tab shows, and the database its next command runs in,
+// have to follow it, and the database left behind keeps its own keys.
 #[test]
 #[ignore]
 fn select_moves_the_session_and_the_context_the_ui_shows() {
-    let Some(worker) = connected(false) else {
+    let Some(worker) = connected(|_| {}) else {
         return;
     };
     let key = "mssql-ui-test:select:key";
 
-    let events = run_moved(
+    let lines = outline(&run_moved(
         &worker,
-        1,
         &format!("SET {key} zero\nSELECT 3\nSET {key} three"),
         true,
-    );
+    ));
     assert!(
-        events.iter().any(|event| matches!(
-            event,
-            Event::ContextChanged(DbKey { server_name, database })
-                if server_name.starts_with("redis://") && database == "3"
-        )),
-        "the UI is never told where the session went: {events:?}"
+        lines.contains(&"context 3".to_owned()),
+        "the UI is never told where the session went: {lines:?}"
     );
 
-    let tables = sets(run(
-        &worker,
-        2,
-        &format!("GET {key}\nSELECT 0\nGET {key}"),
-        false,
-    ));
     assert_eq!(
-        rows(&tables[0]),
-        [vec![Some("three")]],
-        "db 3 holds its own value"
+        outline(&run(
+            &worker,
+            &format!("GET {key}\nSELECT 0\nGET {key}"),
+            false
+        )),
+        [
+            "set 0 value:",
+            "rows 0 three",
+            "set 1 value:",
+            "rows 1 OK",
+            "set 2 value:",
+            "rows 2 zero",
+            "done 3",
+        ],
+        "db 3 and db 0 do not hold their own value"
     );
-    assert_eq!(rows(&tables[2]), [vec![Some("zero")]], "db 0 kept its own");
 
     clear(&worker, &[key]);
-    run(&worker, u64::MAX - 1, &format!("SELECT 3\nDEL {key}"), true);
+    run(&worker, &format!("SELECT 3\nDEL {key}"), true);
 }
 
-// A scan of a folder has to list exactly its keys, sorted, each with the type the tree opens it with;
-// an unescaped prefix or a `TYPE` that went missing shows a key that cannot be opened.
+// A query that failed part way can still have moved the session: the database the tab shows, and the
+// one its next query and the key tree run against, have to follow the connection.
+#[test]
+#[ignore]
+fn a_failing_line_after_a_select_still_reports_the_database() {
+    let Some(worker) = connected(|_| {}) else {
+        return;
+    };
+    let lines = outline(&run_moved(&worker, "SELECT 1\nNOSUCHCMD", false));
+
+    assert!(
+        lines.iter().any(|line| line.starts_with("failed")),
+        "the query did not fail: {lines:?}"
+    );
+    assert!(
+        !lines.iter().any(|line| line.starts_with("done")),
+        "the query ended as if every line had run: {lines:?}"
+    );
+    assert_eq!(
+        lines.last().map(String::as_str),
+        Some("context 1"),
+        "the session sits in db 1 while the UI still shows 0: {lines:?}"
+    );
+}
+
+// The flag is read between lines: a script the user stops has to end where it stands, not run its
+// remaining lines into the grid after the tab was told it was cancelled.
+#[test]
+#[ignore]
+fn a_cancelled_script_stops_at_the_line_it_reached() {
+    let Some(worker) = connected(|_| {}) else {
+        return;
+    };
+    worker
+        .commands
+        .send(KvCommand::Execute {
+            query_id: QUERY_ID.fetch_add(1, Ordering::Relaxed),
+            script: "PING\n".repeat(CANCEL_LINES),
+            allow_write: false,
+        })
+        .unwrap();
+
+    let mut sets = 0;
+    let mut end = None;
+    while let Ok(event) = worker.events.recv_timeout(QUERY_WITHIN) {
+        match event {
+            Event::Rows { .. } => {
+                sets += 1;
+                if sets == 1 {
+                    worker.cancel.store(true, Ordering::Relaxed);
+                }
+            }
+            Event::QueryDone { total_rows, .. } => {
+                end = Some(format!("done {total_rows}"));
+                break;
+            }
+            Event::QueryFailed { message, .. } => {
+                end = Some(format!("failed {message}"));
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    assert_eq!(
+        end.as_deref(),
+        Some("failed cancelled"),
+        "{sets} of {CANCEL_LINES} lines ran"
+    );
+    assert!(sets < CANCEL_LINES, "the script ran to its last line");
+}
+
+// The scan reads the flag between its rounds: a folder the user stopped has to say so, rather than
+// hand the tree a part of the keyspace that looks like the whole of it.
+#[test]
+#[ignore]
+fn a_cancelled_scan_reports_scan_failed() {
+    let Some(worker) = connected(|_| {}) else {
+        return;
+    };
+    let prefix = "mssql-ui-test:cancelled-scan:";
+    seed(&worker, prefix, SEED_CANCEL);
+
+    // The worker clears the flag when the scan starts, so a single raise can land before that clear
+    // and be swallowed: keep raising, from before the command goes out until the answer comes.
+    let answered = Arc::new(AtomicBool::new(false));
+    let raising = {
+        let cancel = Arc::clone(&worker.cancel);
+        let answered = Arc::clone(&answered);
+        std::thread::spawn(move || {
+            while !answered.load(Ordering::Relaxed) {
+                cancel.store(true, Ordering::Relaxed);
+                std::hint::spin_loop();
+            }
+        })
+    };
+    worker
+        .commands
+        .send(KvCommand::Scan {
+            request_id: 3,
+            prefix: prefix.to_owned(),
+        })
+        .unwrap();
+    let event = worker.events.recv_timeout(QUERY_WITHIN).unwrap();
+    answered.store(true, Ordering::Relaxed);
+    raising.join().unwrap();
+
+    match event {
+        Event::ScanFailed {
+            request_id: 3,
+            prefix: p,
+            message,
+        } => {
+            assert_eq!(p, prefix, "the answer belongs to the folder that asked");
+            assert_eq!(message, "cancelled");
+        }
+        other => panic!("the scan ran on: {other:?}"),
+    }
+    unseed(&worker, prefix, SEED_CANCEL);
+}
+
+// A folder lists exactly its own keys, sorted, each with the type the tree opens it with. The
+// sibling differs from the prefix by one character, so a scan that dropped its MATCH shows it.
 #[test]
 #[ignore]
 fn scan_lists_a_prefix_with_the_type_of_every_key() {
-    let Some(worker) = connected(false) else {
+    let Some(worker) = connected(|_| {}) else {
         return;
     };
     let prefix = "mssql-ui-test:scan-of-a-prefix:";
     let hash = format!("{prefix}b-hash");
     let string = format!("{prefix}a-string");
     let list = format!("{prefix}c-list");
+    let sibling = "mssql-ui-test:scan-of-a-prefix-x:outside";
 
     run(
         &worker,
-        1,
-        &format!("SET {string} one\nHSET {hash} f v\nLPUSH {list} x"),
+        &format!("SET {string} one\nHSET {hash} f v\nLPUSH {list} x\nSET {sibling} no"),
         true,
     );
-    let (keys, complete) = scan(&worker, 9, prefix);
+    let (keys, complete) = scan(&worker, prefix);
     assert!(complete, "the cursor came back to 0");
     assert_eq!(
         keys,
@@ -383,5 +669,65 @@ fn scan_lists_a_prefix_with_the_type_of_every_key() {
         ]
     );
 
-    clear(&worker, &[string.as_str(), hash.as_str(), list.as_str()]);
+    clear(
+        &worker,
+        &[string.as_str(), hash.as_str(), list.as_str(), sibling],
+    );
+}
+
+// A folder whose name holds a glob character is matched as written: an unescaped `*` turns into a
+// pattern that lists the keys of the folder next to it.
+#[test]
+#[ignore]
+fn a_prefix_holding_a_glob_character_is_matched_literally() {
+    let Some(worker) = connected(|_| {}) else {
+        return;
+    };
+    let prefix = r"mssql-ui-test:glob-escape:a*:";
+    let inside = format!("{prefix}x");
+    let neighbour = "mssql-ui-test:glob-escape:ab:x";
+
+    run(
+        &worker,
+        &format!("SET {inside} in\nSET {neighbour} out"),
+        true,
+    );
+    let (keys, complete) = scan(&worker, prefix);
+    assert!(complete, "the cursor came back to 0");
+    assert_eq!(
+        keys,
+        [Item {
+            name: inside.clone(),
+            detail: "string".to_owned(),
+        }],
+        "a folder named `a*:` is not the folder `ab:`"
+    );
+
+    clear(&worker, &[inside.as_str(), neighbour]);
+}
+
+// A scan stops at 10 000 keys and says the folder is not complete: a tree showing a partial folder
+// as the whole of it hides keys the user will never find.
+#[test]
+#[ignore]
+fn a_scan_that_reaches_the_limit_reports_an_incomplete_folder() {
+    let Some(worker) = connected(|_| {}) else {
+        return;
+    };
+    let prefix = "mssql-ui-test:scan-at-the-limit:";
+    seed(&worker, prefix, SEED_LIMIT);
+
+    let (keys, complete) = scan(&worker, prefix);
+    assert!(
+        !complete,
+        "the folder was reported complete at {} keys",
+        keys.len()
+    );
+    assert!(
+        keys.len() >= 10_000,
+        "the scan stopped after {} keys, below the limit",
+        keys.len()
+    );
+
+    unseed(&worker, prefix, SEED_LIMIT);
 }

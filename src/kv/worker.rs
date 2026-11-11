@@ -46,7 +46,7 @@ pub fn spawn(notify: impl Fn() + Send + 'static) -> KvHandle {
     let (evt_tx, events) = std::sync::mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let handle_cancel = Arc::clone(&cancel);
-    std::thread::spawn(move || run(cmd_rx, evt_tx, cancel, notify, CONNECT_TIMEOUT));
+    std::thread::spawn(move || run(cmd_rx, evt_tx, cancel, notify));
     KvHandle {
         commands,
         events,
@@ -60,7 +60,6 @@ fn run(
     evt_tx: Sender<Event>,
     cancel: Arc<AtomicBool>,
     notify: impl Fn() + Send + 'static,
-    connect_timeout: Duration,
 ) {
     let mut connection = None;
     while let Ok(cmd) = cmd_rx.recv() {
@@ -69,7 +68,7 @@ fn run(
             notify: &notify,
             cancel: &cancel,
         };
-        if !handle(cmd, &mut connection, uplink, connect_timeout) {
+        if !handle(cmd, &mut connection, uplink) {
             break;
         }
     }
@@ -107,19 +106,14 @@ struct Connection {
 }
 
 /// Handles one command; false means the UI dropped its receiver and the thread should end.
-fn handle(
-    cmd: KvCommand,
-    connection: &mut Option<Connection>,
-    uplink: Uplink<'_>,
-    connect_timeout: Duration,
-) -> bool {
+fn handle(cmd: KvCommand, connection: &mut Option<Connection>, uplink: Uplink<'_>) -> bool {
     match cmd {
         // A connect replaces the connection it follows, so a failed one leaves nothing behind that
         // the UI, which was told it failed, could still run a command on.
         KvCommand::Connect(cfg) => {
             *connection = None;
             let db = cfg.db;
-            let (con, server) = match connect(&cfg, connect_timeout) {
+            let (con, server) = match connect(&cfg) {
                 Ok(opened) => opened,
                 Err(message) => return uplink.send(Event::ConnectFailed { message }),
             };
@@ -184,32 +178,33 @@ fn handle(
 
 /// Opens a connection with these settings and reads the server's version from it; the message of a
 /// failure is what the UI shows the user.
-fn connect(
-    cfg: &KvConfig,
-    connect_timeout: Duration,
-) -> Result<(redis::Connection, String), String> {
+fn connect(cfg: &KvConfig) -> Result<(redis::Connection, String), String> {
     let client = redis::Client::open(cfg.url()).map_err(|error| error_text(&error))?;
     let mut con = client
-        .get_connection_with_timeout(connect_timeout)
+        .get_connection_with_timeout(CONNECT_TIMEOUT)
         .map_err(|error| error_text(&error))?;
     // The handshake timeout is over; from here a command that never gets an answer is what this
     // budget says goodbye to, rather than a thread the UI waits on forever.
     con.set_read_timeout(Some(READ_TIMEOUT))
         .map_err(|error| error_text(&error))?;
-    let server = server_version(&mut con);
+    let server = server_version(&mut con)?;
     Ok((con, server))
 }
 
-/// `Redis <version>` from `INFO server`. A server that will not say its version is still a working
-/// connection: the version only fills the status bar.
-fn server_version(con: &mut redis::Connection) -> String {
-    redis::cmd("INFO")
+/// `Redis <version>` from `INFO server`. This is also the first command the connection sends: a
+/// server that answers it with an error — no password, a wrong password, an account that may not
+/// read — is not a connection the UI can run anything on, so its words end the connect attempt.
+/// A server that answers but names no version is still a connection: the version only fills the
+/// status bar.
+fn server_version(con: &mut redis::Connection) -> Result<String, String> {
+    let info = redis::cmd("INFO")
         .arg("server")
         .query::<String>(con)
-        .ok()
-        .and_then(|info| redis_version(&info).map(str::to_owned))
-        .map(|version| format!("Redis {version}"))
-        .unwrap_or_else(|| "Redis".to_owned())
+        .map_err(|error| error_text(&error))?;
+    Ok(match redis_version(&info) {
+        Some(version) => format!("Redis {version}"),
+        None => "Redis".to_owned(),
+    })
 }
 
 /// The version on the `redis_version:` line of an `INFO server` reply.
@@ -295,17 +290,18 @@ fn execute(
         }
     }
 
-    if let Some(message) = failed {
-        return uplink.send(Event::QueryFailed { query_id, message });
-    }
-    if !uplink.send(Event::QueryDone {
-        query_id,
-        elapsed: started.elapsed(),
-        total_rows,
-    }) {
-        return false;
-    }
-    report_context(open, uplink)
+    // A query that failed part way can still have moved the session: the database the UI shows, and
+    // files its next query under, has to follow the connection, not the line the query ended on.
+    let reported = if let Some(message) = failed {
+        uplink.send(Event::QueryFailed { query_id, message })
+    } else {
+        uplink.send(Event::QueryDone {
+            query_id,
+            elapsed: started.elapsed(),
+            total_rows,
+        })
+    };
+    reported && report_context(open, uplink)
 }
 
 /// The keys under `prefix`, each with its type: `SCAN` rounds until the cursor comes back to 0 or
@@ -500,14 +496,6 @@ mod tests {
             Event::QueryFailed { query_id: 1, .. }
         ));
         assert!(!worker.cancel.load(Ordering::Relaxed));
-    }
-
-    // A folder name holding a glob character would otherwise match keys of other folders, and an
-    // escaped key would be looked for under a pattern the server reads differently.
-    #[test]
-    fn glob_characters_in_a_prefix_are_matched_literally() {
-        assert_eq!(glob_escape(r"user:*[x]?y\z"), r"user:\*\[x\]\?y\\z");
-        assert_eq!(glob_escape(""), "");
     }
 
     // notify fires once per event: zero leaves the window unpainted, twice repaints it every frame.

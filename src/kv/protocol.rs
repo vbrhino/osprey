@@ -87,12 +87,15 @@ impl KvConfig {
         }
         // An IPv6 address keeps its colons only inside brackets; without them the port is read as
         // part of the address.
-        let host = if self.host.contains(':') {
-            format!("[{}]", self.host)
-        } else {
-            self.host.clone()
-        };
-        let _ = write!(url, "{host}:{}/{}", self.port, self.db);
+        let bracketed = self.host.contains(':');
+        if bracketed {
+            url.push('[');
+        }
+        url.push_str(&self.host);
+        if bracketed {
+            url.push(']');
+        }
+        let _ = write!(url, ":{}/{}", self.port, self.db);
         if self.insecure {
             url.push_str("#insecure");
         }
