@@ -500,7 +500,6 @@ fn a_thread_that_ended_fails_the_query_in_flight_when_its_events_are_read() {
     drop((sent, events));
 
     app.drain_events();
-    app.drain_events();
 
     assert!(
         app.tabs.running(APP_PROFILE, query_id).is_none(),

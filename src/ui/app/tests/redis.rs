@@ -529,3 +529,28 @@ fn a_fixed_profile_stops_complaining_in_the_tree() {
         "the line is gone once that profile connects"
     );
 }
+
+// A Redis thread that dies on its connect (a panic, as `rediss://` did) leaves a link that never
+// connects: the run it holds waits forever and Connect, seeing the link, does nothing.
+#[test]
+fn a_redis_thread_that_ends_while_connecting_fails_the_connect_and_frees_the_profile() {
+    let (mut app, workers) = app_on_kv_workers();
+    let profile = redis_profile(7, true, "0");
+    save_profile(&mut app, &profile);
+    let tab = app.tabs.add_for(Some(7));
+    app.tabs.select(tab);
+    app.run("GET shop:1".to_owned());
+    assert!(app.pending.is_some(), "the run waits for its connection");
+    drop(workers.last().expect("the Redis thread of the run"));
+
+    app.drain_events();
+
+    assert!(app.link_index(7).is_none(), "the link stops connecting");
+    assert!(app.pending.is_none(), "the held run is dropped");
+    assert!(
+        tree_says(&mut app, THREAD_STOPPED),
+        "the profile row says why"
+    );
+    app.connect(profile);
+    assert!(workers.last().is_some(), "Connect opens a new Redis thread");
+}

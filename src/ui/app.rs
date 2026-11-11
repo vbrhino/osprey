@@ -428,7 +428,7 @@ impl App {
             self.apply_event(profile_id, event);
         }
         for profile_id in stopped {
-            self.thread_stopped(profile_id);
+            self.channel_closed(profile_id);
         }
     }
 
