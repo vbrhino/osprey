@@ -98,6 +98,39 @@ fn command_kind(command: &KvCommand) -> &'static str {
     }
 }
 
+/// Draws one frame so the key tree asks for its first scan, answers that scan with a single key
+/// `name` of kind `kind`, and lets the app take the answer.
+fn answer_first_scan(
+    app: &mut App,
+    sent: &Receiver<KvCommand>,
+    events: &Sender<Event>,
+    name: &str,
+    kind: &str,
+) {
+    frame(app, &egui::Context::default(), Vec::new());
+    match sent
+        .try_iter()
+        .find(|command| matches!(command, KvCommand::Scan { .. }))
+    {
+        Some(KvCommand::Scan { request_id, .. }) => events
+            .send(Event::KeysScanned {
+                request_id,
+                prefix: String::new(),
+                keys: vec![Item {
+                    name: name.to_owned(),
+                    detail: kind.to_owned(),
+                }],
+                complete: true,
+            })
+            .expect("the scan answer"),
+        other => panic!(
+            "the key tree asks for a scan, not a {}",
+            other.map_or("nothing", |command| command_kind(&command))
+        ),
+    }
+    app.drain_events();
+}
+
 // A Redis profile runs on a Redis thread, not on a DB thread, and its settings reach that thread
 // as a Redis config: a profile connected with the SQL worker would never connect at all.
 #[test]
@@ -224,34 +257,12 @@ fn a_redis_write_on_a_confirming_database_asks() {
 
 // The key tree of an open Redis profile lists what its scan returned, and a click on a key opens a
 // tab running the command for the kind the server reported for that key: a key opened with the
-// wrong command shows nothing, and a key whose kind was never filed falls back to TYPE.
+// wrong command shows nothing.
 #[test]
 fn the_key_tree_lists_keys_and_a_click_opens_one_with_its_command() {
     let (mut app, workers) = app_on_kv_workers();
     let (sent, events, _cancel) = open_redis(&mut app, &workers, redis_profile(7, true, "0"));
-    let ctx = egui::Context::default();
-    frame(&mut app, &ctx, Vec::new());
-    match sent
-        .try_iter()
-        .find(|command| matches!(command, KvCommand::Scan { .. }))
-    {
-        Some(KvCommand::Scan { request_id, .. }) => events
-            .send(Event::KeysScanned {
-                request_id,
-                prefix: String::new(),
-                keys: vec![Item {
-                    name: "config".to_owned(),
-                    detail: "hash".to_owned(),
-                }],
-                complete: true,
-            })
-            .expect("the scan answer"),
-        other => panic!(
-            "the key tree asks for a scan, not a {}",
-            other.map_or("nothing", |command| command_kind(&command))
-        ),
-    }
-    app.drain_events();
+    answer_first_scan(&mut app, &sent, &events, "config", "hash");
 
     let drawn = texts(|ui| app.show_panels(ui));
     assert!(
@@ -272,6 +283,29 @@ fn the_key_tree_lists_keys_and_a_click_opens_one_with_its_command() {
     assert_eq!(
         script, "HGETALL config",
         "a hash key is opened with the command that shows a hash"
+    );
+}
+
+// The kinds a scan reported belong to the connection that scanned them: kept past its close, a
+// reopened connection would answer a key with the kind of the server it replaced.
+#[test]
+fn a_closed_connection_takes_its_key_kinds_with_it() {
+    let (mut app, workers) = app_on_kv_workers();
+    let (sent, events, _cancel) = open_redis(&mut app, &workers, redis_profile(7, true, "0"));
+    answer_first_scan(&mut app, &sent, &events, "config", "hash");
+    assert!(
+        app.key_kinds
+            .get(&7)
+            .is_some_and(|kinds| kinds.contains_key("config")),
+        "the scan filed the kind of the key it listed"
+    );
+
+    app.disconnect_link(7);
+
+    assert!(
+        app.key_kinds.get(&7).is_none_or(|kinds| kinds.is_empty()),
+        "closing the connection drops what its scans reported: {:?}",
+        app.key_kinds.get(&7)
     );
 }
 

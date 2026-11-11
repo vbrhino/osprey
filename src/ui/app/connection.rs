@@ -197,6 +197,7 @@ impl App {
             self.links.remove(index);
         }
         self.databases.remove(&profile_id);
+        self.key_kinds.remove(&profile_id);
         self.tabs.disconnected(profile_id);
         self.drop_question_of(profile_id);
         // What the window says about this connection describes a server the user is no longer on.
