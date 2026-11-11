@@ -19,6 +19,7 @@ use crate::db::catalog::Item;
 use crate::db::protocol::Event;
 use crate::engine::health::Health;
 use crate::es::console::{Method, parse_console};
+use crate::es::details::details_sets;
 use crate::es::health::assess;
 use crate::es::protocol::{EsCommand, EsConfig};
 use crate::es::readonly::check_read_only;
@@ -178,6 +179,13 @@ fn handle(cmd: EsCommand, cluster: &mut Option<Cluster>, uplink: Uplink<'_>) -> 
             };
             uplink.send(listed(request_id, Some(index), answer))
         }
+        EsCommand::IndexDetails { query_id, index } => match cluster.as_ref() {
+            None => uplink.send(Event::QueryFailed {
+                query_id,
+                message: NOT_CONNECTED.to_owned(),
+            }),
+            Some(open) => index_details(open, query_id, &index, uplink),
+        },
         EsCommand::Health => uplink.send(match cluster.as_ref() {
             None => Event::HealthFailed(NOT_CONNECTED.to_owned()),
             Some(open) => match read_health(open) {
@@ -289,6 +297,53 @@ fn execute(
         }),
         Err(message) => uplink.send(Event::QueryFailed { query_id, message }),
     }
+}
+
+/// The four calls that describe `index`, shaped into the sets of query `query_id`. A call that
+/// fails leaves its figures `n/a`; only when all four fail is the first failure the answer. GETs
+/// only, so a read-only profile asks them freely.
+fn index_details(open: &Cluster, query_id: u64, index: &str, uplink: Uplink<'_>) -> bool {
+    let started = Instant::now();
+    let name = encode_index(index);
+    let call =
+        |path: String| send(open, http::Method::GET, &path, None).and_then(|a| success_json(&a));
+    let answers = [
+        format!("/{name}/_settings?flat_settings=true"),
+        format!("/{name}/_mapping"),
+        format!("/{name}/_alias"),
+        format!("/_cat/indices/{name}?format=json&bytes=b&h=docs.count,store.size"),
+    ]
+    .map(call);
+    if let [Err(message), Err(_), Err(_), Err(_)] = &answers {
+        return uplink.send(Event::QueryFailed {
+            query_id,
+            message: message.clone(),
+        });
+    }
+    let [settings, mapping, aliases, stats] = answers.map(|a| a.unwrap_or(Value::Null));
+    let mut total_rows = 0;
+    for (set_index, set) in details_sets(&settings, &mapping, &aliases, &stats)
+        .into_iter()
+        .enumerate()
+    {
+        total_rows += set.row_count() as u64;
+        if !uplink.send(Event::ResultStarted {
+            query_id,
+            set_index,
+            columns: set.columns().to_vec(),
+        }) || !uplink.send(Event::Rows {
+            query_id,
+            set_index,
+            rows: set,
+        }) {
+            return false;
+        }
+    }
+    uplink.send(Event::QueryDone {
+        query_id,
+        elapsed: started.elapsed(),
+        total_rows,
+    })
 }
 
 /// The three health calls, judged; a call that fails leaves its figures `n/a`, and only when all
