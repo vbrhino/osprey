@@ -101,6 +101,8 @@ impl Session {
             | Event::Plan { .. }
             | Event::Definition { .. }
             | Event::DefinitionFailed { .. }
+            | Event::TableDetails { .. }
+            | Event::TableDetailsFailed { .. }
             | Event::Catalog { .. }
             | Event::KeysScanned { .. }
             | Event::ScanFailed { .. }
