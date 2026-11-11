@@ -307,3 +307,20 @@ fn list_fields_lists_the_fields_with_types() {
         ]
     );
 }
+
+#[test]
+#[ignore]
+fn health_has_status_disk_and_heap() {
+    let Some(config) = live_server() else { return };
+    let (worker, _) = connected(&config);
+    worker.commands.send(EsCommand::Health).unwrap();
+    let Event::Health(health) = worker.events.recv_timeout(ANSWER_WITHIN).unwrap() else {
+        panic!("expected Health");
+    };
+    for label in ["Status", "Disk", "Heap"] {
+        assert!(
+            health.items.iter().any(|item| item.label == label),
+            "{label}"
+        );
+    }
+}
