@@ -4,9 +4,10 @@
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use mssql_ui::conn::config::ConnConfig;
@@ -537,6 +538,103 @@ fn break_and_expect_lost(worker: &WorkerHandle, trigger: &AtomicBool) -> String 
         "the worker kept a client out of step with the server: {next:?}"
     );
     message.clone()
+}
+
+/// A proxy on a fixed local port to the live server that can be killed — every connection it carries
+/// closed and its port no longer listening, as a dropped VPN leaves it — and started again on the
+/// same port, as the network that comes back.
+struct KillableProxy {
+    port: u16,
+    running: Option<ProxyRun>,
+}
+
+/// One life of a [`KillableProxy`]: the flag that stops its accept loop, that loop, and the sockets of
+/// every connection it carries.
+struct ProxyRun {
+    stop: Arc<AtomicBool>,
+    acceptor: JoinHandle<()>,
+    sockets: Arc<Mutex<Vec<TcpStream>>>,
+}
+
+impl KillableProxy {
+    /// A proxy to the live server on a free local port.
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        KillableProxy {
+            port,
+            running: Some(serve(listener)),
+        }
+    }
+
+    /// Closes every connection the proxy carries and stops listening on its port.
+    fn kill(&mut self) {
+        if let Some(run) = self.running.take() {
+            run.stop.store(true, Ordering::Relaxed);
+            run.acceptor.join().unwrap();
+            for socket in run.sockets.lock().unwrap().drain(..) {
+                let _ = socket.shutdown(Shutdown::Both);
+            }
+        }
+    }
+
+    /// Listens on the same port again.
+    fn revive(&mut self) {
+        assert!(self.running.is_none(), "the proxy is still running");
+        self.running = Some(serve(TcpListener::bind(("127.0.0.1", self.port)).unwrap()));
+    }
+}
+
+impl Drop for KillableProxy {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+/// Accepts connections on `listener` until stopped, piping each to the live server.
+fn serve(listener: TcpListener) -> ProxyRun {
+    let server = live_server();
+    let stop = Arc::new(AtomicBool::new(false));
+    let sockets = Arc::new(Mutex::new(Vec::new()));
+    listener.set_nonblocking(true).unwrap();
+    let acceptor = {
+        let stop = Arc::clone(&stop);
+        let sockets = Arc::clone(&sockets);
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((client, _)) => {
+                        client.set_nonblocking(false).unwrap();
+                        let upstream =
+                            TcpStream::connect((server.host.as_str(), server.port)).unwrap();
+                        let mut open = sockets.lock().unwrap();
+                        open.push(client.try_clone().unwrap());
+                        open.push(upstream.try_clone().unwrap());
+                        pipe(client.try_clone().unwrap(), upstream.try_clone().unwrap());
+                        pipe(upstream, client);
+                    }
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("the proxy stopped accepting: {error}"),
+                }
+            }
+        })
+    };
+    ProxyRun {
+        stop,
+        acceptor,
+        sockets,
+    }
+}
+
+/// Copies `from` into `to` on a thread of its own until either side closes, then closes both.
+fn pipe(mut from: TcpStream, mut to: TcpStream) {
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut from, &mut to);
+        let _ = to.shutdown(Shutdown::Both);
+        let _ = from.shutdown(Shutdown::Both);
+    });
 }
 
 /// Makes `login` fresh on the server, with the server's own test password, so no login the server
@@ -2070,4 +2168,25 @@ fn a_lost_read_only_plan_query_sends_no_plan_off_and_no_rollback() {
         !message.contains("plan request") && !message.contains("rollback"),
         "the broken client was asked for more: {message}"
     );
+}
+
+#[test]
+#[ignore = "probe"]
+fn probe_idle_drop() {
+    let mut proxy = KillableProxy::start();
+    let worker = connected(ConnConfig {
+        host: "127.0.0.1".to_owned(),
+        port: proxy.port,
+        ..live_server()
+    });
+    println!("1: {:?}", sequence(&run_query(&worker, "SELECT 1 AS one")));
+    proxy.kill();
+    proxy.revive();
+    for i in 2..5 {
+        let mut events = run_query(&worker, "SELECT 1 AS one");
+        while let Ok(e) = worker.events.recv_timeout(SILENCE) {
+            events.push(e);
+        }
+        println!("{i}: {events:?}");
+    }
 }
