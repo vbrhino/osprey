@@ -38,6 +38,24 @@ abstractions, traits, generics nobody needs) is a finding as much as a gap.
 - The change is on this branch: `git log --oneline -5`, `git diff main...HEAD`.
 - You may run `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test -q`.
 
+## This is a re-review (convergence rule)
+Your previous findings are below. Judge ONLY whether they are fixed, and whether the fix introduced a new defect.
+Do not raise new findings about code that did not change since then. Unfixed or newly broken = rework; otherwise accept.
+
+# F-01 review — architecture (r1)
+
+Scope checked: `git diff build...HEAD` (3 commits). Files touched stay inside the brief's boundaries (`src/diag/*`, `src/lib.rs`, `diagnostics/**`, `src/ui/palette.rs`, `src/ui/app/**`, `tests/live.rs`); no `Cargo.toml` change. `architecture.md` fixes no `diag` signatures, so the public surface (`Diagnostic`, `parse`, `load`, `user_dir`, `explain_failure`, `Palette::set_diagnostics`, `PaletteAction::Diagnostic`) is judged on need: each is used. Run goes through the normal gate (`App::run`), no new threads or channels, DB thread still owns the client. `cargo fmt --check`, `clippy -D warnings`, `cargo test -q`: green.
+
+## Findings
+
+- `src/diag/mod.rs:8-18` + `:43-73` — `BUNDLED` drops the engine directory (`diagnostics/mssql/…` becomes just `"activity"`), and `parse` falls back to the caller's `engine` when no `engine:` header line is found. With `Kind::Redis`/`Kind::Elastic` the marker is `#`, so the `-- …` header of the mssql scripts is never read and both scripts come back as Redis/ES diagnostics titled `activity`/`blocking`. `load(Kind::Redis, None)` therefore returns two T-SQL scripts. — It breaks `load`'s documented contract ("the scripts of `engine`") and the architecture's per-engine library (`diagnostics/<engine>/`, Redis/ES scripts are the next cards). Today only `Caps::palette == false` for Redis/ES hides it; the first Redis diagnostic card would list T-SQL in the Redis palette and send it to Redis. Fix: carry the `Kind` in each `BUNDLED` entry (`(Kind::Mssql, "activity", include_str!(…))`) and filter on it in `load`; add the missing case to the existing test (`load(Kind::Redis, None)` is empty).
+- `src/diag/mod.rs:91-94` — `user_dir()` hard-codes `ProjectDirs::from("", "", "mssql-ui")` a second time; `store/db.rs:140` owns the same root privately. — Two sources of truth for `<data dir>`; a rename or test override of one leaves diagnostics looking elsewhere than the store. Minor: derive both from one helper (out of this card's boundaries, so note for the store owner or accept as is).
+- `src/ui/app/diag.rs:29-32` + `src/ui/palette.rs:49-50` — `PaletteAction::Diagnostic` carries the title and `open_diagnostic` re-resolves it with `find` by title. A user script whose title equals a bundled one (or another user script) is listed twice and both rows open the first match. — Minor; acceptable for now, but the identity should be the file (engine + name), not the display title, once user scripts are common.
+
+Not findings: file reads in `diag::load` happen on the UI thread only on Ctrl+P and on a choice — the same discrete-user-action rule `architecture.md` grants the store (§ Threads, line 59), never per frame. `explain_failure` re-parsing the running tab's text on `QueryFailed` matches "a permission error names the header's `needs`" without adding state.
+
+VERDICT: rework
+
 ## Report
 Findings as a short list: file:line — problem — why it matters. Only actionable findings; no praise.
 Then one line exactly: `VERDICT: accept` or `VERDICT: rework` (rework only for real defects in this facet, not taste).

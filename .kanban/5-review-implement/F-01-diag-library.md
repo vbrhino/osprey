@@ -46,3 +46,4 @@ As a developer or DBA, I want named diagnostic queries one keystroke away, so th
 - 2026-11-11 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-11 23:08 kanban-flow: implement on opus
+- 2026-11-11 23:27 kanban-flow: facets accept after 2 round(s) on opus; merged; functional review: overseer
