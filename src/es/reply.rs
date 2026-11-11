@@ -1,0 +1,578 @@
+//! Elasticsearch responses as result sets: the tables a response becomes in the grid.
+
+use std::fmt::Write as _;
+
+use serde_json::{Map, Value};
+
+use crate::es::console::EsRequest;
+use crate::model::result::{ColumnMeta, ResultSet};
+
+/// The JSON response to `req` as result sets: hits, one set per aggregation, `_cat` arrays,
+/// SQL / ES|QL columnar answers, else `path`,`value` leaves.
+pub fn shape(_req: &EsRequest, body: &Value) -> Vec<ResultSet> {
+    match body {
+        Value::Object(fields) => object_sets(body, fields),
+        Value::Array(items) if items.iter().any(Value::is_object) => vec![object_rows(items)],
+        Value::Null => Vec::new(),
+        other => vec![leaf_set(other)],
+    }
+}
+
+/// Sets of a JSON object response: its hits, one per aggregation, a columnar answer, else its leaves.
+fn object_sets(body: &Value, fields: &Map<String, Value>) -> Vec<ResultSet> {
+    let mut sets = Vec::new();
+    if let Some(hits) = fields
+        .get("hits")
+        .and_then(Value::as_object)
+        .and_then(|hits| hits.get("hits"))
+        .and_then(Value::as_array)
+        && (!hits.is_empty() || !fields.contains_key("aggregations"))
+    {
+        sets.push(hits_set(hits));
+    }
+    if let Some(set) = columnar_set(fields) {
+        sets.push(set);
+    }
+    if let Some(aggregations) = fields.get("aggregations").and_then(Value::as_object) {
+        sets.extend(aggregations.values().map(aggregation_set));
+    }
+    if sets.is_empty() {
+        sets.push(leaf_set(body));
+    }
+    sets
+}
+
+/// One row per hit: `_index`, `_id`, `_score`, then every `_source` leaf in first-seen order.
+fn hits_set(hits: &[Value]) -> ResultSet {
+    let mut names: Vec<String> = Vec::new();
+    let mut kinds: Vec<JsonKind> = Vec::new();
+    let mut leaves: Vec<(String, &Value)> = Vec::new();
+    for hit in hits {
+        source_leaves(hit, &mut leaves);
+        note(&mut names, &mut kinds, &leaves);
+    }
+    let mut columns = vec![
+        meta("_index", "keyword"),
+        meta("_id", "keyword"),
+        meta("_score", "double"),
+    ];
+    columns.extend(
+        names
+            .iter()
+            .zip(&kinds)
+            .map(|(name, kind)| meta(name, kind.type_name())),
+    );
+
+    let mut set = ResultSet::new(columns);
+    for hit in hits {
+        source_leaves(hit, &mut leaves);
+        push_cell(&mut set, hit.get("_index"));
+        push_cell(&mut set, hit.get("_id"));
+        push_cell(&mut set, hit.get("_score"));
+        for name in &names {
+            push_cell(
+                &mut set,
+                leaves
+                    .iter()
+                    .find(|(path, _)| path == name)
+                    .map(|(_, v)| *v),
+            );
+        }
+    }
+    set
+}
+
+/// The `_source` of one hit as `(dotted path, value)` pairs; a hit without a source has none.
+fn source_leaves<'a>(hit: &'a Value, out: &mut Vec<(String, &'a Value)>) {
+    out.clear();
+    if let Some(source) = hit.get("_source") {
+        flatten("", source, out);
+    }
+}
+
+/// Every leaf of `value` below `prefix`: objects open a dotted path, arrays and empty objects are leaves.
+fn flatten<'a>(prefix: &str, value: &'a Value, out: &mut Vec<(String, &'a Value)>) {
+    match value.as_object() {
+        Some(fields) if !fields.is_empty() => {
+            for (key, child) in fields {
+                let path = if prefix.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{prefix}.{key}")
+                };
+                flatten(&path, child, out);
+            }
+        }
+        _ => out.push((prefix.to_owned(), value)),
+    }
+}
+
+/// Records `leaves` as columns in first-seen order and merges their kinds into those columns.
+fn note(names: &mut Vec<String>, kinds: &mut Vec<JsonKind>, leaves: &[(String, &Value)]) {
+    for (path, value) in leaves {
+        record(names, kinds, path, value);
+    }
+}
+
+/// Adds `name` as a column when it is new and merges the kind of `value` into it.
+fn record(names: &mut Vec<String>, kinds: &mut Vec<JsonKind>, name: &str, value: &Value) {
+    let kind = JsonKind::of(value);
+    match names.iter().position(|known| known == name) {
+        Some(index) => kinds[index] = kinds[index].merged(kind),
+        None => {
+            names.push(name.to_owned());
+            kinds.push(kind);
+        }
+    }
+}
+
+/// The table one aggregation becomes: one row per bucket, or one row of the numbers it answers with.
+fn aggregation_set(agg: &Value) -> ResultSet {
+    let Some(fields) = agg.as_object() else {
+        return leaf_set(agg);
+    };
+    if let Some(buckets) = fields.get("buckets").and_then(Value::as_array) {
+        return bucket_set(buckets);
+    }
+    let numbers: Vec<(&String, &Value)> = fields
+        .iter()
+        .filter(|(_, value)| value.is_number())
+        .collect();
+    if numbers.is_empty() {
+        return leaf_set(agg);
+    }
+    let mut set = ResultSet::new(
+        numbers
+            .iter()
+            .map(|(name, value)| meta(name, JsonKind::of(value).type_name()))
+            .collect(),
+    );
+    for (_, value) in &numbers {
+        push_cell(&mut set, Some(value));
+    }
+    set
+}
+
+/// One row per bucket: `key` (`key_as_string` when present), `doc_count`, then each sub-aggregation.
+fn bucket_set(buckets: &[Value]) -> ResultSet {
+    let mut names: Vec<String> = Vec::new();
+    let mut kinds: Vec<JsonKind> = Vec::new();
+    let mut key = JsonKind::default();
+    for bucket in buckets {
+        key = key.merged(bucket_key(bucket).map_or(JsonKind::Empty, JsonKind::of));
+        for (name, sub) in bucket.as_object().into_iter().flatten() {
+            if bucket_field(name) {
+                continue;
+            }
+            if let Some(value) = sub.get("value") {
+                record(&mut names, &mut kinds, name, value);
+            }
+        }
+    }
+    let mut columns = vec![meta("key", key.type_name()), meta("doc_count", "long")];
+    columns.extend(
+        names
+            .iter()
+            .zip(&kinds)
+            .map(|(name, kind)| meta(name, kind.type_name())),
+    );
+
+    let mut set = ResultSet::new(columns);
+    for bucket in buckets {
+        push_cell(&mut set, bucket_key(bucket));
+        push_cell(&mut set, bucket.get("doc_count"));
+        for name in &names {
+            let value = bucket
+                .get(name)
+                .and_then(Value::as_object)
+                .and_then(|sub| sub.get("value"));
+            push_cell(&mut set, value);
+        }
+    }
+    set
+}
+
+/// The key of a bucket: what the server wrote it as text when it did, else the key itself.
+fn bucket_key(bucket: &Value) -> Option<&Value> {
+    bucket.get("key_as_string").or_else(|| bucket.get("key"))
+}
+
+/// A bucket field that is part of the bucket, not one of its aggregations.
+fn bucket_field(name: &str) -> bool {
+    name == "key" || name == "key_as_string" || name == "doc_count"
+}
+
+/// ES SQL (`columns` + `rows`) and ES|QL (`columns` + `values`): those columns, with their types.
+fn columnar_set(fields: &Map<String, Value>) -> Option<ResultSet> {
+    let columns = fields.get("columns")?.as_array()?;
+    let rows = fields.get("rows").or_else(|| fields.get("values"))?;
+    let rows = rows.as_array()?;
+    let mut set = ResultSet::new(
+        columns
+            .iter()
+            .map(|column| {
+                meta(
+                    column.get("name").and_then(Value::as_str).unwrap_or(""),
+                    column.get("type").and_then(Value::as_str).unwrap_or(""),
+                )
+            })
+            .collect(),
+    );
+    for row in rows {
+        let cells = row.as_array();
+        for index in 0..set.columns().len() {
+            push_cell(&mut set, cells.and_then(|cells| cells.get(index)));
+        }
+    }
+    Some(set)
+}
+
+/// A response nothing else matched: one `path`,`value` row for every leaf of the JSON.
+fn leaf_set(value: &Value) -> ResultSet {
+    let mut leaves: Vec<(String, &Value)> = Vec::new();
+    flatten("", value, &mut leaves);
+    let mut kind = JsonKind::default();
+    for (_, leaf) in &leaves {
+        kind = kind.merged(JsonKind::of(leaf));
+    }
+    let mut set = ResultSet::new(vec![
+        meta("path", "keyword"),
+        meta("value", kind.type_name()),
+    ]);
+    for (path, leaf) in &leaves {
+        let _ = set.push_cell(|out| {
+            out.push_str(path);
+            true
+        });
+        push_cell(&mut set, Some(leaf));
+    }
+    set
+}
+
+/// One row per object of a top-level array (other items are skipped), its columns in first-seen order over the objects.
+fn object_rows(items: &[Value]) -> ResultSet {
+    let mut names: Vec<String> = Vec::new();
+    let mut kinds: Vec<JsonKind> = Vec::new();
+    for item in items {
+        for (name, value) in item.as_object().into_iter().flatten() {
+            record(&mut names, &mut kinds, name, value);
+        }
+    }
+    let mut set = ResultSet::new(
+        names
+            .iter()
+            .zip(&kinds)
+            .map(|(name, kind)| meta(name, kind.type_name()))
+            .collect(),
+    );
+    for item in items {
+        for name in &names {
+            push_cell(&mut set, item.get(name));
+        }
+    }
+    set
+}
+
+/// The JSON values seen in one column, which decide the Elasticsearch type name it gets.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum JsonKind {
+    /// No value of this column has been seen, or every value of it was null.
+    #[default]
+    Empty,
+    /// Whole numbers only.
+    Integer,
+    /// Numbers, at least one of them with a decimal point.
+    Float,
+    /// Strings, and anything that reaches the grid as JSON text.
+    Text,
+    /// Booleans only.
+    Flag,
+    /// Values of more than one kind.
+    Mixed,
+}
+
+impl JsonKind {
+    /// The kind of this column once a value of kind `other` joins it.
+    fn merged(self, other: JsonKind) -> JsonKind {
+        match (self, other) {
+            (JsonKind::Empty, kind) | (kind, JsonKind::Empty) => kind,
+            (JsonKind::Integer, JsonKind::Float) | (JsonKind::Float, JsonKind::Integer) => {
+                JsonKind::Float
+            }
+            (kind, other) if kind == other => kind,
+            _ => JsonKind::Mixed,
+        }
+    }
+
+    /// The kind of one JSON value; null has no kind, it only leaves the cell empty.
+    fn of(value: &Value) -> JsonKind {
+        match value {
+            Value::Null => JsonKind::Empty,
+            Value::Bool(_) => JsonKind::Flag,
+            Value::String(_) => JsonKind::Text,
+            number @ Value::Number(_) if number.is_i64() || number.is_u64() => JsonKind::Integer,
+            Value::Number(_) => JsonKind::Float,
+            _ => JsonKind::Text,
+        }
+    }
+
+    /// The Elasticsearch type name of a column of this kind, what the grid sorts it as.
+    fn type_name(self) -> &'static str {
+        match self {
+            JsonKind::Integer => "long",
+            JsonKind::Float => "double",
+            JsonKind::Flag => "boolean",
+            JsonKind::Empty | JsonKind::Text | JsonKind::Mixed => "keyword",
+        }
+    }
+}
+
+/// A column of the grid: its name and the Elasticsearch type its values were read as.
+fn meta(name: &str, type_name: &str) -> ColumnMeta {
+    ColumnMeta {
+        name: name.to_owned(),
+        type_name: type_name.to_owned(),
+    }
+}
+
+/// Appends one cell; NULL when the value is not there or is JSON null.
+fn push_cell(set: &mut ResultSet, value: Option<&Value>) {
+    let _ = set.push_cell(|out| value.is_some_and(|value| write_value(out, value)));
+}
+
+/// The text of a JSON value as a cell; false for null, which leaves the cell empty.
+fn write_value(out: &mut String, value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::String(text) => {
+            out.push_str(text);
+            true
+        }
+        other => {
+            let _ = write!(out, "{other}");
+            true
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::es::console::Method;
+
+    fn shaped(body: Value) -> Vec<ResultSet> {
+        let req = EsRequest {
+            method: Method::Get,
+            path: "/orders/_search".to_owned(),
+            body: None,
+        };
+        shape(&req, &body)
+    }
+
+    fn names(set: &ResultSet) -> Vec<(&str, &str)> {
+        set.columns()
+            .iter()
+            .map(|c| (c.name.as_str(), c.type_name.as_str()))
+            .collect()
+    }
+
+    // Columns appear in first-seen order over the hits (keys within one object come sorted), a missing field is NULL, arrays stay JSON text, types follow the values.
+    #[test]
+    fn hits_become_dotted_columns_with_types_and_nulls() {
+        let sets = shaped(json!({"hits": {"hits": [
+            {"_index": "orders", "_id": "1", "_score": 1.5,
+             "_source": {"customer": {"city": "Ghent"}, "qty": 2, "tags": ["a", {"b": 1}], "ok": true}},
+            {"_index": "orders", "_id": "2", "_score": null,
+             "_source": {"qty": 3.5, "extra": "x", "ok": false}}
+        ]}}));
+        assert_eq!(sets.len(), 1);
+        let set = &sets[0];
+        assert_eq!(
+            names(set),
+            [
+                ("_index", "keyword"),
+                ("_id", "keyword"),
+                ("_score", "double"),
+                ("customer.city", "keyword"),
+                ("ok", "boolean"),
+                ("qty", "double"),
+                ("tags", "keyword"),
+                ("extra", "keyword"),
+            ]
+        );
+        assert_eq!(set.cell(0, 3), Some("Ghent"));
+        assert_eq!(set.cell(0, 6), Some(r#"["a",{"b":1}]"#));
+        assert_eq!(set.cell(0, 4), Some("true"));
+        assert_eq!(set.cell(1, 2), None);
+        assert_eq!(set.cell(1, 3), None);
+        assert_eq!(set.cell(1, 5), Some("3.5"));
+        assert_eq!(set.cell(1, 7), Some("x"));
+    }
+
+    // Bucket keys prefer key_as_string; sub-aggregation values become columns; the empty hits of size 0 add no set.
+    #[test]
+    fn buckets_and_metrics_become_sets() {
+        let sets = shaped(json!({"hits": {"hits": []}, "aggregations": {
+            "by_day": {"buckets": [
+                {"key": 1, "key_as_string": "2024-01-01", "doc_count": 4, "total": {"value": 9.5}},
+                {"key": 2, "key_as_string": "2024-01-02", "doc_count": 1, "total": {"value": 1.0}}
+            ]},
+            "stats": {"count": 3, "avg": 2.5, "note": "x"}
+        }}));
+        assert_eq!(sets.len(), 2);
+        assert_eq!(
+            names(&sets[0]),
+            [
+                ("key", "keyword"),
+                ("doc_count", "long"),
+                ("total", "double")
+            ]
+        );
+        assert_eq!(sets[0].cell(1, 0), Some("2024-01-02"));
+        assert_eq!(sets[0].cell(0, 2), Some("9.5"));
+        assert_eq!(sets[1].row_count(), 1);
+        assert_eq!(names(&sets[1]), [("avg", "double"), ("count", "long")]);
+    }
+
+    // ES SQL (`rows`) and ES|QL (`values`) keep the server's column types; short rows are NULL.
+    #[test]
+    fn columnar_answers_keep_server_types() {
+        for rows_key in ["rows", "values"] {
+            let sets = shaped(json!({
+                "columns": [{"name": "n", "type": "long"}, {"name": "s", "type": "text"}],
+                rows_key: [[1, "a"], [2, null]]
+            }));
+            assert_eq!(sets.len(), 1, "{rows_key}");
+            assert_eq!(names(&sets[0]), [("n", "long"), ("s", "text")]);
+            assert_eq!(sets[0].cell(1, 0), Some("2"));
+            assert_eq!(sets[0].cell(1, 1), None);
+        }
+    }
+
+    // A `_cat` array has one row per object and a missing key is NULL.
+    #[test]
+    fn top_level_array_is_one_row_per_object() {
+        let sets = shaped(json!([{"index": "a", "docs": "1"}, {"index": "b", "health": "green"}]));
+        assert_eq!(sets[0].row_count(), 2);
+        assert_eq!(
+            names(&sets[0]),
+            [
+                ("docs", "keyword"),
+                ("index", "keyword"),
+                ("health", "keyword")
+            ]
+        );
+        assert_eq!(sets[0].cell(1, 0), None);
+    }
+
+    // A response without a known shape lists every leaf with its dotted path.
+    #[test]
+    fn unknown_response_lists_leaves() {
+        let sets = shaped(json!({"name": "node", "version": {"number": "8.0"}}));
+        assert_eq!(names(&sets[0]), [("path", "keyword"), ("value", "keyword")]);
+        assert_eq!(sets[0].row_count(), 2);
+        assert_eq!(sets[0].cell(1, 0), Some("version.number"));
+        assert_eq!(sets[0].cell(1, 1), Some("8.0"));
+    }
+
+    // An all-integer column is `long`, and a column mixing kinds is `keyword`, not `double`.
+    #[test]
+    fn column_types_follow_all_values() {
+        let sets = shaped(json!({"hits": {"hits": [
+            {"_index": "i", "_id": "1", "_score": 1.0, "_source": {"n": 1, "m": 1, "b": true}},
+            {"_index": "i", "_id": "2", "_score": 1.0, "_source": {"n": 2, "m": "x", "b": 1}},
+            {"_index": "i", "_id": "3", "_score": 1.0}
+        ]}}));
+        assert_eq!(
+            names(&sets[0])[3..],
+            [("b", "keyword"), ("m", "keyword"), ("n", "long")]
+        );
+        assert_eq!(sets[0].row_count(), 3);
+        assert_eq!(sets[0].cell(2, 5), None);
+    }
+
+    // Hits without aggregations stay a (possibly empty) set; with aggregations they come first.
+    #[test]
+    fn hits_set_is_kept_unless_empty_beside_aggregations() {
+        let empty = shaped(json!({"hits": {"hits": []}}));
+        assert_eq!(empty.len(), 1);
+        assert_eq!(empty[0].columns().len(), 3);
+        assert_eq!(empty[0].row_count(), 0);
+
+        let both = shaped(json!({"hits": {"hits": [{"_index": "i", "_id": "1"}]},
+            "aggregations": {"a": {"value": 1}}}));
+        assert_eq!(both.len(), 2);
+        assert_eq!(names(&both[0])[0].0, "_index");
+        assert_eq!(names(&both[1]), [("value", "long")]);
+    }
+
+    // A numeric bucket key without key_as_string is shown as its number; a bucket lacking a
+    // sub-aggregation or doc_count gets NULL; a sub-aggregation without `value` is no column.
+    // Aggregation sets follow the (sorted) key order of the response object.
+    #[test]
+    fn bucket_edge_cases() {
+        let sets = shaped(json!({"aggregations": {
+            "b_terms": {"buckets": [
+                {"key": 7, "doc_count": 2, "avg": {"value": 1.5}, "st": {"min": 1}},
+                {"key": 8}
+            ]},
+            "a_max": {"value": 3}
+        }}));
+        assert_eq!(names(&sets[0]), [("value", "long")]);
+        let terms = &sets[1];
+        assert_eq!(
+            names(terms),
+            [("key", "long"), ("doc_count", "long"), ("avg", "double")]
+        );
+        assert_eq!(terms.cell(0, 0), Some("7"));
+        assert_eq!(terms.cell(1, 1), None);
+        assert_eq!(terms.cell(1, 2), None);
+    }
+
+    // An aggregation with no buckets array and no number falls back to path/value leaves.
+    #[test]
+    fn aggregation_without_numbers_lists_leaves() {
+        let sets = shaped(json!({"aggregations": {"k": {"buckets": {"x": {"doc_count": 1}}}}}));
+        assert_eq!(names(&sets[0]), [("path", "keyword"), ("value", "long")]);
+        assert_eq!(sets[0].cell(0, 0), Some("buckets.x.doc_count"));
+    }
+
+    // A row shorter than the columns pads with NULL instead of panicking.
+    #[test]
+    fn short_columnar_row_is_null_padded() {
+        let sets = shaped(json!({
+            "columns": [{"name": "a"}, {"name": "b"}],
+            "rows": [[1], 5]
+        }));
+        assert_eq!(names(&sets[0]), [("a", ""), ("b", "")]);
+        assert_eq!(sets[0].cell(0, 0), Some("1"));
+        assert_eq!(sets[0].cell(0, 1), None);
+        assert_eq!(sets[0].cell(1, 0), None);
+    }
+
+    // Scalars, null, scalar arrays and empty containers do not panic; null has no rows to show.
+    #[test]
+    fn non_object_bodies_become_leaves() {
+        assert!(shaped(Value::Null).is_empty());
+        let number = shaped(json!(4.5));
+        assert_eq!(
+            names(&number[0]),
+            [("path", "keyword"), ("value", "double")]
+        );
+        assert_eq!(number[0].cell(0, 1), Some("4.5"));
+        let strings = shaped(json!(["a", "b"]));
+        assert_eq!(strings[0].row_count(), 1);
+        assert_eq!(strings[0].cell(0, 1), Some(r#"["a","b"]"#));
+    }
+
+    // Scalars among the objects of a top-level array are skipped and nested values stay JSON text.
+    #[test]
+    fn mixed_array_skips_scalars() {
+        let sets = shaped(json!([{"a": 1, "o": {"k": [1]}}, "x"]));
+        assert_eq!(names(&sets[0]), [("a", "long"), ("o", "keyword")]);
+        assert_eq!(sets[0].cell(0, 1), Some(r#"{"k":[1]}"#));
+        assert_eq!(sets[0].cell(1, 0), None);
+    }
+}
