@@ -197,6 +197,15 @@ mod tests {
             EsConfig::from_conn(&cfg).base_url,
             "http://example.test:9200/es"
         );
+        // `@` in the password is all userinfo; `@` in the path is not.
+        assert_eq!(
+            EsConfig::from_conn(&conn("http://u:p@ss@example.test:9200")).base_url,
+            "http://example.test:9200"
+        );
+        assert_eq!(
+            EsConfig::from_conn(&conn("http://example.test:9200/a@b")).base_url,
+            "http://example.test:9200/a@b"
+        );
     }
 
     // The three ways to authenticate: a wrong pick sends a password as an API key, or nothing at all.

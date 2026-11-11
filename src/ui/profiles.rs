@@ -354,8 +354,11 @@ fn split_userinfo(host: &str) -> Option<(String, String, Option<String>)> {
     }
     let end = rest.find('/').unwrap_or(rest.len());
     let (userinfo, hostname) = rest[..end].rsplit_once('@')?;
+    if hostname.is_empty() {
+        return None;
+    }
     let (user, password) = match userinfo.split_once(':') {
-        Some((user, password)) => (user, Some(password.to_owned())),
+        Some((user, password)) => (user, Some(password.to_owned()).filter(|p| !p.is_empty())),
         None => (userinfo, None),
     };
     Some((
@@ -940,6 +943,90 @@ mod tests {
         assert_eq!(profile.cfg.host, "http://example.test:9200");
         assert_eq!(profile.cfg.user, "u");
         assert_eq!(password.as_deref(), Some("p"));
+    }
+
+    // each branch of the split: a dropped guard wipes a typed password, `split_once` leaks half of a password containing
+    // `@` into the host, a lost path or case-sensitive scheme saves a different cluster.
+    #[test]
+    fn the_userinfo_split_keeps_what_is_not_userinfo() {
+        // (kind, typed host, typed password, saved host, saved user, saved password)
+        let cases = [
+            (
+                Kind::Elastic,
+                "https://u@example.test:9200",
+                "typed",
+                "https://example.test:9200",
+                "u",
+                Some("typed"),
+            ),
+            (
+                Kind::Elastic,
+                "http://u:p@ss@example.test:9200",
+                "",
+                "http://example.test:9200",
+                "u",
+                Some("p@ss"),
+            ),
+            (
+                Kind::Elastic,
+                "HTTP://u:p@example.test:9200/es/",
+                "",
+                "HTTP://example.test:9200/es/",
+                "u",
+                Some("p"),
+            ),
+            (
+                Kind::Elastic,
+                " http://u:p@example.test:9200 ",
+                "",
+                "http://example.test:9200",
+                "u",
+                Some("p"),
+            ),
+            (
+                Kind::Elastic,
+                "http://example.test:9200/a@b",
+                "",
+                "http://example.test:9200/a@b",
+                "",
+                None,
+            ),
+            (
+                Kind::Mssql,
+                "http://u:p@example.test",
+                "",
+                "http://u:p@example.test",
+                "sa",
+                None,
+            ),
+        ];
+        for (kind, host, typed, saved_host, user, password) in cases {
+            let mut cluster = saved(3, "search");
+            cluster.kind = kind;
+            cluster.cfg.host = host.into();
+            cluster.cfg.user = if kind == Kind::Mssql { "sa" } else { "" }.into();
+            cluster.cfg.port = 9200;
+            let (mut form, ctx) = open(cluster);
+            form.password = typed.into();
+            let Some(FormAction::Save {
+                profile,
+                password: saved,
+            }) = press(&mut form, &ctx, "Save")
+            else {
+                panic!("{host} asks for a save");
+            };
+            assert_eq!(profile.cfg.user, user, "{host}");
+            assert_eq!(
+                saved.as_deref(),
+                password.or((!typed.is_empty()).then_some(typed)),
+                "{host}"
+            );
+            assert!(
+                profile.cfg.host.trim() == saved_host || profile.cfg.host == saved_host,
+                "{host}: {}",
+                profile.cfg.host
+            );
+        }
     }
 
     // a Default that only repaints the swatch keeps a colour the user handed back to the environment.
