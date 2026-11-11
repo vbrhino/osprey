@@ -18,6 +18,10 @@ const INCOMPLETE: &str = "more keys exist — narrow the prefix";
 /// Shown where a scan this frame asked for has not come back yet.
 const LOADING: &str = "loading…";
 
+/// The width the type of a key keeps at the right of its row, so the name is cut at a width that
+/// always leaves room for it.
+const KIND_WIDTH: f32 = 70.0;
+
 /// What the tree makes of one part of a key name.
 #[derive(Clone, Debug, PartialEq)]
 pub enum KeyNode {
@@ -97,6 +101,10 @@ pub struct KeyTree {
     /// The folders last drawn open: a closed folder is one row a frame can count, an open one has
     /// children of its own to draw.
     open: HashSet<String>,
+    /// How many times the tree cut the children of a prefix; a frame that lists a prefix it already
+    /// has cuts none. Counted while testing.
+    #[cfg(test)]
+    cuts: usize,
     next_id: u64,
     /// The prefix the root of the tree lists, as the filter box last asked for it.
     root: String,
@@ -114,6 +122,9 @@ struct Frame<'a> {
     listed: &'a mut HashMap<String, Vec<KeyNode>>,
     /// The folders this frame leaves open, so the next one knows their row is more than a row.
     open: &'a mut HashSet<String>,
+    /// Where this frame counts the children it cut.
+    #[cfg(test)]
+    cuts: &'a mut usize,
     /// The band of rows this frame shows, in the same coordinates as the cursor of its ui.
     visible: egui::Rangef,
     /// The height of one key row including the space behind it, measured on the first key drawn.
@@ -130,6 +141,8 @@ impl KeyTree {
             scans: HashMap::new(),
             listed: HashMap::new(),
             open: HashSet::new(),
+            #[cfg(test)]
+            cuts: 0,
             next_id: 0,
             root: String::new(),
             filter: String::new(),
@@ -158,9 +171,10 @@ impl KeyTree {
     /// Forgets every scan, every pending request and the narrowed prefix: the tree starts over with
     /// a new connection.
     pub fn reset(&mut self) {
+        // `listed` goes with the first answer of the new connection, in [`KeyTree::store`], and
+        // `open` mirrors what egui still holds open for these prefixes: neither is read before a
+        // scan answers again.
         self.scans.clear();
-        self.listed.clear();
-        self.open.clear();
         self.root.clear();
         self.filter.clear();
     }
@@ -210,6 +224,8 @@ impl KeyTree {
             actions: &mut actions,
             listed: &mut self.listed,
             open: &mut self.open,
+            #[cfg(test)]
+            cuts: &mut self.cuts,
             visible: egui::Rangef::EVERYTHING,
             row: None,
             header: None,
@@ -262,13 +278,24 @@ fn show_level(
     match source(scans, prefix) {
         Some(Loaded::Ready { keys, complete }) => {
             // What a prefix lists is cut when a scan answer changes it, not when a frame lists it:
-            // the list is taken out of the map for the level and handed back after it.
-            let nodes = frame
-                .listed
-                .remove(prefix)
-                .unwrap_or_else(|| children(keys, prefix));
+            // the list is taken out of its slot in the map for the level and handed back after it.
+            let nodes = match frame.listed.get_mut(prefix) {
+                Some(slot) => std::mem::take(slot),
+                None => {
+                    #[cfg(test)]
+                    {
+                        *frame.cuts += 1;
+                    }
+                    children(keys, prefix)
+                }
+            };
             show_children(ui, scans, &nodes, frame);
-            frame.listed.insert(prefix.to_owned(), nodes);
+            match frame.listed.get_mut(prefix) {
+                Some(slot) => *slot = nodes,
+                None => {
+                    frame.listed.insert(prefix.to_owned(), nodes);
+                }
+            }
             if !complete {
                 ui.weak(INCOMPLETE);
             }
@@ -372,7 +399,7 @@ fn show_node(
                 .show(ui, |ui| show_level(ui, scans, prefix, frame));
             if response.fully_closed() {
                 frame.open.remove(prefix);
-            } else {
+            } else if !frame.open.contains(prefix.as_str()) {
                 frame.open.insert(prefix.clone());
             }
             if response.header_response.changed()
@@ -382,15 +409,29 @@ fn show_node(
             }
         }
         KeyNode::Key { name, key, kind } => {
+            // One row per key, never a second one: the rows a frame skips take the height of the
+            // rows it drew, which only holds while every key row has that height. The name gets
+            // the width left of the type and is cut there, so nothing wraps under the row.
+            let kind_width = if kind.is_empty() { 0.0 } else { KIND_WIDTH };
+            let name_width = (ui.available_width() - kind_width).max(0.0);
+            let row = ui.text_style_height(&egui::TextStyle::Body);
             ui.horizontal(|ui| {
-                // One line per key: the rows a frame skips take the height of the rows it drew,
-                // which only holds while every key row has that height.
-                let response = ui.add(
-                    egui::Label::new(name)
-                        .truncate()
-                        .sense(egui::Sense::click()),
+                let mut opened = None;
+                ui.allocate_ui_with_layout(
+                    egui::vec2(name_width, row),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        let response = ui.add(
+                            egui::Label::new(name)
+                                .truncate()
+                                .sense(egui::Sense::click()),
+                        );
+                        if response.clicked() {
+                            opened = Some(key);
+                        }
+                    },
                 );
-                if response.clicked() {
+                if let Some(key) = opened {
                     frame.actions.push(KeyTreeAction::Open(key.clone()));
                 }
                 if !kind.is_empty() {
@@ -986,6 +1027,51 @@ mod tests {
         drawn
     }
 
+    /// The keys one frame drew, in the order it drew them.
+    fn drawn_keys(drawn: &Drawn) -> Vec<u32> {
+        drawn
+            .texts()
+            .iter()
+            .filter_map(|text| text.strip_prefix("key"))
+            .filter_map(|digits| digits.parse().ok())
+            .collect()
+    }
+
+    // the card's cache: a frame that lists a prefix again takes its children from the map instead
+    // of cutting them out of every key again, and a scan answer makes the next frame cut again.
+    #[test]
+    fn a_listed_prefix_is_cut_once_until_a_scan_answer_changes_it() {
+        let ctx = ctx_without_animation();
+        let mut tree = KeyTree::new();
+        let asked = frame(&mut tree, &ctx, Vec::new());
+        answer(&mut tree, &asked, &[key("user:1", "string")], true);
+
+        frame(&mut tree, &ctx, Vec::new());
+        assert_eq!(tree.cuts, 1, "the root is cut once after its answer");
+        frame(&mut tree, &ctx, Vec::new());
+        assert_eq!(
+            tree.cuts, 1,
+            "a frame that lists the root again cuts nothing"
+        );
+
+        let listed = frame(&mut tree, &ctx, Vec::new());
+        let opened = frame(&mut tree, &ctx, click_at(listed.center("user 1")));
+        assert!(opened.texts().contains(&"1"), "{:?}", opened.texts());
+        assert_eq!(tree.cuts, 2, "the opened folder is cut once");
+        frame(&mut tree, &ctx, Vec::new());
+        assert_eq!(tree.cuts, 2, "both levels list from the map now");
+
+        let (request_id, prefix) = scan(tree.request("user:"));
+        assert!(tree.apply(&Event::KeysScanned {
+            request_id,
+            prefix,
+            keys: vec![key("user:2:cart", "hash")],
+            complete: true,
+        }));
+        frame(&mut tree, &ctx, Vec::new());
+        assert!(tree.cuts > 2, "an answer makes the next frame cut again");
+    }
+
     // a scan answer replaces what a prefix lists: the children kept for it from the answer before
     // would list keys that are gone and hide the keys that came with this one.
     #[test]
@@ -1033,6 +1119,17 @@ mod tests {
             drawn.texts()
         );
 
+        let drawn = scrolled(&mut tree, &ctx, egui::vec2(0.0, -300.0));
+        let shown = drawn_keys(&drawn);
+        assert!(
+            shown.len() > 1 && shown.windows(2).all(|pair| pair[1] == pair[0] + 1),
+            "halfway down the rows on screen follow each other, no gap and none twice: {shown:?}"
+        );
+        assert!(
+            shown[0] > 0 && shown[shown.len() - 1] < 399,
+            "the view sits in the middle of the list: {shown:?}"
+        );
+
         let drawn = scrolled(&mut tree, &ctx, egui::vec2(0.0, -10_000.0));
         assert!(
             drawn.texts().contains(&"key399"),
@@ -1071,6 +1168,51 @@ mod tests {
         assert!(
             drawn.texts().contains(&"fold399 1"),
             "the last folder is at the bottom of the space the list kept: {:?}",
+            drawn.texts()
+        );
+    }
+
+    // an open folder is drawn even when its own row is out of view: what hangs under it has no
+    // height to count. A frame that skips it loses its children and the space they take.
+    #[test]
+    fn an_open_folder_out_of_view_keeps_its_children() {
+        let ctx = ctx_without_animation();
+        let mut keys: Vec<Item> = (0..400)
+            .map(|number| key(&format!("fold{number:03}:1"), "string"))
+            .collect();
+        keys.extend((0..50).map(|number| key(&format!("fold002:{number}"), "string")));
+        let mut tree = KeyTree::new();
+        let asked = frame(&mut tree, &ctx, Vec::new());
+        answer(&mut tree, &asked, &keys, true);
+
+        let listed = frame(&mut tree, &ctx, Vec::new());
+        assert!(
+            listed.texts().contains(&"fold002 51"),
+            "{:?}",
+            listed.texts()
+        );
+        let opened = frame(&mut tree, &ctx, click_at(listed.center("fold002 51")));
+        assert!(opened.texts().contains(&"0"), "{:?}", opened.texts());
+        assert!(
+            !opened.texts().iter().any(|text| text.starts_with("fold3")),
+            "the folders under it are out of view: {:?}",
+            opened.texts()
+        );
+
+        let drawn = scrolled(&mut tree, &ctx, egui::vec2(0.0, -600.0));
+        let children = drawn
+            .texts()
+            .iter()
+            .filter(|text| !text.is_empty() && text.chars().all(|c| c.is_ascii_digit()))
+            .count();
+        assert!(
+            children > 5,
+            "the open folder is still drawn, so its children are: {:?}",
+            drawn.texts()
+        );
+        assert!(
+            !drawn.texts().iter().any(|text| text.starts_with("fold")),
+            "its children, not the folders below it: {:?}",
             drawn.texts()
         );
     }
