@@ -43,3 +43,4 @@ As a user of a hosted Redis over TLS, I want to connect, and when a connection t
 - 2026-11-11 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-11 22:28 kanban-flow: implement on opus
+- 2026-11-11 22:41 kanban-flow: facets accept after 2 round(s) on opus; merged; functional review: overseer
