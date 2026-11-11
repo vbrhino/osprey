@@ -1,6 +1,6 @@
 //! The object tree: databases, schemas, objects and columns, loaded on first expand.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::db::catalog::{Item, Node, ObjectKind, quote_ident};
 use crate::db::protocol::{Command, Event};
@@ -88,6 +88,10 @@ enum Loaded {
 /// The object tree, every node's children loaded on first expand and kept until [`Explorer::reset`].
 pub struct Explorer {
     loaded: HashMap<Node, Loaded>,
+    /// The tables and views whose columns are open. Only their arrow opens and closes them, so the
+    /// arrow is where this is kept; a window needs them to count an open row at the height its
+    /// columns take.
+    open: HashSet<Node>,
     next_id: u64,
     filter: String,
 }
@@ -109,6 +113,7 @@ impl Explorer {
     pub fn new() -> Self {
         Self {
             loaded: HashMap::new(),
+            open: HashSet::new(),
             next_id: 0,
             filter: String::new(),
         }
@@ -130,6 +135,7 @@ impl Explorer {
     /// Forgets every node and every pending request: the tree starts over with a new connection.
     pub fn reset(&mut self) {
         self.loaded.clear();
+        self.open.clear();
     }
 
     /// Stores the answer of an `Explored` or `ExploreFailed` this explorer awaits; false, and
@@ -206,12 +212,8 @@ impl Explorer {
         let response = egui::CollapsingHeader::new("Databases")
             .id_salt(Node::Databases)
             .default_open(true)
-            .show(ui, |ui| self.show_children(ui, Node::Databases, frame));
-        self.retry_toggled(
-            response.header_response.changed(),
-            || Node::Databases,
-            frame,
-        );
+            .show(ui, |ui| self.show_children(ui, &Node::Databases, frame));
+        self.retry_toggled(response.header_response.changed(), &Node::Databases, frame);
     }
 
     /// Asks for `node` when this frame opened it, then draws its children.
@@ -219,60 +221,84 @@ impl Explorer {
     /// A node that failed is not asked from here: that would query again every frame its header
     /// stays open. [`Explorer::retry_toggled`] handles the retry, on the toggle.
     ///
-    /// The entry leaves the cache while its rows are drawn, so a row can open a node of its own;
-    /// it is put back before this returns.
-    fn show_children(&mut self, ui: &mut egui::Ui, node: Node, frame: &mut Frame<'_>) {
-        if !self.loaded.contains_key(&node)
+    /// The items leave their entry while they are drawn, so a row can open a node of its own; the
+    /// entry itself stays in the map, and the items are put back before this returns.
+    fn show_children(&mut self, ui: &mut egui::Ui, node: &Node, frame: &mut Frame<'_>) {
+        if !self.loaded.contains_key(node)
             && let Some(command) = self.request(node.clone())
         {
             frame.actions.push(ExplorerAction::Send(command));
         }
 
-        let children = self.loaded.remove(&node);
-        match children.as_ref() {
+        let ready = match self.loaded.get_mut(node) {
+            Some(Loaded::Ready(items)) => Some(std::mem::take(items)),
             Some(Loaded::Loading(_)) => {
                 ui.weak("loading…");
+                None
             }
             Some(Loaded::Failed(message)) => {
                 let color = ui.visuals().error_fg_color;
                 ui.colored_label(color, message);
+                None
             }
-            Some(Loaded::Ready(items)) => match &node {
-                Node::Databases => {
-                    for database in items {
-                        self.show_database(ui, database, frame);
-                    }
-                }
-                Node::Schemas { database } => {
-                    for schema in items {
-                        self.show_schema(ui, database, &schema.name, frame);
-                    }
-                }
-                Node::Objects {
-                    database,
-                    schema,
-                    kind,
-                } => {
-                    for object in items {
-                        self.show_object(ui, database, schema, *kind, &object.name, frame);
-                    }
-                }
-                Node::Columns { .. } => {
-                    for column in items {
-                        ui.horizontal(|ui| {
-                            ui.label(&column.name);
-                            if !column.detail.is_empty() {
-                                ui.weak(&column.detail);
-                            }
-                        });
-                    }
-                }
-            },
-            None => {}
-        }
+            None => None,
+        };
 
-        if let Some(children) = children {
-            self.loaded.insert(node, children);
+        if let Some(items) = ready {
+            self.show_children_rows(ui, node, &items, frame);
+            if let Some(Loaded::Ready(kept)) = self.loaded.get_mut(node) {
+                *kept = items;
+            }
+        }
+    }
+
+    /// The children of `node` as the tree draws them. A list that can hold thousands of rows —
+    /// the objects of a schema, the columns of a table — is laid out a viewport at a time.
+    fn show_children_rows(
+        &mut self,
+        ui: &mut egui::Ui,
+        node: &Node,
+        items: &[Item],
+        frame: &mut Frame<'_>,
+    ) {
+        match node {
+            Node::Databases => {
+                for database in items {
+                    self.show_database(ui, database, frame);
+                }
+            }
+            Node::Schemas { database } => {
+                for schema in items {
+                    self.show_schema(ui, database, &schema.name, frame);
+                }
+            }
+            Node::Objects {
+                database,
+                schema,
+                kind,
+            } => {
+                let (rows, kept) = self.picked(items, |item| item.name.as_str());
+                let spans = self.spans(node, items, &kept, rows);
+                let row_height = match kind {
+                    ObjectKind::Table | ObjectKind::View => branch_row_height(ui),
+                    ObjectKind::Procedure | ObjectKind::Function => tree_row_height(ui),
+                };
+                show_rows(ui, row_height, rows, spans.as_deref(), |ui, row| {
+                    let object = row_at(items, &kept, row);
+                    self.show_object(ui, database, schema, *kind, &object.name, frame);
+                });
+            }
+            Node::Columns { .. } => {
+                show_rows(ui, branch_row_height(ui), items.len(), None, |ui, row| {
+                    let column = &items[row];
+                    ui.horizontal(|ui| {
+                        ui.label(&column.name);
+                        if !column.detail.is_empty() {
+                            ui.weak(&column.detail);
+                        }
+                    });
+                });
+            }
         }
     }
 
@@ -287,16 +313,16 @@ impl Explorer {
         };
 
         let starred = frame.favorites.get(name);
+        let schemas = Node::Schemas {
+            database: database.name.clone(),
+        };
         let response = egui::CollapsingHeader::new(label)
             .id_salt(("schemas", name))
             .show(ui, |ui| {
                 if let Some(starred) = starred {
                     self.show_starred(ui, name, starred, frame);
                 }
-                let node = Node::Schemas {
-                    database: database.name.clone(),
-                };
-                self.show_children(ui, node, frame);
+                self.show_children(ui, &schemas, frame);
             });
 
         response.header_response.context_menu(|ui| {
@@ -315,13 +341,7 @@ impl Explorer {
                 ui.close();
             }
         });
-        self.retry_toggled(
-            response.header_response.changed(),
-            || Node::Schemas {
-                database: database.name.clone(),
-            },
-            frame,
-        );
+        self.retry_toggled(response.header_response.changed(), &schemas, frame);
     }
 
     /// The starred tables of a database, above its schemas.
@@ -335,11 +355,11 @@ impl Explorer {
         egui::CollapsingHeader::new(format!("{} {FAVORITES}", icons::STAR))
             .id_salt(("favorites", database))
             .show(ui, |ui| {
-                for table in starred {
-                    if self.matches(&table.name) {
-                        show_row(ui, database, &table.schema, &table.name, true, frame);
-                    }
-                }
+                let (rows, kept) = self.picked(starred, |table| table.name.as_str());
+                show_rows(ui, tree_row_height(ui), rows, None, |ui, row| {
+                    let table = row_at(starred, &kept, row);
+                    show_row(ui, database, &table.schema, &table.name, true, frame);
+                });
             });
     }
 
@@ -355,25 +375,15 @@ impl Explorer {
             .id_salt(("schema", database, schema))
             .show(ui, |ui| {
                 for (kind, branch) in KINDS {
+                    let objects = Node::Objects {
+                        database: database.to_owned(),
+                        schema: schema.to_owned(),
+                        kind,
+                    };
                     let response = egui::CollapsingHeader::new(branch)
                         .id_salt(("objects", database, schema, kind))
-                        .show(ui, |ui| {
-                            let node = Node::Objects {
-                                database: database.to_owned(),
-                                schema: schema.to_owned(),
-                                kind,
-                            };
-                            self.show_children(ui, node, frame);
-                        });
-                    self.retry_toggled(
-                        response.header_response.changed(),
-                        || Node::Objects {
-                            database: database.to_owned(),
-                            schema: schema.to_owned(),
-                            kind,
-                        },
-                        frame,
-                    );
+                        .show(ui, |ui| self.show_children(ui, &objects, frame));
+                    self.retry_toggled(response.header_response.changed(), &objects, frame);
                 }
             });
     }
@@ -389,14 +399,12 @@ impl Explorer {
         name: &str,
         frame: &mut Frame<'_>,
     ) {
-        if !self.matches(name) {
-            return;
-        }
         match kind {
             ObjectKind::Table | ObjectKind::View => {
                 let starred = is_favorite(frame.favorites, database, schema, name);
+                let columns = columns_node(database, schema, name);
                 let id = ui.make_persistent_id(("columns", database, schema, name));
-                let (arrow, header, _) =
+                let (arrow, header, body) =
                     CollapsingState::load_with_default_open(ui.ctx(), id, false)
                         .show_header(ui, |ui| {
                             ui.add(
@@ -405,19 +413,22 @@ impl Explorer {
                             )
                         })
                         .body(|ui| {
-                            self.show_children(ui, columns_node(database, schema, name), frame);
+                            self.show_children(ui, &columns, frame);
                         });
+                if arrow.clicked() {
+                    if body.is_some() {
+                        self.open.insert(columns.clone());
+                    } else {
+                        self.open.remove(&columns);
+                    }
+                }
                 if header.inner.clicked() {
                     frame.actions.push(open_table(database, schema, name));
                 }
                 header.response.container_context_menu(|ui| {
                     object_menu(ui, database, schema, name, starred, frame);
                 });
-                self.retry_toggled(
-                    arrow.clicked(),
-                    || columns_node(database, schema, name),
-                    frame,
-                );
+                self.retry_toggled(arrow.clicked(), &columns, frame);
             }
             ObjectKind::Procedure | ObjectKind::Function => {
                 let response = ui.add(egui::Label::new(name).sense(egui::Sense::click()));
@@ -435,20 +446,76 @@ impl Explorer {
 
     /// A header that was just collapsed or expanded and whose last answer failed asks again; while
     /// a header stays open the error stays on screen and no query goes out. `toggled` is what the
-    /// header's own arrow reported, `node` is built only on a toggle, the only frame this can do
-    /// anything.
-    fn retry_toggled(&mut self, toggled: bool, node: impl FnOnce() -> Node, frame: &mut Frame<'_>) {
+    /// header's own arrow reported.
+    fn retry_toggled(&mut self, toggled: bool, node: &Node, frame: &mut Frame<'_>) {
         if !toggled {
             return;
         }
-        if let Some(command) = self.retry(&node()) {
+        if let Some(command) = self.retry(node) {
             frame.actions.push(ExplorerAction::Send(command));
         }
+    }
+
+    /// How many lines each row of the objects branch `objects` takes: one, plus the columns of a
+    /// table whose columns are open. While no table anywhere is open — every frame of a tree that is
+    /// only being scrolled through — this costs no pass over its rows and no allocation.
+    fn spans(
+        &self,
+        objects: &Node,
+        items: &[Item],
+        kept: &Option<Vec<usize>>,
+        rows: usize,
+    ) -> Option<Vec<usize>> {
+        let Node::Objects {
+            database, schema, ..
+        } = objects
+        else {
+            return None;
+        };
+        if self.open.is_empty() {
+            return None;
+        }
+        let open = |name: &str| self.open.contains(&columns_node(database, schema, name));
+        if !(0..rows).any(|row| open(row_at(items, kept, row).name.as_str())) {
+            return None;
+        }
+        Some(
+            (0..rows)
+                .map(|row| {
+                    let name = row_at(items, kept, row).name.as_str();
+                    if !open(name) {
+                        return 1;
+                    }
+                    let columns = match self.loaded.get(&columns_node(database, schema, name)) {
+                        Some(Loaded::Ready(items)) => items.len(),
+                        Some(_) => 1,
+                        None => 0,
+                    };
+                    1 + columns
+                })
+                .collect(),
+        )
     }
 
     /// Does `name` survive the filter box?
     fn matches(&self, name: &str) -> bool {
         self.filter.is_empty() || contains_ignore_case(name, &self.filter)
+    }
+
+    /// How many rows of `rows` the filter lets through, and the indices it keeps: no indices when
+    /// the filter is empty, so a list without a filter costs no pass over its rows and no
+    /// allocation per frame.
+    fn picked<T>(&self, rows: &[T], name: impl Fn(&T) -> &str) -> (usize, Option<Vec<usize>>) {
+        if self.filter.is_empty() {
+            return (rows.len(), None);
+        }
+        let kept: Vec<usize> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| self.matches(name(row)))
+            .map(|(row, _)| row)
+            .collect();
+        (kept.len(), Some(kept))
     }
 }
 
@@ -462,6 +529,59 @@ impl Default for Explorer {
 fn database_label(name: &str, current: bool) -> egui::RichText {
     let label = egui::RichText::new(name);
     if current { label.strong() } else { label }
+}
+
+/// The height of one tree row: a line of body text and the space between the rows.
+fn tree_row_height(ui: &egui::Ui) -> f32 {
+    ui.text_style_height(&egui::TextStyle::Body) + ui.spacing().item_spacing.y
+}
+
+/// The height of one row that is a collapsing header or a horizontal strip: it is at least as tall
+/// as a button.
+fn branch_row_height(ui: &egui::Ui) -> f32 {
+    ui.text_style_height(&egui::TextStyle::Body)
+        .max(ui.spacing().interact_size.y)
+        + ui.spacing().item_spacing.y
+}
+
+/// The row `row` of `rows`, through the indices the filter kept.
+fn row_at<'a, T>(rows: &'a [T], kept: &Option<Vec<usize>>, row: usize) -> &'a T {
+    kept.as_ref().map_or(&rows[row], |kept| &rows[kept[row]])
+}
+
+/// Draws `rows` rows in the scroll area the tree lives in: the rows the viewport shows are laid
+/// out, the rows above and below it are the space they would take. `spans` says how many lines a
+/// row takes — one, unless it is open and shows children of its own — and stands for one line per
+/// row when it is `None`.
+fn show_rows(
+    ui: &mut egui::Ui,
+    row_height: f32,
+    rows: usize,
+    spans: Option<&[usize]>,
+    mut draw: impl FnMut(&mut egui::Ui, usize),
+) {
+    let view = ui.clip_rect();
+    let span = |row: usize| spans.map_or(1, |spans| spans[row]) as f32 * row_height;
+    let top = view.min.y - ui.cursor().min.y;
+
+    let mut above = 0.0;
+    let mut next = 0;
+    while next < rows && above + span(next) <= top {
+        above += span(next);
+        next += 1;
+    }
+    ui.add_space(above);
+
+    while next < rows && ui.cursor().min.y <= view.max.y {
+        draw(ui, next);
+        next += 1;
+    }
+
+    let mut below = 0.0;
+    for row in next..rows {
+        below += span(row);
+    }
+    ui.add_space(below);
 }
 
 /// A table or view that is not a branch of its own: a row whose name senses clicks.
@@ -805,6 +925,67 @@ mod tests {
         frame(explorer, ctx, favorites, Vec::new())
     }
 
+    /// Answers every catalog query `drawn` asked for: one database, one schema, `rows` under the
+    /// branch that was opened and `columns` under every table of it.
+    fn answer_with(explorer: &mut Explorer, drawn: &Drawn, rows: &[Item], columns: &[Item]) {
+        for action in &drawn.actions {
+            let ExplorerAction::Send(Command::Explore { request_id, node }) = action else {
+                continue;
+            };
+            let items = match node {
+                Node::Databases => vec![item("Sales")],
+                Node::Schemas { .. } => vec![item("dbo")],
+                Node::Objects { .. } => rows.to_vec(),
+                Node::Columns { .. } => columns.to_vec(),
+            };
+            let answer = Event::Explored {
+                request_id: *request_id,
+                node: node.clone(),
+                items,
+            };
+            explorer.apply(&answer);
+        }
+    }
+
+    /// The tree opened down to the `branch` of `dbo` in `Sales`, with `rows` as the objects that
+    /// branch lists and `columns` as the columns of every one of them, and the frame that draws
+    /// those rows.
+    fn tree_at_rows(
+        ctx: &egui::Context,
+        explorer: &mut Explorer,
+        favorites: &BTreeMap<String, Vec<TableRef>>,
+        branch: &str,
+        rows: &[Item],
+        columns: &[Item],
+    ) -> Drawn {
+        let mut drawn = frame(explorer, ctx, favorites, Vec::new());
+        answer_with(explorer, &drawn, rows, columns);
+        for header in ["Sales", "dbo", branch] {
+            drawn = frame(explorer, ctx, favorites, Vec::new());
+            let opened = drawn.center(header);
+            drawn = frame(explorer, ctx, favorites, click_at(opened));
+            answer_with(explorer, &drawn, rows, columns);
+        }
+        frame(explorer, ctx, favorites, Vec::new())
+    }
+
+    /// The events that scroll the tree to its end with the wheel over `over`.
+    fn wheel_to_end(over: egui::Pos2) -> Vec<egui::Event> {
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -10_000.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        };
+        vec![egui::Event::PointerMoved(over), wheel]
+    }
+
+    /// `count` items named `name 0` … `name <count-1>`.
+    fn named(count: usize, name: &str) -> Vec<Item> {
+        (0..count).map(|n| item(&format!("{name} {n}"))).collect()
+    }
+
     /// The starred tables of `Sales` with one starred table, and the tree opened to its `Favorites`
     /// branch, with the frame that draws the starred row.
     fn tree_at_a_starred_table(
@@ -1070,6 +1251,237 @@ mod tests {
         assert!(
             !explorer.apply(&late),
             "a request that never got reset is gone"
+        );
+    }
+
+    // a long list is drawn a viewport at a time, so the rows it leaves out live on as the space they
+    // would take: without that space the list is only as long as what fits, and the tables below the
+    // first screen can never be reached.
+    #[test]
+    fn a_long_object_list_scrolls_to_its_last_row() {
+        let ctx = ctx_without_animation();
+        let favorites = BTreeMap::new();
+        let mut explorer = Explorer::new();
+        let tables = named(1_000, "table");
+        let drawn = tree_at_rows(&ctx, &mut explorer, &favorites, "Tables", &tables, &[]);
+
+        assert!(
+            drawn.texts().contains(&"table 0"),
+            "the list starts at its first row"
+        );
+        assert!(
+            !drawn.texts().contains(&"table 999"),
+            "a row far below the viewport is not laid out"
+        );
+
+        let over_tree = drawn.center("table 0");
+        frame(&mut explorer, &ctx, &favorites, wheel_to_end(over_tree));
+        let drawn = frame(&mut explorer, &ctx, &favorites, Vec::new());
+
+        assert!(
+            drawn.texts().contains(&"table 999"),
+            "scrolling reaches the last row: {:?}",
+            drawn.texts()
+        );
+        assert!(
+            !drawn.texts().contains(&"table 0"),
+            "a row scrolled out above the viewport is not laid out"
+        );
+    }
+
+    // the filter picks the rows before the window takes them: a window that indexes the list itself
+    // draws the tables the filter dropped, and one sized by the whole list cuts the kept rows off.
+    #[test]
+    fn a_filter_on_a_long_list_draws_the_rows_it_keeps() {
+        let ctx = ctx_without_animation();
+        let favorites = BTreeMap::new();
+        let mut explorer = Explorer::new();
+        let tables = named(1_000, "table");
+        let drawn = tree_at_rows(&ctx, &mut explorer, &favorites, "Tables", &tables, &[]);
+        assert!(
+            drawn.texts().contains(&"table 0"),
+            "without a filter the list starts at its first row"
+        );
+
+        explorer.filter = "table 99".to_owned();
+        let drawn = frame(&mut explorer, &ctx, &favorites, Vec::new());
+
+        assert!(
+            drawn.texts().contains(&"table 99"),
+            "the first row the filter keeps: {:?}",
+            drawn.texts()
+        );
+        assert!(
+            drawn.texts().contains(&"table 999"),
+            "the last row the filter keeps: {:?}",
+            drawn.texts()
+        );
+        assert!(
+            !drawn.texts().contains(&"table 0"),
+            "a row the filter drops is not drawn"
+        );
+    }
+
+    // a table's columns are drawn while the rows of their branch are out of the cache: a branch that
+    // is not put back loses its other tables the moment one of them is expanded.
+    #[test]
+    fn expanding_a_table_keeps_the_other_tables_of_its_branch() {
+        let ctx = ctx_without_animation();
+        let favorites = BTreeMap::new();
+        let mut explorer = Explorer::new();
+        let tables = vec![item("Orders"), item("Invoices"), item("Shipments")];
+        let columns = vec![item("OrderId"), item("Customer"), item("Total")];
+        let drawn = tree_at_rows(&ctx, &mut explorer, &favorites, "Tables", &tables, &columns);
+
+        let arrow = arrow_of(&ctx, &drawn.rect("Orders"));
+        let drawn = frame(&mut explorer, &ctx, &favorites, click_at(arrow));
+        answer_with(&mut explorer, &drawn, &tables, &columns);
+        let drawn = frame(&mut explorer, &ctx, &favorites, Vec::new());
+
+        assert!(
+            drawn.texts().contains(&"OrderId"),
+            "the open table shows its columns: {:?}",
+            drawn.texts()
+        );
+        assert!(
+            drawn.texts().contains(&"Invoices"),
+            "the tables beside it are still drawn: {:?}",
+            drawn.texts()
+        );
+    }
+
+    // the columns of a table are a windowed list of their own: without the space of the columns it
+    // leaves out, the last column of a wide table can never be reached.
+    #[test]
+    fn a_long_column_list_scrolls_to_its_last_column() {
+        let ctx = ctx_without_animation();
+        let favorites = BTreeMap::new();
+        let mut explorer = Explorer::new();
+        let tables = vec![item("Orders"), item("Invoices")];
+        let columns = named(1_000, "column");
+        let drawn = tree_at_rows(&ctx, &mut explorer, &favorites, "Tables", &tables, &columns);
+
+        let arrow = arrow_of(&ctx, &drawn.rect("Orders"));
+        let drawn = frame(&mut explorer, &ctx, &favorites, click_at(arrow));
+        answer_with(&mut explorer, &drawn, &tables, &columns);
+        let drawn = frame(&mut explorer, &ctx, &favorites, Vec::new());
+        assert!(
+            !drawn.texts().contains(&"column 999"),
+            "a column far below the viewport is not laid out"
+        );
+        let over_columns = drawn.center("column 0");
+
+        frame(&mut explorer, &ctx, &favorites, wheel_to_end(over_columns));
+        let drawn = frame(&mut explorer, &ctx, &favorites, Vec::new());
+
+        assert!(
+            drawn.texts().contains(&"column 999"),
+            "scrolling reaches the last column: {:?}",
+            drawn.texts()
+        );
+        assert!(
+            !drawn.texts().contains(&"column 0"),
+            "a column scrolled out above the viewport is not laid out"
+        );
+    }
+
+    // the starred tables are a windowed list of their own: without the space of the rows it leaves
+    // out, a scroll past the first screen of a database with many stars lands on the wrong table.
+    #[test]
+    fn a_long_starred_list_scrolls_to_its_later_tables() {
+        let ctx = ctx_without_animation();
+        let stars: Vec<TableRef> = (0..1_000)
+            .map(|n| table_ref("dbo", &format!("star {n}")))
+            .collect();
+        let favorites = BTreeMap::from([("Sales".to_owned(), stars)]);
+        let mut explorer = Explorer::new();
+        tree_at_a_starred_table(&ctx, &mut explorer, &favorites);
+        let drawn = frame(&mut explorer, &ctx, &favorites, Vec::new());
+        let name = |n: usize| format!("{}star {n}", icons::STAR);
+        let line = drawn.rect(&name(1)).top() - drawn.rect(&name(0)).top();
+        let over_stars = drawn.center(&name(0));
+        assert!(
+            !drawn.texts().contains(&name(999).as_str()),
+            "a starred table far below the viewport is not laid out"
+        );
+
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -500.0 * line),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(
+            &mut explorer,
+            &ctx,
+            &favorites,
+            vec![egui::Event::PointerMoved(over_stars), wheel],
+        );
+        let mut drawn = frame(&mut explorer, &ctx, &favorites, Vec::new());
+        for _ in 0..200 {
+            drawn = frame(&mut explorer, &ctx, &favorites, Vec::new());
+        }
+
+        let first_star = drawn
+            .texts()
+            .iter()
+            .filter_map(|text| text.strip_prefix(&format!("{}star ", icons::STAR)))
+            .filter_map(|n| n.parse::<usize>().ok())
+            .min();
+        assert!(
+            first_star.is_some_and(|n| (490..=500).contains(&n)),
+            "500 lines down is about the 500th star: {:?}",
+            drawn.texts()
+        );
+    }
+
+    // an open table takes the lines of its columns: a window that counts it as one line puts the
+    // tables below it at the wrong place, so scrolling past it lands on the wrong table.
+    #[test]
+    fn scrolling_past_an_open_table_lands_on_the_table_after_its_columns() {
+        let ctx = ctx_without_animation();
+        let favorites = BTreeMap::new();
+        let mut explorer = Explorer::new();
+        let tables = named(40, "table");
+        let columns = named(40, "column");
+        let drawn = tree_at_rows(&ctx, &mut explorer, &favorites, "Tables", &tables, &columns);
+
+        let line = drawn.rect("table 1").top() - drawn.rect("table 0").top();
+        let arrow = arrow_of(&ctx, &drawn.rect("table 0"));
+        let drawn = frame(&mut explorer, &ctx, &favorites, click_at(arrow));
+        answer_with(&mut explorer, &drawn, &tables, &columns);
+        let drawn = frame(&mut explorer, &ctx, &favorites, Vec::new());
+        let over_columns = drawn.center("column 0");
+
+        let past_the_columns = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -50.0 * line),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(
+            &mut explorer,
+            &ctx,
+            &favorites,
+            vec![egui::Event::PointerMoved(over_columns), past_the_columns],
+        );
+        let mut drawn = frame(&mut explorer, &ctx, &favorites, Vec::new());
+        for _ in 0..60 {
+            drawn = frame(&mut explorer, &ctx, &favorites, Vec::new());
+        }
+
+        let first_table = drawn
+            .texts()
+            .iter()
+            .filter_map(|text| text.strip_prefix("table "))
+            .filter_map(|n| n.parse::<usize>().ok())
+            .min();
+        assert!(
+            first_table.is_some_and(|n| (5..=12).contains(&n)),
+            "a few tables below the 41 lines of the open table: {:?}",
+            drawn.texts()
         );
     }
 
