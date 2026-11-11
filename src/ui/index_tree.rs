@@ -503,13 +503,36 @@ mod tests {
             .find(|(text, _)| text.ends_with("shop-orders-2026"))
             .map(|(_, rect)| rect.center())
             .expect("the row is drawn");
-        let hover = vec![egui::Event::PointerMoved(name)];
-        frame(&mut tree, &ctx, hover.clone());
-        let hovered = frame(&mut tree, &ctx, hover);
+        let mut hovered = Vec::new();
+        for step in 0..4 {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(400.0, 400.0),
+                    )),
+                    time: Some(f64::from(step)),
+                    focused: true,
+                    events: vec![egui::Event::PointerMoved(name)],
+                    ..Default::default()
+                },
+                |ui| {
+                    tree.show(ui);
+                },
+            );
+            hovered = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect();
+            output.drop_without_applying_deltas();
+        }
         assert!(
-            hovered.texts().contains(&"shop-orders-2026"),
-            "tooltip: {:?}",
-            hovered.texts()
+            hovered.iter().any(|text| text == "shop-orders-2026"),
+            "tooltip: {hovered:?}"
         );
     }
 
