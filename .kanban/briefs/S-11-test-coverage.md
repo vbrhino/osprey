@@ -1,16 +1,8 @@
----
-id: S-11
-title: Release and CI workflows, app metadata and icon
-type: build
-complexity: standard
-depends_on: []
-reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
----
+# Review brief S-11 — facet: test-coverage
 
+You review ONE facet of card S-11. You do not fix anything; you do not commit.
+
+## The card
 ## Story
 
 As the owner, I want tagged releases built for macOS, Linux and Windows, so that installing is downloading one archive.
@@ -33,15 +25,19 @@ As the owner, I want tagged releases built for macOS, Linux and Windows, so that
 - [ ] both files pass `actionlint` if installed, else a YAML parse check (`python3 -c 'import yaml'` or `ruby -ryaml`) — report which
 - [ ] the app window shows the icon (`ViewportBuilder::with_icon`), `cargo build --release` green
 
-## Artifacts
 
-- brief (= plan): `.kanban/briefs/S-11.md`
-- design: `.kanban/architecture.md`
-- reports: `.kanban/reports/S-11-*.md`
+## What to judge (only this facet)
 
-## Log
+Judge only this card's commits: `git diff build...HEAD`. For every acceptance criterion and its edge
+cases: is there a test that would FAIL if that behaviour broke? Missing = finding. For every test: which
+plausible bug would it catch? A test that catches none (restates the implementation, asserts trivia,
+tests a private helper, duplicates another test's bug) is a finding just like a missing one. UI drawing
+code (`show*`) is exempt; its pure helpers are not.
 
-- 2026-11-11 `1-requirement` — card written from the owner's request of 2026-11-11 evening (dummy-proof Elasticsearch search, server health, easy install).
-- 2026-11-11 `2-plan` — brief written by the overseer (plan = brief).
-- 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
-- 2026-11-11 22:00 kanban-flow: implement on sonnet
+## How
+- The change is on this branch: `git log --oneline -5`, `git diff main...HEAD`.
+- You may run `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test -q`.
+
+## Report
+Findings as a short list: file:line — problem — why it matters. Only actionable findings; no praise.
+Then one line exactly: `VERDICT: accept` or `VERDICT: rework` (rework only for real defects in this facet, not taste).
