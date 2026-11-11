@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [R-07]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -25,10 +25,10 @@ As a user with a big keyspace, I want the key tree to stay smooth, so that 10 00
 
 ## Acceptance criteria
 
-- [ ] `children(..)` is computed when a scan answer is applied (or a filter changes), cached per prefix, not every frame
-- [ ] a long list of rows under one node is drawn with `ScrollArea::show_rows` (or an equivalent that lays out only visible rows)
-- [ ] all existing key tree tests pass unchanged; a new test proves the cache is refreshed when a new scan answer for the same prefix arrives
-- [ ] `key_tree_10k` p95 ≤ 4 ms (baseline 19,6 ms); report before/after
+- [x] `children(..)` is computed when a scan answer is applied (or a filter changes), cached per prefix, not every frame
+- [x] a long list of rows under one node is drawn with `ScrollArea::show_rows` (or an equivalent that lays out only visible rows)
+- [x] all existing key tree tests pass unchanged; a new test proves the cache is refreshed when a new scan answer for the same prefix arrives
+- [x] `key_tree_10k` p95 ≤ 4 ms (baseline 19,6 ms); report before/after
 
 ## Artifacts
 
@@ -43,3 +43,4 @@ As a user with a big keyspace, I want the key tree to stay smooth, so that 10 00
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-11 11:20 kanban-flow: implement on local
 - 2026-11-11 12:07 kanban-flow: facets accept after 3 round(s) on sonnet; merged; functional review: overseer
+- 2026-11-11 13:06 overseer: functional accept — key_tree_10k p95 19,6 → 0,3 ms → 6-done
