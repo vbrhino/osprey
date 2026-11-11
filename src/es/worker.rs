@@ -3,6 +3,7 @@
 //! cancels, and listing the indices and fields of the index tree.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
@@ -309,11 +310,10 @@ fn list_indices(open: &Cluster) -> Result<Vec<Item>, String> {
     let listed: Vec<(String, &Value)> = rows(&indices)
         .filter_map(|row| Some((visible(&row["index"])?, row)))
         .collect();
-    let counted = top_level_docs(open, listed.len());
+    let mut counted = top_level_docs(open, listed.len());
     for (name, row) in listed {
         let docs = counted
-            .get(&name)
-            .cloned()
+            .remove(&name)
             .unwrap_or_else(|| text(&row["docs.count"]));
         items.push(Item {
             detail: format!("index · {docs} docs · {}", text(&row["health"])),
@@ -576,7 +576,7 @@ fn encode_non_ascii(path: &str) -> String {
         if byte.is_ascii() {
             out.push(char::from(byte));
         } else {
-            out.push_str(&format!("%{byte:02X}"));
+            let _ = write!(out, "%{byte:02X}");
         }
     }
     out
@@ -1135,12 +1135,56 @@ mod tests {
         let counts: Vec<String> = seen
             .try_iter()
             .filter(|request| request.contains("_search"))
+            .collect();
+        assert_eq!(counts.len(), 1, "one count request, never one per index");
+        let request = &counts[0];
+        assert!(
+            request.starts_with("POST /*,-.*/_search?ignore_unavailable=true HTTP/1.1"),
+            "{request}"
+        );
+        assert!(
+            request.contains(r#""size":2"#) && request.contains(r#""field":"_index""#),
+            "the bucket size must cover every listed index: {request}"
+        );
+    }
+
+    // With no index listed there is nothing to count: a size-0 terms aggregation must not go out.
+    #[test]
+    fn list_indices_sends_no_count_request_for_an_empty_cluster() {
+        let (worker, seen) = connected(vec![(200, "[]"), (200, "[]")]);
+        worker
+            .commands
+            .send(EsCommand::ListIndices { request_id: 7 })
+            .unwrap();
+        let event = worker.events.recv_timeout(ANSWER_WITHIN).unwrap();
+        assert!(matches!(event, Event::EsListed { .. }), "{event:?}");
+        assert!(seen.try_iter().all(|request| !request.contains("_search")));
+    }
+
+    // A Cyrillic path must go out as UTF-8 percent-encoding and an existing `%20` or query string must
+    // stay untouched; raw bytes are mojibake and double-encoding breaks `%20`.
+    #[test]
+    fn non_ascii_path_bytes_are_percent_encoded_and_the_rest_is_kept() {
+        let (worker, seen) = connected(vec![(200, "{}"), (200, "{}")]);
+        worker
+            .commands
+            .send(EsCommand::Execute {
+                query_id: 1,
+                script: "GET /индекс/_search\nGET /a%20b?x=1".to_owned(),
+                allow_write: false,
+            })
+            .unwrap();
+        events_until(&worker, ended);
+        let lines: Vec<String> = seen
+            .try_iter()
             .map(|request| request.lines().next().unwrap_or_default().to_owned())
             .collect();
         assert_eq!(
-            counts,
-            ["POST /*,-.*/_search?ignore_unavailable=true HTTP/1.1"],
-            "one count request for all listed indices, never one per index"
+            lines,
+            [
+                "GET /%D0%B8%D0%BD%D0%B4%D0%B5%D0%BA%D1%81/_search HTTP/1.1",
+                "GET /a%20b?x=1 HTTP/1.1",
+            ]
         );
     }
 

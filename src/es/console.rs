@@ -131,7 +131,7 @@ fn quoted_literals(body: &str) -> String {
             && let Some(inner) = rest.strip_prefix("\"\"\"")
             && let Some(end) = inner.find("\"\"\"")
         {
-            out.push_str(&serde_json::to_string(&inner[..end]).unwrap_or_default());
+            out.push_str(&serde_json::Value::from(&inner[..end]).to_string());
             rest = &inner[end + 3..];
             continue;
         }
@@ -276,6 +276,41 @@ mod tests {
         assert_eq!(requests[1].method, Method::Post);
     }
 
+    // The acceptance shape: a plain multi-line literal parses as the JSON string with a newline.
+    #[test]
+    fn a_multi_line_triple_quoted_value_parses() {
+        let requests = parse_console("POST /a\n{\"q\": \"\"\"multi\nline\"\"\"}").unwrap();
+        let body: serde_json::Value =
+            serde_json::from_str(requests[0].body.as_deref().unwrap()).unwrap();
+        assert_eq!(body["q"], "multi\nline");
+    }
+
+    // The line scan and the byte scan must agree: two literals on one line, quotes and backslashes inside
+    // a literal, and escaped quotes in a plain string must neither split the request nor break the JSON.
+    #[test]
+    fn triple_quote_edge_cases_keep_one_request_and_valid_json() {
+        let text = "POST /a\n{\"x\": \"\"\"a\"\"\", \"y\": \"\"\"say \"hi\" \\ no\nGET /z\"\"\", \"z\": \"p\\\"\\\"\\\"q\"}";
+        let requests = parse_console(text).unwrap();
+        assert_eq!(requests.len(), 1);
+        let body: serde_json::Value =
+            serde_json::from_str(requests[0].body.as_deref().unwrap()).unwrap();
+        assert_eq!(body["x"], "a");
+        assert_eq!(body["y"], "say \"hi\" \\ no\nGET /z");
+        assert_eq!(body["z"], "p\"\"\"q");
+    }
+
+    // An unterminated `"""` swallows no request silently: the text stays as written and the rest of the
+    // script is body, so the server reports the bad JSON instead of a wrong request going out.
+    #[test]
+    fn an_unterminated_triple_quote_is_left_as_written() {
+        let requests = parse_console("POST /a\n{\"q\": \"\"\"open\nGET /b").unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].body.as_deref(),
+            Some("{\"q\": \"\"\"open\nGET /b")
+        );
+    }
+
     // Kibana's `"""` strings reach Elasticsearch as JSON strings; sent raw they are x_content_parse_exception.
     // A request-like or comment-like line inside one is text, not a request or a comment.
     #[test]
@@ -289,6 +324,13 @@ mod tests {
             serde_json::from_str(requests[0].body.as_deref().unwrap()).unwrap();
         assert_eq!(body["q"], "multi\nGET /x\n# keep");
         assert_eq!(body["s"], "a\"b");
+    }
+
+    // An indented comment is still a comment; with the column-0 rule gone it must not turn into body.
+    #[test]
+    fn an_indented_comment_is_still_a_comment() {
+        let requests = parse_console("GET /a\n  # note\n{\"x\":1}").unwrap();
+        assert_eq!(requests[0].body.as_deref(), Some("{\"x\":1}"));
     }
 
     // The query string belongs to the path: `/_cat/indices?v` asks for the verbose form.
