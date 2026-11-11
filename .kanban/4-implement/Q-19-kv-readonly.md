@@ -41,3 +41,4 @@ As a user on a read-only Redis profile, I want the app to refuse every command t
 - 2026-11-10 `1-requirement` — card written from the user's third feedback round (table click opens rows, sort, filter, nicer UI with pills, IntelliJ-style connections tree, Redis as a datasource).
 - 2026-11-10 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
+- 2026-11-11 01:38 kanban-flow: implement on local
