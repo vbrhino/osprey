@@ -15,6 +15,7 @@ use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 
 use crate::conn::config::{ConnConfig, DbKey};
 use crate::db::catalog::{self, quote_ident};
+use crate::db::health;
 use crate::db::protocol::{Batcher, Command, Event};
 use crate::model::cell::write_cell;
 use crate::model::result::{CapacityError, ColumnMeta};
@@ -319,6 +320,14 @@ async fn handle(
                 Ok(objects) => uplink.send(Event::Catalog { database, objects }),
                 Err(message) => uplink.send(Event::UseFailed { database, message }),
             },
+        },
+        // Fixed reads like the catalog queries: outside the read-only gate, no context query after.
+        Command::Health => match connection.as_mut() {
+            None => uplink.send(Event::HealthFailed("not connected".to_owned())),
+            Some(connection) => uplink.send(match health::read(&mut connection.client).await {
+                Ok(health) => Event::Health(health),
+                Err(message) => Event::HealthFailed(message),
+            }),
         },
         Command::Disconnect => {
             *connection = None;
@@ -1124,6 +1133,17 @@ mod tests {
             matches!(event, Event::DefinitionFailed { request_id: 5, message }
                 if message == "not connected")
         );
+    }
+
+    // A health pill waiting for an answer that never comes stays grey without a reason: without a
+    // connection the request has to be answered with a failure.
+    #[test]
+    fn health_without_a_connection_says_not_connected() {
+        let worker = spawn(|| {});
+        worker.commands.send(Command::Health).unwrap();
+
+        let event = worker.events.recv_timeout(ANSWER_WITHIN).unwrap();
+        assert!(matches!(event, Event::HealthFailed(message) if message == "not connected"));
     }
 
     // Completion and quick search wait for a catalog that never arrives: a load that cannot be read

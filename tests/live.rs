@@ -1730,3 +1730,162 @@ fn a_catalog_that_cannot_be_read_names_the_database_it_failed_to_read() {
         "the catalog of a database that is not there answered nothing: {event:?}"
     );
 }
+
+/// Sends one `Health` and returns the event that answers it.
+fn health(worker: &WorkerHandle) -> Event {
+    worker.commands.send(Command::Health).unwrap();
+    worker.events.recv_timeout(QUERY_WITHIN).unwrap()
+}
+
+/// The labels of the items of a `Health` event.
+fn health_labels(event: &Event) -> Vec<&str> {
+    match event {
+        Event::Health(health) => health.items.iter().map(|i| i.label.as_str()).collect(),
+        other => panic!("expected Health: {other:?}"),
+    }
+}
+
+// The figures are per current database: master and a user database must both answer the five
+// figures the DBA looks at first, or the pill shows nothing for the database being worked in.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn health_reports_uptime_disk_log_recovery_and_blocked_on_master_and_a_user_database() {
+    let worker = connected_worker();
+    create_live_database(&worker);
+
+    for database in ["master", LIVE_DATABASE] {
+        assert!(
+            matches!(use_database(&worker, database), Event::ContextChanged(_)),
+            "{database} could not be entered"
+        );
+        let event = health(&worker);
+        let labels = health_labels(&event);
+        for wanted in [
+            "Uptime",
+            "Disk",
+            "Log",
+            "Recovery model",
+            "Blocked requests",
+        ] {
+            assert!(
+                labels.iter().any(|label| label.starts_with(wanted)),
+                "{database} reports no {wanted}: {labels:?}"
+            );
+        }
+        let Event::Health(health) = &event else {
+            unreachable!()
+        };
+        assert!(
+            health.items.iter().all(|i| !i.value.starts_with("n/a")),
+            "sa can read every figure of {database}: {:?}",
+            health.items
+        );
+    }
+}
+
+// A login without VIEW SERVER STATE must still get the figures it may read: one refused query that
+// failed the whole read would leave the pill grey for every restricted login.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn a_figure_the_login_may_not_read_says_what_it_needs_and_the_others_still_report() {
+    const LOGIN: &str = "mssql_ui_live_health";
+    let keeper = connected_worker();
+    scratch_login(&keeper, LOGIN);
+
+    let worker = connected(ConnConfig {
+        user: LOGIN.to_owned(),
+        ..live_server()
+    });
+    let event = health(&worker);
+    drop_scratch_login(&keeper, LOGIN);
+
+    let Event::Health(health) = &event else {
+        panic!("expected Health: {event:?}");
+    };
+    let uptime = health.items.iter().find(|i| i.label == "Uptime").unwrap();
+    assert!(
+        uptime.value.starts_with("n/a (needs VIEW SERVER"),
+        "uptime of a login without server state: {uptime:?}"
+    );
+    assert!(
+        health
+            .items
+            .iter()
+            .any(|i| i.label == "Recovery model" && !i.value.starts_with("n/a")),
+        "the recovery model needs no permission: {:?}",
+        health.items
+    );
+}
+
+// Health is a fixed read: a read-only connection must still get it, or the pill stays grey exactly
+// on the shared servers the read-only mode is for.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn a_read_only_connection_still_gets_its_health() {
+    let worker = read_only_worker();
+
+    let event = health(&worker);
+    assert!(
+        matches!(&event, Event::Health(h) if !h.items.is_empty()),
+        "health on a read-only connection: {event:?}"
+    );
+}
+
+// A login that may read server state but not msdb gets a backups item naming the permission it
+// lacks, while the figures it may read still report.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn an_unreadable_msdb_makes_the_backups_item_name_the_permission() {
+    const LOGIN: &str = "mssql_ui_live_health_msdb";
+    let keeper = connected_worker();
+    scratch_login(&keeper, LOGIN);
+    for sql in [
+        "USE master".to_owned(),
+        format!("GRANT VIEW SERVER STATE TO [{LOGIN}]"),
+        "USE msdb".to_owned(),
+        format!("DROP USER IF EXISTS [{LOGIN}]"),
+        format!("CREATE USER [{LOGIN}] FOR LOGIN [{LOGIN}]"),
+        format!("DENY SELECT ON dbo.backupset TO [{LOGIN}]"),
+        "USE master".to_owned(),
+    ] {
+        let events = run_query(&keeper, &sql);
+        assert!(
+            matches!(events.last(), Some(Event::QueryDone { .. })),
+            "{sql}: {events:?}"
+        );
+    }
+
+    let worker = connected(ConnConfig {
+        user: LOGIN.to_owned(),
+        ..live_server()
+    });
+    let event = health(&worker);
+    for sql in [
+        "USE msdb",
+        &format!("DROP USER IF EXISTS [{LOGIN}]"),
+        "USE master",
+    ] {
+        let _ = run_query(&keeper, sql);
+    }
+    drop_scratch_login(&keeper, LOGIN);
+
+    let Event::Health(health) = &event else {
+        panic!("expected Health: {event:?}");
+    };
+    let backups = health.items.iter().find(|i| i.label == "Backups");
+    assert!(
+        matches!(backups, Some(i) if i.value == "n/a (needs SELECT)"),
+        "backups of a login without msdb: {:?}",
+        health.items
+    );
+    for wanted in ["Uptime", "Log", "Blocked requests"] {
+        assert!(
+            health
+                .items
+                .iter()
+                .any(|i| i.label == wanted && !i.value.starts_with("n/a")),
+            "{wanted} needs only server state: {:?}",
+            health.items
+        );
+    }
+}
