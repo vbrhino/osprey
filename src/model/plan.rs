@@ -127,7 +127,8 @@ pub fn parse_showplan(xml: &str) -> Result<Vec<Plan>, String> {
 
 /// The element names under the `Warnings` of a statement's `QueryPlan`, where the server puts the
 /// warnings of the whole plan (`PlanAffectingConvert`, `MemoryGrantWarning`, `ColumnsWithNoStatistics`).
-/// They have no operator of their own, so [`parse_showplan`] shows them on the first root.
+/// They have no operator of their own, so [`parse_showplan`] shows them on the first root; a statement
+/// without any operator drops them.
 fn plan_warnings(statement: Node<'_, '_>) -> Vec<String> {
     child(statement, "QueryPlan")
         .map(warnings)
@@ -741,5 +742,31 @@ mod tests {
         let plans = parse_showplan(xml).expect("parses");
         assert_eq!(plans[0].roots[0].warnings, ["PlanAffectingConvert"]);
         assert!(plans[0].roots[1].warnings.is_empty());
+    }
+
+    // the first root keeps its own warnings next to the plan's, and each statement lifts only its own
+    #[test]
+    fn plan_warnings_add_to_operator_warnings_per_statement() {
+        let xml = r#"<ShowPlanXML xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><BatchSequence><Batch><Statements>
+          <StmtSimple StatementText="a" StatementSubTreeCost="1">
+            <QueryPlan>
+              <Warnings><MemoryGrantWarning GrantWarningKind="Excessive Grant" /></Warnings>
+              <RelOp NodeId="0" PhysicalOp="Hash Match" LogicalOp="Inner Join" EstimateRows="1" EstimatedTotalSubtreeCost="1">
+                <Warnings><NoJoinPredicate /></Warnings>
+              </RelOp>
+            </QueryPlan>
+          </StmtSimple>
+          <StmtSimple StatementText="b" StatementSubTreeCost="1">
+            <QueryPlan>
+              <Warnings><ColumnsWithNoStatistics /></Warnings>
+              <RelOp NodeId="0" PhysicalOp="Table Scan" LogicalOp="Table Scan" EstimateRows="1" EstimatedTotalSubtreeCost="1" />
+            </QueryPlan>
+          </StmtSimple></Statements></Batch></BatchSequence></ShowPlanXML>"#;
+        let plans = parse_showplan(xml).expect("parses");
+        assert_eq!(
+            plans[0].roots[0].warnings,
+            ["NoJoinPredicate", "MemoryGrantWarning"]
+        );
+        assert_eq!(plans[1].roots[0].warnings, ["ColumnsWithNoStatistics"]);
     }
 }
