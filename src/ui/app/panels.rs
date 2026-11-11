@@ -3,7 +3,9 @@
 
 use super::App;
 use crate::conn::config::DbKey;
+use crate::db::catalog::CatalogObject;
 use crate::db::protocol::Command;
+use crate::kv::reply::view_command;
 use crate::sql::table_query::TableQuery;
 use crate::store::db::StoreError;
 use crate::store::favorites::TableRef;
@@ -111,6 +113,19 @@ impl App {
             .open_table(profile_id, TableQuery::new(database, schema, name));
         self.run_table_query();
     }
+    /// A click on a key: its value gets a tab of its own, bound to the connection the tree hangs
+    /// under, running the command that shows a key of the kind the server reported for it.
+    pub(super) fn open_key_tab(&mut self, profile_id: i64, key: &str) {
+        let kind = self
+            .key_kinds
+            .get(&profile_id)
+            .and_then(|kinds| kinds.get(key))
+            .map_or("", String::as_str);
+        let command = view_command(key, kind);
+        self.tabs.open_key(profile_id, key);
+        self.tabs.active().editor.set_text(command.clone());
+        self.run(command);
+    }
     /// Stars or un-stars `table` in `database` of the server `profile_id` is connected to, then reads
     /// the stars back so the tree shows what the store now holds; the tree names the database, which
     /// need not be the one queries run in.
@@ -194,10 +209,12 @@ impl App {
     }
     /// Asks the DB thread of `profile_id` for the objects of `key` unless they are cached for it or
     /// on their way; completion, quick search and go-to-definition have nothing to offer without
-    /// them.
+    /// them. A Redis connection lists no objects.
     pub(super) fn request_catalog(&mut self, profile_id: i64, key: &DbKey) {
         let asked = self.link(profile_id).is_some_and(|link| {
-            !link.catalog.contains_key(key) && link.catalog_pending.as_ref() != Some(key)
+            !link.is_kv()
+                && !link.catalog.contains_key(key)
+                && link.catalog_pending.as_ref() != Some(key)
         });
         if !asked {
             return;
@@ -235,7 +252,13 @@ impl App {
         });
         self.sync_active_tab();
         self.show_editor_bar(ui);
-        let objects = cached_objects(self.active, &self.links);
+        // A Redis tab completes from nothing: its buffer holds Redis commands, and the objects of a
+        // SQL database would only offer names that cannot run there.
+        let objects: &[CatalogObject] = if self.tab_is_kv() {
+            &[]
+        } else {
+            cached_objects(self.active, &self.links)
+        };
         let tab = self.tabs.active();
         let asked = tab.editor.show(ui, objects);
         let (caret, range) = editor_caret(ui, &tab.editor.text);

@@ -478,10 +478,10 @@ fn a_stopped_database_thread_ends_the_query_in_flight() {
     );
     assert_eq!(
         app.tabs.active().status,
-        Status::Failed("the database thread stopped".to_owned())
+        Status::Failed("the connection thread stopped".to_owned())
     );
     let drawn = texts(|ui| app.show_status(ui));
-    assert!(names(&drawn, "the database thread stopped"), "{drawn:?}");
+    assert!(names(&drawn, "the connection thread stopped"), "{drawn:?}");
 }
 
 // a worker numbers its sets: without the empty places before a set announced past the ones it

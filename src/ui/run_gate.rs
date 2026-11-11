@@ -1,6 +1,8 @@
 //! The decision in front of every run, and the dialog it can open.
 
-use crate::sql::readonly::check_read_only;
+use crate::kv::command::parse_line;
+use crate::kv::readonly::check_read_only as check_kv_line;
+use crate::sql::readonly::{Refused, check_read_only};
 
 /// Reason of an override on a script the gate lets through anyway.
 const NO_WRITE: &str = "no write detected";
@@ -54,16 +56,39 @@ pub enum ConfirmKind {
 
 /// What a run request does: `read_only` and `override_on` of the connection, `confirm_writes` of the database.
 pub fn decide(sql: &str, read_only: bool, override_on: bool, confirm_writes: bool) -> Gate {
+    decide_with(sql, check_read_only, read_only, override_on, confirm_writes)
+}
+
+/// What a Redis run request does: the same gate as [`decide`], with each line of `script` classified
+/// by the Redis read-only list.
+pub fn decide_kv(script: &str, read_only: bool, override_on: bool, confirm_writes: bool) -> Gate {
+    decide_with(
+        script,
+        check_kv_script,
+        read_only,
+        override_on,
+        confirm_writes,
+    )
+}
+
+/// The one gate behind both questions: `classify` says whether a script only reads.
+fn decide_with(
+    script: &str,
+    classify: fn(&str) -> Result<(), Refused>,
+    read_only: bool,
+    override_on: bool,
+    confirm_writes: bool,
+) -> Gate {
     if read_only {
         if override_on {
             return Gate::Confirm {
                 kind: ConfirmKind::Override,
-                reason: gate_reason(sql),
+                reason: reason(script, classify),
             };
         }
         return Gate::Run { allow_write: false };
     }
-    if confirm_writes && let Err(refused) = check_read_only(sql) {
+    if confirm_writes && let Err(refused) = classify(script) {
         return Gate::Confirm {
             kind: ConfirmKind::Write,
             reason: refused.0,
@@ -72,12 +97,27 @@ pub fn decide(sql: &str, read_only: bool, override_on: bool, confirm_writes: boo
     Gate::Run { allow_write: false }
 }
 
-/// What the gate has against `sql`, or that it has nothing.
-fn gate_reason(sql: &str) -> String {
-    match check_read_only(sql) {
+/// What `classify` has against `script`, or that it has nothing.
+fn reason(script: &str, classify: fn(&str) -> Result<(), Refused>) -> String {
+    match classify(script) {
         Ok(()) => NO_WRITE.to_owned(),
         Err(refused) => refused.0,
     }
+}
+
+/// Ok when every non-empty line of `script` only reads; a line that is not a command counts as a
+/// write, because the Redis gate has no backstop to fall back on.
+fn check_kv_script(script: &str) -> Result<(), Refused> {
+    for line in script.lines().map(str::trim) {
+        if line.is_empty() {
+            continue;
+        }
+        match parse_line(line) {
+            Ok(args) => check_kv_line(&args)?,
+            Err(message) => return Err(Refused(message)),
+        }
+    }
+    Ok(())
 }
 
 /// The question a `ConfirmKind` asks, as the title of its dialog.
@@ -244,6 +284,59 @@ mod tests {
         assert_eq!(
             decide("UPDATE t SET a = 1", false, false, false),
             Gate::Run { allow_write: false }
+        );
+    }
+
+    // Redis has no backstop transaction: on a read-only connection the worker refuses the write
+    // itself, so the run goes out without asking and without an override.
+    #[test]
+    fn kv_read_only_runs_without_asking() {
+        assert_eq!(
+            decide_kv("SET a 1", true, false, false),
+            Gate::Run { allow_write: false }
+        );
+    }
+
+    // The override question has to name the Redis command the user is approving, in the Redis
+    // gate's own words, not the SQL gate's words for another script.
+    #[test]
+    fn kv_override_asks_with_the_redis_reason() {
+        assert_eq!(
+            decide_kv("GET a\nSET a 1", true, true, false),
+            Gate::Confirm {
+                kind: ConfirmKind::Override,
+                reason: "SET can change data or block the server".to_owned()
+            }
+        );
+    }
+
+    // Confirm-before-write on a Redis connection is decided line by line: a script of reads needs
+    // no asking, a script with one write does.
+    #[test]
+    fn kv_confirm_writes_asks_only_for_a_script_that_writes() {
+        assert_eq!(
+            decide_kv("GET a", false, false, true),
+            Gate::Run { allow_write: false }
+        );
+        assert_eq!(
+            decide_kv("DEL a", false, false, true),
+            Gate::Confirm {
+                kind: ConfirmKind::Write,
+                reason: "DEL can change data or block the server".to_owned()
+            }
+        );
+    }
+
+    // A line the Redis command parser cannot read is a line whose effect nobody knows, so it
+    // counts as a write; treating it as a read would let `SET a` hide behind an unbalanced quote.
+    #[test]
+    fn kv_an_unparsable_line_counts_as_a_write() {
+        assert_eq!(
+            decide_kv("GET \"unclosed", false, false, true),
+            Gate::Confirm {
+                kind: ConfirmKind::Write,
+                reason: crate::kv::command::parse_line("GET \"unclosed").unwrap_err()
+            }
         );
     }
 
