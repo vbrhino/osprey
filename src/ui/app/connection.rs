@@ -102,28 +102,34 @@ impl App {
             .map_or(Kind::default(), |link| link.kind())
     }
 
-    /// What the engine of the tab on screen offers: the kind of its open connection, the kind of
-    /// the profile that tab is bound to while its connection is closed, SQL Server for a tab that
-    /// belongs to no connection.
+    /// What the engine of the tab on screen offers.
     pub(super) fn tab_caps(&self) -> Caps {
+        self.tab_kind().caps()
+    }
+
+    /// The engine of the tab on screen: the kind of its open connection, the kind of the profile
+    /// that tab is bound to while its connection is closed, SQL Server for a tab that belongs to no
+    /// connection.
+    pub(super) fn tab_kind(&self) -> Kind {
         let Some(profile_id) = self.active else {
-            return Kind::default().caps();
+            return Kind::default();
         };
         if let Some(link) = self.link(profile_id) {
-            return link.kind().caps();
+            return link.kind();
         }
         self.profiles
             .iter()
             .find(|profile| profile.id == Some(profile_id))
-            .map_or_else(|| Kind::default().caps(), |profile| profile.kind.caps())
+            .map_or_else(Kind::default, |profile| profile.kind)
     }
 
     /// Opens a connection for `profile` on a thread of its own: every connection runs one command
-    /// at a time, and two connections run side by side. A Redis profile gets a Redis thread.
+    /// at a time, and two connections run side by side. Each profile gets a thread of its engine.
     fn open_link(&mut self, profile: Profile) -> i64 {
         let backend = match profile.kind {
             Kind::Mssql => Backend::Sql((self.spawn_worker)()),
             Kind::Redis => Backend::Kv((self.spawn_kv)()),
+            Kind::Elastic => Backend::Es((self.spawn_es)()),
         };
         let profile_id = profile.id.unwrap_or(NO_PROFILE);
         self.links.push(Link {
@@ -284,7 +290,7 @@ impl App {
                     self.thread_stopped(profile_id);
                 }
             }
-            Backend::Kv(_) => {
+            Backend::Kv(_) | Backend::Es(_) => {
                 let what = match command {
                     Command::Explain { .. } => "Explain",
                     _ => "This command",
@@ -307,7 +313,7 @@ impl App {
                     self.thread_stopped(profile_id);
                 }
             }
-            Backend::Sql(_) => self.fail_unsupported(profile_id, "Redis commands"),
+            Backend::Sql(_) | Backend::Es(_) => self.fail_unsupported(profile_id, "Redis commands"),
         }
     }
 

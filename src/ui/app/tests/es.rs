@@ -1,0 +1,160 @@
+use super::*;
+
+/// The Elasticsearch profile a test connects: no user, so its password is an API key.
+fn es_profile(id: i64, read_only: bool) -> Profile {
+    Profile {
+        id: Some(id),
+        folder: String::new(),
+        name: "search".to_owned(),
+        environment: Environment::Test,
+        ai_local_only: false,
+        cfg: ConnConfig {
+            host: "example.test".to_owned(),
+            port: 9200,
+            database: Some("orders".to_owned()),
+            user: String::new(),
+            password: String::new(),
+            trust_cert: false,
+            encrypt: true,
+            read_only,
+        },
+        kind: Kind::Elastic,
+        color: None,
+    }
+}
+
+/// The database an Elasticsearch connection names itself by: the base URL and the default index.
+fn es_key() -> DbKey {
+    DbKey {
+        server_name: "https://example.test:9200".to_owned(),
+        database: "orders".to_owned(),
+    }
+}
+
+/// Opens an Elasticsearch connection for `profile` on a fake thread of its own and lets it report
+/// its cluster and its default index; returns that thread's ends, with the `Connect` already spent.
+fn open_es(app: &mut App, workers: &EsWorkers, profile: Profile) -> EsEnds {
+    save_profile(app, &profile);
+    app.connect(profile);
+    let (sent, events, cancel) = workers
+        .last()
+        .expect("the Elasticsearch thread of the new connection");
+    sent.try_iter().for_each(drop);
+    events
+        .send(Event::Connected {
+            server: "Elasticsearch 8.15.0".to_owned(),
+        })
+        .expect("the connected answer");
+    events
+        .send(Event::ContextChanged(es_key()))
+        .expect("the context answer");
+    app.drain_events();
+    (sent, events, cancel)
+}
+
+/// The `Execute` the app sent to its Elasticsearch thread: its script and whether it may write.
+fn sent_es_execute(sent: &Receiver<EsCommand>) -> Option<(String, bool)> {
+    sent.try_iter().find_map(|command| match command {
+        EsCommand::Execute {
+            script,
+            allow_write,
+            ..
+        } => Some((script, allow_write)),
+        _ => None,
+    })
+}
+
+// An Elasticsearch profile connected on the SQL or Redis thread never connects, and one whose
+// password does not reach the thread as an API key is refused by a secured cluster.
+#[test]
+fn an_es_profile_opens_on_an_es_thread_with_its_settings() {
+    let (mut app, workers) = app_on_es_workers();
+    seed_password(31, "secret");
+    let profile = es_profile(31, true);
+    save_profile(&mut app, &profile);
+    app.connect(profile);
+
+    let (sent, _events, _cancel) = workers
+        .last()
+        .expect("an Elasticsearch thread for the Elasticsearch profile");
+    let Ok(EsCommand::Connect(cfg)) = sent.try_recv() else {
+        panic!("an Elasticsearch connection starts with Connect");
+    };
+    assert_eq!(cfg.base_url, "https://example.test:9200");
+    assert_eq!(cfg.auth.as_deref(), Some("ApiKey secret"));
+    assert_eq!(cfg.default_index, "orders");
+    assert!(cfg.read_only);
+}
+
+// A console request sent to another thread runs nothing, and one filed under a SQL key is a run the
+// user never finds back in the log of this cluster. A read on a read-only connection must not be
+// classified by the SQL gate, which refuses `GET` as a statement.
+#[test]
+fn an_es_read_goes_to_the_es_thread_and_into_the_log() {
+    let (mut app, workers) = app_on_es_workers();
+    let (sent, _events, _cancel) = open_es(&mut app, &workers, es_profile(31, true));
+
+    app.run("GET /orders/_search".to_owned());
+
+    assert_eq!(
+        sent_es_execute(&sent),
+        Some(("GET /orders/_search".to_owned(), false))
+    );
+    let entries = store(&app)
+        .history(&es_key(), "", 10)
+        .expect("the query log");
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry.sql == "GET /orders/_search"),
+        "the request is logged under the cluster's key: {entries:?}"
+    );
+}
+
+// A write sent unasked over a read-only connection deletes data the user meant to protect; only the
+// answered override question may send it, with `allow_write`.
+#[test]
+fn an_es_write_on_a_read_only_connection_asks_before_the_override() {
+    let (mut app, workers) = app_on_es_workers();
+    let (sent, _events, _cancel) = open_es(&mut app, &workers, es_profile(31, true));
+    link_mut(&mut app).override_on = true;
+
+    app.run("DELETE /orders".to_owned());
+
+    assert_eq!(sent_es_execute(&sent), None, "the question is asked first");
+    let question = app.confirm.as_ref().expect("the override question");
+    assert_eq!(question.dialog.kind(), ConfirmKind::Override);
+    assert_eq!(question.dialog.sql(), "DELETE /orders");
+
+    let ctx = egui::Context::default();
+    frame_of(|ui| app.show_confirm(ui), &ctx, Vec::new());
+    let confirm = text_center(&ctx, |ui| app.show_confirm(ui), "Confirm");
+    frame_of(|ui| app.show_confirm(ui), &ctx, press_and_release(confirm));
+    assert_eq!(
+        sent_es_execute(&sent),
+        Some(("DELETE /orders".to_owned(), true))
+    );
+}
+
+// Disconnect and cancel routed to another engine's handle are dropped: the cluster stays connected
+// and the request keeps running while the window says both stopped.
+#[test]
+fn disconnect_and_cancel_reach_the_es_thread() {
+    let (mut app, workers) = app_on_es_workers();
+    let (sent, _events, cancel) = open_es(&mut app, &workers, es_profile(31, true));
+
+    app.run("GET /orders/_search".to_owned());
+    app.request_cancel();
+    assert!(
+        cancel.load(Ordering::Relaxed),
+        "the request is asked to stop"
+    );
+
+    app.disconnect_link(31);
+    assert!(
+        sent.try_iter()
+            .any(|command| matches!(command, EsCommand::Disconnect)),
+        "the Elasticsearch thread is asked to hang up"
+    );
+    assert!(app.link_index(31).is_none(), "the link is gone");
+}

@@ -18,6 +18,8 @@ use crate::ai::tasks::Task;
 use crate::conn::config::{ConnConfig, DbKey};
 use crate::db::catalog::{Item, Node, ObjectKind};
 use crate::db::protocol::Command;
+use crate::es::protocol::EsCommand;
+use crate::es::worker::EsHandle;
 use crate::kv::protocol::KvCommand;
 use crate::kv::worker::KvHandle;
 use crate::model::result::{ColumnMeta, ResultSet};
@@ -178,6 +180,7 @@ fn app_on_workers(store: Option<Store>, store_error: Option<String>) -> (App, Wo
     let app = App::with_worker(
         queued_spawner(&workers),
         dead_kv_spawner(),
+        dead_es_spawner(),
         ai_without_a_thread(),
         store,
         store_error,
@@ -233,6 +236,71 @@ fn dead_kv_spawner() -> Box<dyn FnMut() -> KvHandle> {
     })
 }
 
+/// What a fake Elasticsearch thread answers with: the commands it was sent, the channel to answer
+/// on, and the flag its thread watches for a cancel.
+type EsEnds = (Receiver<EsCommand>, Sender<Event>, Arc<AtomicBool>);
+
+/// The fake Elasticsearch threads an app spawns: one per Elasticsearch connection it opens.
+#[derive(Default)]
+struct EsWorkers(Arc<Mutex<VecDeque<EsEnds>>>);
+
+impl EsWorkers {
+    /// The ends of the connection the app opened last; None when it opened none.
+    fn last(&self) -> Option<EsEnds> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop_front()
+    }
+}
+
+/// An app on a store of its own whose Elasticsearch connections each get a fake Elasticsearch
+/// thread of their own.
+fn app_on_es_workers() -> (App, EsWorkers) {
+    let store = Store::open_in_memory().expect("in memory store");
+    seed_stored_profile(&store);
+    let workers = EsWorkers::default();
+    let queue = Arc::clone(&workers.0);
+    let spawn_es: Box<dyn FnMut() -> EsHandle> = Box::new(move || {
+        let (commands, sent) = mpsc::channel();
+        let (events, received) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push_back((sent, events, Arc::clone(&cancel)));
+        EsHandle {
+            commands,
+            events: received,
+            cancel,
+        }
+    });
+    let app = App::with_worker(
+        dead_spawner(),
+        dead_kv_spawner(),
+        spawn_es,
+        ai_without_a_thread(),
+        Some(store),
+        None,
+        fake_keychain(),
+    );
+    (app, workers)
+}
+
+/// A spawner whose Elasticsearch thread is not there: its commands go nowhere.
+fn dead_es_spawner() -> Box<dyn FnMut() -> EsHandle> {
+    Box::new(|| {
+        let (commands, sent) = mpsc::channel();
+        let (events, received) = mpsc::channel();
+        drop((sent, events));
+        EsHandle {
+            commands,
+            events: received,
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    })
+}
+
 /// An app that opens every Redis connection it makes on a fake Redis thread of its own, on a store
 /// of its own.
 fn app_on_kv_workers() -> (App, KvWorkers) {
@@ -251,6 +319,7 @@ fn app_on_kv_worker_store(store: Option<Store>, store_error: Option<String>) -> 
     let app = App::with_worker(
         dead_spawner(),
         queued_kv_spawner(&workers),
+        dead_es_spawner(),
         ai_without_a_thread(),
         store,
         store_error,
@@ -831,6 +900,7 @@ mod ai;
 mod catalog;
 mod connection;
 mod env;
+mod es;
 mod export;
 mod gate;
 mod panels;

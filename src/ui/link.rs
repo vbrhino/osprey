@@ -11,6 +11,8 @@ use crate::db::catalog::CatalogObject;
 use crate::db::protocol::{Command, Event};
 use crate::db::worker::WorkerHandle;
 use crate::engine::Kind;
+use crate::es::protocol::{EsCommand, EsConfig};
+use crate::es::worker::EsHandle;
 use crate::kv::protocol::{KvCommand, KvConfig};
 use crate::kv::worker::KvHandle;
 use crate::store::favorites::TableRef;
@@ -25,6 +27,8 @@ pub enum Backend {
     Sql(WorkerHandle),
     /// A Redis connection, on its Redis thread.
     Kv(KvHandle),
+    /// An Elasticsearch connection, on its Elasticsearch thread.
+    Es(EsHandle),
 }
 
 /// Why a connection could not be asked to open: the engine's own words for a config it cannot use.
@@ -37,6 +41,7 @@ impl Backend {
         match self {
             Backend::Sql(_) => Kind::Mssql,
             Backend::Kv(_) => Kind::Redis,
+            Backend::Es(_) => Kind::Elastic,
         }
     }
 
@@ -45,6 +50,7 @@ impl Backend {
         match self {
             Backend::Sql(handle) => &handle.events,
             Backend::Kv(handle) => &handle.events,
+            Backend::Es(handle) => &handle.events,
         }
     }
 
@@ -53,6 +59,7 @@ impl Backend {
         match self {
             Backend::Sql(handle) => &handle.cancel,
             Backend::Kv(handle) => &handle.cancel,
+            Backend::Es(handle) => &handle.cancel,
         }
     }
 
@@ -73,6 +80,10 @@ impl Backend {
                     .send(KvCommand::Connect(config))
                     .map_err(|_| stopped())
             }
+            Backend::Es(handle) => handle
+                .commands
+                .send(EsCommand::Connect(EsConfig::from_conn(&cfg)))
+                .map_err(|_| stopped()),
         }
     }
 
@@ -95,6 +106,14 @@ impl Backend {
                     allow_write,
                 })
                 .is_ok(),
+            Backend::Es(handle) => handle
+                .commands
+                .send(EsCommand::Execute {
+                    query_id,
+                    script,
+                    allow_write,
+                })
+                .is_ok(),
         }
     }
 
@@ -107,6 +126,9 @@ impl Backend {
             Backend::Kv(handle) => {
                 let _ = handle.commands.send(KvCommand::Disconnect);
             }
+            Backend::Es(handle) => {
+                let _ = handle.commands.send(EsCommand::Disconnect);
+            }
         }
     }
 
@@ -118,6 +140,9 @@ impl Backend {
             }
             Backend::Kv(handle) => {
                 let _ = handle.commands.send(KvCommand::Shutdown);
+            }
+            Backend::Es(handle) => {
+                let _ = handle.commands.send(EsCommand::Shutdown);
             }
         }
     }

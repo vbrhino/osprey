@@ -88,7 +88,7 @@ impl ProfileForm {
     /// The fields, the colour and its preview, and the two buttons.
     fn draw(&mut self, ui: &mut egui::Ui) -> Option<FormAction> {
         let editing = self.profile.id.is_some();
-        let redis = self.profile.kind == Kind::Redis;
+        let labels = FieldLabels::of(self.profile.kind);
         ui.heading(if editing {
             EDIT_CONNECTION
         } else {
@@ -147,7 +147,7 @@ impl ProfileForm {
                     });
                 ui.end_row();
 
-                ui.label("Host");
+                ui.label(labels.host);
                 ui.add(
                     egui::TextEdit::singleline(&mut self.profile.cfg.host)
                         .desired_width(FIELD_WIDTH),
@@ -158,18 +158,14 @@ impl ProfileForm {
                 ui.add(egui::DragValue::new(&mut self.profile.cfg.port).range(1..=65535));
                 ui.end_row();
 
-                ui.label(if redis { "Database index" } else { "Database" });
+                ui.label(labels.database);
                 ui.add(
                     egui::TextEdit::singleline(&mut self.database)
                         .desired_width(FIELD_WIDTH)
-                        .hint_text(if redis { "0" } else { "the login's default" }),
+                        .hint_text(labels.database_hint),
                 );
                 ui.end_row();
-                ui.label(if redis {
-                    "User (ACL, optional)"
-                } else {
-                    "User"
-                });
+                ui.label(labels.user);
                 ui.add(
                     egui::TextEdit::singleline(&mut self.profile.cfg.user)
                         .desired_width(FIELD_WIDTH),
@@ -245,6 +241,44 @@ impl ProfileForm {
     }
 }
 
+/// What the form calls its address, database and user fields for one kind of profile.
+struct FieldLabels {
+    /// The host field's label.
+    host: &'static str,
+    /// The database field's label.
+    database: &'static str,
+    /// What the empty database field says it stands for.
+    database_hint: &'static str,
+    /// The user field's label.
+    user: &'static str,
+}
+
+impl FieldLabels {
+    /// The labels in the words of `kind`'s engine.
+    fn of(kind: Kind) -> Self {
+        match kind {
+            Kind::Mssql => Self {
+                host: "Host",
+                database: "Database",
+                database_hint: "the login's default",
+                user: "User",
+            },
+            Kind::Redis => Self {
+                host: "Host",
+                database: "Database index",
+                database_hint: "0",
+                user: "User (ACL, optional)",
+            },
+            Kind::Elastic => Self {
+                host: "Host or URL",
+                database: "Default index (optional)",
+                database_hint: "no default",
+                user: "User (empty = API key in password)",
+            },
+        }
+    }
+}
+
 /// The port after a switch to `to`: the new kind's default while the port still was the old kind's,
 /// the typed port once the user put a number there themselves.
 fn switched_port(port: u16, from: Kind, to: Kind) -> u16 {
@@ -307,21 +341,28 @@ fn validate(profile: &Profile) -> Result<(), String> {
     if profile.name.trim().is_empty() {
         return Err("Enter a name for this connection.".into());
     }
-    if profile.kind == Kind::Redis {
-        return validate_redis(&profile.cfg);
+    match profile.kind {
+        Kind::Mssql => connect::validate(&profile.cfg),
+        Kind::Redis => validate_redis(&profile.cfg),
+        Kind::Elastic => validate_address(&profile.cfg),
     }
-    connect::validate(&profile.cfg)
 }
 
-/// What a Redis connection needs to be worth saving: an address to knock on, and a database the
-/// server has an index for. Its user stays optional: the default ACL user has no name.
-fn validate_redis(cfg: &ConnConfig) -> Result<(), String> {
+/// An address to knock on: what every engine needs, whatever it asks for besides.
+fn validate_address(cfg: &ConnConfig) -> Result<(), String> {
     if cfg.host.trim().is_empty() {
         return Err("Enter a host name or address.".into());
     }
     if cfg.port == 0 {
         return Err("Enter a port between 1 and 65535.".into());
     }
+    Ok(())
+}
+
+/// What a Redis connection needs to be worth saving: an address to knock on, and a database the
+/// server has an index for. Its user stays optional: the default ACL user has no name.
+fn validate_redis(cfg: &ConnConfig) -> Result<(), String> {
+    validate_address(cfg)?;
     let index = match cfg.database.as_deref().map(str::trim) {
         Some(database) if !database.is_empty() => database,
         _ => return Ok(()),
@@ -344,6 +385,9 @@ mod tests {
 
     /// What the form names a Redis profile.
     const REDIS: &str = "Redis";
+
+    /// What the form names an Elasticsearch profile.
+    const ELASTIC: &str = "Elasticsearch";
 
     /// A profile as the form gets it: pointing at a server nobody is on.
     fn profile(folder: &str, name: &str, environment: Environment) -> Profile {
@@ -804,6 +848,53 @@ mod tests {
         let drawn = texts(&shapes);
         assert!(drawn.contains(&"Database"), "a SQL Server database");
         assert!(drawn.contains(&"User"), "a SQL Server login");
+    }
+
+    // a kind missing from the selector cannot be picked at all; one switched without its port knocks
+    // on the SQL Server port of a cluster. Its labels left as SQL Server's ask for a login and a
+    // database Elasticsearch does not have, and hide that a URL and an API key are accepted.
+    #[test]
+    fn the_elasticsearch_kind_is_offered_with_its_port_and_labels() {
+        let (mut form, ctx) = open(profile("", "acerta", Environment::Dev));
+        pick_kind(&mut form, &ctx, MSSQL, ELASTIC);
+        assert_eq!(form.profile.kind, Kind::Elastic);
+        assert_eq!(form.profile.cfg.port, 9200);
+
+        let (_, shapes) = frame(&mut form, &ctx, []);
+        let drawn = texts(&shapes);
+        for label in [
+            "Host or URL",
+            "Default index (optional)",
+            "User (empty = API key in password)",
+        ] {
+            assert!(drawn.contains(&label), "{label} is missing");
+        }
+    }
+
+    // the SQL Server check asks for a user name, which refuses every API-key profile; an empty host
+    // is still no cluster to knock on.
+    #[test]
+    fn an_elasticsearch_profile_saves_without_a_user_but_not_without_a_host() {
+        let cluster = Profile {
+            kind: Kind::Elastic,
+            cfg: ConnConfig {
+                user: String::new(),
+                port: 9200,
+                ..saved(3, "search").cfg
+            },
+            ..saved(3, "search")
+        };
+        let (mut form, ctx) = open(cluster.clone());
+        assert!(matches!(
+            press(&mut form, &ctx, "Save"),
+            Some(FormAction::Save { .. })
+        ));
+
+        let mut nowhere = cluster;
+        nowhere.cfg.host = String::new();
+        let (mut form, ctx) = open(nowhere);
+        assert_eq!(press(&mut form, &ctx, "Save"), None);
+        assert_eq!(form.error.as_deref(), Some("Enter a host name or address."));
     }
 
     // a Default that only repaints the swatch keeps a colour the user handed back to the environment.

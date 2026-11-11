@@ -1,5 +1,7 @@
 //! The engines: every difference the app asks about an engine is a method on its kind.
 
+use crate::es::console::parse_console;
+use crate::es::readonly::check_read_only as check_es_request;
 use crate::kv::command::parse_line;
 use crate::kv::readonly::check_read_only as check_kv_command;
 use crate::sql::readonly::{Refused, check_read_only as check_sql_script};
@@ -12,6 +14,8 @@ pub enum Kind {
     Mssql,
     /// A Redis server.
     Redis,
+    /// An Elasticsearch cluster.
+    Elastic,
 }
 
 /// What an engine answers yes to: a cap that is off is a question the app never asks it.
@@ -35,13 +39,14 @@ pub struct Caps {
 
 impl Kind {
     /// Every kind this build knows.
-    pub const ALL: [Kind; 2] = [Kind::Mssql, Kind::Redis];
+    pub const ALL: [Kind; 3] = [Kind::Mssql, Kind::Redis, Kind::Elastic];
 
     /// The label the kind is stored and shown under.
     pub fn label(self) -> &'static str {
         match self {
             Kind::Mssql => "mssql",
             Kind::Redis => "redis",
+            Kind::Elastic => "elasticsearch",
         }
     }
 
@@ -55,6 +60,7 @@ impl Kind {
         match self {
             Kind::Mssql => "SQL Server",
             Kind::Redis => "Redis",
+            Kind::Elastic => "Elasticsearch",
         }
     }
 
@@ -70,7 +76,7 @@ impl Kind {
                 catalog: true,
                 table_tabs: true,
             },
-            Kind::Redis => Caps {
+            Kind::Redis | Kind::Elastic => Caps {
                 explain: false,
                 ai: false,
                 completion: false,
@@ -87,14 +93,16 @@ impl Kind {
         match self {
             Kind::Mssql => 1433,
             Kind::Redis => 6379,
+            Kind::Elastic => 9200,
         }
     }
 
-    /// Ok when every statement / command of `script` only reads (the run gate's classifier).
+    /// Ok when every statement / command / request of `script` only reads (the run gate's classifier).
     pub fn check_read_only(self, script: &str) -> Result<(), Refused> {
         match self {
             Kind::Mssql => check_sql_script(script),
             Kind::Redis => check_kv_script(script),
+            Kind::Elastic => check_es_script(script),
         }
     }
 }
@@ -114,15 +122,33 @@ fn check_kv_script(script: &str) -> Result<(), Refused> {
     Ok(())
 }
 
+/// Ok when every console request of `script` only reads; text that does not parse counts as a
+/// write, as the Elasticsearch thread would refuse to run it.
+fn check_es_script(script: &str) -> Result<(), Refused> {
+    parse_console(script)
+        .map_err(Refused)?
+        .iter()
+        .try_for_each(check_es_request)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // A cap is the app's only question of whether an engine can do something: Redis answering true
-    // for Explain would send a plan request its server cannot answer, and a false cap on SQL
+    // A cap is the app's only question of whether an engine can do something: Redis or
+    // Elasticsearch answering true for Explain would send a plan request its server cannot answer, and a false cap on SQL
     // Server silently drops a feature the user expects.
     #[test]
-    fn caps_are_on_for_sql_server_and_off_for_redis() {
+    fn caps_are_on_for_sql_server_and_off_for_the_others() {
+        const NONE: Caps = Caps {
+            explain: false,
+            ai: false,
+            completion: false,
+            palette: false,
+            databases: false,
+            catalog: false,
+            table_tabs: false,
+        };
         let table = [
             (
                 Kind::Mssql,
@@ -136,18 +162,8 @@ mod tests {
                     table_tabs: true,
                 },
             ),
-            (
-                Kind::Redis,
-                Caps {
-                    explain: false,
-                    ai: false,
-                    completion: false,
-                    palette: false,
-                    databases: false,
-                    catalog: false,
-                    table_tabs: false,
-                },
-            ),
+            (Kind::Redis, NONE),
+            (Kind::Elastic, NONE),
         ];
         for (kind, expected) in table {
             assert_eq!(kind.caps(), expected, "{kind:?}");
@@ -162,6 +178,11 @@ mod tests {
             assert_eq!(Kind::parse(kind.label()), Some(kind), "{kind:?}");
         }
         assert_eq!(Kind::parse("mysql"), None);
+        assert_eq!(
+            Kind::ALL.map(Kind::label),
+            ["mssql", "redis", "elasticsearch"],
+            "the labels are the store's file format"
+        );
     }
 
     // The form seeds the port field from this: a Redis profile seeded with 1433 knocks on the SQL
@@ -170,10 +191,11 @@ mod tests {
     fn each_kind_starts_on_its_own_port() {
         assert_eq!(Kind::Mssql.default_port(), 1433);
         assert_eq!(Kind::Redis.default_port(), 6379);
+        assert_eq!(Kind::Elastic.default_port(), 9200);
     }
 
-    // The run gate trusts this method to answer in the engine's own language: with the two arms
-    // swapped, `SET a 1` is read as a T-SQL statement and `DELETE FROM t` as a Redis command name.
+    // The run gate trusts this method to answer in the engine's own language: with two arms
+    // swapped, `SET a 1` is read as a T-SQL statement and `GET /orders/_search` as a Redis command.
     #[test]
     fn each_kind_classifies_in_its_own_language() {
         assert!(Kind::Mssql.check_read_only("SELECT 1").is_ok());
@@ -187,6 +209,35 @@ mod tests {
             Err(Refused(
                 "SET can change data or block the server".to_owned()
             ))
+        );
+        assert!(Kind::Elastic.check_read_only("GET /orders/_search").is_ok());
+        assert!(Kind::Elastic.check_read_only("DELETE /orders").is_err());
+    }
+
+    // Every request of a console script is classified: a gate that kept the first request's verdict
+    // lets the delete after a search through unasked.
+    #[test]
+    fn an_es_script_is_classified_request_by_request() {
+        assert!(
+            Kind::Elastic
+                .check_read_only("GET /orders/_search\n{}\nGET /_cat/indices")
+                .is_ok()
+        );
+        assert!(
+            Kind::Elastic
+                .check_read_only("GET /orders/_search\n{}\nDELETE /orders")
+                .is_err()
+        );
+    }
+
+    // Text the console cannot parse is a request the gate cannot read: passed as a read, it reaches
+    // the worker unclassified on a read-only connection.
+    #[test]
+    fn an_es_script_that_does_not_parse_counts_as_a_write() {
+        assert!(
+            Kind::Elastic
+                .check_read_only("SELECT * FROM orders")
+                .is_err()
         );
     }
 
