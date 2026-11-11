@@ -906,6 +906,7 @@ mod connection;
 mod env;
 mod es;
 mod export;
+mod health;
 mod gate;
 mod index_tabs;
 mod panels;
