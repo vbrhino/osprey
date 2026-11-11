@@ -490,21 +490,22 @@ fn a_definition_answer_opens_a_tab_of_the_connection_it_was_asked_for() {
     );
 }
 
-// a database list kept under the wrong connection offers its bar databases that server does not
-// have, and leaves the databases it does have out of the choice.
+// one database list that every answer overwrites, or a list kept under the connection on screen
+// instead of the one that answered, offers a bar databases that server does not have and leaves out
+// the ones it does.
 #[test]
 fn the_bar_offers_the_databases_of_its_own_connection() {
     let (mut app, workers) = app_on_test_workers();
-    let (sent_shop, events_shop) = connect(
-        &mut app,
-        &workers,
-        profile(Some(96), "", "shop", Environment::Test, false),
-        "shop",
-    );
     let (sent_erp, events_erp) = connect(
         &mut app,
         &workers,
-        profile(Some(97), "", "erp", Environment::Test, false),
+        profile(Some(96), "", "erp", Environment::Test, false),
+        "shop",
+    );
+    let (sent_shop, events_shop) = connect(
+        &mut app,
+        &workers,
+        profile(Some(97), "", "shop", Environment::Test, false),
         "orders",
     );
     let asked_databases = |sent: &Receiver<Command>| {
@@ -525,24 +526,39 @@ fn the_bar_offers_the_databases_of_its_own_connection() {
             })
             .unwrap();
     };
-    let shop = asked_databases(&sent_shop).expect("the tree asks for the databases");
-    let erp = asked_databases(&sent_erp).expect("and so does the second connection");
-    answers(&events_shop, shop, ["shop", "archive"]);
-    answers(&events_erp, erp, ["orders", "ledger"]);
+    let erp = asked_databases(&sent_erp).expect("the tree asks for the databases");
+    let shop = asked_databases(&sent_shop).expect("and so does the second connection");
+    answers(&events_erp, erp, ["shop", "archive"]);
+    answers(&events_shop, shop, ["orders", "ledger"]);
     app.drain_events();
 
-    let ctx = egui::Context::default();
-    let current = text_center(&ctx, |ui| app.show_connection(ui), "orders");
-    frame_of(|ui| app.show_connection(ui), &ctx, click_in(current));
-    let offered = frame_of(|ui| app.show_connection(ui), &ctx, Vec::new());
+    // the databases the bar of the connection on screen offers, its selector opened.
+    let offered = |app: &mut App, database: &str| {
+        let ctx = egui::Context::default();
+        let current = text_center(&ctx, |ui| app.show_connection(ui), database);
+        frame_of(|ui| app.show_connection(ui), &ctx, click_in(current));
+        frame_of(|ui| app.show_connection(ui), &ctx, Vec::new())
+    };
 
+    let of_shop = offered(&mut app, "orders");
     assert!(
-        names(&offered, "ledger"),
-        "the bar on screen offers the databases of its own connection: {offered:?}"
+        names(&of_shop, "ledger"),
+        "the connection on screen offers its own databases: {of_shop:?}"
     );
     assert!(
-        !names(&offered, "archive"),
-        "and not those the other connection listed: {offered:?}"
+        !names(&of_shop, "archive"),
+        "and not those the other connection listed: {of_shop:?}"
+    );
+
+    app.tabs.select(0);
+    let of_erp = offered(&mut app, "shop");
+    assert!(
+        names(&of_erp, "archive"),
+        "the other connection keeps the list it answered with: {of_erp:?}"
+    );
+    assert!(
+        !names(&of_erp, "ledger"),
+        "and not the list of the one on screen: {of_erp:?}"
     );
 }
 
