@@ -51,10 +51,10 @@ pub enum EditorAction {
 }
 
 /// Shown in an empty editor.
-const HINT: &str = "SQL — Ctrl+Enter or Run";
+const HINT: &str = "SQL — Cmd/Ctrl+Enter or Run";
 
 /// Shown in an empty editor of an Elasticsearch tab.
-const ES_HINT: &str = "GET /index/_search — Ctrl+Enter or Run";
+const ES_HINT: &str = "GET /index/_search — Cmd/Ctrl+Enter or Run";
 
 /// Stable id of the `TextEdit`, so its cursor can be dropped when the buffer is loaded.
 const TEXT_ID: &str = "sql-editor";
@@ -147,7 +147,7 @@ impl Editor {
 
     /// Show the editor and the buttons below its bar.
     ///
-    /// Ctrl+Enter or Run gives [`EditorAction::Run`], Ctrl+L and the Explain button
+    /// Cmd/Ctrl+Enter or Run gives [`EditorAction::Run`], Ctrl+L and the Explain button
     /// `Explain { actual: false }`, Ctrl+Shift+L `Explain { actual: true }`, and F12
     /// [`EditorAction::GoToDefinition`] for the identifier at the cursor. Ctrl+Space, or typing a
     /// word character, opens a popup of at most [`LIMIT`] candidates from `catalog` below the
@@ -283,20 +283,21 @@ fn request_keys(ui: &egui::Ui, popup_open: bool) -> Keys {
     ui.input_mut(|input| {
         // most specific first: `consume_shortcut` ignores a Shift it was not told about.
         let explain = if input.consume_shortcut(&shortcut(
-            egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+            egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
             egui::Key::L,
         )) {
             Some(true)
-        } else if input.consume_shortcut(&shortcut(egui::Modifiers::CTRL, egui::Key::L)) {
+        } else if input.consume_shortcut(&shortcut(egui::Modifiers::COMMAND, egui::Key::L)) {
             Some(false)
         } else {
             None
         };
         let mut keys = Keys {
             explain,
-            run: input.consume_shortcut(&shortcut(egui::Modifiers::CTRL, egui::Key::Enter)),
+            run: input.consume_shortcut(&shortcut(egui::Modifiers::COMMAND, egui::Key::Enter)),
             definition: input.consume_shortcut(&shortcut(egui::Modifiers::NONE, egui::Key::F12)),
-            complete: input.consume_shortcut(&shortcut(egui::Modifiers::CTRL, egui::Key::Space)),
+            complete: input.consume_shortcut(&shortcut(egui::Modifiers::CTRL, egui::Key::Space))
+                | input.consume_shortcut(&shortcut(egui::Modifiers::ALT, egui::Key::Space)),
             ..Default::default()
         };
         if popup_open {
@@ -776,23 +777,25 @@ mod tests {
             .collect()
     }
 
-    // the shortcut is the Control key, not Cmd: Cmd+Enter belongs to Karabiner here.
+    // the run shortcut follows the platform: Cmd on macOS, Ctrl elsewhere; a bare Ctrl or Alt is not it.
     #[test]
-    fn ctrl_enter_runs_and_cmd_enter_does_not() {
+    fn command_enter_runs() {
         let mut editor = Editor::new();
         editor.text = "SELECT 1".to_owned();
         let (asked, _) = show(
             &mut editor,
             &egui::Context::default(),
             &[],
-            [enter(egui::Modifiers::CTRL)],
+            [enter(egui::Modifiers::COMMAND)],
         );
         assert_eq!(asked, Some(EditorAction::Run("SELECT 1".to_owned())));
 
-        let mut editor = Editor::new();
-        editor.text = "SELECT 1".to_owned();
-        let cmd = egui::Modifiers::MAC_CMD | egui::Modifiers::COMMAND;
-        let (asked, _) = show(&mut editor, &egui::Context::default(), &[], [enter(cmd)]);
+        let (asked, _) = show(
+            &mut editor,
+            &egui::Context::default(),
+            &[],
+            [enter(egui::Modifiers::ALT)],
+        );
         assert_eq!(asked, None);
     }
 
@@ -811,7 +814,7 @@ mod tests {
             [key(egui::Key::ArrowDown, egui::Modifiers::SHIFT)],
         );
         assert_eq!(
-            show(&mut editor, &ctx, &[], [enter(egui::Modifiers::CTRL)]).0,
+            show(&mut editor, &ctx, &[], [enter(egui::Modifiers::COMMAND)]).0,
             Some(EditorAction::Run("SELECT 1".to_owned()))
         );
         assert_eq!(
@@ -836,7 +839,7 @@ mod tests {
         );
         editor.set_text("SELECT 1234567890".to_owned());
         assert_eq!(
-            show(&mut editor, &ctx, &[], [enter(egui::Modifiers::CTRL)]).0,
+            show(&mut editor, &ctx, &[], [enter(egui::Modifiers::COMMAND)]).0,
             Some(EditorAction::Run("SELECT 1234567890".to_owned()))
         );
     }
@@ -856,7 +859,7 @@ mod tests {
             &mut editor,
             &egui::Context::default(),
             &[],
-            [enter(egui::Modifiers::CTRL)],
+            [enter(egui::Modifiers::COMMAND)],
         );
         assert_eq!(asked, None);
     }
@@ -866,7 +869,7 @@ mod tests {
     fn an_empty_editor_shows_the_hint() {
         let mut editor = Editor::new();
         let (_, shapes) = show(&mut editor, &egui::Context::default(), &[], []);
-        assert!(drew(&shapes, "SQL — Ctrl+Enter or Run"));
+        assert!(drew(&shapes, "SQL — Cmd/Ctrl+Enter or Run"));
     }
 
     // an Elasticsearch tab hinted for SQL sends the user typing a SELECT the cluster cannot run.
@@ -875,7 +878,7 @@ mod tests {
         let mut editor = Editor::new();
         editor.set_engine(Kind::Elastic);
         let (_, shapes) = show(&mut editor, &egui::Context::default(), &[], []);
-        assert!(drew(&shapes, "GET /index/_search — Ctrl+Enter or Run"));
+        assert!(drew(&shapes, "GET /index/_search — Cmd/Ctrl+Enter or Run"));
     }
 
     // an Explain button on a tab whose engine has no plan offers a click that can only fail, and one
@@ -904,7 +907,7 @@ mod tests {
             &mut editor,
             &egui::Context::default(),
             &[],
-            [key(egui::Key::L, egui::Modifiers::CTRL)],
+            [key(egui::Key::L, egui::Modifiers::COMMAND)],
         );
         assert_eq!(
             asked,
@@ -922,7 +925,7 @@ mod tests {
             &[],
             [key(
                 egui::Key::L,
-                egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
             )],
         );
         assert_eq!(
@@ -1038,6 +1041,29 @@ mod tests {
             &ctx,
             &catalog(),
             [key(egui::Key::Space, egui::Modifiers::CTRL)],
+        );
+        let shapes = settle(&mut editor, &ctx, &catalog());
+        assert_eq!(shown(&shapes, &catalog()), ["orders", "lines"]);
+    }
+
+    // Ctrl+Space is the macOS input-source switch, so Alt+Space must open the completion too.
+    #[test]
+    fn alt_space_opens_the_completion() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new();
+        let top = top_left(&mut editor, &ctx);
+        show(
+            &mut editor,
+            &ctx,
+            &catalog(),
+            click(top + egui::vec2(8.0, 30.0)),
+        );
+        editor.set_text("SELECT * FROM ".to_owned());
+        show(
+            &mut editor,
+            &ctx,
+            &catalog(),
+            [key(egui::Key::Space, egui::Modifiers::ALT)],
         );
         let shapes = settle(&mut editor, &ctx, &catalog());
         assert_eq!(shown(&shapes, &catalog()), ["orders", "lines"]);

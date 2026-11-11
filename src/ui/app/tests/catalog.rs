@@ -25,7 +25,7 @@ fn key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
 
 /// Ctrl+P, the shortcut that opens the quick search.
 fn ctrl_p() -> egui::Event {
-    key(egui::Key::P, egui::Modifiers::CTRL)
+    key(egui::Key::P, egui::Modifiers::COMMAND)
 }
 
 /// Types `text` one character at a time, the way a keyboard does.
@@ -81,7 +81,7 @@ fn editor_text(app: &mut App, ctx: &egui::Context) -> egui::Pos2 {
         |ui| {
             app.show_editor(ui);
         },
-        "SQL \u{2014} Ctrl+Enter or Run",
+        "SQL \u{2014} Cmd/Ctrl+Enter or Run",
     )
 }
 

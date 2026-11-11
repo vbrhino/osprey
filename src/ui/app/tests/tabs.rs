@@ -1402,3 +1402,47 @@ fn a_tab_in_the_strip_carries_the_colour_of_its_profile() {
         "every tab carries the colour of the profile it is bound to"
     );
 }
+
+// Cmd+W (Ctrl+W elsewhere) closes the tab on screen, as the tab's own X does.
+#[test]
+fn command_w_closes_the_tab_on_screen() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    app.tabs.add();
+    let before = app.tabs.saved().len();
+    let ctx = egui::Context::default();
+    frame_of(
+        |ui| {
+            app.show_editor(ui);
+        },
+        &ctx,
+        vec![egui::Event::Key {
+            key: egui::Key::W,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        }],
+    );
+    assert_eq!(app.tabs.saved().len(), before - 1);
+}
+
+// Cmd+Enter in the editor of the app asks for the buffer to run.
+#[test]
+fn command_enter_asks_the_app_to_run() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    app.tabs.active().editor.set_text("SELECT 1".to_owned());
+    let ctx = egui::Context::default();
+    let mut asked = None;
+    frame_of(
+        |ui| asked = app.show_editor(ui),
+        &ctx,
+        vec![egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        }],
+    );
+    assert_eq!(asked, Some(EditorAction::Run("SELECT 1".to_owned())));
+}

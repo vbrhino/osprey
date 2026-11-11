@@ -242,11 +242,17 @@ impl App {
     /// cursor egui keeps for the buffer is remembered with it, because that is where a name from the
     /// search goes.
     pub(super) fn show_editor(&mut self, ui: &mut egui::Ui) -> Option<EditorAction> {
-        if ui
-            .ctx()
-            .input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::T))
-        {
+        let (add, close) = ui.ctx().input_mut(|input| {
+            (
+                input.consume_key(egui::Modifiers::COMMAND, egui::Key::T),
+                input.consume_key(egui::Modifiers::COMMAND, egui::Key::W),
+            )
+        });
+        if add {
             self.tabs.add();
+        }
+        if close {
+            self.tabs.close_active();
         }
         let Self { tabs, profiles, .. } = self;
         let profiles: &[Profile] = profiles;

@@ -5,10 +5,15 @@ use std::str::Chars;
 
 /// Splits a script on lines whose only token is `GO` (case-insensitive, surrounding whitespace allowed).
 /// `GO` inside '…' strings, [..] identifiers, -- line comments and /* */ block comments does not split.
+/// A line `GO n` ends the batch like `GO` and repeats it `n` times (`GO 0` drops it); an `n` above
+/// [`MAX_REPEAT`] is no count, so the line stays in the batch and the server refuses it.
 /// Batches are trimmed; empty batches are dropped.
 pub fn split_batches(script: &str) -> Vec<String> {
     Splitter::new(script).run()
 }
+
+/// The most a `GO n` line may repeat a batch.
+const MAX_REPEAT: usize = 1000;
 
 #[derive(Clone, Copy, PartialEq)]
 enum State {
@@ -54,7 +59,7 @@ impl<'a> Splitter<'a> {
             }
         }
         self.end_line();
-        self.flush();
+        self.flush(1);
         self.batches
     }
 
@@ -98,8 +103,8 @@ impl<'a> Splitter<'a> {
     }
 
     fn end_line(&mut self) {
-        if self.line_start == State::Normal && self.line.trim().eq_ignore_ascii_case("go") {
-            self.flush();
+        if let Some(times) = self.separator() {
+            self.flush(times);
         } else {
             self.batch.push_str(&self.line);
             self.batch.push('\n');
@@ -111,10 +116,28 @@ impl<'a> Splitter<'a> {
         self.line_start = self.state;
     }
 
-    fn flush(&mut self) {
+    /// How often the batch runs when `line` is a separator: 1 for `GO`, `n` for `GO n`.
+    fn separator(&self) -> Option<usize> {
+        if self.line_start != State::Normal {
+            return None;
+        }
+        let mut words = self.line.split_whitespace();
+        if !words.next()?.eq_ignore_ascii_case("go") {
+            return None;
+        }
+        let Some(count) = words.next() else {
+            return Some(1);
+        };
+        let times = count.parse::<usize>().ok().filter(|&n| n <= MAX_REPEAT)?;
+        words.next().is_none().then_some(times)
+    }
+
+    fn flush(&mut self, times: usize) {
         let batch = self.batch.trim();
         if !batch.is_empty() {
-            self.batches.push(batch.to_owned());
+            for _ in 0..times {
+                self.batches.push(batch.to_owned());
+            }
         }
         self.batch.clear();
     }
@@ -140,6 +163,29 @@ mod tests {
         assert_eq!(
             split_batches(script),
             ["SELECT 1", "SELECT 2", "SELECT 3", "SELECT 4"]
+        );
+    }
+
+    // `GO 3` was a syntax error on the server; the batch must run three times.
+    #[test]
+    fn go_with_a_count_repeats_the_batch() {
+        assert_eq!(
+            split_batches("SELECT 1\ngo 3\nSELECT 2"),
+            ["SELECT 1", "SELECT 1", "SELECT 1", "SELECT 2"]
+        );
+        assert_eq!(split_batches("SELECT 1\nGO 0\nSELECT 2"), ["SELECT 2"]);
+    }
+
+    // a count no one means (`GO x`, a million) stays in the batch and gets the server's message.
+    #[test]
+    fn go_with_no_valid_count_is_no_separator() {
+        assert_eq!(
+            split_batches("SELECT 1\nGO x\nSELECT 2"),
+            ["SELECT 1\nGO x\nSELECT 2"]
+        );
+        assert_eq!(
+            split_batches("SELECT 1\nGO 1000000"),
+            ["SELECT 1\nGO 1000000"]
         );
     }
 
