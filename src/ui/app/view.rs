@@ -709,6 +709,9 @@ impl App {
             ui.colored_label(color, error);
         }
         self.show_export_status(ui);
+        if let Some(chip) = self.active_link().and_then(|link| link.session_set.chip()) {
+            ui.colored_label(ui.visuals().warn_fg_color, chip);
+        }
 
         let status = self.query_status();
         let failed = matches!(status, Status::Failed(_));

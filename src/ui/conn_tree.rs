@@ -422,6 +422,7 @@ mod tests {
             cancelling: false,
             health: None,
             health_poll: HealthPoll::default(),
+            session_set: Default::default(),
         }
     }
 

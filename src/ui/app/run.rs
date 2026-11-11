@@ -331,6 +331,9 @@ impl App {
             return;
         };
         self.record(profile_id, &sql);
+        if let Some(link) = self.link_mut(profile_id) {
+            link.session_set.apply(&sql);
+        }
         self.clear_results();
         self.query_sql = Some(sql.clone());
         let stopped = self

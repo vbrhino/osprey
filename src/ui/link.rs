@@ -16,6 +16,7 @@ use crate::es::protocol::{EsCommand, EsConfig};
 use crate::es::worker::EsHandle;
 use crate::kv::protocol::{KvCommand, KvConfig};
 use crate::kv::worker::KvHandle;
+use crate::sql::lex::{TokenKind, tokenize};
 use crate::store::favorites::TableRef;
 use crate::store::profiles::Profile;
 use crate::ui::explorer::Explorer;
@@ -203,6 +204,55 @@ pub struct Link {
     pub health: Option<Health>,
     /// The polling state of `health`.
     pub health_poll: HealthPoll,
+    /// The session options the user's scripts left on, which bend what the editor's queries return.
+    pub session_set: SessionSet,
+}
+
+/// The session options that change what a query returns, as far as the scripts sent on one
+/// connection set them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionSet {
+    rowcount: Option<String>,
+    showplan: Option<String>,
+}
+
+impl SessionSet {
+    /// Follows every `SET ROWCOUNT n` and `SET SHOWPLAN_… ON|OFF` of `sql`, in order.
+    pub fn apply(&mut self, sql: &str) {
+        let Ok(tokens) = tokenize(sql) else {
+            return;
+        };
+        for window in tokens.windows(3) {
+            let [set, option, value] = window else {
+                continue;
+            };
+            if !set.text.eq_ignore_ascii_case("SET") {
+                continue;
+            }
+            let option = option.text.to_uppercase();
+            if option == "ROWCOUNT" && value.kind == TokenKind::Number {
+                let off = value.text.parse::<u64>().is_ok_and(|rows| rows == 0);
+                self.rowcount = (!off).then(|| value.text.to_owned());
+            } else if option.starts_with("SHOWPLAN_") && value.kind == TokenKind::Word {
+                let on = value.text.eq_ignore_ascii_case("ON");
+                self.showplan = on.then_some(option);
+            }
+        }
+    }
+
+    /// The words of the status-bar chip; `None` while both options are at their defaults.
+    pub fn chip(&self) -> Option<String> {
+        let parts: Vec<String> = [
+            self.rowcount
+                .as_ref()
+                .map(|rows| format!("ROWCOUNT {rows}")),
+            self.showplan.clone(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    }
 }
 
 impl Link {
@@ -220,5 +270,27 @@ impl Link {
     /// that engine's caps, every engine-specific command is picked from this.
     pub fn kind(&self) -> Kind {
         self.backend.kind()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SessionSet;
+
+    // The chip must follow the last SET of each option: one that stays after `ROWCOUNT 0` or
+    // `SHOWPLAN_XML OFF` tells the user a limit is on that is not.
+    #[test]
+    fn the_chip_follows_the_last_set_of_each_option() {
+        let mut set = SessionSet::default();
+        assert_eq!(set.chip(), None);
+
+        set.apply("select 1; set rowcount 2\nSET SHOWPLAN_XML ON");
+        assert_eq!(set.chip().as_deref(), Some("ROWCOUNT 2 · SHOWPLAN_XML"));
+
+        set.apply("SET ROWCOUNT 0");
+        assert_eq!(set.chip().as_deref(), Some("SHOWPLAN_XML"));
+
+        set.apply("SET SHOWPLAN_XML OFF");
+        assert_eq!(set.chip(), None);
     }
 }

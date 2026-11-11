@@ -1409,6 +1409,35 @@ fn the_databases_node_lists_master() {
     assert!(names.contains(&"master"), "master missing from {names:?}");
 }
 
+// `SET ROWCOUNT 2` stays on the user's session: the explorer read the databases through it and listed
+// 2 of them, so a tree must not take the session's row limit.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn the_explorer_lists_every_database_under_a_session_rowcount() {
+    let worker = connected_worker();
+    let node = Node::Databases;
+    let all = names_of(&explore(&worker, 1, &node), 1, &node).len();
+    assert!(all > 2, "the server needs more than 2 databases, has {all}");
+
+    run_query(&worker, "SET ROWCOUNT 2");
+    let event = explore(&worker, 2, &node);
+    assert_eq!(names_of(&event, 2, &node).len(), all);
+}
+
+// `SET SHOWPLAN_XML ON` stays on the user's session: the explorer got a plan instead of rows and
+// listed nothing, and the SET itself must still reach the server.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn the_explorer_lists_every_database_under_a_session_showplan() {
+    let worker = connected_worker();
+    let node = Node::Databases;
+    let all = names_of(&explore(&worker, 1, &node), 1, &node).len();
+
+    run_query(&worker, "SET SHOWPLAN_XML ON");
+    let event = explore(&worker, 2, &node);
+    assert_eq!(names_of(&event, 2, &node).len(), all);
+}
+
 // A node the server cannot read has to come back as ExploreFailed with the server's own words: an
 // empty Explored tells the user the branch holds nothing, and a fixed message tells him nothing.
 #[test]
