@@ -95,6 +95,7 @@ impl App {
         self.tab = ResultsTab::Set(0);
         self.widths.clear();
         self.cell.clear();
+        self.extent.clear();
         self.query_sql = None;
         self.plan_error = None;
         self.editor_text.clone_from(&self.tabs.active().editor.text);
@@ -485,6 +486,7 @@ impl App {
             let sets = self.tabs.active().sets.len();
             self.widths.truncate(sets);
             self.cell.truncate(sets);
+            self.extent.truncate(sets);
         }
         if let Some(index) = pin {
             self.tabs.pin(index);
@@ -551,6 +553,7 @@ impl App {
         let index = slot_index(self.tabs.active(), slot);
         let slots = slot_count(self.tabs.active());
         self.cell.resize(slots, None);
+        self.extent.resize(slots, None);
 
         let tab: &Tab = self.tabs.active();
         let Some(set) = set_of(tab, slot) else {
@@ -597,12 +600,14 @@ impl App {
                 order,
                 sorted,
                 filterable: tab.table.is_some() || tab.index.is_some(),
+                extent: self.extent[index],
             },
         );
         self.cell[index] = cell;
         if let Some(asked) = asked {
             self.apply_grid_action(ui.ctx(), slot, asked);
         }
+        self.track_aggregate(ui.ctx(), slot);
     }
     /// What a click in the grid asks for: on a table or index tab a header cycles its query's order
     /// and runs it again, on a tab whose text is typed by hand a header sorts the rows the tab
@@ -631,6 +636,13 @@ impl App {
                 }
             }
             GridAction::CopyAs { kind, col } => self.copy_set_as(ctx, kind, col),
+            GridAction::Extend(corner) => {
+                let index = slot_index(self.tabs.active(), slot);
+                if self.extent.len() <= index {
+                    self.extent.resize(index + 1, None);
+                }
+                self.extent[index] = corner;
+            }
             GridAction::FilterValue { col, row, exclude } => {
                 if let Some((column, type_name, value)) = self.cell_of(slot, row, col) {
                     if index {
@@ -710,6 +722,9 @@ impl App {
             ui.colored_label(color, error);
         }
         self.show_export_status(ui);
+        if let Some(text) = self.aggregate_text() {
+            ui.label(text);
+        }
         if let Some(chip) = self.active_link().and_then(|link| link.session_set.chip()) {
             ui.colored_label(ui.visuals().warn_fg_color, chip);
         }

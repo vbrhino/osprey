@@ -61,6 +61,8 @@ pub struct GridView<'a> {
     pub sorted: Option<(usize, bool)>,
     /// Whether the header and cell menus offer filtering.
     pub filterable: bool,
+    /// The far corner of a block selected from the selected cell; `None` while one cell is selected.
+    pub extent: Option<Selection>,
 }
 
 /// What a click in the grid asks the caller to do.
@@ -78,6 +80,9 @@ pub enum GridAction {
     },
     /// An entry of the `Copy as` menu of a cell in column `col`.
     CopyAs { kind: CopyAs, col: usize },
+    /// Shift-click or Shift+arrow moved the far corner of the selected block to this cell; `None`
+    /// when a plain click or arrow ended the block.
+    Extend(Option<Selection>),
 }
 
 /// Width per column: the widest of the header and the first `sample_rows` cells, `char_width` per character, clamped to `[min, max]`.
@@ -137,14 +142,27 @@ pub fn show_grid(
     let mut selection = selected
         .or(stored.flatten())
         .filter(|cell| cell.row < rows && cell.col < cols);
+    let extent = view
+        .extent
+        .filter(|cell| cell.row < rows && cell.col < cols);
 
     let mut moved = None;
     let mut asked = None;
     if ui.rect_contains_pointer(ui.available_rect_before_wrap())
         && let Some(current) = selection
     {
-        moved = ui.input_mut(|input| arrow_move(input, current, rows, cols));
-        selection = moved.or(selection);
+        let step = ui.input_mut(|input| arrow_move(input, extent.unwrap_or(current), rows, cols));
+        if let Some((target, extend)) = step {
+            moved = Some(target);
+            if extend {
+                asked = Some(GridAction::Extend(Some(target)));
+            } else {
+                selection = Some(target);
+                if extent.is_some() {
+                    asked = Some(GridAction::Extend(None));
+                }
+            }
+        }
         if let Some(current) = selection {
             let source = Selection {
                 row: source_row(view.order, current.row),
@@ -154,6 +172,7 @@ pub fn show_grid(
         }
     }
 
+    let shift_held = ui.input(|input| input.modifiers.shift);
     egui::ScrollArea::horizontal().show(ui, |ui| {
         let mut table = egui_extras::TableBuilder::new(ui)
             .striped(true)
@@ -235,7 +254,9 @@ pub fn show_grid(
                     });
                     for col in 0..cols {
                         let cell = Selection { row: display, col };
-                        row.set_selected(selection == Some(cell));
+                        row.set_selected(
+                            selection == Some(cell) || in_block(selection, extent, cell),
+                        );
                         let (_, response) = row.col(|ui| {
                             // a column scrolled out of sight keeps its width but is not laid out.
                             if !ui.is_rect_visible(ui.max_rect()) {
@@ -252,7 +273,14 @@ pub fn show_grid(
                             }
                         });
                         if response.clicked() {
-                            selection = Some(cell);
+                            if shift_held && selection.is_some() {
+                                asked = Some(GridAction::Extend(Some(cell)));
+                            } else {
+                                selection = Some(cell);
+                                if extent.is_some() {
+                                    asked = Some(GridAction::Extend(None));
+                                }
+                            }
                         }
                         response.context_menu(|ui| {
                             if view.filterable {
@@ -338,19 +366,31 @@ pub fn row_tsv(rs: &ResultSet, row: usize) -> String {
     line.strip_suffix('\n').unwrap_or(line).to_owned()
 }
 
-/// The selection one arrow key moves to, staying inside a grid of `rows` rows and `cols` columns.
+/// Whether `cell` lies in the block between the corners `a` and `b`, both ends included.
+fn in_block(a: Option<Selection>, b: Option<Selection>, cell: Selection) -> bool {
+    let (Some(a), Some(b)) = (a, b) else {
+        return false;
+    };
+    (a.row.min(b.row)..=a.row.max(b.row)).contains(&cell.row)
+        && (a.col.min(b.col)..=a.col.max(b.col)).contains(&cell.col)
+}
+
+/// The cell one arrow key moves `current` to, staying inside a grid of `rows` rows and `cols`
+/// columns, and whether Shift was held: then the move extends the block instead of moving the cell.
 fn arrow_move(
     input: &mut egui::InputState,
     current: Selection,
     rows: usize,
     cols: usize,
-) -> Option<Selection> {
+) -> Option<(Selection, bool)> {
+    let shift = input.modifiers.shift;
     for (key, row, col) in ARROW_KEYS {
         if input.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::NONE, key)) {
-            return Some(Selection {
+            let target = Selection {
                 row: current.row.saturating_add_signed(row).min(rows - 1),
                 col: current.col.saturating_add_signed(col).min(cols - 1),
-            });
+            };
+            return Some((target, shift));
         }
     }
     None
@@ -987,5 +1027,70 @@ mod tests {
                 "right-clicking {wanted:?} opens no filter menu"
             );
         }
+    }
+
+    // Shift+arrow grows the block from the selected cell instead of moving the cell: moving it
+    // would lose the corner the block grows from.
+    #[test]
+    fn shift_arrow_extends_the_block_and_keeps_the_selected_cell() {
+        let ctx = egui::Context::default();
+        let rs = table(&["a", "b"], &[Some("1"), Some("2"), Some("3"), Some("4")]);
+        let widths = vec![40.0, 40.0];
+        let first = Selection { row: 0, col: 0 };
+
+        let drawn = frame(
+            &ctx,
+            &rs,
+            &widths,
+            Some(first),
+            &[
+                egui::Event::ModifiersChanged(egui::Modifiers::SHIFT),
+                hover(),
+                key(egui::Key::ArrowDown, egui::Modifiers::SHIFT),
+            ],
+        );
+        assert_eq!(drawn.selected, Some(first));
+        assert_eq!(
+            drawn.asked,
+            Some(GridAction::Extend(Some(Selection { row: 1, col: 0 })))
+        );
+    }
+
+    // a plain click while a block is selected has to end the block: the caller keeps summing a
+    // block the user has left.
+    #[test]
+    fn a_plain_click_ends_the_block() {
+        let ctx = egui::Context::default();
+        let rs = table(&["a", "b"], &[Some("1"), Some("2"), Some("3"), Some("4")]);
+        let widths = vec![40.0, 40.0];
+        let view = GridView {
+            extent: Some(Selection { row: 1, col: 1 }),
+            ..GridView::default()
+        };
+        let first = Some(Selection { row: 0, col: 0 });
+
+        let at = frame_of(&ctx, &rs, &widths, first, &view, &[]).center("2");
+        let drawn = frame_of(&ctx, &rs, &widths, first, &view, &click_in(at));
+        assert_eq!(drawn.asked, Some(GridAction::Extend(None)));
+        assert_eq!(drawn.selected, Some(Selection { row: 0, col: 1 }));
+    }
+
+    // Shift-click names the far corner of the block and leaves the selected cell where it is.
+    #[test]
+    fn shift_click_extends_the_block() {
+        let ctx = egui::Context::default();
+        let rs = table(&["a", "b"], &[Some("1"), Some("2"), Some("3"), Some("4")]);
+        let widths = vec![40.0, 40.0];
+        let first = Some(Selection { row: 0, col: 0 });
+
+        let at = frame(&ctx, &rs, &widths, first, &[]).center("4");
+        let mut events = vec![egui::Event::ModifiersChanged(egui::Modifiers::SHIFT)];
+        events.extend(click_in(at));
+        let drawn = frame(&ctx, &rs, &widths, first, &events);
+        assert_eq!(drawn.selected, first);
+        assert_eq!(
+            drawn.asked,
+            Some(GridAction::Extend(Some(Selection { row: 1, col: 1 })))
+        );
     }
 }
