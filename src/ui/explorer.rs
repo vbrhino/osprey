@@ -279,19 +279,17 @@ impl Explorer {
             } => {
                 let (rows, kept) = self.picked(items, |item| item.name.as_str());
                 let spans = self.spans(node, items, &kept, rows);
-                show_rows(
-                    ui,
-                    tree_row_height(ui),
-                    rows,
-                    spans.as_deref(),
-                    |ui, row| {
-                        let object = row_at(items, &kept, row);
-                        self.show_object(ui, database, schema, *kind, &object.name, frame);
-                    },
-                );
+                let row_height = match kind {
+                    ObjectKind::Table | ObjectKind::View => branch_row_height(ui),
+                    ObjectKind::Procedure | ObjectKind::Function => tree_row_height(ui),
+                };
+                show_rows(ui, row_height, rows, spans.as_deref(), |ui, row| {
+                    let object = row_at(items, &kept, row);
+                    self.show_object(ui, database, schema, *kind, &object.name, frame);
+                });
             }
             Node::Columns { .. } => {
-                show_rows(ui, tree_row_height(ui), items.len(), None, |ui, row| {
+                show_rows(ui, branch_row_height(ui), items.len(), None, |ui, row| {
                     let column = &items[row];
                     ui.horizontal(|ui| {
                         ui.label(&column.name);
@@ -485,12 +483,15 @@ impl Explorer {
             (0..rows)
                 .map(|row| {
                     let name = row_at(items, kept, row).name.as_str();
+                    if !open(name) {
+                        return 1;
+                    }
                     let columns = match self.loaded.get(&columns_node(database, schema, name)) {
                         Some(Loaded::Ready(items)) => items.len(),
                         Some(_) => 1,
                         None => 0,
                     };
-                    usize::from(open(name)) + columns
+                    1 + columns
                 })
                 .collect(),
         )
@@ -533,6 +534,14 @@ fn database_label(name: &str, current: bool) -> egui::RichText {
 /// The height of one tree row: a line of body text and the space between the rows.
 fn tree_row_height(ui: &egui::Ui) -> f32 {
     ui.text_style_height(&egui::TextStyle::Body) + ui.spacing().item_spacing.y
+}
+
+/// The height of one row that is a collapsing header or a horizontal strip: it is at least as tall
+/// as a button.
+fn branch_row_height(ui: &egui::Ui) -> f32 {
+    ui.text_style_height(&egui::TextStyle::Body)
+        .max(ui.spacing().interact_size.y)
+        + ui.spacing().item_spacing.y
 }
 
 /// The row `row` of `rows`, through the indices the filter kept.
@@ -1260,6 +1269,10 @@ mod tests {
             drawn.texts().contains(&"table 0"),
             "the list starts at its first row"
         );
+        assert!(
+            !drawn.texts().contains(&"table 999"),
+            "a row far below the viewport is not laid out"
+        );
 
         let over_tree = drawn.center("table 0");
         frame(&mut explorer, &ctx, &favorites, wheel_to_end(over_tree));
@@ -1269,6 +1282,10 @@ mod tests {
             drawn.texts().contains(&"table 999"),
             "scrolling reaches the last row: {:?}",
             drawn.texts()
+        );
+        assert!(
+            !drawn.texts().contains(&"table 0"),
+            "a row scrolled out above the viewport is not laid out"
         );
     }
 
@@ -1348,6 +1365,10 @@ mod tests {
         let drawn = frame(&mut explorer, &ctx, &favorites, click_at(arrow));
         answer_with(&mut explorer, &drawn, &tables, &columns);
         let drawn = frame(&mut explorer, &ctx, &favorites, Vec::new());
+        assert!(
+            !drawn.texts().contains(&"column 999"),
+            "a column far below the viewport is not laid out"
+        );
         let over_columns = drawn.center("column 0");
 
         frame(&mut explorer, &ctx, &favorites, wheel_to_end(over_columns));
@@ -1356,6 +1377,110 @@ mod tests {
         assert!(
             drawn.texts().contains(&"column 999"),
             "scrolling reaches the last column: {:?}",
+            drawn.texts()
+        );
+        assert!(
+            !drawn.texts().contains(&"column 0"),
+            "a column scrolled out above the viewport is not laid out"
+        );
+    }
+
+    // the starred tables are a windowed list of their own: without the space of the rows it leaves
+    // out, a scroll past the first screen of a database with many stars lands on the wrong table.
+    #[test]
+    fn a_long_starred_list_scrolls_to_its_later_tables() {
+        let ctx = ctx_without_animation();
+        let stars: Vec<TableRef> = (0..1_000)
+            .map(|n| table_ref("dbo", &format!("star {n}")))
+            .collect();
+        let favorites = BTreeMap::from([("Sales".to_owned(), stars)]);
+        let mut explorer = Explorer::new();
+        tree_at_a_starred_table(&ctx, &mut explorer, &favorites);
+        let drawn = frame(&mut explorer, &ctx, &favorites, Vec::new());
+        let name = |n: usize| format!("{}star {n}", icons::STAR);
+        let line = drawn.rect(&name(1)).top() - drawn.rect(&name(0)).top();
+        let over_stars = drawn.center(&name(0));
+        assert!(
+            !drawn.texts().contains(&name(999).as_str()),
+            "a starred table far below the viewport is not laid out"
+        );
+
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -500.0 * line),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(
+            &mut explorer,
+            &ctx,
+            &favorites,
+            vec![egui::Event::PointerMoved(over_stars), wheel],
+        );
+        let mut drawn = frame(&mut explorer, &ctx, &favorites, Vec::new());
+        for _ in 0..200 {
+            drawn = frame(&mut explorer, &ctx, &favorites, Vec::new());
+        }
+
+        let first_star = drawn
+            .texts()
+            .iter()
+            .filter_map(|text| text.strip_prefix(&format!("{}star ", icons::STAR)))
+            .filter_map(|n| n.parse::<usize>().ok())
+            .min();
+        assert!(
+            first_star.is_some_and(|n| (490..=500).contains(&n)),
+            "500 lines down is about the 500th star: {:?}",
+            drawn.texts()
+        );
+    }
+
+    // an open table takes the lines of its columns: a window that counts it as one line puts the
+    // tables below it at the wrong place, so scrolling past it lands on the wrong table.
+    #[test]
+    fn scrolling_past_an_open_table_lands_on_the_table_after_its_columns() {
+        let ctx = ctx_without_animation();
+        let favorites = BTreeMap::new();
+        let mut explorer = Explorer::new();
+        let tables = named(40, "table");
+        let columns = named(40, "column");
+        let drawn = tree_at_rows(&ctx, &mut explorer, &favorites, "Tables", &tables, &columns);
+
+        let line = drawn.rect("table 1").top() - drawn.rect("table 0").top();
+        let arrow = arrow_of(&ctx, &drawn.rect("table 0"));
+        let drawn = frame(&mut explorer, &ctx, &favorites, click_at(arrow));
+        answer_with(&mut explorer, &drawn, &tables, &columns);
+        let drawn = frame(&mut explorer, &ctx, &favorites, Vec::new());
+        let over_columns = drawn.center("column 0");
+
+        let past_the_columns = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -50.0 * line),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(
+            &mut explorer,
+            &ctx,
+            &favorites,
+            vec![egui::Event::PointerMoved(over_columns), past_the_columns],
+        );
+        let mut drawn = frame(&mut explorer, &ctx, &favorites, Vec::new());
+        for _ in 0..60 {
+            drawn = frame(&mut explorer, &ctx, &favorites, Vec::new());
+        }
+
+        let first_table = drawn
+            .texts()
+            .iter()
+            .filter_map(|text| text.strip_prefix("table "))
+            .filter_map(|n| n.parse::<usize>().ok())
+            .min();
+        assert!(
+            first_table.is_some_and(|n| (5..=12).contains(&n)),
+            "a few tables below the 41 lines of the open table: {:?}",
             drawn.texts()
         );
     }
