@@ -92,7 +92,11 @@ pub fn plan_summary(plan: &Plan) -> String {
         .iter()
         .map(|operator| cut(&operator_line(operator, plan.total_cost), MAX_LINE_CHARS))
         .collect();
-    let shown = most_expensive(&operators, &lines, BUDGET.saturating_sub(out.chars().count() + TRAILER));
+    let shown = most_expensive(
+        &operators,
+        &lines,
+        BUDGET.saturating_sub(out.chars().count() + TRAILER),
+    );
     for (operator, line) in operators.iter().zip(&lines) {
         if shown.contains(&operator.index) {
             let _ = writeln!(out, "{line}");
