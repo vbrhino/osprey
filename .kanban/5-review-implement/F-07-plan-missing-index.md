@@ -42,3 +42,4 @@ As a developer, I want the plan to show its missing-index hint with ready DDL, s
 - 2026-11-11 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-11 23:36 kanban-flow: implement on sonnet
+- 2026-11-11 23:39 kanban-flow: facets accept after 1 round(s) on sonnet; merged; functional review: overseer
