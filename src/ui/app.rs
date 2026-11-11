@@ -422,6 +422,7 @@ impl App {
         // answer, which happens below: the DB thread sends `Connected` and `ContextChanged` in one
         // go, so the run waiting for this connection is asked for after the session moved.
         let names_itself = matches!(&event, Event::Connected { .. } | Event::ContextChanged(_));
+        let connected = matches!(&event, Event::Connected { .. });
         match event {
             // The tree answers the asks of its own nodes; the databases it lists carry the
             // confirm-before-write settings its menus show.
@@ -606,13 +607,19 @@ impl App {
                 }
                 return;
             }
-            Event::Health(_) | Event::HealthFailed(_) => return,
+            Event::Health(_) | Event::HealthFailed(_) => {
+                self.apply_health(profile_id, event);
+                return;
+            }
         }
         if let Some(link) = self.link_mut(profile_id) {
             link.session.apply(event);
             if !link.session.is_running() {
                 link.cancelling = false;
             }
+        }
+        if connected {
+            self.restart_health(profile_id);
         }
         if names_itself {
             self.run_pending();
@@ -997,6 +1004,7 @@ impl eframe::App for App {
         self.drain_exports();
         self.drain_sorts();
         self.save_tabs_when_due();
+        self.tick_health(ui.ctx());
 
         egui::Panel::top("connection").show(ui, |ui| self.show_connection(ui));
         egui::Panel::bottom("status").show(ui, |ui| self.show_status(ui));
@@ -1037,6 +1045,7 @@ impl eframe::App for App {
 mod ai;
 mod connection;
 mod export;
+mod health;
 mod panels;
 mod run;
 mod search;

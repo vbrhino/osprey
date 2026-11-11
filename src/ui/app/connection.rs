@@ -16,7 +16,7 @@ use crate::ui::conn_tree::TreeAction;
 use crate::ui::explorer::Explorer;
 use crate::ui::index_tree::IndexTree;
 use crate::ui::key_tree::KeyTree;
-use crate::ui::link::{Backend, Link, Unsupported};
+use crate::ui::link::{Backend, HealthPoll, Link, Unsupported};
 use crate::ui::profiles::{FormAction, ProfileForm};
 use crate::ui::session::{Session, Status};
 
@@ -147,6 +147,8 @@ impl App {
             catalog_pending: None,
             override_on: false,
             cancelling: false,
+            health: None,
+            health_poll: HealthPoll::default(),
         });
         profile_id
     }

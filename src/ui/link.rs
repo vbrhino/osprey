@@ -11,6 +11,7 @@ use crate::db::catalog::CatalogObject;
 use crate::db::protocol::{Command, Event};
 use crate::db::worker::WorkerHandle;
 use crate::engine::Kind;
+use crate::engine::health::Health;
 use crate::es::protocol::{EsCommand, EsConfig};
 use crate::es::worker::EsHandle;
 use crate::kv::protocol::{KvCommand, KvConfig};
@@ -118,6 +119,15 @@ impl Backend {
         }
     }
 
+    /// Asks the thread for the health of its server; false when the thread has stopped.
+    pub fn health(&self) -> bool {
+        match self {
+            Backend::Sql(handle) => handle.commands.send(Command::Health).is_ok(),
+            Backend::Kv(handle) => handle.commands.send(KvCommand::Health).is_ok(),
+            Backend::Es(handle) => handle.commands.send(EsCommand::Health).is_ok(),
+        }
+    }
+
     /// Asks the thread to close its connection.
     pub fn disconnect(&self) {
         match self {
@@ -149,6 +159,17 @@ impl Backend {
     }
 }
 
+/// Where the health polling of one connection stands.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HealthPoll {
+    /// The egui time the last request went out; None until the connection reports itself.
+    pub asked_at: Option<f64>,
+    /// A request the thread has not answered yet.
+    pub pending: bool,
+    /// The last request failed: the figures on the link are stale.
+    pub failed: bool,
+}
+
 /// Everything the app holds for one open connection.
 pub struct Link {
     /// The profile the connection was made from, kept without its password. A link exists only
@@ -178,6 +199,10 @@ pub struct Link {
     pub override_on: bool,
     /// A cancel the DB thread has not answered yet.
     pub cancelling: bool,
+    /// The last health the server reported; kept when a later request fails.
+    pub health: Option<Health>,
+    /// The polling state of `health`.
+    pub health_poll: HealthPoll,
 }
 
 impl Link {
