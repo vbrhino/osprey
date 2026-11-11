@@ -226,9 +226,7 @@ impl Palette {
                 .desired_width(f32::INFINITY),
         )
         .request_focus();
-        let Some(search) = self.everywhere.as_mut() else {
-            return None;
-        };
+        let search = self.everywhere.as_mut()?;
         ui.horizontal(|ui| {
             ui.checkbox(&mut search.all_databases, "All databases");
         });
@@ -801,6 +799,66 @@ mod tests {
             text.iter()
                 .any(|row| row == &format!("{} dbo.usp_orders", icons::PLAY)),
             "{text:?}"
+        );
+    }
+
+    // Enter on a new text searches it and keeps the palette open for the streaming hits; Enter on the
+    // text already searched opens the selected hit, and each hit names database.schema.object and its
+    // kind. Swapped, Enter would re-run the search forever or open nothing.
+    #[test]
+    fn everywhere_enter_searches_then_opens_the_hit_with_its_place_shown() {
+        let ctx = egui::Context::default();
+        let mut palette = Palette::new();
+        palette.open_everywhere();
+        let enter = [key(egui::Key::Enter, egui::Modifiers::NONE)];
+        frame(&ctx, &mut palette, &[], &[]);
+        frame(
+            &ctx,
+            &mut palette,
+            &[],
+            &[egui::Event::Text("needle".to_owned())],
+        );
+
+        let (answer, _) = frame(&ctx, &mut palette, &[], &enter);
+        assert_eq!(
+            answer,
+            Some(PaletteAction::Search {
+                term: "needle".to_owned(),
+                all_databases: false,
+            })
+        );
+
+        palette.search_started("shop".to_owned());
+        palette.search_answered(
+            vec![SearchHit {
+                database: "shop".to_owned(),
+                schema: "dbo".to_owned(),
+                object: "usp_total".to_owned(),
+                kind: ObjectKind::Procedure,
+                matched: MatchIn::Source,
+                column: String::new(),
+            }],
+            None,
+            None,
+        );
+        let text = drawn(&shown(&ctx, &mut palette, &[]));
+        assert!(
+            text.iter().any(|row| row
+                == &format!(
+                    "{} shop.dbo.usp_total  ·  procedure  ·  source",
+                    icons::PLAY
+                )),
+            "{text:?}"
+        );
+        let (answer, _) = frame(&ctx, &mut palette, &[], &enter);
+        assert_eq!(
+            answer,
+            Some(PaletteAction::OpenHit {
+                database: "shop".to_owned(),
+                schema: "dbo".to_owned(),
+                name: "usp_total".to_owned(),
+                term: "needle".to_owned(),
+            })
         );
     }
 

@@ -936,9 +936,7 @@ impl App {
             )
         }) {
             self.palette.open_everywhere();
-        } else if ctx
-            .input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::P))
-        {
+        } else if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::P)) {
             self.palette.open();
             let titles = self.diagnostic_titles();
             self.palette.set_diagnostics(titles);

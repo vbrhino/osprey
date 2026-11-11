@@ -870,3 +870,67 @@ fn a_tree_object_menu_asks_for_the_source_of_its_row() {
         assert_eq!(name, row, "{row} is the object asked for");
     }
 }
+
+/// The `Search` the app sent: its request id, database and term.
+fn sent_search(sent: &Receiver<Command>) -> (u64, String, String) {
+    match sent.try_recv() {
+        Ok(Command::Search {
+            request_id,
+            database,
+            term,
+        }) => (request_id, database, term),
+        Ok(_) => panic!("a search sends Command::Search"),
+        Err(_) => panic!("the app sent no search"),
+    }
+}
+
+/// An empty answer of `database` to the search `request_id`.
+fn no_hits(request_id: u64, database: &str) -> Event {
+    Event::SearchHits {
+        request_id,
+        database: database.to_owned(),
+        hits: Vec::new(),
+    }
+}
+
+// The databases are searched one after the other, each answer asking for the next, and a cancel
+// leaves the rest unasked: sending all at once cannot be stopped, and ignoring the cancel keeps
+// scanning every database after the user gave up.
+#[test]
+fn the_everywhere_search_asks_database_by_database_and_a_cancel_stops_the_rest() {
+    let (mut app, sent, events) = app_on_test_channels();
+    connect_to(&mut app, "example.test", "reporting");
+    let asked = link_mut(&mut app).explorer.request(Node::Databases);
+    let Some(Command::Explore { request_id, .. }) = asked else {
+        panic!("the tree asks for the databases");
+    };
+    link_mut(&mut app).explorer.apply(&Event::Explored {
+        request_id,
+        node: Node::Databases,
+        items: ["a", "b", "c"]
+            .map(|name| Item {
+                name: name.to_owned(),
+                detail: String::new(),
+            })
+            .to_vec(),
+    });
+    while sent.try_recv().is_ok() {}
+
+    app.start_everywhere("needle", true);
+    let (id, database, term) = sent_search(&sent);
+    assert_eq!((database.as_str(), term.as_str()), ("a", "needle"));
+    assert!(
+        sent.try_recv().is_err(),
+        "only one database is asked at a time"
+    );
+
+    events.send(no_hits(id, "a")).unwrap();
+    app.drain_events();
+    let (_, database, _) = sent_search(&sent);
+    assert_eq!(database, "b");
+
+    app.cancel_everywhere();
+    events.send(no_hits(id, "b")).unwrap();
+    app.drain_events();
+    assert!(sent.try_recv().is_err(), "c is not asked after a cancel");
+}
