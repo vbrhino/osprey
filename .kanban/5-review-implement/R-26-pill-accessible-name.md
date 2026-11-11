@@ -40,3 +40,4 @@ As a screen-reader user and as a UI test, I want the environment pill (`tst`, `p
 - 2026-11-11 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-11 14:20 kanban-flow: implement on local
+- 2026-11-11 14:31 kanban-flow: facets accept after 1 round(s) on sonnet; merged; functional review: overseer
