@@ -3,6 +3,7 @@
 pub mod ai;
 pub mod conn;
 pub mod db;
+pub mod kv;
 pub mod model;
 pub mod sql;
 pub mod store;
