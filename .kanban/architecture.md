@@ -1145,8 +1145,10 @@ impl IndexTree { pub fn new() -> Self; pub fn reset(&mut self); pub fn request(&
   once per result set from a sample, not per frame.
 - Explorer nodes load once on first expand; the tree draws from the cache. History and favorites load on
   context change or filter change, never per frame.
-- Icons render from Phosphor: it is the first font of both families (it covers only private-use codepoints,
-  which Inter would otherwise fill with its own glyphs).
+- Icons render from Phosphor: it is the first font of both families. `assets/fonts/Phosphor.ttf` is subset
+  to the private-use range U+E000–U+F8FF (the upstream file also maps a–z, space and `-` for ligatures, which
+  would swallow text), so text falls through to Inter / JetBrains Mono, and Inter's own private-use glyphs
+  never replace an icon.
 - Targets (M-14): ingest 1 000 000 rows × 10 columns through `Batcher` + `ResultSet::append` in < 1 s
   release; memory ≤ text bytes + 4 B/cell + 1 bit/cell.
 
