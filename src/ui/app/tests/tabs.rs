@@ -484,6 +484,41 @@ fn a_stopped_database_thread_ends_the_query_in_flight() {
     assert!(names(&drawn, "the connection thread stopped"), "{drawn:?}");
 }
 
+// a thread that dies mid-query (a panic, as rediss:// did) closes its event channel; read as "no
+// events yet", the tab spins on Running forever and the user is never told the connection is gone.
+#[test]
+fn a_thread_that_ended_fails_the_query_in_flight_when_its_events_are_read() {
+    let (mut app, sent, events) = app_on_test_channels();
+    let query_id = connected_query(&mut app, "SELECT id FROM dbo.orders");
+    events
+        .send(Event::Rows {
+            query_id,
+            set_index: 0,
+            rows: chunk(1, 3, "x"),
+        })
+        .unwrap();
+    drop((sent, events));
+
+    app.drain_events();
+    app.drain_events();
+
+    assert!(
+        app.tabs.running(APP_PROFILE, query_id).is_none(),
+        "the tab stops running its query"
+    );
+    assert_eq!(
+        app.tabs.active().status,
+        Status::Failed("the connection thread stopped".to_owned())
+    );
+    assert_eq!(
+        app.tabs.active().sets.len(),
+        1,
+        "the rows that arrived first stay"
+    );
+    let drawn = texts(|ui| app.show_status(ui));
+    assert!(names(&drawn, "the connection thread stopped"), "{drawn:?}");
+}
+
 // a worker numbers its sets: without the empty places before a set announced past the ones it
 // named, its rows land in the grid of another set.
 #[test]
