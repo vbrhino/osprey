@@ -1136,6 +1136,95 @@ impl IndexTree { pub fn new() -> Self; pub fn reset(&mut self); pub fn request(&
 // the index with `GET /<index>/_search` + body `{"size": 1000, "query": {"match_all": {}}}`.
 ```
 
+## Point-and-click search, server health, install
+
+### Elasticsearch without writing DSL
+
+Clicking an index opens an **index tab**: a search box, filter chips per field and server-side sort, like a
+table tab. The tab holds an `es::index_query::IndexQuery`; the console request it generates is written into
+the editor (the user sees and learns the DSL) and run. Typing over it turns the tab into a free console tab.
+
+- Field types come from the index mapping (`ListFields`, asked when the tab opens and kept per link). They
+  pick the operators and the query clause:
+
+| ES type | default chip | Like (contains) | Equals / NotEquals | AtLeast / AtMost | IsNull / IsNotNull |
+|---|---|---|---|---|---|
+| `text`, `match_only_text` | contains | `match` (`operator: and`) | `match_phrase` | — | `exists` |
+| `keyword`, `constant_keyword`, `wildcard` | contains | `wildcard` `*v*`, `case_insensitive` | `term` | — | `exists` |
+| numbers | = | — | `term` | `range` gte / lte | `exists` |
+| `date`, `date_nanos` | ≥ | — | `term` | `range` gte / lte | `exists` |
+| `boolean` | = true | — | `term` | — | `exists` |
+| other | = | — | `term` | — | `exists` |
+
+  Clauses go in `bool.filter` (NotEquals and IsNull in `bool.must_not`); the search box text goes in
+  `simple_query_string` (`fields: ["*"]`, `default_operator: and`, `lenient: true`) in `bool.must`.
+  Values are JSON strings built with `serde_json` (never spliced text); numbers are checked like SQL filters.
+- Header click sorts on the server: `sort: [{"<field>": "asc"|"desc"}]`; a `text` field sorts on its
+  `<field>.keyword` sub-field when the mapping has one, else the click says
+  `"<field>" is full text and cannot be sorted`. The cell menu's Filter on this value / Exclude work as in
+  table tabs. Size 1000, `track_total_hits: true` (the status line shows the total).
+
+### Server health
+
+A small pill at the right of the connection bar shows the worst level of the active link's health
+(`ok` green, `warn` amber, `bad` red, `?` grey) and one short figure; a click opens the list. The app asks
+every open link for health on connect and every 60 s (setting `Server health`, default on). Health
+requests are fixed reads that bypass the read-only gate like catalog queries; each figure that needs a
+permission the login lacks shows `n/a (needs …)` instead of failing the rest.
+
+| Engine | Figures (source) | Levels |
+|---|---|---|
+| SQL Server | uptime (`sys.dm_os_sys_info.sqlserver_start_time`); free space per volume of the database files (`sys.master_files` × `sys.dm_os_volume_stats`); data size (`sys.database_files`); log size and used % (`sys.dm_db_log_space_usage`); recovery model and `log_reuse_wait_desc` (`sys.databases`); last full and last log backup (`msdb.dbo.backupset`); blocked requests (`sys.dm_exec_requests.blocking_session_id <> 0`); memory in use (`sys.dm_os_process_memory`) | volume free < 20 % warn, < 10 % bad; log used > 80 % warn, > 95 % bad; `FULL` recovery and no log backup in 24 h warn; blocked > 0 warn |
+| Redis | `INFO`: used_memory / maxmemory, fragmentation, connected and blocked clients, uptime, rdb/aof last status, keys per db, evicted keys, role | memory > 80 % of maxmemory warn, > 95 % bad; last save or AOF write `err` bad; blocked clients > 0 warn |
+| Elasticsearch | `_cluster/health` (status, nodes, unassigned shards); `_cat/allocation?format=json&bytes=b` (disk % per node); `_nodes/stats/jvm` (heap used %) | status yellow warn, red bad; disk > 85 % warn, > 90 % bad; heap > 75 % warn, > 90 % bad |
+
+### Install and platforms
+
+- Targets: macOS (arm64, x86_64), Linux x86_64 (also under WSL2 with WSLg), Windows x86_64 (native).
+  Release artifacts come from `.github/workflows/release.yml` on a `v*` tag: `mssql-ui-<version>-<target>`
+  archives (macOS `.app` zipped, Linux tar.gz with a `.desktop` file, Windows zip with the `.exe`).
+  `.github/workflows/ci.yml` runs fmt, clippy and tests on the three OSes.
+- `install.sh` (macOS, Linux, WSL) and `install.ps1` (Windows) fetch the latest release of the repo given in
+  `MSSQL_UI_REPO` (`owner/name`) into the user's own program dir (no admin rights) and add a launcher.
+- Secrets: macOS Keychain, Windows Credential Manager, Linux Secret Service. Where the keychain cannot be
+  reached (WSL without a Secret Service), the app says so once, asks the password when a profile connects
+  and keeps it in memory for the session only; it never falls back to a file.
+
+### Interfaces: search, health, install (fixed)
+
+```rust
+// es/index_query.rs
+#[derive(Clone, Debug, PartialEq)]
+pub struct IndexQuery { pub index: String, pub search: String, pub filters: Vec<Filter>,
+                        pub order: Option<(String, bool)>, pub size: u32 }   // Filter from sql::table_query
+impl IndexQuery {
+    pub fn new(index: &str) -> Self;                                   // size 1000, nothing else
+    /// The console request (`GET /<index>/_search` + JSON body); `types` = field → ES mapping type.
+    pub fn console(&self, types: &BTreeMap<String, String>) -> Result<String, String>;
+    pub fn cycle_order(&mut self, field: &str);                         // asc → desc → off
+}
+/// The operators a chip offers for an ES mapping type, default first.
+pub fn operators(es_type: &str) -> &'static [FilterOp];
+// ui/filter_bar.rs: show_filter_bar gains `search: Option<&mut String>` (a search box before the chips;
+// Enter in it is Apply).
+// ui/tabs.rs: Tab.index: Option<IndexQuery>; Tabs::open_index(profile_id, index) builds IndexQuery::new.
+// ui/index_tree.rs: IndexTree::fields(&self, index: &str) -> Option<&[Item]> (loaded mapping, dotted names).
+
+// engine/health.rs
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Level { Ok, Unknown, Warn, Bad }                  // ordered by severity for "worst"
+#[derive(Clone, Debug, PartialEq)]
+pub struct HealthItem { pub label: String, pub value: String, pub level: Level }
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Health { pub items: Vec<HealthItem>, pub headline: String /* e.g. "disk 72 % free" */ }
+impl Health { pub fn worst(&self) -> Level; }
+pub fn bytes(n: u64) -> String;                             // "1,4 GB" style, binary units
+// db/protocol.rs: Command::Health; kv: KvCommand::Health; es: EsCommand::Health;
+// Event::Health(Health) and Event::HealthFailed(String).
+// db/health.rs, kv/health.rs, es/health.rs: the engine's queries plus a pure `assess(..) -> Health`.
+// ui/link.rs: Backend::health(&self); ui/health_widget.rs: `pub fn show_health(ui, Option<&Health>) -> Response`.
+```
+
 ## Performance rules
 
 - Cell text is formatted once on the DB thread (`write_cell` into the arena). The UI never formats a cell.
@@ -1157,4 +1246,5 @@ impl IndexTree { pub fn new() -> Self; pub fn reset(&mut self); pub fn request(&
 Query timeouts, Windows/Kerberos auth, syntax highlighting, SQL formatter (the AI formats), snippets,
 parameters, comparing results or plans, HTTP AI providers, AI tool loop, sync between machines, editing data,
 filtering free-query results, AI/Explain/completion for Redis and Elasticsearch, Redis pub/sub and cluster mode,
-Elasticsearch writes through the UI, scroll / PIT paging, async search, OpenSearch-specific APIs.
+Elasticsearch writes through the UI, scroll / PIT paging, async search, OpenSearch-specific APIs, code signing
+and notarisation of release builds, auto-update.

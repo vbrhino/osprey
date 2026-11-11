@@ -1,0 +1,44 @@
+---
+id: S-05
+title: Server health: model and widget
+type: build
+complexity: standard
+depends_on: []
+reviews:
+  architecture: pending
+  code-guidelines: pending
+  functional: pending
+  test-coverage: pending
+---
+
+## Story
+
+As a user, I want a small health indicator in the connection bar, so that I notice a full disk or log before it bites.
+
+## Scope
+
+- new `src/engine/health.rs`
+- `src/db/protocol.rs`: `Event::Health`, `Event::HealthFailed`; one ignore arm in `src/ui/app.rs`
+- new `src/ui/health_widget.rs`
+
+## Out of scope
+
+- engine queries (S-07..S-09)
+- polling (S-10)
+
+## Acceptance criteria
+
+- [ ] `Health::worst` orders Bad > Warn > Unknown > Ok; `bytes` formats 0 B, 1023 B, 1,0 KB, 1,5 GB (comma decimal, tested)
+- [ ] `show_health(ui, None)` draws a grey `?` pill named `Server health unknown`; with a health it draws a pill in the worst level's colour with the headline, named `Server health <level>: <headline>`; a click opens a popup listing every item (label, value, level dot) (kittest test)
+
+## Artifacts
+
+- brief (= plan): `.kanban/briefs/S-05.md`
+- design: `.kanban/architecture.md`
+- reports: `.kanban/reports/S-05-*.md`
+
+## Log
+
+- 2026-11-11 `1-requirement` — card written from the owner's request of 2026-11-11 evening (dummy-proof Elasticsearch search, server health, easy install).
+- 2026-11-11 `2-plan` — brief written by the overseer (plan = brief).
+- 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
