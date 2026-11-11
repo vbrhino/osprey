@@ -414,8 +414,9 @@ impl App {
     /// What the query on screen is doing: the tab that runs it says, whichever tab the user is
     /// looking at; once none runs, the session says what its last query did.
     fn query_status(&mut self) -> Status {
+        let profile_id = self.tab_profile_id();
         self.tabs
-            .running(self.session.query_id)
+            .running(profile_id, self.session.query_id)
             .map_or_else(|| self.session.status.clone(), |tab| tab.status.clone())
     }
     /// The status line: why nothing is saved, what a panel could not read or write, why the last

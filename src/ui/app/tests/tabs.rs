@@ -113,7 +113,7 @@ fn the_status_line_falls_back_to_the_session_while_no_tab_runs_the_query() {
     app.drain_events();
 
     assert!(
-        app.tabs.running(query_id).is_none(),
+        app.tabs.running(APP_PROFILE, query_id).is_none(),
         "the tab that ran the query is gone"
     );
     assert!(app.tabs.active().sets.is_empty(), "it took no rows");
@@ -288,7 +288,10 @@ fn a_query_that_finishes_ends_in_the_tab_that_ran_it_whichever_tab_is_on_screen(
         .unwrap();
     app.drain_events();
 
-    assert!(app.tabs.running(query_id).is_none(), "no tab runs it");
+    assert!(
+        app.tabs.running(APP_PROFILE, query_id).is_none(),
+        "no tab runs it"
+    );
     app.tabs.select(0);
     assert_eq!(
         app.tabs.active().status,
@@ -325,7 +328,10 @@ fn a_query_that_fails_fails_the_tab_that_ran_it_whichever_tab_is_on_screen() {
         .unwrap();
     app.drain_events();
 
-    assert!(app.tabs.running(query_id).is_none(), "no tab runs it");
+    assert!(
+        app.tabs.running(APP_PROFILE, query_id).is_none(),
+        "no tab runs it"
+    );
     app.tabs.select(0);
     assert_eq!(
         app.tabs.active().status,
@@ -363,7 +369,7 @@ fn disconnecting_ends_the_query_in_the_tab_that_ran_it() {
     app.drain_events();
 
     assert!(
-        app.tabs.running(query_id).is_none(),
+        app.tabs.running(APP_PROFILE, query_id).is_none(),
         "the tab stops running its query"
     );
     assert_eq!(
@@ -395,7 +401,7 @@ fn a_stopped_database_thread_ends_the_query_in_flight() {
     });
 
     assert!(
-        app.tabs.running(query_id).is_none(),
+        app.tabs.running(APP_PROFILE, query_id).is_none(),
         "the tab stops running its query"
     );
     assert_eq!(
@@ -1135,7 +1141,7 @@ fn a_set_that_grows_past_the_app_limit_fails_the_query_in_its_tab() {
         "and so does the status line"
     );
     assert!(
-        app.tabs.running(query_id).is_none(),
+        app.tabs.running(APP_PROFILE, query_id).is_none(),
         "the tab stops taking this query's events"
     );
 

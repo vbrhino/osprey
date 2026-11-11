@@ -20,12 +20,18 @@ const TITLE_LIMIT: usize = 40;
 /// Width of the box a tab is renamed in.
 const RENAME_WIDTH: f32 = 140.0;
 
+/// What the tab of a running query says when the connection under it went down.
+const DISCONNECTED: &str = "disconnected";
+
 /// One editor tab: its buffer, and the results of the query that ran in it.
 pub struct Tab {
     /// What makes this tab this tab: no tab of the `Tabs` that hold it ever had this id before.
     pub id: u64,
     /// Name shown in the tab strip.
     pub title: String,
+    /// The connection this tab belongs to: the profile it was opened on, None for a tab with no
+    /// connection.
+    pub profile_id: Option<i64>,
     /// The SQL typed in this tab.
     pub editor: Editor,
     /// Result sets of the query this tab ran, by set index.
@@ -38,6 +44,8 @@ pub struct Tab {
     pub pinned: Vec<(String, ResultSet)>,
     /// The table this tab browses; None for a tab whose SQL is typed by hand.
     pub table: Option<TableQuery>,
+    /// The key this tab shows, None for a tab that is not a key tab.
+    pub key: Option<String>,
     /// How this tab shows its rows: the column it sorts on, whether that descends, and the order
     /// the rows of its sets are drawn and copied and exported in.
     pub order: Option<(usize, bool, Vec<u32>)>,
@@ -62,8 +70,10 @@ impl Tab {
 pub struct Tabs {
     tabs: Vec<Tab>,
     active: usize,
-    /// Tab the running query belongs to, and its id.
-    running: Option<(usize, u64)>,
+    /// What every connection runs: its profile id, the tab its query runs in, and that query's id.
+    /// One entry per connection, because a connection runs one command at a time, and two
+    /// connections run side by side.
+    running: Vec<(i64, usize, u64)>,
     /// Tab being renamed in the strip, and the title being typed for it.
     renaming: Option<usize>,
     draft: String,
@@ -81,7 +91,7 @@ impl Tabs {
         let mut tabs = Self {
             tabs: Vec::new(),
             active: 0,
-            running: None,
+            running: Vec::new(),
             renaming: None,
             draft: String::new(),
             draft_focused: false,
@@ -89,11 +99,11 @@ impl Tabs {
         };
         let restored: Vec<Tab> = saved
             .into_iter()
-            .map(|saved| tabs.fresh_tab(saved.title, saved.sql))
+            .map(|saved| tabs.fresh_tab(saved.title, saved.sql, saved.profile_id))
             .collect();
         tabs.tabs = restored;
         if tabs.tabs.is_empty() {
-            let tab = tabs.fresh_tab(default_title(&[]), String::new());
+            let tab = tabs.fresh_tab(default_title(&[]), String::new(), None);
             tabs.tabs.push(tab);
         }
         tabs
@@ -104,12 +114,20 @@ impl Tabs {
         &mut self.tabs[self.active]
     }
 
-    /// Appends a tab named `Query N` for the lowest free N and shows it; returns its index. The tab
-    /// is a new one under a new id, never the one that was closed at this place.
+    /// Appends a tab on the connection of the tab now shown, named `Query N` for the lowest free
+    /// N, and shows it; returns its index.
     pub fn add(&mut self) -> usize {
+        let profile_id = self.tabs[self.active].profile_id;
+        self.add_for(profile_id)
+    }
+
+    /// Appends a tab bound to `profile_id`, named `Query N` for the lowest free N, and shows it;
+    /// returns its index. The tab is a new one under a new id, never the one that was closed at
+    /// this place.
+    pub fn add_for(&mut self, profile_id: Option<i64>) -> usize {
         let title = default_title(&self.tabs);
         let index = self.tabs.len();
-        let tab = self.fresh_tab(title, String::new());
+        let tab = self.fresh_tab(title, String::new(), profile_id);
         self.tabs.push(tab);
         self.active = index;
         index
@@ -123,10 +141,10 @@ impl Tabs {
         }
         self.renaming = None;
         if self.tabs.len() == 1 {
-            let tab = self.fresh_tab(default_title(&[]), String::new());
+            let tab = self.fresh_tab(default_title(&[]), String::new(), None);
             self.tabs[0] = tab;
             self.active = 0;
-            self.running = None;
+            self.running.clear();
             return;
         }
         self.tabs.remove(index);
@@ -134,11 +152,12 @@ impl Tabs {
             self.active -= 1;
         }
         self.active = self.active.min(self.tabs.len() - 1);
-        self.running = match self.running {
-            Some((running, _)) if running == index => None,
-            Some((running, query_id)) if running > index => Some((running - 1, query_id)),
-            running => running,
-        };
+        self.running.retain(|(_, running, _)| *running != index);
+        for (_, running, _) in &mut self.running {
+            if *running > index {
+                *running -= 1;
+            }
+        }
     }
 
     /// Shows tab `index`; an index of no tab changes nothing.
@@ -148,9 +167,9 @@ impl Tabs {
         }
     }
 
-    /// A tab titled `title` with `sql` in its editor and nothing it has run yet, under the next id
-    /// these `Tabs` hand out.
-    fn fresh_tab(&mut self, title: String, sql: String) -> Tab {
+    /// A tab titled `title`, bound to `profile_id`, with `sql` in its editor and nothing it has run
+    /// yet, under the next id these `Tabs` hand out.
+    fn fresh_tab(&mut self, title: String, sql: String, profile_id: Option<i64>) -> Tab {
         let id = self.next_id;
         self.next_id += 1;
         let mut editor = Editor::new();
@@ -158,25 +177,26 @@ impl Tabs {
         Tab {
             id,
             title,
+            profile_id,
             editor,
             sets: Vec::new(),
             status: Status::Idle,
             plans: Vec::new(),
             pinned: Vec::new(),
             table: None,
+            key: None,
             order: None,
         }
     }
 
-    /// Shows the tab browsing `query`'s table, adding one titled `schema.table` with that query's
-    /// SQL in its editor when no tab browses it yet; returns the index of the tab shown. A tab
-    /// already browsing the table keeps its filters, its order and its results.
-    pub fn open_table(&mut self, query: TableQuery) -> usize {
-        if let Some(index) = self
-            .tabs
-            .iter()
-            .position(|tab| same_table(tab.table.as_ref(), &query))
-        {
+    /// Shows the tab of `profile_id` browsing `query`'s table, adding one titled `schema.table`
+    /// with that query's SQL in its editor when no tab of that connection browses it yet; returns
+    /// the index of the tab shown. A tab already browsing the table keeps its filters, its order
+    /// and its results, and the same table on another connection gets a tab of its own.
+    pub fn open_table(&mut self, profile_id: i64, query: TableQuery) -> usize {
+        if let Some(index) = self.tabs.iter().position(|tab| {
+            tab.profile_id == Some(profile_id) && same_table(tab.table.as_ref(), &query)
+        }) {
             self.select(index);
             return index;
         }
@@ -186,6 +206,7 @@ impl Tabs {
         let mut tab = self.fresh_tab(
             format!("{}.{}", query.schema, query.table),
             query.sql().unwrap_or_default(),
+            Some(profile_id),
         );
         tab.table = Some(query);
         self.tabs.push(tab);
@@ -193,32 +214,77 @@ impl Tabs {
         index
     }
 
-    /// Marks the active tab as running `query_id`: its sets, plans and local sort are cleared, its
-    /// pinned sets and its editor are left alone.
-    pub fn start(&mut self, query_id: u64) {
+    /// Shows the tab of `profile_id` for `key`, adding one titled with the key when no tab of that
+    /// connection shows it yet; returns the index of the tab shown.
+    pub fn open_key(&mut self, profile_id: i64, key: &str) -> usize {
+        if let Some(index) = self
+            .tabs
+            .iter()
+            .position(|tab| tab.profile_id == Some(profile_id) && tab.key.as_deref() == Some(key))
+        {
+            self.select(index);
+            return index;
+        }
+        let index = self.tabs.len();
+        let mut tab = self.fresh_tab(key.to_owned(), String::new(), Some(profile_id));
+        tab.key = Some(key.to_owned());
+        self.tabs.push(tab);
+        self.active = index;
+        index
+    }
+
+    /// Marks the active tab as running `query_id` for `profile_id`: its sets, plans and local sort
+    /// are cleared, its pinned sets and its editor are left alone. A tab bound to another
+    /// connection is refused: false, and nothing about these tabs changes.
+    pub fn start(&mut self, profile_id: i64, query_id: u64) -> bool {
         let index = self.active;
+        if self.tabs[index]
+            .profile_id
+            .is_some_and(|owner| owner != profile_id)
+        {
+            return false;
+        }
         let tab = &mut self.tabs[index];
         tab.sets.clear();
         tab.plans.clear();
         tab.order = None;
         tab.status = Status::Running { rows: 0 };
-        self.running = Some((index, query_id));
+        self.running.retain(|(owner, _, _)| *owner != profile_id);
+        self.running.push((profile_id, index, query_id));
+        true
     }
 
-    /// The tab running `query_id`, while that query is the one running: its results go there
-    /// whichever tab is shown.
-    pub fn running(&mut self, query_id: u64) -> Option<&mut Tab> {
-        let (index, running_id) = self.running?;
-        if running_id == query_id {
-            self.tabs.get_mut(index)
-        } else {
-            None
+    /// The tab of `profile_id` running `query_id`, while that connection runs that query: its
+    /// results go there whichever tab is shown, and another connection runs its own query there
+    /// at the same time.
+    pub fn running(&mut self, profile_id: i64, query_id: u64) -> Option<&mut Tab> {
+        let index = self
+            .running
+            .iter()
+            .find(|(owner, _, running)| *owner == profile_id && *running == query_id)?
+            .1;
+        self.tabs.get_mut(index)
+    }
+
+    /// The query `profile_id` runs is over: no tab of that connection runs.
+    pub fn finish(&mut self, profile_id: i64) {
+        self.running.retain(|(owner, _, _)| *owner != profile_id);
+    }
+
+    /// Ends the query `profile_id` runs with "disconnected" when it was still running, keeping the
+    /// rows it had already: a tab that found a failure of its own keeps that reason.
+    pub fn disconnected(&mut self, profile_id: i64) {
+        let index = self
+            .running
+            .iter()
+            .find(|(owner, _, _)| *owner == profile_id)
+            .map(|(_, index, _)| *index);
+        if let Some(tab) = index.and_then(|index| self.tabs.get_mut(index))
+            && matches!(tab.status, Status::Running { .. })
+        {
+            tab.status = Status::Failed(DISCONNECTED.to_owned());
         }
-    }
-
-    /// The running query is over: no tab runs.
-    pub fn finish(&mut self) {
-        self.running = None;
+        self.finish(profile_id);
     }
 
     /// Copies set `set_index` of the active tab into its pinned list, titled
@@ -241,7 +307,7 @@ impl Tabs {
             .map(|tab| SavedTab {
                 title: tab.title.clone(),
                 sql: tab.editor.text.clone(),
-                profile_id: None,
+                profile_id: tab.profile_id,
             })
             .collect()
     }
@@ -250,7 +316,7 @@ impl Tabs {
     /// renames it in place, and the tab a query runs in shows a spinner.
     pub fn show_bar(&mut self, ui: &mut egui::Ui) {
         let active = self.active;
-        let running = self.running.map(|(index, _)| index);
+        let running: Vec<usize> = self.running.iter().map(|(_, index, _)| *index).collect();
         let renaming = self.renaming;
         let mut shown = None;
         let mut closed = None;
@@ -270,7 +336,7 @@ impl Tabs {
                     let title = ui
                         .selectable_label(index == active, &tab.title)
                         .on_hover_text(&tab.title);
-                    if running == Some(index) {
+                    if running.contains(&index) {
                         ui.add(egui::Spinner::new());
                     }
                     if title.clicked() {
@@ -361,6 +427,12 @@ mod tests {
     use crate::model::result::ColumnMeta;
     use crate::sql::table_query::Filter;
 
+    /// A connection the tabs of these tests belong to.
+    const PROFILE: i64 = 1;
+
+    /// Another connection, never the one a tab of these tests is bound to.
+    const OTHER: i64 = 2;
+
     /// A saved tab, as the store hands it over.
     fn saved(title: &str, sql: &str) -> SavedTab {
         SavedTab {
@@ -432,6 +504,34 @@ mod tests {
         assert_eq!(tabs.saved(), [saved("Query 2", ""), saved("Query 1", "")]);
     }
 
+    // A tab opened on a connection that reopens without one, or a save that drops the profile, puts
+    // the tab's next run on whichever connection happens to be open.
+    #[test]
+    fn add_for_binds_a_tab_and_the_saved_tabs_keep_that_profile() {
+        let mut tabs = Tabs::new(Vec::new());
+
+        let index = tabs.add_for(Some(PROFILE));
+
+        assert_eq!(index, 1);
+        assert_eq!(tabs.active().profile_id, Some(PROFILE));
+        assert_eq!(tabs.saved()[index].profile_id, Some(PROFILE));
+        let reopened = Tabs::new(tabs.saved());
+        let bound: Vec<Option<i64>> = reopened.tabs.iter().map(|tab| tab.profile_id).collect();
+        assert_eq!(bound, [None, Some(PROFILE)]);
+    }
+
+    // A tab the `+` button opens without the connection of the tab it was opened next to runs its
+    // query on whichever connection the user happens to have open.
+    #[test]
+    fn add_binds_the_new_tab_to_the_connection_of_the_tab_shown() {
+        let mut tabs = Tabs::new(Vec::new());
+        tabs.add_for(Some(PROFILE));
+
+        tabs.add();
+
+        assert_eq!(tabs.active().profile_id, Some(PROFILE));
+    }
+
     // Closing the last tab without leaving a fresh one empties the editor area, and closing it
     // without clearing its content leaves the results of a query the user just closed.
     #[test]
@@ -480,11 +580,11 @@ mod tests {
     #[test]
     fn closing_the_running_tab_leaves_no_query_running() {
         let mut tabs = Tabs::new(vec![saved("Query 1", ""), saved("Query 2", "")]);
-        tabs.start(7);
+        tabs.start(PROFILE, 7);
 
         tabs.close(0);
 
-        assert!(tabs.running(7).is_none());
+        assert!(tabs.running(PROFILE, 7).is_none());
     }
 
     // The empty tab left behind by closing the only tab is a fresh one, so a query still running
@@ -492,11 +592,11 @@ mod tests {
     #[test]
     fn closing_the_only_tab_while_it_runs_leaves_no_query_running() {
         let mut tabs = Tabs::new(Vec::new());
-        tabs.start(7);
+        tabs.start(PROFILE, 7);
 
         tabs.close(0);
 
-        assert!(tabs.running(7).is_none());
+        assert!(tabs.running(PROFILE, 7).is_none());
     }
 
     // Closing the shown tab without moving `active` leaves it past the end of the list, or on a
@@ -535,12 +635,12 @@ mod tests {
             saved("Query 2", ""),
             saved("Query 3", ""),
         ]);
-        tabs.start(5);
+        tabs.start(PROFILE, 5);
 
         tabs.close(1);
 
         assert_eq!(
-            tabs.running(5).map(|tab| tab.title.clone()),
+            tabs.running(PROFILE, 5).map(|tab| tab.title.clone()),
             Some("Query 1".to_owned())
         );
     }
@@ -555,14 +655,14 @@ mod tests {
             saved("Query 3", ""),
         ]);
         tabs.select(1);
-        tabs.start(9);
+        tabs.start(PROFILE, 9);
         tabs.select(2);
 
         tabs.close(0);
 
         assert_eq!(tabs.active().title, "Query 3");
         assert_eq!(
-            tabs.running(9).map(|tab| tab.title.clone()),
+            tabs.running(PROFILE, 9).map(|tab| tab.title.clone()),
             Some("Query 2".to_owned())
         );
     }
@@ -576,7 +676,7 @@ mod tests {
         tabs.active().plans.push(plan());
         tabs.pin(0);
 
-        tabs.start(3);
+        tabs.start(PROFILE, 3);
 
         assert!(tabs.active().sets.is_empty());
         assert!(tabs.active().plans.is_empty());
@@ -589,12 +689,12 @@ mod tests {
     #[test]
     fn running_answers_only_for_the_query_still_running() {
         let mut tabs = Tabs::new(Vec::new());
-        tabs.start(7);
+        tabs.start(PROFILE, 7);
 
-        assert!(tabs.running(6).is_none());
-        assert!(tabs.running(7).is_some());
-        tabs.finish();
-        assert!(tabs.running(7).is_none());
+        assert!(tabs.running(PROFILE, 6).is_none());
+        assert!(tabs.running(PROFILE, 7).is_some());
+        tabs.finish(PROFILE);
+        assert!(tabs.running(PROFILE, 7).is_none());
     }
 
     // Handing the running query to the tab that is shown now puts the rows of a query into
@@ -602,10 +702,10 @@ mod tests {
     #[test]
     fn running_finds_the_tab_that_started_the_query() {
         let mut tabs = Tabs::new(vec![saved("Query 1", ""), saved("Query 2", "")]);
-        tabs.start(4);
+        tabs.start(PROFILE, 4);
         tabs.select(1);
 
-        tabs.running(4)
+        tabs.running(PROFILE, 4)
             .expect("running tab")
             .sets
             .push(result_set("1"));
@@ -613,6 +713,88 @@ mod tests {
         assert!(tabs.active().sets.is_empty());
         tabs.select(0);
         assert_eq!(tabs.active().sets.len(), 1);
+    }
+
+    // One running slot for every tab together, or a run on the second connection ending the run of
+    // the first, throws away the rows of a query still streaming on another server.
+    #[test]
+    fn two_connections_run_a_tab_each_and_finish_ends_only_theirs() {
+        let mut tabs = Tabs::new(Vec::new());
+        let first = tabs.add_for(Some(PROFILE));
+        let second = tabs.add_for(Some(OTHER));
+        let (first_id, second_id) = (tabs.tabs[first].id, tabs.tabs[second].id);
+        tabs.select(first);
+        assert!(tabs.start(PROFILE, 7));
+        tabs.select(second);
+        assert!(tabs.start(OTHER, 8));
+
+        assert_eq!(tabs.running(PROFILE, 7).map(|tab| tab.id), Some(first_id));
+        assert_eq!(tabs.running(OTHER, 8).map(|tab| tab.id), Some(second_id));
+        assert!(tabs.running(PROFILE, 8).is_none());
+        assert!(tabs.running(OTHER, 7).is_none());
+
+        tabs.finish(PROFILE);
+
+        assert!(tabs.running(PROFILE, 7).is_none());
+        assert_eq!(tabs.running(OTHER, 8).map(|tab| tab.id), Some(second_id));
+    }
+
+    // Sending a run to the tab on screen without asking which connection it belongs to runs the
+    // query of one server against another, and shows its rows in the wrong tab.
+    #[test]
+    fn start_refuses_a_tab_bound_to_another_connection() {
+        let mut tabs = Tabs::new(Vec::new());
+        tabs.add_for(Some(PROFILE));
+
+        let started = tabs.start(OTHER, 7);
+
+        assert!(!started, "the tab belongs to profile {PROFILE}");
+        assert!(tabs.running(OTHER, 7).is_none());
+        assert!(tabs.running(PROFILE, 7).is_none());
+        assert_eq!(tabs.active().status, Status::Idle, "the tab is left alone");
+    }
+
+    // A connection going down ending every run fails the query of a tab on another server, and one
+    // ending no run leaves a spinner turning forever.
+    #[test]
+    fn disconnected_ends_the_run_of_its_connection_and_keeps_its_rows() {
+        let mut tabs = Tabs::new(Vec::new());
+        let first = tabs.add_for(Some(PROFILE));
+        let second = tabs.add_for(Some(OTHER));
+        tabs.select(first);
+        tabs.start(PROFILE, 7);
+        tabs.select(second);
+        tabs.start(OTHER, 8);
+        tabs.tabs[first].sets.push(result_set("1"));
+
+        tabs.disconnected(PROFILE);
+
+        assert_eq!(
+            tabs.tabs[first].status,
+            Status::Failed("disconnected".to_owned())
+        );
+        assert_eq!(tabs.tabs[first].sets.len(), 1, "its rows stay");
+        assert!(tabs.running(PROFILE, 7).is_none());
+        assert!(matches!(tabs.tabs[second].status, Status::Running { .. }));
+        assert!(tabs.running(OTHER, 8).is_some());
+    }
+
+    // A connection that drops after the query already failed overwrites the reason the user needs
+    // to fix it with the word "disconnected".
+    #[test]
+    fn disconnected_keeps_the_failure_a_tab_found_itself() {
+        let mut tabs = Tabs::new(Vec::new());
+        tabs.add_for(Some(PROFILE));
+        tabs.start(PROFILE, 7);
+        tabs.active().status = Status::Failed("result too large".to_owned());
+
+        tabs.disconnected(PROFILE);
+
+        assert_eq!(
+            tabs.active().status,
+            Status::Failed("result too large".to_owned())
+        );
+        assert!(tabs.running(PROFILE, 7).is_none());
     }
 
     // Pinning `sets.first()` whatever the caller asked for, or titling every pinned copy
@@ -626,7 +808,7 @@ mod tests {
         let started = chrono::Local::now().format("%H:%M").to_string();
 
         tabs.pin(1);
-        tabs.start(5);
+        tabs.start(PROFILE, 5);
         let ended = chrono::Local::now().format("%H:%M").to_string();
 
         let (title, set) = &tabs.active().pinned[0];
@@ -675,7 +857,7 @@ mod tests {
     fn open_table_adds_a_tab_titled_schema_table_holding_its_sql() {
         let mut tabs = Tabs::new(Vec::new());
 
-        let index = tabs.open_table(table("sales", "orders"));
+        let index = tabs.open_table(PROFILE, table("sales", "orders"));
 
         assert_eq!(index, 1);
         assert_eq!(tabs.active().title, "sales.orders");
@@ -691,13 +873,13 @@ mod tests {
     #[test]
     fn opening_a_browsed_table_again_focuses_its_tab_and_keeps_its_state() {
         let mut tabs = Tabs::new(Vec::new());
-        let index = tabs.open_table(table("sales", "orders"));
+        let index = tabs.open_table(PROFILE, table("sales", "orders"));
         tabs.active().table.as_mut().expect("a table tab").filters =
             vec![Filter::on_value("naam", "nvarchar", Some("ada"), false)];
         tabs.active().order = Some((3, true, vec![1, 0]));
         tabs.add();
 
-        let again = tabs.open_table(table("sales", "orders"));
+        let again = tabs.open_table(PROFILE, table("sales", "orders"));
 
         assert_eq!(again, index);
         assert_eq!(tabs.tabs.len(), 3, "no second tab for one table");
@@ -715,8 +897,8 @@ mod tests {
     fn a_table_opens_a_tab_of_its_own_and_never_takes_a_free_query_tab() {
         let mut tabs = Tabs::new(vec![saved("notes", "SELECT 1")]);
 
-        let orders = tabs.open_table(table("sales", "orders"));
-        let customers = tabs.open_table(table("sales", "customers"));
+        let orders = tabs.open_table(PROFILE, table("sales", "orders"));
+        let customers = tabs.open_table(PROFILE, table("sales", "customers"));
 
         assert_eq!((orders, customers), (1, 2));
         assert_eq!(tabs.tabs.len(), 3);
@@ -731,11 +913,11 @@ mod tests {
     #[test]
     fn a_table_of_another_schema_or_database_opens_its_own_tab() {
         let mut tabs = Tabs::new(Vec::new());
-        let orders = tabs.open_table(table("sales", "orders"));
+        let orders = tabs.open_table(PROFILE, table("sales", "orders"));
 
-        let hr = tabs.open_table(table("hr", "orders"));
-        let other = tabs.open_table(TableQuery::new("other", "sales", "orders"));
-        let again = tabs.open_table(table("sales", "orders"));
+        let hr = tabs.open_table(PROFILE, table("hr", "orders"));
+        let other = tabs.open_table(PROFILE, TableQuery::new("other", "sales", "orders"));
+        let again = tabs.open_table(PROFILE, table("sales", "orders"));
 
         assert_eq!((hr, other, again), (orders + 1, orders + 2, orders));
         assert_eq!(tabs.tabs.len(), 4);
@@ -754,7 +936,7 @@ mod tests {
         let sql = query.sql().expect("an unfiltered query builds");
         let mut tabs = Tabs::new(vec![saved("sales.orders", &sql)]);
 
-        let index = tabs.open_table(query);
+        let index = tabs.open_table(PROFILE, query);
 
         assert_eq!(index, 1);
         assert_eq!(tabs.tabs.len(), 2, "the free tab is left alone");
@@ -762,12 +944,48 @@ mod tests {
         assert_eq!(tabs.tabs[1].table, Some(table("sales", "orders")));
     }
 
+    // One table tab for the whole app, or reuse by table name alone, shows one server's rows in the
+    // tab of another server's table of the same name.
+    #[test]
+    fn the_same_table_on_two_connections_opens_two_tabs() {
+        let mut tabs = Tabs::new(Vec::new());
+        let on_first = tabs.open_table(PROFILE, table("sales", "orders"));
+
+        let on_second = tabs.open_table(OTHER, table("sales", "orders"));
+        let again = tabs.open_table(PROFILE, table("sales", "orders"));
+
+        assert_ne!(on_first, on_second, "one tab per connection");
+        assert_eq!(again, on_first, "the tab of this connection is reused");
+        assert_eq!(tabs.tabs.len(), 3);
+        assert_eq!(tabs.tabs[on_second].profile_id, Some(OTHER));
+    }
+
+    // A key tab reused across connections, or a new tab for every click on the same key, either
+    // mixes two servers' keys into one tab or fills the strip.
+    #[test]
+    fn open_key_reuses_the_key_tab_of_its_connection_only() {
+        let mut tabs = Tabs::new(Vec::new());
+        let first = tabs.open_key(PROFILE, "cache:user:1");
+
+        let again = tabs.open_key(PROFILE, "cache:user:1");
+        let other_key = tabs.open_key(PROFILE, "cache:user:2");
+        let other_connection = tabs.open_key(OTHER, "cache:user:1");
+
+        assert_eq!(again, first);
+        assert_ne!(other_key, first);
+        assert_ne!(other_connection, first);
+        assert_eq!(tabs.tabs.len(), 4);
+        assert_eq!(tabs.active().title, "cache:user:1");
+        assert_eq!(tabs.active().key.as_deref(), Some("cache:user:1"));
+        assert_eq!(tabs.active().profile_id, Some(OTHER));
+    }
+
     // A table tab that survived its SQL being edited by hand re-runs the generated query over what
     // the user typed, and its filters overwrite their edit on the next Apply.
     #[test]
     fn editing_the_sql_of_a_table_tab_makes_it_a_free_query_tab() {
         let mut tabs = Tabs::new(Vec::new());
-        tabs.open_table(table("sales", "orders"));
+        tabs.open_table(PROFILE, table("sales", "orders"));
         let sql = tabs.active().editor.text.clone();
 
         tabs.active().sync_table();
@@ -795,7 +1013,7 @@ mod tests {
     #[test]
     fn a_table_whose_sql_cannot_be_built_keeps_its_tab() {
         let mut tabs = Tabs::new(Vec::new());
-        tabs.open_table(table("sales", "orders"));
+        tabs.open_table(PROFILE, table("sales", "orders"));
         tabs.active().table.as_mut().expect("a table tab").filters =
             vec![Filter::on_value("qty", "int", Some("veel"), false)];
         tabs.active().editor.set_text("SELECT 1".into());
@@ -815,7 +1033,7 @@ mod tests {
         tabs.active().order = Some((2, true, vec![9]));
         tabs.select(0);
 
-        tabs.start(4);
+        tabs.start(PROFILE, 4);
 
         assert_eq!(tabs.active().order, None);
         assert_eq!(tabs.tabs[1].order, Some((2, true, vec![9])));

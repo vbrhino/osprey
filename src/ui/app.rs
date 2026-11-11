@@ -376,12 +376,13 @@ impl App {
                             self.request_databases();
                         }
                         Event::Disconnected => {
+                            let profile_id = self.tab_profile_id();
                             self.connected = None;
                             self.profiles.set_error(None);
                             self.use_error = None;
                             self.definition_error = None;
                             self.retire_run_state();
-                            self.end_running_tab("disconnected");
+                            self.tabs.disconnected(profile_id);
                             self.explorer.reset();
                         }
                         Event::ContextChanged(key) => {
@@ -434,10 +435,20 @@ impl App {
         }
     }
 
+    /// The connection the tabs follow: the id of the profile the open connection was made from, 0
+    /// for a profile the store has no row for yet.
+    pub(super) fn tab_profile_id(&self) -> i64 {
+        self.connected
+            .as_ref()
+            .and_then(|profile| profile.id)
+            .unwrap_or(0)
+    }
+
     /// The tab still streaming `query_id`, unless it gave up on that query itself.
     fn streaming(&mut self, query_id: u64) -> Option<&mut Tab> {
+        let profile_id = self.tab_profile_id();
         self.tabs
-            .running(query_id)
+            .running(profile_id, query_id)
             .filter(|tab| matches!(tab.status, Status::Running { .. }))
     }
 
@@ -466,7 +477,7 @@ impl App {
             let message = "result too large".to_owned();
             tab.status = Status::Failed(message.clone());
             self.session.status = Status::Failed(message);
-            self.tabs.finish();
+            self.tabs.finish(self.tab_profile_id());
             return;
         }
         if let Status::Running { rows } = &mut tab.status {
@@ -477,11 +488,12 @@ impl App {
     /// Ends the query in the tab that ran it, whichever tab is on screen, and stops its events; a
     /// tab that gave up on the query itself keeps the failure it found.
     fn finish_tab(&mut self, query_id: u64, status: Status) {
-        if let Some(tab) = self.tabs.running(query_id) {
+        let profile_id = self.tab_profile_id();
+        if let Some(tab) = self.tabs.running(profile_id, query_id) {
             if matches!(tab.status, Status::Running { .. }) {
                 tab.status = status;
             }
-            self.tabs.finish();
+            self.tabs.finish(profile_id);
         }
     }
 
@@ -496,7 +508,8 @@ impl App {
     /// in the status line, and the plans that did parse stay on screen.
     fn show_plans(&mut self, query_id: u64, xml: &[String]) {
         let active = self.tabs.active().id;
-        let Some(tab) = self.tabs.running(query_id) else {
+        let profile_id = self.tab_profile_id();
+        let Some(tab) = self.tabs.running(profile_id, query_id) else {
             return;
         };
         let on_screen = tab.id == active;

@@ -32,6 +32,10 @@ use crate::ui::settings::SettingsAction;
 /// How wide a character is taken to be while sampling; the grid only has to agree with itself.
 const CHAR_WIDTH: f32 = 8.0;
 
+/// The connection a test app runs its queries on: it connects without a stored profile, so the
+/// tabs of its tabs carry no profile id and the app names that connection 0.
+const APP_PROFILE: i64 = 0;
+
 /// Why a test app has no store, as `open_store` would have written it.
 const NOT_SAVED: &str =
     "history and profiles are not saved: store: no data directory on this system";
