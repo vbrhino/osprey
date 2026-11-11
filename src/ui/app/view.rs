@@ -77,6 +77,9 @@ pub(super) const AI_TAB: &str = "AI";
 /// Toggle in the editor bar that lets the next run write on a read-only connection.
 pub(super) const OVERRIDE: &str = "Allow writes for next run";
 
+/// Toggle in the editor bar that profiles the searches of an Elasticsearch run.
+pub(super) const PROFILE: &str = "Profile";
+
 /// Button that asks the DB thread to stop the query it is running.
 pub(super) const CANCEL: &str = "Cancel";
 
@@ -316,10 +319,14 @@ impl App {
         };
         let read_only = link.profile.cfg.read_only;
         let running = link.session.is_running();
-        if !read_only && !running {
+        let elastic = link.kind() == Kind::Elastic;
+        if !read_only && !running && !elastic {
             return;
         }
         ui.horizontal(|ui| {
+            if elastic {
+                ui.checkbox(&mut self.profile_search, PROFILE);
+            }
             if read_only && let Some(link) = self.active_link_mut() {
                 ui.checkbox(&mut link.override_on, OVERRIDE);
             }

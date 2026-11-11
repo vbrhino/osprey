@@ -145,6 +145,8 @@ pub struct App {
     history_error: Option<String>,
     /// Why the starred tables could not be read or changed.
     favorites_error: Option<String>,
+    /// The editor bar toggle that adds `"profile": true` to the searches of the next Elasticsearch runs.
+    profile_search: bool,
     /// Why the last switch of a connection to another database failed.
     use_error: Option<String>,
     /// Why the confirm-before-write setting of the current database could not be read or written.
@@ -393,6 +395,7 @@ impl App {
             connect_error: HashMap::new(),
             history: HistoryPanel::new(),
             favorites_error: None,
+            profile_search: false,
             use_error: None,
             settings_error: None,
             tabs_error,

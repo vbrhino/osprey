@@ -386,3 +386,52 @@ fn the_es_bar_names_the_default_index_without_a_database_picker() {
         "no picker opens: {drawn:?}"
     );
 }
+
+// The Profile toggle changes what is sent, never what the user typed: the editor text and the log keep the
+// request as written, and only an Elasticsearch connection offers the toggle.
+#[test]
+fn the_profile_toggle_profiles_the_sent_search_and_leaves_the_editor_text() {
+    let (mut app, workers) = app_on_es_workers();
+    let (sent, _events, _cancel) = open_es(&mut app, &workers, es_profile(31, true));
+    app.tabs.active().editor.text = "GET /orders/_search".to_owned();
+    let drawn = texts(|ui| app.show_editor_bar(ui));
+    assert!(drawn.iter().any(|shown| shown == "Profile"), "{drawn:?}");
+
+    app.profile_search = true;
+    app.run("GET /orders/_search".to_owned());
+
+    let (script, _) = sent_es_execute(&sent).expect("the search reached the thread");
+    let requests = crate::es::console::parse_console(&script).expect("a console script");
+    assert_eq!(requests[0].body.as_deref(), Some("{\"profile\":true}"));
+    assert_eq!(app.tabs.active().editor.text, "GET /orders/_search");
+    let entries = store(&app)
+        .history(&es_key(), "", 10)
+        .expect("the query log");
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry.sql == "GET /orders/_search")
+    );
+}
+
+// The toggle is per run, not per script text: off, the search goes out as typed; on, a connection that
+// is not Elasticsearch must not get its SQL rewritten and shows no Profile checkbox.
+#[test]
+fn the_profile_toggle_is_off_by_default_and_only_for_elasticsearch() {
+    let (mut app, workers) = app_on_es_workers();
+    let (sent, _events, _cancel) = open_es(&mut app, &workers, es_profile(31, true));
+    app.run("GET /orders/_search".to_owned());
+    let (script, _) = sent_es_execute(&sent).expect("the search reached the thread");
+    assert_eq!(script, "GET /orders/_search");
+
+    let (mut sql_app, sql_sent, _events) = app_on_test_channels();
+    link_mut(&mut sql_app).session.server = Some("Microsoft SQL Server 2022".to_owned());
+    sql_app.profile_search = true;
+    let drawn = texts(|ui| sql_app.show_editor_bar(ui));
+    assert!(!drawn.iter().any(|shown| shown == "Profile"), "{drawn:?}");
+    sql_app.run("SELECT 1".to_owned());
+    let Ok(Command::Execute { sql, .. }) = sql_sent.try_recv() else {
+        panic!("the SQL run goes out");
+    };
+    assert_eq!(sql, "SELECT 1");
+}
