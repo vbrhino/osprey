@@ -486,6 +486,34 @@ mod tests {
         (tree, ctx, drawn)
     }
 
+    // A caret named by its glyph is read out as a private-use character, and one that keeps the
+    // name of the other state tells a screen reader the wrong thing about the row.
+    #[test]
+    fn the_caret_is_named_by_what_a_click_does() {
+        use egui_kittest::kittest::Queryable;
+        let mut tree = IndexTree::new();
+        let id = list_id(tree.request());
+        assert!(tree.apply(&indices_answer(id, &[item("a", "index")])));
+        let mut harness = egui_kittest::Harness::builder()
+            .with_context_setup(|ctx| {
+                crate::ui::theme::install(ctx);
+                ctx.global_style_mut(|style| style.animation_time = 0.0);
+            })
+            .build_ui_state(
+                |ui, tree: &mut IndexTree| {
+                    tree.show(ui);
+                },
+                tree,
+            );
+        harness.run_steps(2);
+        assert!(harness.query_by_label("Collapse").is_none());
+
+        harness.get_by_label("Expand").click();
+        harness.run_steps(2);
+        harness.get_by_label("Collapse");
+        assert!(harness.query_by_label("Expand").is_none());
+    }
+
     // asking again while the listing is on its way or stored queues a request per frame; an answer
     // for another request or for a mapping is not the listing, and a failed listing must be
     // asked for again or the tree stays dead.

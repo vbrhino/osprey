@@ -188,11 +188,12 @@ fn show_profile(
         if profile.cfg.read_only {
             theme::icon_label(ui, icons::LOCK, "Read only");
         }
-        if open {
-            theme::icon_label(ui, icons::PLUGS_CONNECTED, "Connected");
+        let (plugs, state) = if open {
+            (icons::PLUGS_CONNECTED, "Connected")
         } else {
-            theme::icon_label(ui, icons::PLUGS, "Not connected");
-        }
+            (icons::PLUGS, "Not connected")
+        };
+        theme::icon_label(ui, plugs, state);
         name
     });
 

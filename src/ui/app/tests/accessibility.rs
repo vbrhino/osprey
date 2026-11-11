@@ -65,6 +65,9 @@ fn dead_handle() -> WorkerHandle {
 fn app_with_every_button(cc: &mut eframe::CreationContext<'_>) -> App {
     let store = Store::open_in_memory().expect("in-memory store");
     seed_stored_profile(&store);
+    store
+        .save_profile(&profile(Some(2), "", "idle", Environment::Test, false))
+        .expect("a profile without a connection");
     let key = test_key("reporting");
     store
         .record_query(&key, "SELECT 1", 1)
@@ -166,7 +169,7 @@ fn the_profile_tree_names_its_lock_and_plugs_by_meaning() {
     harness.run_steps(3);
 
     let labels = all_labels(harness.root());
-    for name in ["Read only", "Connected"] {
+    for name in ["Read only", "Connected", "Not connected", "Filter"] {
         assert!(
             labels.iter().any(|label| label == name),
             "{name} is a named node: {labels:?}"

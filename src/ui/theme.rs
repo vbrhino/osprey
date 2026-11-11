@@ -488,6 +488,27 @@ mod tests {
         );
     }
 
+    // A glyph label without hover text leaves a sighted user guessing what the lock or plug means,
+    // and one without a role-label node is read out as its glyph.
+    #[test]
+    fn icon_label_is_named_and_says_its_name_on_hover() {
+        let mut harness = egui_kittest::Harness::builder()
+            .with_context_setup(install)
+            .build_ui(|ui| {
+                icon_label(ui, icons::LOCK, "Read only");
+            });
+        harness.run_steps(2);
+        harness
+            .get_by_role_and_label(egui::Role::Label, "Read only")
+            .hover();
+        harness.run_steps(4);
+        let shown = drawn_texts(harness.output());
+        assert!(
+            shown.iter().any(|text| text == "Read only"),
+            "the name is the hover text: {shown:?}"
+        );
+    }
+
     // A pill painted from a bare galley has no AccessKit node: a screen reader never hears the environment.
     #[test]
     fn pill_is_named_after_its_environment() {
