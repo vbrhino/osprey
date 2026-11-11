@@ -560,3 +560,88 @@ fn a_delete_the_store_refuses_leaves_the_connection_open() {
     );
     assert!(status_says(&mut app, NOT_SAVED), "and the reason is shown");
 }
+
+// the star clicked in one connection's tree is read back into that connection: read into the one
+// the tab on screen runs on, the tree the user clicked keeps showing no star.
+#[test]
+fn a_star_clicked_in_a_tree_belongs_to_that_connection() {
+    let (mut app, workers) = app_on_test_workers();
+    connect(
+        &mut app,
+        &workers,
+        profile(Some(100), "", "shop", Environment::Test, false),
+        "shop",
+    );
+    connect(
+        &mut app,
+        &workers,
+        profile(Some(101), "", "erp", Environment::Test, false),
+        "reporting",
+    );
+    app.tabs.select(0);
+
+    app.apply_tree_action(TreeAction::Explorer {
+        profile_id: 101,
+        action: ExplorerAction::ToggleFavorite {
+            database: "reporting".to_owned(),
+            table: TableRef {
+                schema: "dbo".to_owned(),
+                name: "orders".to_owned(),
+            },
+        },
+    });
+
+    let starred = |app: &App, profile_id: i64| {
+        app.link(profile_id)
+            .is_some_and(|link| link.favorites.values().any(|tables| !tables.is_empty()))
+    };
+    assert!(
+        starred(&app, 101),
+        "the tree that was clicked holds its star"
+    );
+    assert!(
+        !starred(&app, 100),
+        "and not the connection the tab on screen runs on"
+    );
+}
+
+// the confirm-before-write switch clicked in one connection's tree belongs to that connection: set
+// on the connection the tab on screen runs on, the menu the user clicked keeps its old answer.
+#[test]
+fn the_confirm_writes_switch_of_a_tree_belongs_to_that_connection() {
+    let (mut app, workers) = app_on_test_workers();
+    connect(
+        &mut app,
+        &workers,
+        profile(Some(102), "", "shop", Environment::Test, false),
+        "shop",
+    );
+    connect(
+        &mut app,
+        &workers,
+        profile(Some(103), "", "erp", Environment::Test, false),
+        "reporting",
+    );
+    app.tabs.select(0);
+
+    app.apply_tree_action(TreeAction::Explorer {
+        profile_id: 103,
+        action: ExplorerAction::SetConfirmWrites {
+            database: "reporting".to_owned(),
+            on: true,
+        },
+    });
+
+    let confirmed = |app: &App, profile_id: i64| {
+        app.link(profile_id)
+            .is_some_and(|link| link.confirm_writes.values().any(|on| *on))
+    };
+    assert!(
+        confirmed(&app, 103),
+        "the tree that was clicked holds its answer"
+    );
+    assert!(
+        !confirmed(&app, 102),
+        "and not the connection the tab on screen runs on"
+    );
+}
