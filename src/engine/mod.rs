@@ -171,4 +171,47 @@ mod tests {
         assert_eq!(Kind::Mssql.default_port(), 1433);
         assert_eq!(Kind::Redis.default_port(), 6379);
     }
+
+    // The run gate trusts this method to answer in the engine's own language: with the two arms
+    // swapped, `SET a 1` is read as a T-SQL statement and `DELETE FROM t` as a Redis command name.
+    #[test]
+    fn each_kind_classifies_in_its_own_language() {
+        assert!(Kind::Mssql.check_read_only("SELECT 1").is_ok());
+        assert_eq!(
+            Kind::Mssql.check_read_only("DELETE FROM t"),
+            Err(Refused("DELETE is not allowed".to_owned()))
+        );
+        assert!(Kind::Redis.check_read_only("GET a").is_ok());
+        assert_eq!(
+            Kind::Redis.check_read_only("SET a 1"),
+            Err(Refused(
+                "SET can change data or block the server".to_owned()
+            ))
+        );
+    }
+
+    // A Redis script is classified line by line: a classifier that stopped at the first line, or
+    // kept only its verdict, would let the write on a later line through the gate unasked.
+    #[test]
+    fn a_redis_script_is_classified_line_by_line_to_its_last_line() {
+        assert!(
+            Kind::Redis
+                .check_read_only("GET a\nTTL a\nHGETALL h")
+                .is_ok()
+        );
+        assert_eq!(
+            Kind::Redis.check_read_only("GET a\nTTL a\nSET a 1"),
+            Err(Refused(
+                "SET can change data or block the server".to_owned()
+            ))
+        );
+    }
+
+    // Typed scripts carry blank lines and a trailing newline: counted as commands they would make
+    // the Redis gate refuse a script that only reads, on every run of a read-only connection.
+    #[test]
+    fn blank_lines_are_not_redis_commands() {
+        assert!(Kind::Redis.check_read_only("GET a\n\n  \nGET b\n").is_ok());
+        assert!(Kind::Redis.check_read_only("").is_ok());
+    }
 }
