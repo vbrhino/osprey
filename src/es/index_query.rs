@@ -1,0 +1,475 @@
+//! Turning a search text, filter chips and an order into one Dev Tools `_search` request.
+
+use std::collections::BTreeMap;
+
+use serde_json::{Map, Number, Value, json};
+
+use crate::model::sort::ValueKind;
+use crate::sql::table_query::{Filter, FilterOp};
+
+/// The search over one index: its text, filters, order and size.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IndexQuery {
+    /// The index searched.
+    pub index: String,
+    /// Free text matched against every field; empty means no text.
+    pub search: String,
+    /// The filters, all of them ANDed.
+    pub filters: Vec<Filter>,
+    /// The ordered field and whether it descends.
+    pub order: Option<(String, bool)>,
+    /// How many documents at most the request asks for.
+    pub size: u32,
+}
+
+impl IndexQuery {
+    /// A search over every document of `index`, size 1000.
+    pub fn new(index: &str) -> Self {
+        Self {
+            index: index.to_owned(),
+            search: String::new(),
+            filters: Vec::new(),
+            order: None,
+            size: 1000,
+        }
+    }
+
+    /// The console request (`GET /<index>/_search` + JSON body); `types` = field → ES mapping type.
+    pub fn console(&self, types: &BTreeMap<String, String>) -> Result<String, String> {
+        let mut must = Vec::new();
+        let mut filter = Vec::new();
+        let mut must_not = Vec::new();
+        if !self.search.is_empty() {
+            must.push(json!({"simple_query_string": {
+                "query": self.search,
+                "fields": ["*"],
+                "default_operator": "and",
+                "lenient": true,
+            }}));
+        }
+        for chip in &self.filters {
+            let es_type = types.get(&chip.column).map_or("", String::as_str);
+            let Some(clause) = clause(chip, es_type)? else {
+                continue;
+            };
+            match chip.op {
+                FilterOp::NotEquals | FilterOp::IsNull => must_not.push(clause),
+                _ => filter.push(clause),
+            }
+        }
+        let mut body = Map::new();
+        body.insert("size".to_owned(), json!(self.size));
+        body.insert("track_total_hits".to_owned(), json!(true));
+        let query = if must.is_empty() && filter.is_empty() && must_not.is_empty() {
+            json!({"match_all": {}})
+        } else {
+            let mut parts = Map::new();
+            for (name, clauses) in [("must", must), ("filter", filter), ("must_not", must_not)] {
+                if !clauses.is_empty() {
+                    parts.insert(name.to_owned(), Value::Array(clauses));
+                }
+            }
+            json!({"bool": parts})
+        };
+        body.insert("query".to_owned(), query);
+        if let Some((field, descending)) = &self.order {
+            let direction = if *descending { "desc" } else { "asc" };
+            body.insert(
+                "sort".to_owned(),
+                json!([{ sort_field(field, types)?: direction }]),
+            );
+        }
+        let body = serde_json::to_string_pretty(&Value::Object(body))
+            .map_err(|error| format!("search body: {error}"))?;
+        Ok(format!("GET /{}/_search\n{body}", self.index))
+    }
+
+    /// Clicking a header: ascending, then descending, then no order; another field starts ascending.
+    pub fn cycle_order(&mut self, field: &str) {
+        self.order = match self.order.take() {
+            Some((current, false)) if current == field => Some((current, true)),
+            Some((current, true)) if current == field => None,
+            _ => Some((field.to_owned(), false)),
+        };
+    }
+}
+
+/// The operators a chip offers for an ES mapping type, default first.
+pub fn operators(es_type: &str) -> &'static [FilterOp] {
+    use FilterOp::*;
+    match family(es_type) {
+        Family::Text | Family::Keyword => &[Like, Equals, NotEquals, IsNull, IsNotNull],
+        Family::Number => &[Equals, NotEquals, AtLeast, AtMost, IsNull, IsNotNull],
+        Family::Date => &[AtLeast, AtMost, Equals, NotEquals, IsNull, IsNotNull],
+        Family::Boolean | Family::Other => &[Equals, NotEquals, IsNull, IsNotNull],
+    }
+}
+
+/// How an ES mapping type is queried.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Family {
+    Text,
+    Keyword,
+    Number,
+    Date,
+    Boolean,
+    Other,
+}
+
+fn family(es_type: &str) -> Family {
+    match es_type {
+        "text" | "match_only_text" => Family::Text,
+        "keyword" | "constant_keyword" | "wildcard" => Family::Keyword,
+        "long" | "integer" | "short" | "byte" | "double" | "float" | "half_float"
+        | "scaled_float" | "unsigned_long" => Family::Number,
+        "date" | "date_nanos" => Family::Date,
+        "boolean" => Family::Boolean,
+        _ => Family::Other,
+    }
+}
+
+/// The field to sort on: the field itself, or `<field>.keyword` for full text.
+fn sort_field(field: &str, types: &BTreeMap<String, String>) -> Result<String, String> {
+    let is_text = types
+        .get(field)
+        .is_some_and(|es_type| family(es_type) == Family::Text);
+    if !is_text {
+        return Ok(field.to_owned());
+    }
+    let keyword = format!("{field}.keyword");
+    if types.contains_key(&keyword) {
+        Ok(keyword)
+    } else {
+        Err(format!("\"{field}\" is full text and cannot be sorted"))
+    }
+}
+
+/// The query clause of a chip; Ok(None) for an empty value of a valued operator.
+fn clause(chip: &Filter, es_type: &str) -> Result<Option<Value>, String> {
+    let field = chip.column.as_str();
+    match chip.op {
+        FilterOp::IsNull | FilterOp::IsNotNull => {
+            return Ok(Some(json!({"exists": {"field": field}})));
+        }
+        _ if chip.value.is_empty() => return Ok(None),
+        _ => {}
+    }
+    let family = family(es_type);
+    let value = chip.value.as_str();
+    let clause = match (family, chip.op) {
+        (Family::Text, FilterOp::Like) => {
+            json!({"match": {field: {"query": value, "operator": "and"}}})
+        }
+        (Family::Text, FilterOp::Equals | FilterOp::NotEquals) => {
+            json!({"match_phrase": {field: value}})
+        }
+        (Family::Keyword, FilterOp::Like) => json!({"wildcard": {field: {
+            "value": format!("*{}*", escape_wildcard(value)),
+            "case_insensitive": true,
+        }}}),
+        (_, FilterOp::Equals | FilterOp::NotEquals) => {
+            json!({"term": {field: typed(chip, family)?}})
+        }
+        (Family::Number | Family::Date, FilterOp::AtLeast) => {
+            json!({"range": {field: {"gte": typed(chip, family)?}}})
+        }
+        (Family::Number | Family::Date, FilterOp::AtMost) => {
+            json!({"range": {field: {"lte": typed(chip, family)?}}})
+        }
+        _ => {
+            return Err(format!(
+                "filter on {field}: {:?} is not available for type {es_type}",
+                chip.op
+            ));
+        }
+    };
+    Ok(Some(clause))
+}
+
+/// The chip's value as the JSON value its type takes; Err naming the field when a number or flag is not one.
+fn typed(chip: &Filter, family: Family) -> Result<Value, String> {
+    let value = chip.value.as_str();
+    match family {
+        Family::Number => {
+            let mut number = chip.clone();
+            number.kind = ValueKind::Number;
+            number.predicate()?;
+            serde_json::from_str::<Number>(value)
+                .map(Value::Number)
+                .map_err(|_| format!("filter on {}: {value} is not a number", chip.column))
+        }
+        Family::Boolean => match value {
+            "true" | "1" => Ok(Value::Bool(true)),
+            "false" | "0" => Ok(Value::Bool(false)),
+            _ => Err(format!(
+                "filter on {}: {value} is not true or false",
+                chip.column
+            )),
+        },
+        _ => Ok(Value::String(value.to_owned())),
+    }
+}
+
+/// `value` with the characters a wildcard pattern treats as special made literal.
+fn escape_wildcard(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for c in value.chars() {
+        if matches!(c, '*' | '?' | '\\') {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    escaped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn types(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(field, es_type)| ((*field).to_owned(), (*es_type).to_owned()))
+            .collect()
+    }
+
+    fn body_of(request: &str) -> Value {
+        let (line, body) = request.split_once('\n').expect("request has a body");
+        assert!(line.starts_with("GET /"));
+        serde_json::from_str(body).expect("body is JSON")
+    }
+
+    fn chip(field: &str, es_type: &str, op: FilterOp, value: &str) -> Filter {
+        let mut chip = Filter::new(field, es_type);
+        chip.op = op;
+        chip.value = value.to_owned();
+        chip
+    }
+
+    fn query_of(chip: Filter, es_type: &str) -> Value {
+        let types = types(&[(&chip.column, es_type)]);
+        let mut query = IndexQuery::new("orders");
+        query.filters.push(chip);
+        body_of(&query.console(&types).expect("console"))["query"].clone()
+    }
+
+    // A wrong size, missing total hits or a lost match_all would break every unfiltered tab.
+    #[test]
+    fn plain_query_matches_all() {
+        let request = IndexQuery::new("orders").console(&BTreeMap::new()).unwrap();
+        assert!(request.starts_with("GET /orders/_search\n{\n  \""));
+        assert_eq!(
+            body_of(&request),
+            json!({"size": 1000, "track_total_hits": true, "query": {"match_all": {}}})
+        );
+    }
+
+    // Each operator must land in the clause and bucket the architecture table names for its type.
+    #[test]
+    fn operator_table_clauses() {
+        use FilterOp::*;
+        let exists = json!({"exists": {"field": "f"}});
+        let cases = [
+            (
+                "text",
+                Like,
+                "ab",
+                json!({"filter": [{"match": {"f": {"query": "ab", "operator": "and"}}}]}),
+            ),
+            (
+                "text",
+                Equals,
+                "ab",
+                json!({"filter": [{"match_phrase": {"f": "ab"}}]}),
+            ),
+            (
+                "text",
+                NotEquals,
+                "ab",
+                json!({"must_not": [{"match_phrase": {"f": "ab"}}]}),
+            ),
+            (
+                "keyword",
+                Like,
+                "ab",
+                json!({"filter": [{"wildcard": {"f": {"value": "*ab*", "case_insensitive": true}}}]}),
+            ),
+            (
+                "keyword",
+                Equals,
+                "ab",
+                json!({"filter": [{"term": {"f": "ab"}}]}),
+            ),
+            (
+                "keyword",
+                NotEquals,
+                "ab",
+                json!({"must_not": [{"term": {"f": "ab"}}]}),
+            ),
+            ("long", Equals, "5", json!({"filter": [{"term": {"f": 5}}]})),
+            (
+                "long",
+                NotEquals,
+                "5",
+                json!({"must_not": [{"term": {"f": 5}}]}),
+            ),
+            (
+                "double",
+                AtLeast,
+                "1.5",
+                json!({"filter": [{"range": {"f": {"gte": 1.5}}}]}),
+            ),
+            (
+                "integer",
+                AtMost,
+                "7",
+                json!({"filter": [{"range": {"f": {"lte": 7}}}]}),
+            ),
+            (
+                "date",
+                AtLeast,
+                "2026-01-01",
+                json!({"filter": [{"range": {"f": {"gte": "2026-01-01"}}}]}),
+            ),
+            (
+                "date",
+                AtMost,
+                "2026-01-01",
+                json!({"filter": [{"range": {"f": {"lte": "2026-01-01"}}}]}),
+            ),
+            (
+                "date",
+                Equals,
+                "2026-01-01",
+                json!({"filter": [{"term": {"f": "2026-01-01"}}]}),
+            ),
+            (
+                "boolean",
+                Equals,
+                "true",
+                json!({"filter": [{"term": {"f": true}}]}),
+            ),
+            (
+                "boolean",
+                NotEquals,
+                "false",
+                json!({"must_not": [{"term": {"f": false}}]}),
+            ),
+            (
+                "ip",
+                Equals,
+                "10.0.0.1",
+                json!({"filter": [{"term": {"f": "10.0.0.1"}}]}),
+            ),
+            ("text", IsNull, "", json!({"must_not": [exists.clone()]})),
+            ("long", IsNotNull, "", json!({"filter": [exists]})),
+        ];
+        for (es_type, op, value, expected) in cases {
+            let query = query_of(chip("f", es_type, op, value), es_type);
+            assert_eq!(query, json!({"bool": expected}), "{es_type} {op:?}");
+        }
+    }
+
+    // The search text must be the only `must` clause, with the exact options, and empty inputs add nothing.
+    #[test]
+    fn search_text_and_empty_chips() {
+        let mut query = IndexQuery::new("orders");
+        query.search = "foo bar".to_owned();
+        query
+            .filters
+            .push(chip("name", "keyword", FilterOp::Like, ""));
+        let body = body_of(&query.console(&BTreeMap::new()).unwrap());
+        assert_eq!(
+            body["query"],
+            json!({"bool": {"must": [{"simple_query_string": {
+                "query": "foo bar", "fields": ["*"], "default_operator": "and", "lenient": true
+            }}]}})
+        );
+        query.search.clear();
+        let body = body_of(&query.console(&BTreeMap::new()).unwrap());
+        assert_eq!(body["query"], json!({"match_all": {}}));
+    }
+
+    // Spliced text would break the body or inject clauses; the value must survive as one string.
+    #[test]
+    fn values_are_json_escaped() {
+        let value = "a\"b\\c\nd";
+        let types = types(&[("f", "keyword")]);
+        let mut query = IndexQuery::new("orders");
+        query.search = value.to_owned();
+        query
+            .filters
+            .push(chip("f", "keyword", FilterOp::Equals, value));
+        let body = body_of(&query.console(&types).unwrap());
+        assert_eq!(body["query"]["bool"]["filter"][0]["term"]["f"], value);
+        assert_eq!(
+            body["query"]["bool"]["must"][0]["simple_query_string"]["query"],
+            value
+        );
+    }
+
+    // A non-number must not reach the body, and the user must learn which field to fix.
+    #[test]
+    fn bad_number_names_the_field() {
+        let types = types(&[("qty", "long")]);
+        let mut query = IndexQuery::new("orders");
+        query
+            .filters
+            .push(chip("qty", "long", FilterOp::Equals, "1; x"));
+        let error = query.console(&types).unwrap_err();
+        assert!(error.contains("qty"), "{error}");
+    }
+
+    // Sorting full text is an ES error; the click must use the keyword sub-field or say why not.
+    #[test]
+    fn sort_on_text_uses_keyword_subfield() {
+        let mut query = IndexQuery::new("orders");
+        query.order = Some(("title".to_owned(), true));
+        let with = types(&[("title", "text"), ("title.keyword", "keyword")]);
+        assert_eq!(
+            body_of(&query.console(&with).unwrap())["sort"],
+            json!([{"title.keyword": "desc"}])
+        );
+        let without = types(&[("title", "text")]);
+        assert_eq!(
+            query.console(&without).unwrap_err(),
+            "\"title\" is full text and cannot be sorted"
+        );
+        query.order = Some(("qty".to_owned(), false));
+        let plain = types(&[("qty", "long")]);
+        assert_eq!(
+            body_of(&query.console(&plain).unwrap())["sort"],
+            json!([{"qty": "asc"}])
+        );
+    }
+
+    // The header click must walk asc → desc → off, and a new field must restart at asc.
+    #[test]
+    fn cycle_order_walks_three_states() {
+        let mut query = IndexQuery::new("orders");
+        query.cycle_order("a");
+        assert_eq!(query.order, Some(("a".to_owned(), false)));
+        query.cycle_order("a");
+        assert_eq!(query.order, Some(("a".to_owned(), true)));
+        query.cycle_order("a");
+        assert_eq!(query.order, None);
+        query.cycle_order("a");
+        query.cycle_order("b");
+        assert_eq!(query.order, Some(("b".to_owned(), false)));
+    }
+
+    // The chip's first operator is its default; it must match the architecture table per type.
+    #[test]
+    fn operators_default_first() {
+        use FilterOp::*;
+        assert_eq!(operators("text")[0], Like);
+        assert_eq!(operators("keyword")[0], Like);
+        assert_eq!(operators("long")[0], Equals);
+        assert_eq!(operators("date")[0], AtLeast);
+        assert_eq!(operators("boolean")[0], Equals);
+        assert_eq!(operators("geo_point")[0], Equals);
+        assert!(operators("long").contains(&AtMost));
+        assert!(!operators("boolean").contains(&AtLeast));
+        assert!(!operators("text").contains(&AtLeast));
+    }
+}
