@@ -115,10 +115,11 @@ impl App {
     }
     /// A click on an index: its first documents get a tab of their own, bound to the connection the
     /// tree hangs under, and the search runs through the same gate as a request the user typed.
+    /// The mapping of the index is asked for when nobody has it yet: its types pick the clauses.
     pub(super) fn open_index_tab(&mut self, profile_id: i64, index: &str) {
         self.tabs.open_index(profile_id, index);
-        let script = self.tabs.active().editor.text.clone();
-        self.run(script);
+        self.ask_index_fields(profile_id, index);
+        self.run_index_query();
     }
     /// A click on a key: its value gets a tab of its own, bound to the connection the tree hangs
     /// under, running the command that shows a key of the kind the server reported for it.

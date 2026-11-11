@@ -488,30 +488,45 @@ impl App {
             ResultsTab::Set(_) | ResultsTab::Pinned(_) => self.show_slot(ui, self.tab),
         }
     }
-    /// The chips above the grid of a table tab, and Apply and Clear beside them: what the bar asks
-    /// for changes the tab's filters and runs its query again. A tab whose SQL is typed by hand
-    /// has no filters to show.
+    /// The chips above the grid of a table or index tab (an index tab with its search box first),
+    /// and Apply and Clear beside them: what the bar asks for changes the tab's filters and runs
+    /// its query again. A tab whose text is typed by hand has no filters to show.
     fn show_table_filter_bar(&mut self, ui: &mut egui::Ui) {
         let focus = self.filter_focus.take();
-        let Some(table) = self.tabs.active().table.as_mut() else {
+        let tab = self.tabs.active();
+        let asked = if let Some(table) = tab.table.as_mut() {
+            show_filter_bar(ui, &mut table.filters, focus, None)
+        } else if let Some(query) = tab.index.as_mut() {
+            show_filter_bar(ui, &mut query.filters, focus, Some(&mut query.search))
+        } else {
             return;
         };
-        match show_filter_bar(ui, &mut table.filters, focus, None) {
+        match asked {
             None => {}
-            Some(FilterBarAction::Apply) => self.run_table_query(),
+            Some(FilterBarAction::Apply) => self.run_tab_query(),
             Some(FilterBarAction::Remove(index)) => {
-                if let Some(table) = self.tabs.active().table.as_mut()
-                    && index < table.filters.len()
+                let tab = self.tabs.active();
+                if let Some(filters) = tab
+                    .table
+                    .as_mut()
+                    .map(|table| &mut table.filters)
+                    .or_else(|| tab.index.as_mut().map(|query| &mut query.filters))
+                    && index < filters.len()
                 {
-                    table.filters.remove(index);
+                    filters.remove(index);
                 }
-                self.run_table_query();
+                self.run_tab_query();
             }
             Some(FilterBarAction::Clear) => {
-                if let Some(table) = self.tabs.active().table.as_mut() {
+                let tab = self.tabs.active();
+                if let Some(table) = tab.table.as_mut() {
                     table.filters.clear();
                 }
-                self.run_table_query();
+                if let Some(query) = tab.index.as_mut() {
+                    query.filters.clear();
+                    query.search.clear();
+                }
+                self.run_tab_query();
             }
         }
     }
@@ -541,8 +556,8 @@ impl App {
         } else {
             &self.widths[index]
         };
-        // the arrow in a header marks the order these rows are drawn in: a table tab's comes from
-        // its query, a free query tab's from the order this set was sorted into.
+        // the arrow in a header marks the order these rows are drawn in: a table or index tab's
+        // comes from its query, a free query tab's from the order this set was sorted into.
         let order = order_of(tab, self.sorted_slot, slot);
         let sorted = match order {
             Some(_) => tab
@@ -553,6 +568,7 @@ impl App {
                 .table
                 .as_ref()
                 .and_then(|table| table.order.as_ref())
+                .or_else(|| tab.index.as_ref().and_then(|query| query.order.as_ref()))
                 .and_then(|(column, descending)| {
                     set.columns()
                         .iter()
@@ -568,7 +584,7 @@ impl App {
             &GridView {
                 order,
                 sorted,
-                filterable: tab.table.is_some(),
+                filterable: tab.table.is_some() || tab.index.is_some(),
             },
         );
         self.cell[index] = cell;
@@ -576,28 +592,39 @@ impl App {
             self.apply_grid_action(ui.ctx(), slot, asked);
         }
     }
-    /// What a click in the grid asks for: on a table tab a header cycles its query's order and runs
-    /// it again, on a tab whose SQL is typed by hand a header sorts the rows the tab holds, and the
-    /// menus of either add a filter chip.
+    /// What a click in the grid asks for: on a table or index tab a header cycles its query's order
+    /// and runs it again, on a tab whose text is typed by hand a header sorts the rows the tab
+    /// holds, and the menus of a table or index tab add a filter chip.
     fn apply_grid_action(&mut self, ctx: &egui::Context, slot: ResultsTab, action: GridAction) {
+        let tab = self.tabs.active();
+        let (table, index) = (tab.table.is_some(), tab.index.is_some());
         match action {
-            GridAction::Sort(col) => {
-                if self.tabs.active().table.is_some() {
-                    if let Some((column, _)) = self.column_of(slot, col) {
+            GridAction::Sort(col) if table || index => {
+                if let Some((column, _)) = self.column_of(slot, col) {
+                    if index {
+                        self.sort_index_tab(&column);
+                    } else {
                         self.sort_table_tab(&column);
                     }
-                } else {
-                    self.sort_local(ctx, slot, col);
                 }
             }
+            GridAction::Sort(col) => self.sort_local(ctx, slot, col),
             GridAction::FilterColumn(col) => {
                 if let Some((column, type_name)) = self.column_of(slot, col) {
-                    self.add_column_filter(&column, &type_name);
+                    if index {
+                        self.add_index_column_filter(&column, &type_name);
+                    } else {
+                        self.add_column_filter(&column, &type_name);
+                    }
                 }
             }
             GridAction::FilterValue { col, row, exclude } => {
                 if let Some((column, type_name, value)) = self.cell_of(slot, row, col) {
-                    self.add_value_filter(&column, &type_name, value.as_deref(), exclude);
+                    if index {
+                        self.add_index_value_filter(&column, &type_name, value.as_deref(), exclude);
+                    } else {
+                        self.add_value_filter(&column, &type_name, value.as_deref(), exclude);
+                    }
                 }
             }
         }
