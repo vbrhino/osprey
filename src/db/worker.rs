@@ -270,6 +270,15 @@ fn failure_of(cmd: &Command, message: String) -> Option<Event> {
             request_id: *request_id,
             message,
         }),
+        Command::Search {
+            request_id,
+            database,
+            ..
+        } => Some(Event::SearchFailed {
+            request_id: *request_id,
+            database: database.clone(),
+            message,
+        }),
         Command::UseDatabase(database) | Command::LoadCatalog { database } => {
             Some(Event::UseFailed {
                 database: database.clone(),
@@ -578,6 +587,36 @@ async fn handle(
                     },
                 };
                 uplink.send(answer)
+            }
+        },
+        Command::Search {
+            request_id,
+            database,
+            term,
+        } => match slot.open() {
+            None => uplink.send(Event::SearchFailed {
+                request_id,
+                database,
+                message: "not connected".to_owned(),
+            }),
+            Some(connection) => {
+                let read = match reader(connection).await {
+                    Ok(client) => catalog::search(client, &database, &term).await,
+                    Err(message) => Err(message),
+                };
+                forget_failed_reader(connection, &read);
+                uplink.send(match read {
+                    Ok(hits) => Event::SearchHits {
+                        request_id,
+                        database,
+                        hits,
+                    },
+                    Err(message) => Event::SearchFailed {
+                        request_id,
+                        database,
+                        message: checked(slot, message).await,
+                    },
+                })
             }
         },
         // A catalog that could not be read has no event of its own to fail with; `UseFailed` is what
