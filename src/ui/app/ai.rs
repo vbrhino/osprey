@@ -33,7 +33,8 @@ impl App {
             return;
         }
         let has_error = failure(&self.tabs.active().status).is_some();
-        let providers = allowed_providers(&self.ai_providers, self.ai_local_only());
+        let local_only = self.ai_local_only();
+        let providers = allowed_providers(&self.ai_providers, local_only);
         if let Some(action) = self.ai_panel.show(ui, &providers, has_error) {
             self.apply_ai_action(action);
         }
@@ -63,6 +64,7 @@ impl App {
     /// Asks `provider_id` to do `task` for the tab on screen. A provider the profile may not use is
     /// refused before a context is read or a command started, so nothing of this session reaches it.
     pub(super) fn ask_ai(&mut self, task: Task, include_rows: bool, provider_id: i64) {
+        let local_only = self.ai_local_only();
         let Some(provider) = self
             .ai_providers
             .iter()
@@ -71,7 +73,7 @@ impl App {
             self.ai_error = Some(PROVIDER_GONE.to_owned());
             return;
         };
-        if self.ai_local_only() && !provider.local {
+        if local_only && !provider.local {
             self.ai_error = Some(LOCAL_ONLY.to_owned());
             return;
         }
@@ -102,11 +104,15 @@ impl App {
         true
     }
 
-    /// Whether the profile of the connection the tab on screen runs on only allows AI providers that
-    /// run on this machine: the rule behind both what the panel may list and what a request may use.
-    fn ai_local_only(&self) -> bool {
-        self.active_link()
-            .is_some_and(|link| link.profile.ai_local_only)
+    /// Whether the stored profile of the tab on screen only allows AI providers that run on this
+    /// machine: the rule behind both what the panel may list and what a request may use. It holds
+    /// after the connection closed, because the tab keeps its results; a tab without a stored
+    /// profile counts as local-only.
+    fn ai_local_only(&mut self) -> bool {
+        let profile_id = self.tabs.active().profile_id;
+        profile_id
+            .and_then(|id| self.profiles.iter().find(|profile| profile.id == Some(id)))
+            .is_none_or(|profile| profile.ai_local_only)
     }
 
     /// The context of the tab on screen: its SQL and the selection in it, why its last query
