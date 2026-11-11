@@ -40,6 +40,15 @@ pub(super) const SIDE_WIDTH: f32 = 320.0;
 /// Button in the connection bar that opens the AI provider settings window.
 pub(super) const SETTINGS: &str = icons::GEAR;
 
+/// What the settings button is called: in the accessibility tree and on hover.
+pub(super) const SETTINGS_NAME: &str = "Settings";
+
+/// What the mark that forgets the pinned set on screen is called.
+const CLOSE_RESULT: &str = "Close result";
+
+/// What the button that keeps the set on screen for the next run is called.
+const PIN_RESULT: &str = "Pin result";
+
 /// What the chip of a connection that cannot write says.
 pub(super) const READ_ONLY: &str = "READ ONLY";
 
@@ -161,7 +170,7 @@ impl App {
         let Some(link) = connected else {
             ui.horizontal(|ui| {
                 ui.label("Not connected");
-                if ui.button(SETTINGS).clicked() {
+                if theme::icon_button(ui, SETTINGS, SETTINGS_NAME).clicked() {
                     self.settings_open = true;
                 }
             });
@@ -221,7 +230,7 @@ impl App {
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        settings = ui.button(SETTINGS).clicked();
+                        settings = theme::icon_button(ui, SETTINGS, SETTINGS_NAME).clicked();
                         disconnect = ui.button("Disconnect").clicked();
                         ui.label(RichText::new(server).weak());
                     });
@@ -435,19 +444,13 @@ impl App {
                     chosen = Some(*slot);
                 }
                 if let ResultsTab::Pinned(index) = *slot
-                    && ui
-                        .add(egui::Button::new(icons::X).small())
-                        .on_hover_text("forget this pinned set")
-                        .clicked()
+                    && theme::icon_button(ui, icons::X, CLOSE_RESULT).clicked()
                 {
                     unpinned = Some(index);
                 }
             }
             if let ResultsTab::Set(index) = selected
-                && ui
-                    .add(egui::Button::new(icons::PUSH_PIN).small())
-                    .on_hover_text("keep this result set across the next run")
-                    .clicked()
+                && theme::icon_button(ui, icons::PUSH_PIN, PIN_RESULT).clicked()
             {
                 pin = Some(index);
             }

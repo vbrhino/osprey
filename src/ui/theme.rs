@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use egui::text::LayoutJob;
 use egui::{
-    Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Response, Sense, Stroke,
-    StrokeKind, TextStyle, Ui, vec2,
+    Button, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Response, Sense, Stroke,
+    StrokeKind, TextStyle, Ui, WidgetInfo, vec2,
 };
 
 /// Body text, and everything that is not code.
@@ -115,6 +115,13 @@ pub fn install(ctx: &egui::Context) {
     ctx.set_fonts(fonts());
     ctx.set_theme(egui::Theme::Dark);
     ctx.style_mut_of(egui::Theme::Dark, apply_style);
+}
+
+/// A button showing only `icon`, named `name` for screen readers and tests, with `name` as hover text.
+pub fn icon_button(ui: &mut Ui, icon: &str, name: &str) -> Response {
+    let response = ui.add(Button::new(icon).small()).on_hover_text(name);
+    response.widget_info(|| WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name));
+    response
 }
 
 /// A rounded label with a fill tinted from `color` and text readable on it.

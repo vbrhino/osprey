@@ -3,6 +3,12 @@
 use crate::store::history::HistoryEntry;
 use crate::ui::icons;
 
+/// What the star of a row that is not a favorite is called.
+const FAVORITE: &str = "Favorite";
+
+/// What the star of a row that is a favorite is called.
+const UNSTAR: &str = "Remove favorite";
+
 /// Characters of SQL a row shows before its preview ends in `…`.
 const PREVIEW_CHARS: usize = 60;
 
@@ -115,12 +121,17 @@ fn show_row(ui: &mut egui::Ui, row: &Row, now_ms: i64) -> Option<HistoryAction> 
     let mut action = None;
 
     ui.horizontal(|ui| {
+        let name = if favorite { UNSTAR } else { FAVORITE };
+        // The colour of the glyph is the state of the star, which a button of a plain `&str` icon
+        // cannot carry, so this row names its own button the way [`crate::ui::theme::icon_button`] does.
         let star = if favorite {
             egui::RichText::new(icons::STAR).color(ui.visuals().selection.stroke.color)
         } else {
             egui::RichText::new(icons::STAR).weak()
         };
-        if ui.button(star).clicked() {
+        let star = ui.button(star).on_hover_text(name);
+        star.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name));
+        if star.clicked() {
             action = Some(HistoryAction::SetFavorite {
                 id: row.entry.id,
                 favorite: !favorite,
