@@ -1102,25 +1102,35 @@ mod tests {
         assert_eq!(tabs.tabs[on_second].profile_id, Some(OTHER));
     }
 
-    // A key tab reused across connections, or a new tab for every click on the same key, either
-    // mixes two servers' keys into one tab or fills the strip.
     // An index tab is found again per connection, and its search is the first thousand documents:
     // sharing it across connections would show another cluster's index.
     #[test]
     fn open_index_reuses_the_index_tab_of_its_connection_only() {
         let mut tabs = Tabs::new(Vec::new());
         let first = tabs.open_index(PROFILE, "orders");
+        let other_index = tabs.open_index(PROFILE, "customers");
         let again = tabs.open_index(PROFILE, "orders");
         let other_connection = tabs.open_index(OTHER, "orders");
 
         assert_eq!(first, again);
+        assert_ne!(first, other_index);
         assert_ne!(first, other_connection);
+        assert_eq!(tabs.tabs.len(), 4);
+        assert_eq!(tabs.tabs[first].title, "orders");
+        assert_eq!(tabs.tabs[first].profile_id, Some(PROFILE));
+        assert_eq!(tabs.tabs[first].index.as_deref(), Some("orders"));
         assert_eq!(
-            tabs.active().editor.text,
+            tabs.tabs[first].editor.text,
             "GET /orders/_search\n{\"size\": 1000, \"query\": {\"match_all\": {}}}"
         );
+        let selected = tabs.open_index(PROFILE, "customers");
+        assert_eq!(tabs.open_index(PROFILE, "orders"), first);
+        assert_ne!(selected, first);
+        assert_eq!(tabs.active, first, "reuse selects the tab it found");
     }
 
+    // A key tab reused across connections, or a new tab for every click on the same key, either
+    // mixes two servers' keys into one tab or fills the strip.
     #[test]
     fn open_key_reuses_the_key_tab_of_its_connection_only() {
         let mut tabs = Tabs::new(Vec::new());

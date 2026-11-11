@@ -10,7 +10,7 @@ const QUERY: &str = "SELECT naam, qty FROM shop.dbo.Invoice;";
 
 /// The rows of the tab's first set: `qty` running 3, 1, 2 and `naam` running cy, bo, ada, so
 /// sorting either column moves every row.
-fn rows() -> ResultSet {
+pub(super) fn rows() -> ResultSet {
     set_with(&["cy", "3", "bo", "1", "ada", "2"])
 }
 
@@ -41,7 +41,7 @@ fn set_with(cells: &[&str]) -> ResultSet {
 }
 
 /// Hands the query the app is running its rows, the way the DB thread does.
-fn rows_of(app: &mut App, events: &Sender<Event>, set: ResultSet) {
+pub(super) fn rows_of(app: &mut App, events: &Sender<Event>, set: ResultSet) {
     let query_id = link_mut(app).session.query_id;
     events
         .send(Event::ResultStarted {
@@ -88,7 +88,7 @@ fn await_sort(app: &mut App) {
 }
 
 /// The row order the tab on screen holds: column, direction, permutation.
-fn tab_order(app: &mut App) -> Option<(usize, bool, Vec<u32>)> {
+pub(super) fn tab_order(app: &mut App) -> Option<(usize, bool, Vec<u32>)> {
     app.tabs.active().order.clone()
 }
 
@@ -105,7 +105,7 @@ fn click_in_results(app: &mut App, ctx: &egui::Context, wanted: &str) {
 }
 
 /// Clicks the header of `qty` as it is drawn now, and waits for the order it asked for.
-fn sort_qty(app: &mut App, ctx: &egui::Context, header: &str) {
+pub(super) fn sort_qty(app: &mut App, ctx: &egui::Context, header: &str) {
     let at = results_at(app, ctx, header);
     frame_of(|ui| app.show_results(ui), ctx, click_in(at));
     await_sort(app);
