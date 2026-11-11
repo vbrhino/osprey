@@ -1,0 +1,42 @@
+---
+id: F-19
+title: Table details panel
+type: build
+complexity: standard
+depends_on: [S-10]
+reviews:
+  architecture: pending
+  code-guidelines: pending
+  functional: pending
+  test-coverage: pending
+---
+
+## Story
+
+As a developer, I want a table's columns, indexes, keys and size in one view, so that I understand a table without scripting it.
+
+## Scope
+
+- table tab gets a Details view: columns (type, nullable, default, identity), indexes (keys, includes, unique, filter), FKs in/out, triggers, row count, data/index MB
+
+## Out of scope
+
+- anything the acceptance criteria do not name
+
+## Acceptance criteria
+
+- [ ] a composite FK shows all column pairs; included columns apart from keys
+- [ ] size falls back to row count without `VIEW DATABASE STATE`
+- [ ] loads once per open; live test on demo_shop.sales.orders
+
+## Artifacts
+
+- brief (= plan): `.kanban/briefs/F-19.md`
+- design: `.kanban/architecture.md`
+- reports: `.kanban/reports/F-19-*.md`
+
+## Log
+
+- 2026-11-11 `1-requirement` — from the Fable reviews of 2026-11-11 (Z backlog advice; features graded ≥ 3.0 on five criteria).
+- 2026-11-11 `2-plan` — brief written by the overseer (plan = brief).
+- 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.

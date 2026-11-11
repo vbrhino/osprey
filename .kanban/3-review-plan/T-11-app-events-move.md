@@ -1,0 +1,42 @@
+---
+id: T-11
+title: apply_event moves to app/events.rs
+type: build
+complexity: mechanical
+depends_on: [T-05, T-10]
+reviews:
+  architecture: pending
+  code-guidelines: pending
+  functional: pending
+  test-coverage: pending
+---
+
+## Story
+
+As the developer, I want event handling in its own file, so that app.rs stays the struct and the frame.
+
+## Scope
+
+- move `drain_events`, `apply_event`, `file_catalog`, `streaming`, `begin_set`, `add_rows`, `finish_tab`, `show_plans`, `append_rows`, `set_at` to `src/ui/app/events.rs`; no body changes
+
+## Out of scope
+
+- anything the acceptance criteria do not name
+
+## Acceptance criteria
+
+- [ ] `app.rs` ≤ 720 lines
+- [ ] `git diff --stat` shows no test file
+- [ ] the diff is moves only
+
+## Artifacts
+
+- brief (= plan): `.kanban/briefs/T-11.md`
+- design: `.kanban/architecture.md`
+- reports: `.kanban/reports/T-11-*.md`
+
+## Log
+
+- 2026-11-11 `1-requirement` — from the Fable reviews of 2026-11-11 (Z backlog advice; features graded ≥ 3.0 on five criteria).
+- 2026-11-11 `2-plan` — brief written by the overseer (plan = brief).
+- 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.

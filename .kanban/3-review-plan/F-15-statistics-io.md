@@ -1,0 +1,42 @@
+---
+id: F-15
+title: STATISTICS IO/TIME summary
+type: build
+complexity: standard
+depends_on: [S-10]
+reviews:
+  architecture: pending
+  code-guidelines: pending
+  functional: pending
+  test-coverage: pending
+---
+
+## Story
+
+As a developer, I want logical reads and CPU per table after a run, so that tuning shows its effect.
+
+## Scope
+
+- editor toggle `IO/Time`: sends `SET STATISTICS IO, TIME ON` with the run; info messages parsed into a per-statement table with totals
+
+## Out of scope
+
+- anything the acceptance criteria do not name
+
+## Acceptance criteria
+
+- [ ] a two-table join shows two rows plus totals (parser tested on English messages)
+- [ ] raw messages stay available; non-English messages fall back to raw text
+- [ ] toggle off sends no `SET`
+
+## Artifacts
+
+- brief (= plan): `.kanban/briefs/F-15.md`
+- design: `.kanban/architecture.md`
+- reports: `.kanban/reports/F-15-*.md`
+
+## Log
+
+- 2026-11-11 `1-requirement` — from the Fable reviews of 2026-11-11 (Z backlog advice; features graded ≥ 3.0 on five criteria).
+- 2026-11-11 `2-plan` — brief written by the overseer (plan = brief).
+- 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.

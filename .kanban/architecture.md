@@ -1225,6 +1225,54 @@ pub fn bytes(n: u64) -> String;                             // "1,4 GB" style, b
 // ui/link.rs: Backend::health(&self); ui/health_widget.rs: `pub fn show_health(ui, Option<&Health>) -> Response`.
 ```
 
+## DBA tools, diagnostics, editor and grid helpers
+
+### Diagnostic library
+
+DBA views (activity, blocking, locks, waits, open transactions, index usage, missing indexes, top queries,
+Query Store, jobs, deadlocks, database properties; Redis slow log, clients, command stats; Elasticsearch
+shards, allocation, index details) are **bundled diagnostic scripts**, not bespoke screens. A script is a file
+`diagnostics/<engine>/<name>.<sql|redis|es>` compiled in with `include_str!`, plus any file the user drops in
+`<data dir>/diagnostics/<engine>/`. A header in comment lines describes it:
+
+```
+-- title: Blocking chains          (# for redis and es scripts)
+-- engine: mssql                   mssql | redis | elasticsearch
+-- needs: VIEW SERVER STATE        shown when the server refuses (errors 297, 300, 229) — optional
+-- delta-key: wait_type            optional: Compare with previous run diffs numeric columns by this key
+```
+
+- The palette lists `Diagnostics: <title>` for the active tab's engine; choosing one opens a tab bound to
+  that profile, titled after the script, with its text, and runs it **through the normal run gate**: every
+  bundled script must pass `Kind::check_read_only` (a unit test enforces it), so diagnostics work on
+  read-only connections without the override. User scripts get no exemption.
+- A permission error names the header's `needs`. Scripts mark the app's own session (`@@SPID`) in a
+  column `is_me`; the backstop transaction of a read-only run is the app's own.
+- A result tab can refresh itself every 10, 30 or 60 s (never faster); a hidden tab or a failed run stops
+  it; cells that changed since the previous run are highlighted for one cycle. With a `delta-key`, the tab
+  offers `Compare with previous run`: numeric columns become the difference per key and per second.
+- Writes stay outside: Kill session sends `KILL <id>` through the gate (read-only needs the single-use
+  override) after a confirm dialog naming session, login, host, open transactions and statement; the app
+  never kills its own session. Forcing a Query Store plan or creating an index is copy-only text.
+
+### Plans
+
+The plan view also: lists the showplan's missing-index groups (impact, generated `CREATE INDEX` with equality,
+then inequality columns, then `INCLUDE`; copy only), warning badges per operator (`PlanAffectingConvert`,
+`SpillToTempDb`, `NoJoinPredicate`, `ColumnsWithNoStatistics`, `MemoryGrantWarning`) and an
+estimated-versus-actual skew flag (actual plans only, ratio ≥ 10×). Plans save to and open from `.sqlplan`
+files (the XML as received; opening needs no connection); two plans compare side by side. "Explain with AI"
+sends a compact plan summary without row data and with literals masked, obeying the profile's local-only rule.
+
+### Editor and grid helpers
+
+Syntax highlighting (SQL, redis-cli, console + JSON) colours visible lines only; snippets expand on Tab;
+`?`, `:name` and undeclared `@name` prompt for values (sent as quoted literals, the gate checks the final
+text); "Paste with binds" turns a Hibernate/p6spy bind log into runnable SQL; `STATISTICS IO, TIME` messages
+become a per-table summary. The grid copies a selection as IN-list, INSERTs, Markdown or JSON, shows
+count/distinct/sum/avg/min/max of a selection, filters any result locally (Ctrl+F, off the UI thread, like
+local sort), and offers FK navigation in table tabs.
+
 ## Performance rules
 
 - Cell text is formatted once on the DB thread (`write_cell` into the arena). The UI never formats a cell.
@@ -1243,8 +1291,7 @@ pub fn bytes(n: u64) -> String;                             // "1,4 GB" style, b
 
 ## Deferred scope (no card touches this)
 
-Query timeouts, Windows/Kerberos auth, syntax highlighting, SQL formatter (the AI formats), snippets,
-parameters, comparing results or plans, HTTP AI providers, AI tool loop, sync between machines, editing data,
-filtering free-query results, AI/Explain/completion for Redis and Elasticsearch, Redis pub/sub and cluster mode,
+Query timeouts, Windows/Kerberos auth, SQL formatter (the AI formats), comparing results, HTTP AI providers,
+AI tool loop, sync between machines, editing data, Extended Events sessions, live query statistics, ER diagrams, AI/Explain/completion for Redis and Elasticsearch, Redis pub/sub and cluster mode,
 Elasticsearch writes through the UI, scroll / PIT paging, async search, OpenSearch-specific APIs, code signing
 and notarisation of release builds, auto-update.
