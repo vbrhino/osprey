@@ -56,45 +56,39 @@ pub enum ConfirmKind {
 
 /// What a run request does: `read_only` and `override_on` of the connection, `confirm_writes` of the database.
 pub fn decide(sql: &str, read_only: bool, override_on: bool, confirm_writes: bool) -> Gate {
-    if read_only {
-        if override_on {
-            return Gate::Confirm {
-                kind: ConfirmKind::Override,
-                reason: gate_reason(sql),
-            };
-        }
-        return Gate::Run { allow_write: false };
-    }
-    if confirm_writes && let Err(refused) = check_read_only(sql) {
-        return Gate::Confirm {
-            kind: ConfirmKind::Write,
-            reason: refused.0,
-        };
-    }
-    Gate::Run { allow_write: false }
+    decide_with(sql, check_read_only, read_only, override_on, confirm_writes)
 }
 
-/// What the gate has against `sql`, or that it has nothing.
-fn gate_reason(sql: &str) -> String {
-    match check_read_only(sql) {
-        Ok(()) => NO_WRITE.to_owned(),
-        Err(refused) => refused.0,
-    }
-}
-
-/// What a Redis run request does: `read_only` and `override_on` of the connection, `confirm_writes`
-/// of the database, with every line of `script` classified by the Redis gate.
+/// What a Redis run request does: the same gate as [`decide`], with each line of `script` classified
+/// by the Redis read-only list.
 pub fn decide_kv(script: &str, read_only: bool, override_on: bool, confirm_writes: bool) -> Gate {
+    decide_with(
+        script,
+        check_kv_script,
+        read_only,
+        override_on,
+        confirm_writes,
+    )
+}
+
+/// The one gate behind both questions: `classify` says whether a script only reads.
+fn decide_with(
+    script: &str,
+    classify: fn(&str) -> Result<(), Refused>,
+    read_only: bool,
+    override_on: bool,
+    confirm_writes: bool,
+) -> Gate {
     if read_only {
         if override_on {
             return Gate::Confirm {
                 kind: ConfirmKind::Override,
-                reason: kv_reason(script),
+                reason: reason(script, classify),
             };
         }
         return Gate::Run { allow_write: false };
     }
-    if confirm_writes && let Err(refused) = check_kv_script(script) {
+    if confirm_writes && let Err(refused) = classify(script) {
         return Gate::Confirm {
             kind: ConfirmKind::Write,
             reason: refused.0,
@@ -103,9 +97,9 @@ pub fn decide_kv(script: &str, read_only: bool, override_on: bool, confirm_write
     Gate::Run { allow_write: false }
 }
 
-/// What the Redis gate has against `script`, or that it has nothing.
-fn kv_reason(script: &str) -> String {
-    match check_kv_script(script) {
+/// What `classify` has against `script`, or that it has nothing.
+fn reason(script: &str, classify: fn(&str) -> Result<(), Refused>) -> String {
+    match classify(script) {
         Ok(()) => NO_WRITE.to_owned(),
         Err(refused) => refused.0,
     }

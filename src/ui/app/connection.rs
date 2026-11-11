@@ -259,14 +259,13 @@ impl App {
     }
 
     /// Sends `command` to the DB thread of `profile_id`; a closed channel means that thread stopped,
-    /// which ends the query it was running in its session and in the tab that ran it. A Redis link
-    /// takes no SQL command.
+    /// which ends the query it was running in its session and in the tab that ran it.
     pub(super) fn send_to(&mut self, profile_id: i64, command: Command) {
         let stopped = self
             .link_mut(profile_id)
             .is_some_and(|link| match &link.backend {
                 Backend::Sql(handle) => handle.commands.send(command).is_err(),
-                Backend::Kv(_) => false,
+                Backend::Kv(_) => misrouted("SQL", "Redis"),
             });
         if stopped {
             self.thread_stopped(profile_id);
@@ -274,14 +273,13 @@ impl App {
     }
 
     /// Sends `command` to the Redis thread of `profile_id`; a closed channel means that thread
-    /// stopped, which ends the query it was running in its session and in the tab that ran it. A SQL
-    /// link takes no Redis command.
+    /// stopped, which ends the query it was running in its session and in the tab that ran it.
     pub(super) fn send_kv(&mut self, profile_id: i64, command: KvCommand) {
         let stopped = self
             .link_mut(profile_id)
             .is_some_and(|link| match &link.backend {
                 Backend::Kv(handle) => handle.commands.send(command).is_err(),
-                Backend::Sql(_) => false,
+                Backend::Sql(_) => misrouted("Redis", "SQL"),
             });
         if stopped {
             self.thread_stopped(profile_id);
@@ -291,7 +289,7 @@ impl App {
     /// What a stopped thread leaves behind: the session of its connection says so, and so does the
     /// tab that was running its query.
     fn thread_stopped(&mut self, profile_id: i64) {
-        let message = "the database thread stopped";
+        let message = "the connection thread stopped";
         let query_id = match self.link_mut(profile_id) {
             Some(link) => {
                 link.session.status = Status::Failed(message.to_owned());
@@ -463,6 +461,13 @@ impl App {
             None => {}
         }
     }
+}
+
+/// A command sent to the wrong kind of thread: nothing runs, and a debug build stops on the
+/// routing mistake instead of letting a tab wait for an answer that can never come.
+fn misrouted(command: &str, backend: &str) -> bool {
+    debug_assert!(false, "{command} never runs on a {backend} connection");
+    false
 }
 
 /// A profile as the tree's New leaves it: nothing filled in, the safe settings on, in `folder`.

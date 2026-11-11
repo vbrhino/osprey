@@ -16,7 +16,6 @@ use crate::ui::explorer::ExplorerAction;
 use crate::ui::history::HistoryAction;
 use crate::ui::profiles::profile_color;
 
-use super::run::NO_PLAN_FOR_REDIS;
 use super::{byte_at, cached_objects, editor_caret, named};
 
 /// Queries the history panel asks the store for; the list is scrolled, never searched.
@@ -121,9 +120,8 @@ impl App {
             .key_kinds
             .get(&profile_id)
             .and_then(|kinds| kinds.get(key))
-            .cloned()
-            .unwrap_or_default();
-        let command = view_command(key, &kind);
+            .map_or("", String::as_str);
+        let command = view_command(key, kind);
         self.tabs.open_key(profile_id, key);
         self.tabs.active().editor.set_text(command.clone());
         self.run(command);
@@ -211,10 +209,12 @@ impl App {
     }
     /// Asks the DB thread of `profile_id` for the objects of `key` unless they are cached for it or
     /// on their way; completion, quick search and go-to-definition have nothing to offer without
-    /// them.
+    /// them. A Redis connection lists no objects.
     pub(super) fn request_catalog(&mut self, profile_id: i64, key: &DbKey) {
         let asked = self.link(profile_id).is_some_and(|link| {
-            !link.catalog.contains_key(key) && link.catalog_pending.as_ref() != Some(key)
+            !link.is_kv()
+                && !link.catalog.contains_key(key)
+                && link.catalog_pending.as_ref() != Some(key)
         });
         if !asked {
             return;
@@ -252,10 +252,9 @@ impl App {
         });
         self.sync_active_tab();
         self.show_editor_bar(ui);
-        // A Redis tab completes nothing and plans nothing: its buffer holds Redis commands, and the
-        // objects of a SQL database would only offer names that cannot run there.
-        let redis = self.tab_is_kv();
-        let objects: &[CatalogObject] = if redis {
+        // A Redis tab completes from nothing: its buffer holds Redis commands, and the objects of a
+        // SQL database would only offer names that cannot run there.
+        let objects: &[CatalogObject] = if self.tab_is_kv() {
             &[]
         } else {
             cached_objects(self.active, &self.links)
@@ -265,13 +264,7 @@ impl App {
         let (caret, range) = editor_caret(ui, &tab.editor.text);
         self.insert_at = caret;
         self.editor_selection = range;
-        match asked {
-            Some(EditorAction::Explain { .. }) if redis => {
-                self.run_error = Some(NO_PLAN_FOR_REDIS.to_owned());
-                None
-            }
-            asked => asked,
-        }
+        asked
     }
     /// The database the tab on screen runs its queries in, which is the one its search's objects
     /// came from.

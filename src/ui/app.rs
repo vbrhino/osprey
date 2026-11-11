@@ -551,16 +551,12 @@ impl App {
             } => {
                 self.finish_tab(profile_id, query_id, Status::Failed(message.clone()));
             }
-            // A scan answer belongs to the key tree of its own connection; the kinds it carries
-            // are what a click on a key turns into the command that shows that kind of key.
-            Event::KeysScanned { ref keys, .. } => {
-                self.note_key_kinds(profile_id, keys);
-                if let Some(link) = self.link_mut(profile_id) {
-                    link.keys.apply(&event);
+            // A scan answer belongs to the key tree of its own connection; the kinds a scan
+            // carries are what a click on a key turns into the command for that kind of key.
+            Event::KeysScanned { .. } | Event::ScanFailed { .. } => {
+                if let Event::KeysScanned { keys, .. } = &event {
+                    self.note_key_kinds(profile_id, keys);
                 }
-                return;
-            }
-            Event::ScanFailed { .. } => {
                 if let Some(link) = self.link_mut(profile_id) {
                     link.keys.apply(&event);
                 }
@@ -745,9 +741,13 @@ impl App {
     }
 
     /// The search of the current frame: Ctrl+P opens it over the objects of the database the tab on
-    /// screen runs its queries in, and what it chose is carried out.
+    /// screen runs its queries in, and what it chose is carried out. A Redis tab has no objects to
+    /// search, so its Ctrl+P asks for nothing.
     pub(super) fn show_search(&mut self, ui: &egui::Ui) {
         self.sync_active_tab();
+        if self.tab_is_kv() {
+            return;
+        }
         let ctx = ui.ctx();
         if ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::P)) {
             self.palette.open();

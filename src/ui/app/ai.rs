@@ -20,7 +20,7 @@ pub(super) const PROVIDER_GONE: &str = "that AI provider is not configured";
 /// What the status line says when the AI thread is gone.
 pub(super) const AI_THREAD_STOPPED: &str = "the AI thread stopped";
 
-/// What the AI panel says for a tab on a Redis connection: this round the AI works on SQL only.
+/// What the AI panel says for a tab on a Redis connection: the AI works on SQL.
 pub(super) const NO_AI_FOR_REDIS: &str = "the AI works on SQL, not on Redis commands";
 
 impl App {
