@@ -582,6 +582,7 @@ impl App {
                 }
                 return;
             }
+            Event::EsListed { .. } | Event::EsListFailed { .. } => {}
         }
         if let Some(link) = self.link_mut(profile_id) {
             link.session.apply(event);

@@ -183,6 +183,24 @@ pub enum Event {
         /// Message to show the user.
         message: String,
     },
+    /// The indices and aliases of a search cluster, or the fields of one of them.
+    EsListed {
+        /// Request this answers.
+        request_id: u64,
+        /// `None` for the indices and aliases, the index or alias for its fields.
+        index: Option<String>,
+        /// Indices and aliases with what they are, or fields by dotted path with their mapping type.
+        items: Vec<Item>,
+    },
+    /// Listing the indices of a search cluster, or the fields of one of them, failed.
+    EsListFailed {
+        /// Request this answers.
+        request_id: u64,
+        /// `None` for the indices and aliases, the index or alias for its fields.
+        index: Option<String>,
+        /// Message to show the user.
+        message: String,
+    },
 }
 
 /// Collects rows into chunks; a chunk is ready at `max_rows` rows or `max_age` after its first row.
