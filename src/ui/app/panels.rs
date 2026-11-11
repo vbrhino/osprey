@@ -19,7 +19,7 @@ use crate::ui::profiles::profile_color;
 use super::{byte_at, cached_objects, editor_caret, named};
 
 /// The colour every saved profile is drawn in, by its id.
-fn profile_colors(profiles: &[Profile]) -> HashMap<i64, egui::Color32> {
+fn profile_colours(profiles: &[Profile]) -> HashMap<i64, egui::Color32> {
     profiles
         .iter()
         .filter_map(|profile| Some((profile.id?, profile_color(profile))))
@@ -229,9 +229,9 @@ impl App {
         {
             self.tabs.add();
         }
-        let colors = profile_colors(&self.profiles);
+        let colours = profile_colours(&self.profiles);
         self.tabs.show_bar(ui, |profile_id| {
-            profile_id.and_then(|profile_id| colors.get(&profile_id).copied())
+            profile_id.and_then(|profile_id| colours.get(&profile_id).copied())
         });
         self.sync_active_tab();
         self.show_editor_bar(ui);
