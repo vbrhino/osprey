@@ -13,6 +13,7 @@ use crate::db::protocol::Event;
 use crate::db::worker::{self, WorkerHandle};
 use crate::es::worker::EsHandle;
 use crate::kv::worker::KvHandle;
+use crate::model::aggregate::Aggregate;
 use crate::model::plan::parse_showplan;
 use crate::model::result::{CapacityError, ColumnMeta, ResultSet};
 use crate::store::ai::AiProvider;
@@ -233,6 +234,13 @@ pub struct App {
     query_sql: Option<String>,
     /// The cell the viewer shows, per slot of the tab on screen.
     cell: Vec<Option<Selection>>,
+    /// The far corner of the block selected from that cell, per slot of the tab on screen.
+    extent: Vec<Option<Selection>>,
+    /// The aggregate of the selected block the status line shows: what it was asked for and, once the
+    /// thread answers, what it found.
+    aggregate: Option<(aggregate::Asking, Option<Aggregate>)>,
+    aggregate_tx: Sender<aggregate::Answer>,
+    aggregate_rx: Receiver<aggregate::Answer>,
     /// The chip of a table tab's filter bar whose value box takes the keyboard: set by a header's
     /// `Filter on column`, spent by the next frame that draws the bar.
     filter_focus: Option<usize>,
@@ -328,6 +336,7 @@ impl App {
     ) -> Self {
         let (export_tx, export_rx) = std::sync::mpsc::channel();
         let (sort_tx, sort_rx) = std::sync::mpsc::channel();
+        let (aggregate_tx, aggregate_rx) = std::sync::mpsc::channel();
         let (mut tabs, tabs_error) = open_tabs(store.as_ref());
         let (ai_providers, ai_error) = open_ai_providers(store.as_ref());
         let saved_tabs = tabs.saved();
@@ -396,6 +405,10 @@ impl App {
             sort_tx,
             sort_rx,
             sorted_slot: None,
+            extent: Vec::new(),
+            aggregate: None,
+            aggregate_tx,
+            aggregate_rx,
             dialog: export::Dialog::default(),
             copy_error: None,
         };
@@ -1039,6 +1052,7 @@ impl eframe::App for App {
         self.drain_ai_events();
         self.drain_exports();
         self.drain_sorts();
+        self.drain_aggregates();
         self.save_tabs_when_due();
         self.tick_health(ui.ctx());
 
@@ -1079,6 +1093,7 @@ impl eframe::App for App {
     }
 }
 
+mod aggregate;
 mod ai;
 mod connection;
 mod diag;

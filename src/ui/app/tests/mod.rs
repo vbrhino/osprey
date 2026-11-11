@@ -901,6 +901,7 @@ fn rects(pane: impl FnMut(&mut egui::Ui)) -> Vec<egui::epaint::RectShape> {
 }
 
 mod accessibility;
+mod aggregate;
 mod ai;
 mod catalog;
 mod connection;

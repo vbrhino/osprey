@@ -62,7 +62,7 @@ pub(super) fn rows_of(app: &mut App, events: &Sender<Event>, set: ResultSet) {
 
 /// A connected app on a free query tab whose query answered with [`rows`], its `Execute` taken off
 /// the channel so what a test reads next is what the sort did.
-fn free_query_tab(app: &mut App, sent: &Receiver<Command>, events: &Sender<Event>) {
+pub(super) fn free_query_tab(app: &mut App, sent: &Receiver<Command>, events: &Sender<Event>) {
     connect_to(app, "example.test", "shop");
     app.run(QUERY.to_owned());
     sent_execute(sent);
