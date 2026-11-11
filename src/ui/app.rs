@@ -204,6 +204,9 @@ pub struct App {
     sort: Option<sort::Asking>,
     sort_tx: Sender<sort::Answer>,
     sort_rx: Receiver<sort::Answer>,
+    /// Which set the row order of a tab belongs to: the tab that was sorted and the result tab it
+    /// was sorted in. A tab keeps one order, so its other sets are drawn as they came.
+    sorted_slot: Option<(u64, ResultsTab)>,
     /// Where the app asks for the file an export writes to.
     dialog: export::Dialog,
     /// Why a copy did not put the set on the clipboard.
@@ -295,6 +298,7 @@ impl App {
             sort: None,
             sort_tx,
             sort_rx,
+            sorted_slot: None,
             dialog: export::Dialog::default(),
             copy_error: None,
         };

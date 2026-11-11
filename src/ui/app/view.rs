@@ -442,10 +442,14 @@ impl App {
         } else {
             &self.widths[index]
         };
-        // the arrow in a header is the order these rows are drawn in: a table tab's comes from its
-        // query, a free query tab's from the order its own rows were sorted into.
-        let sorted = match tab.order.as_ref() {
-            Some(&(column, descending, _)) => Some((column, descending)),
+        // the arrow in a header marks the order these rows are drawn in: a table tab's comes from
+        // its query, a free query tab's from the order this set was sorted into.
+        let order = order_of(tab, self.sorted_slot, slot);
+        let sorted = match order {
+            Some(_) => tab
+                .order
+                .as_ref()
+                .map(|&(column, descending, _)| (column, descending)),
             None => tab
                 .table
                 .as_ref()
@@ -463,7 +467,7 @@ impl App {
             widths,
             self.cell[index],
             &GridView {
-                order: order_of(tab),
+                order,
                 sorted,
                 filterable: tab.table.is_some(),
             },

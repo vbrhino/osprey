@@ -1,4 +1,4 @@
-//! Ordering the rows of one result set locally: the ask, the thread that answers it, and the tab
+//! Ordering the rows of one result set locally: the ask, the thread that answers it, and the set
 //! the row order lands on.
 
 use crate::model::result::ResultSet;
@@ -32,11 +32,24 @@ pub(super) struct Answer {
     order: Vec<u32>,
 }
 
+/// What a click on a column header does to the order of the set it was clicked in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Next {
+    /// Order these rows on that column, ascending.
+    Ascending,
+    /// Order them again, the other way.
+    Descending,
+    /// Draw them in the order the server sent them.
+    Off,
+    /// Nothing happens: the tab's rows are still arriving.
+    Ignored,
+}
+
 impl App {
     /// Hands every row order a sort thread reported since the last frame to the tab that asked for
     /// it; an answer the app has moved on from changes nothing.
     pub(super) fn drain_sorts(&mut self) {
-        for answer in self.sort_rx.try_iter().collect::<Vec<_>>() {
+        while let Ok(answer) = self.sort_rx.try_recv() {
             self.apply_sort(answer);
         }
     }
@@ -46,16 +59,32 @@ impl App {
     /// clone of the set. While that tab streams its rows the click is ignored: an order over the
     /// rows received so far would drop the ones that arrive after it.
     pub(super) fn sort_local(&mut self, ctx: &egui::Context, slot: ResultsTab, col: usize) {
-        let Some((descending, type_name, set)) = self.sort_request(slot, col) else {
+        let next = self.next_order(slot, col);
+        if next == Next::Ignored {
+            return;
+        }
+        if next == Next::Off {
+            self.tabs.active().order = None;
+            self.sorted_slot = None;
+            self.sort = None;
+            return;
+        }
+        let descending = next == Next::Descending;
+        let tab = self.tabs.active();
+        let Some(set) = set_of(tab, slot) else {
+            return;
+        };
+        let Some(column) = set.columns().get(col) else {
             return;
         };
         let asking = Asking {
-            tab: self.tabs.active().id,
+            tab: tab.id,
             query_id: self.session.query_id,
             slot,
             col,
             descending,
         };
+        let (type_name, set) = (column.type_name.clone(), set.clone());
         self.sort = Some(asking);
         let sender = self.sort_tx.clone();
         let ctx = ctx.clone();
@@ -66,33 +95,39 @@ impl App {
         });
     }
 
-    /// The direction the header of `col` cycles the tab on screen to, with the server type of that
-    /// column and a clone of the set to order; None when the tab streams its rows, has no such
-    /// column, or cycles its order off — which happens here, leaving nothing to compute.
-    fn sort_request(&mut self, slot: ResultsTab, col: usize) -> Option<(bool, String, ResultSet)> {
-        let tab = self.tabs.active();
-        if matches!(tab.status, Status::Running { .. }) {
-            return None;
+    /// What the header of `col` does to the order of `slot`: a column not ordered yet starts
+    /// ascending, an ordered column turns around and then turns the order off, and a column of
+    /// another set starts over — the order of another set says nothing about these rows. Ignored
+    /// while the tab on screen still streams its rows.
+    fn next_order(&mut self, slot: ResultsTab, col: usize) -> Next {
+        if matches!(self.tabs.active().status, Status::Running { .. }) {
+            return Next::Ignored;
         }
-        // the cycle: a column not sorted yet starts ascending, an ascending column turns around,
-        // a descending one turns the order off
-        let (descending, turning_off) = match tab.order.as_ref() {
-            Some(&(sorted, descending, _)) if sorted == col => (!descending, descending),
-            _ => (false, false),
-        };
-        let set = set_of(tab, slot).cloned()?;
-        let column = set.columns().get(col)?;
-        if turning_off {
-            self.tabs.active().order = None;
-            self.sort = None;
-            return None;
+        match self.sorted_of(slot) {
+            Some((sorted, descending)) if sorted == col && descending => Next::Off,
+            Some((sorted, _)) if sorted == col => Next::Descending,
+            _ => Next::Ascending,
         }
-        Some((descending, column.type_name.clone(), set))
     }
 
-    /// Files the row order a thread found on the tab that asked for it. An answer for an ask the
-    /// app replaced, or for a tab, a set or a query the user has moved on from, is stale and lands
-    /// nowhere: it permutes rows that are no longer on screen.
+    /// The order the tab on screen holds for `slot`: its `order` field, and only while that order
+    /// was computed for this very set — a tab keeps one order, so the app remembers which of its
+    /// sets the permutation belongs to.
+    fn sorted_of(&mut self, slot: ResultsTab) -> Option<(usize, bool)> {
+        let (tab_id, sorted_slot) = self.sorted_slot?;
+        let tab = self.tabs.active();
+        (tab.id == tab_id && sorted_slot == slot)
+            .then(|| {
+                tab.order
+                    .as_ref()
+                    .map(|&(col, descending, _)| (col, descending))
+            })
+            .flatten()
+    }
+
+    /// Files the row order a thread found on the tab and set that asked for it. An answer for an
+    /// ask the app replaced, or for a tab, a set or a query the user has moved on from, is stale
+    /// and lands nowhere: it permutes rows that are no longer on screen.
     fn apply_sort(&mut self, answer: Answer) {
         let Some(asking) = self.sort.filter(|asked| *asked == answer.asking) else {
             return;
@@ -106,12 +141,20 @@ impl App {
             return;
         }
         tab.order = Some((asking.col, asking.descending, answer.order));
+        self.sorted_slot = Some((asking.tab, asking.slot));
     }
 }
 
-/// The row order `tab` draws, copies and exports its sets in; None while it sorts nothing.
-pub(super) fn order_of(tab: &Tab) -> Option<&[u32]> {
-    tab.order.as_ref().map(|(_, _, order)| order.as_slice())
+/// The row order to draw `slot` of `tab` with: the tab's permutation, and only while it was
+/// computed for that set.
+pub(super) fn order_of(
+    tab: &Tab,
+    sorted_slot: Option<(u64, ResultsTab)>,
+    slot: ResultsTab,
+) -> Option<&[u32]> {
+    (sorted_slot == Some((tab.id, slot)))
+        .then(|| tab.order.as_ref().map(|(_, _, order)| order.as_slice()))
+        .flatten()
 }
 
 /// The row of the set behind display row `row`; None when the order does not reach that row.
