@@ -40,3 +40,4 @@ As a screen-reader user and as a UI test, I want the lock, plug and caret glyphs
 - 2026-11-11 `1-requirement` — found in the overseer's Elasticsearch UAT run (2026-11-11).
 - 2026-11-11 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
+- 2026-11-11 15:31 kanban-flow: implement on sonnet
