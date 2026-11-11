@@ -40,3 +40,4 @@ As a developer, I want count, sum and average of selected cells in the status ba
 - 2026-11-11 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-11 23:49 kanban-flow: implement on sonnet
+- 2026-11-11 23:56 kanban-flow: facets accept after 2 round(s) on sonnet; merged; functional review: overseer
