@@ -5,10 +5,10 @@ type: build
 complexity: mechanical
 depends_on: []
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -26,9 +26,9 @@ As a user, I want every icon to show its real glyph, so that the gear, carets, f
 
 ## Acceptance criteria
 
-- [ ] `fonts()` lists `Phosphor` first in both the proportional and the monospace family, followed by Inter / JetBrains Mono
-- [ ] a test that fails on the current order: for every glyph in `icons::ALL`, the first font of each family whose data covers the codepoint is Phosphor (read the cmap of the embedded font bytes, e.g. with `ab_glyph`/`skrifa` as egui uses them, or `epaint` APIs — whatever is already in the dependency tree)
-- [ ] text still renders in Inter: a test lays out `"Run"` with `fonts()` and finds no replacement glyph
+- [x] `fonts()` lists `Phosphor` first in both the proportional and the monospace family, followed by Inter / JetBrains Mono
+- [x] a test that fails on the current order: for every glyph in `icons::ALL`, the first font of each family whose data covers the codepoint is Phosphor (read the cmap of the embedded font bytes, e.g. with `ab_glyph`/`skrifa` as egui uses them, or `epaint` APIs — whatever is already in the dependency tree)
+- [x] text still renders in Inter: a test lays out `"Run"` with `fonts()` and finds no replacement glyph
 
 ## Artifacts
 
@@ -47,3 +47,4 @@ As a user, I want every icon to show its real glyph, so that the gear, carets, f
 - 2026-11-11 overseer: block accepted (Phosphor maps a–z); Phosphor.ttf subset to the private-use range; steered back.
 - 2026-11-11 11:11 kanban-flow: implement on local
 - 2026-11-11 11:16 kanban-flow: facets accept after 1 round(s) on local; merged; functional review: overseer
+- 2026-11-11 13:06 overseer: functional accept — UAT screenshots show gear, folder, lock, pin, star glyphs; text intact (Phosphor subset) → 6-done
