@@ -5,10 +5,10 @@ type: build
 complexity: mechanical
 depends_on: [Q-02]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -26,9 +26,9 @@ As a user, I want every icon to render, so that I see stars, pins and arrows ins
 
 ## Acceptance criteria
 
-- [ ] no UI string in `src/ui` (outside tests and comments) contains `★ ☆ ▦ ▤ 📌 ⚠ ▶ ✓ ƒ ▾`; each became the matching `icons::` const (★ STAR, ☆ STAR, ▦ TABLE, ▤ LIST, 📌 PUSH_PIN, ⚠ WARNING, ▶ PLAY, ✓ CHECK, ƒ FUNCTION, ▾ CARET_DOWN)
-- [ ] the close mark of tabs uses `icons::X`, Export and Copy buttons show `icons::EXPORT` / `icons::COPY` before their label
-- [ ] existing tests that compared a glyph string compare against the icon const instead; the test count is unchanged
+- [x] no UI string in `src/ui` (outside tests and comments) contains `★ ☆ ▦ ▤ 📌 ⚠ ▶ ✓ ƒ ▾`; each became the matching `icons::` const (★ STAR, ☆ STAR, ▦ TABLE, ▤ LIST, 📌 PUSH_PIN, ⚠ WARNING, ▶ PLAY, ✓ CHECK, ƒ FUNCTION, ▾ CARET_DOWN)
+- [x] the close mark of tabs uses `icons::X`, Export and Copy buttons show `icons::EXPORT` / `icons::COPY` before their label
+- [x] existing tests that compared a glyph string compare against the icon const instead; the test count is unchanged
 
 ## Artifacts
 
@@ -43,3 +43,4 @@ As a user, I want every icon to render, so that I see stars, pins and arrows ins
 - 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-10 22:48 kanban-flow: implement on local
 - 2026-11-10 23:25 kanban-flow: facets accept after 2 round(s) on local; merged; functional review: overseer
+- 2026-11-11 03:42 overseer: functional accept — no stray glyphs left in src/ui; icon consts in tabs/export/copy → 6-done
