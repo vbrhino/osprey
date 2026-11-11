@@ -464,7 +464,9 @@ mod tests {
             "the name is not on the face of the button: {shown:?}"
         );
 
-        harness.get_by_label("Settings").hover();
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Settings")
+            .hover();
         harness.run_steps(4);
         let shown = drawn_texts(harness.output());
         assert!(
