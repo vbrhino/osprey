@@ -1153,3 +1153,191 @@ fn disconnecting_a_lost_connection_does_not_reopen_it() {
         "the closed link reopened: {events:?}"
     );
 }
+
+/// Sends an analysis of up to `sample` keys and returns its events up to `QueryDone` or `QueryFailed`.
+fn analyse(worker: &KvHandle, sample: usize) -> Vec<Event> {
+    worker
+        .commands
+        .send(KvCommand::Analyse {
+            query_id: QUERY_ID.fetch_add(1, Ordering::Relaxed),
+            sample,
+        })
+        .unwrap();
+    let mut events = Vec::new();
+    loop {
+        let event = worker.events.recv_timeout(QUERY_WITHIN).unwrap();
+        let ended = matches!(event, Event::QueryDone { .. } | Event::QueryFailed { .. });
+        events.push(event);
+        if ended {
+            return events;
+        }
+    }
+}
+
+/// How many times the scratch server ran `command` (as `INFO commandstats` names it, such as `scan`
+/// or `memory|usage`); 0 for a command it never ran.
+fn calls(command: &str) -> u64 {
+    let client = redis::Client::open(live_server().url()).unwrap();
+    let mut con = client.get_connection().unwrap();
+    let stats: String = redis::cmd("INFO")
+        .arg("commandstats")
+        .query(&mut con)
+        .unwrap();
+    let prefix = format!("cmdstat_{command}:calls=");
+    stats
+        .lines()
+        .find_map(|line| line.strip_prefix(prefix.as_str()))
+        .and_then(|rest| rest.split(',').next())
+        .and_then(|number| number.parse().ok())
+        .unwrap_or(0)
+}
+
+/// The number of keys the scratch server holds.
+fn dbsize(worker: &KvHandle) -> u64 {
+    match run(worker, "DBSIZE", false)
+        .iter()
+        .find_map(|event| match event {
+            Event::Rows { rows, .. } => rows.cell(0, 0).and_then(|cell| cell.parse().ok()),
+            _ => None,
+        }) {
+        Some(size) => size,
+        None => panic!("DBSIZE answered no number"),
+    }
+}
+
+/// The result sets of an analysis by their index.
+fn tables(events: Vec<Event>) -> Vec<(usize, mssql_ui::model::result::ResultSet)> {
+    events
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::Rows {
+                set_index, rows, ..
+            } => Some((set_index, rows)),
+            _ => None,
+        })
+        .collect()
+}
+
+// The largest key of a test set has to head the top-keys table, whatever order SCAN lists keys in,
+// and a key with an expiry has to show its seconds while one without shows "none": a TTL of -1
+// read as a number would empty the keys-without-TTL table.
+#[test]
+#[ignore]
+fn the_largest_key_of_a_test_set_ranks_first_in_the_analysis() {
+    let worker = connected(|_| {});
+    let prefix = "mssql-ui-test:analyse:";
+    let big = format!("{prefix}big");
+    let expiring = format!("{prefix}expiring");
+    seed(&worker, prefix, 30);
+    run(
+        &worker,
+        &format!("SETRANGE {big} 200000 x\nSETRANGE {expiring} 100000 x\nEXPIRE {expiring} 1000"),
+        true,
+    );
+
+    let found = tables(analyse(&worker, 10_000));
+    unseed(&worker, prefix, 30);
+    clear(&worker, &[big.as_str(), expiring.as_str()]);
+
+    let top = &found.iter().find(|(index, _)| *index == 2).unwrap().1;
+    assert_eq!(top.cell(0, 1), Some(big.as_str()));
+    assert_eq!(top.cell(0, 4), Some("none"));
+    assert_eq!(top.cell(1, 1), Some(expiring.as_str()));
+    let seconds: u64 = top.cell(1, 4).unwrap().parse().unwrap();
+    assert!((1..=1000).contains(&seconds), "{seconds} seconds to live");
+    let without_ttl = &found.iter().find(|(index, _)| *index == 4).unwrap().1;
+    assert_eq!(without_ttl.cell(0, 1), Some(big.as_str()));
+}
+
+// A sample smaller than the keyspace has to say "N of M keys" and that totals are extrapolated, has
+// to stop at N keys, and has to scan: a `KEYS *` would give the same tables but block a shared server.
+#[test]
+#[ignore]
+fn a_sample_smaller_than_the_keyspace_is_stated_and_scans_instead_of_keys() {
+    let worker = connected(|_| {});
+    let prefix = "mssql-ui-test:sampled:";
+    seed(&worker, prefix, 30);
+    let (scans, keys) = (calls("scan"), calls("keys"));
+
+    let found = tables(analyse(&worker, 10));
+    let (scanned, keyed) = (calls("scan"), calls("keys"));
+    let size = dbsize(&worker);
+    unseed(&worker, prefix, 30);
+
+    let summary = &found.iter().find(|(index, _)| *index == 0).unwrap().1;
+    assert!(summary.cell(0, 1).unwrap().contains("extrapolated"));
+    assert_eq!(
+        summary.cell(1, 1),
+        Some(format!("10 of {size} keys").as_str())
+    );
+    assert!(scanned > scans, "the analysis did not SCAN");
+    assert_eq!(keyed, keys, "the analysis sent KEYS");
+}
+
+// The flag is read between SCAN rounds and between pipelines: an analysis stopped once it is under
+// way has to fail with "cancelled" and stop asking the server what keys weigh, instead of reporting
+// a part of the keyspace as if it were all of it.
+#[test]
+#[ignore]
+fn a_cancelled_analysis_reports_cancelled_and_stops_asking() {
+    let worker = connected(|_| {});
+    let prefix = "mssql-ui-test:cancelled-analysis:";
+    seed(&worker, prefix, SEED_LIMIT);
+    let (scans, weighed) = (calls("scan"), calls("memory|usage"));
+
+    // The worker clears the flag when the analysis starts, so the flag goes up only once its first
+    // SCAN has gone out.
+    let answered = Arc::new(AtomicBool::new(false));
+    let raising = {
+        let cancel = Arc::clone(&worker.cancel);
+        let answered = Arc::clone(&answered);
+        std::thread::spawn(move || {
+            while calls("scan") == scans && !answered.load(Ordering::Relaxed) {
+                std::hint::spin_loop();
+            }
+            while !answered.load(Ordering::Relaxed) {
+                cancel.store(true, Ordering::Relaxed);
+                std::hint::spin_loop();
+            }
+        })
+    };
+    let events = analyse(&worker, 10_000);
+    answered.store(true, Ordering::Relaxed);
+    raising.join().unwrap();
+    let asked = calls("memory|usage") - weighed;
+    unseed(&worker, prefix, SEED_LIMIT);
+
+    assert_eq!(failure(&events), "cancelled");
+    assert!(asked < 10_000, "{asked} keys were weighed after the cancel");
+}
+
+// An analysis is a command that reopens a lost connection like a run or a scan: one that left the
+// dead socket in its slot failed every later command, and one that never reopened stayed failed.
+#[test]
+#[ignore]
+fn an_analysis_on_a_dropped_connection_marks_it_lost_and_the_next_one_reopens_it() {
+    let mut proxy = KillableProxy::start();
+    let worker = through(&proxy);
+
+    proxy.kill();
+    let failed = analyse(&worker, 100);
+    assert!(
+        failure(&failed).ends_with(LOST),
+        "the analysis does not find the connection lost: {failed:?}"
+    );
+
+    proxy.revive();
+    let events = analyse(&worker, 100);
+    assert!(
+        matches!(
+            events.as_slice(),
+            [
+                Event::Connected { .. },
+                Event::ContextChanged(_),
+                ..,
+                Event::QueryDone { .. }
+            ]
+        ),
+        "the analysis after the network came back did not reopen the connection: {events:?}"
+    );
+}
