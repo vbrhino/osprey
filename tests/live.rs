@@ -1730,3 +1730,89 @@ fn a_catalog_that_cannot_be_read_names_the_database_it_failed_to_read() {
         "the catalog of a database that is not there answered nothing: {event:?}"
     );
 }
+
+/// Sends one `Health` and returns the event that answers it.
+fn health(worker: &WorkerHandle) -> Event {
+    worker.commands.send(Command::Health).unwrap();
+    worker.events.recv_timeout(QUERY_WITHIN).unwrap()
+}
+
+/// The labels of the items of a `Health` event.
+fn health_labels(event: &Event) -> Vec<&str> {
+    match event {
+        Event::Health(health) => health.items.iter().map(|i| i.label.as_str()).collect(),
+        other => panic!("expected Health: {other:?}"),
+    }
+}
+
+// The figures are per current database: master and a user database must both answer the five
+// figures the DBA looks at first, or the pill shows nothing for the database being worked in.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn health_reports_uptime_disk_log_recovery_and_blocked_on_master_and_a_user_database() {
+    let worker = connected_worker();
+    create_live_database(&worker);
+
+    for database in ["master", LIVE_DATABASE] {
+        assert!(
+            matches!(use_database(&worker, database), Event::ContextChanged(_)),
+            "{database} could not be entered"
+        );
+        let event = health(&worker);
+        let labels = health_labels(&event);
+        for wanted in [
+            "Uptime",
+            "Disk",
+            "Log",
+            "Recovery model",
+            "Blocked requests",
+        ] {
+            assert!(
+                labels.iter().any(|label| label.starts_with(wanted)),
+                "{database} reports no {wanted}: {labels:?}"
+            );
+        }
+        let Event::Health(health) = &event else {
+            unreachable!()
+        };
+        assert!(
+            health.items.iter().all(|i| !i.value.starts_with("n/a")),
+            "sa can read every figure of {database}: {:?}",
+            health.items
+        );
+    }
+}
+
+// A login without VIEW SERVER STATE must still get the figures it may read: one refused query that
+// failed the whole read would leave the pill grey for every restricted login.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn a_figure_the_login_may_not_read_says_what_it_needs_and_the_others_still_report() {
+    const LOGIN: &str = "mssql_ui_live_health";
+    let keeper = connected_worker();
+    scratch_login(&keeper, LOGIN);
+
+    let worker = connected(ConnConfig {
+        user: LOGIN.to_owned(),
+        ..live_server()
+    });
+    let event = health(&worker);
+    drop_scratch_login(&keeper, LOGIN);
+
+    let Event::Health(health) = &event else {
+        panic!("expected Health: {event:?}");
+    };
+    let uptime = health.items.iter().find(|i| i.label == "Uptime").unwrap();
+    assert!(
+        uptime.value.starts_with("n/a (needs VIEW SERVER"),
+        "uptime of a login without server state: {uptime:?}"
+    );
+    assert!(
+        health
+            .items
+            .iter()
+            .any(|i| i.label == "Recovery model" && !i.value.starts_with("n/a")),
+        "the recovery model needs no permission: {:?}",
+        health.items
+    );
+}

@@ -54,6 +54,8 @@ pub enum Command {
         /// The database to read, named the way the server names it.
         database: String,
     },
+    /// Ask for the health of the server, answered with `Health` or `HealthFailed`.
+    Health,
     /// Close the current connection.
     Disconnect,
     /// End the DB thread.
