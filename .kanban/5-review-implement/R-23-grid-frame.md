@@ -44,3 +44,4 @@ As a user of wide tables and big text cells, I want scrolling to stay smooth, so
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-11 14:12 kanban-flow: implement on local
 - 2026-11-11 14:19 kanban-flow: STOPPED for the overseer: implement ended rc=4 (blocked)
+- 2026-11-11 overseer: block accepted as partial: grid_big_cells 29 → 0,3 ms (met); grid_wide_scroll p95 ~10–15 ms (8 not met: egui_extras per-cell cost); the rest needs own column state → Z-14. Merged by hand.

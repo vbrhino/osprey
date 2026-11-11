@@ -44,3 +44,4 @@ As the developer, I want the app to ask what an engine can do, so that a third e
 - 2026-11-11 12:31 kanban-flow: implement on local
 - 2026-11-11 14:07 kanban-flow: implement on local
 - 2026-11-11 14:14 kanban-flow: STOPPED for the overseer: no convergence after 3 rounds (architecture)
+- 2026-11-11 overseer: overrule the r3 architecture findings: conn_tree.rs is outside this card's boundary (tree choice → Z-03/R-19), the `Kind::Redis => kv, _ => sql` wildcards are R-12's scope; the rework sessions made no commits. Merged by hand; build green.
