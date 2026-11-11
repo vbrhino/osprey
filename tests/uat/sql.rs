@@ -88,7 +88,7 @@ fn a_read_only_production_profile_refuses_a_delete() {
     uat.wait_for("read-only connection: DELETE is not allowed", ANSWER);
     uat.shot("delete-refused");
 
-    uat.click("+");
+    uat.click("New tab");
     uat.click_editor();
     uat.type_text("SELECT COUNT(*) AS n FROM sales.orders WHERE id = 1");
     uat.key(egui::Key::Escape);
