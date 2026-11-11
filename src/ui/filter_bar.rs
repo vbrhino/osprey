@@ -14,6 +14,12 @@ const REMOVE_FILTER: &str = "Remove filter";
 /// Button that drops every filter.
 const CLEAR: &str = "Clear";
 
+/// What the search box shows while it is empty.
+const SEARCH_HINT: &str = "Search all fields";
+
+/// Width of the search box.
+const SEARCH_WIDTH: f32 = 220.0;
+
 /// Width of a chip's value box.
 const VALUE_WIDTH: f32 = 140.0;
 
@@ -64,19 +70,24 @@ pub fn operators(kind: ValueKind) -> &'static [FilterOp] {
     }
 }
 
-/// Draws one chip per filter, then Apply and Clear; `focus` is the chip whose value box takes the
-/// keyboard this frame. Returns the first thing the bar was asked for this frame, `None` when an
-/// empty bar drew nothing.
+/// Draws a search box when `search` is given, then one chip per filter, then Apply and Clear;
+/// `focus` is the chip whose value box takes the keyboard this frame. Enter in the search box asks
+/// to apply. Returns the first thing the bar was asked for this frame, `None` when a bar without
+/// filters or search drew nothing.
 pub fn show_filter_bar(
     ui: &mut egui::Ui,
     filters: &mut [Filter],
     focus: Option<usize>,
+    search: Option<&mut String>,
 ) -> Option<FilterBarAction> {
-    if filters.is_empty() {
+    if filters.is_empty() && search.is_none() {
         return None;
     }
     let mut asked: Option<FilterBarAction> = None;
     ui.horizontal_wrapped(|ui| {
+        if let Some(text) = search {
+            asked = asked.or(search_box(ui, text));
+        }
         theme::icon_label(ui, icons::FUNNEL, "Filter");
         for (index, filter) in filters.iter_mut().enumerate() {
             asked = asked.or(chip(ui, index, filter, focus == Some(index)));
@@ -88,6 +99,21 @@ pub fn show_filter_bar(
             asked.get_or_insert(FilterBarAction::Clear);
         }
     });
+    asked
+}
+
+/// Draws the search box; Enter in it asks to apply.
+fn search_box(ui: &mut egui::Ui, text: &mut String) -> Option<FilterBarAction> {
+    let mut asked = None;
+    theme::icon_label(ui, icons::MAGNIFYING_GLASS, "");
+    let typing = ui.add(
+        egui::TextEdit::singleline(text)
+            .hint_text(SEARCH_HINT)
+            .desired_width(SEARCH_WIDTH),
+    );
+    if typing.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+        asked = Some(FilterBarAction::Apply);
+    }
     asked
 }
 
@@ -195,6 +221,18 @@ mod tests {
         ctx: &egui::Context,
         events: Vec<egui::Event>,
     ) -> Drawn {
+        frame_with_search(filters, focus, None, ctx, events)
+    }
+
+    /// Like `frame`, with a search box over `search`.
+    fn frame_with_search(
+        filters: &mut [Filter],
+        focus: Option<usize>,
+        search: Option<&mut String>,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> Drawn {
+        let mut search = search;
         let mut asked = None;
         let output = ctx.run_ui(
             egui::RawInput {
@@ -206,7 +244,7 @@ mod tests {
                 events,
                 ..Default::default()
             },
-            |ui| asked = show_filter_bar(ui, filters, focus),
+            |ui| asked = show_filter_bar(ui, filters, focus, search.as_deref_mut()),
         );
         let painted = output
             .shapes
@@ -397,5 +435,36 @@ mod tests {
         frame(&mut filters, None, &ctx, key(egui::Key::A, "iets"));
 
         assert_eq!(filters[0].value, "");
+    }
+
+    // Enter in the search box runs the query: without it the words typed in it wait for a click,
+    // and a bar with no chips would draw no box at all.
+    #[test]
+    fn enter_in_the_search_box_asks_to_apply_with_the_text_set() {
+        let ctx = egui::Context::default();
+        let mut filters: Vec<Filter> = Vec::new();
+        let mut text = String::new();
+
+        let drawn = frame_with_search(&mut filters, None, Some(&mut text), &ctx, Vec::new());
+        let hint = drawn.center(SEARCH_HINT, 0);
+        frame_with_search(&mut filters, None, Some(&mut text), &ctx, click_at(hint));
+        frame_with_search(
+            &mut filters,
+            None,
+            Some(&mut text),
+            &ctx,
+            key(egui::Key::A, "ada"),
+        );
+        let asked = frame_with_search(
+            &mut filters,
+            None,
+            Some(&mut text),
+            &ctx,
+            key(egui::Key::Enter, ""),
+        )
+        .asked;
+
+        assert_eq!(text, "ada");
+        assert_eq!(asked, Some(FilterBarAction::Apply));
     }
 }

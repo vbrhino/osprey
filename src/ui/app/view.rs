@@ -496,7 +496,7 @@ impl App {
         let Some(table) = self.tabs.active().table.as_mut() else {
             return;
         };
-        match show_filter_bar(ui, &mut table.filters, focus) {
+        match show_filter_bar(ui, &mut table.filters, focus, None) {
             None => {}
             Some(FilterBarAction::Apply) => self.run_table_query(),
             Some(FilterBarAction::Remove(index)) => {
