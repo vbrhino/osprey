@@ -569,7 +569,9 @@ impl App {
                     self.explain_plan_with_ai(&plan);
                 }
             }
-            ResultsTab::Details if self.tabs.active().index.is_some() => self.show_index_details(ui),
+            ResultsTab::Details if self.tabs.active().index.is_some() => {
+                self.show_index_details(ui)
+            }
             ResultsTab::Details => match &self.tabs.active().details {
                 Some(Details::Ready(details)) => show_details(ui, details),
                 Some(Details::Failed(message)) => {

@@ -94,10 +94,7 @@ fn summary_set(settings: &Value, stats: &Value) -> ResultSet {
     let rows = [
         ("Documents", docs),
         ("Store size", size),
-        (
-            "Primary shards",
-            setting("index.number_of_shards", UNKNOWN),
-        ),
+        ("Primary shards", setting("index.number_of_shards", UNKNOWN)),
         ("Replicas", setting("index.number_of_replicas", UNKNOWN)),
         (
             "Refresh interval",
@@ -202,7 +199,10 @@ mod tests {
     fn sizes_are_human_readable_and_unknown_figures_read_n_a() {
         let stats = json!([{"docs.count": "42", "store.size": "1572864"}]);
         let sets = details_sets(&Value::Null, &Value::Null, &Value::Null, &stats);
-        assert_eq!(cells(&sets[0])[..2], [["Documents", "42"], ["Store size", "1.5 MiB"]]);
+        assert_eq!(
+            cells(&sets[0])[..2],
+            [["Documents", "42"], ["Store size", "1.5 MiB"]]
+        );
         assert_eq!(human_size(900), "900 B");
         let sets = details_sets(&Value::Null, &Value::Null, &Value::Null, &Value::Null);
         assert_eq!(cells(&sets[0])[1], ["Store size", "n/a"]);
@@ -236,11 +236,21 @@ mod tests {
         assert_eq!(
             cells(&sets[2]),
             vec![
-                vec!["open-orders", "shop-orders", r#"{"term":{"status":"open"}}"#, "1"],
+                vec![
+                    "open-orders",
+                    "shop-orders",
+                    r#"{"term":{"status":"open"}}"#,
+                    "1"
+                ],
                 vec!["orders", "shop-orders", "", ""],
             ]
         );
-        let none = details_sets(&Value::Null, &Value::Null, &json!({"i": {"aliases": {}}}), &Value::Null);
+        let none = details_sets(
+            &Value::Null,
+            &Value::Null,
+            &json!({"i": {"aliases": {}}}),
+            &Value::Null,
+        );
         assert_eq!(none[2].row_count(), 0);
     }
 }

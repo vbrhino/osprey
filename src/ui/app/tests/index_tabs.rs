@@ -458,3 +458,50 @@ fn clear_drops_the_chips_and_the_search_and_runs_the_bare_request() {
     assert_eq!(search_of(&mut app), IndexQuery::new(INDEX));
     assert_eq!(sent_since(&sent).0, [request(&IndexQuery::new(INDEX))]);
 }
+
+// Details asked again on every frame, or answered into the tab's hits instead of its Details slot.
+#[test]
+fn index_details_are_asked_once_and_filed_apart_from_the_hits() {
+    let (mut app, sent, events) = on_index_tab();
+    app.load_index_details();
+    app.load_index_details();
+    let asked: Vec<u64> = sent
+        .try_iter()
+        .filter_map(|command| match command {
+            EsCommand::IndexDetails { query_id, index } if index == INDEX => Some(query_id),
+            _ => None,
+        })
+        .collect();
+    let [query_id] = asked.as_slice() else {
+        panic!("one ask for the details: {asked:?}");
+    };
+
+    events
+        .send(Event::ResultStarted {
+            query_id: *query_id,
+            set_index: 0,
+            columns: vec![],
+        })
+        .expect("the set start");
+    events
+        .send(Event::Rows {
+            query_id: *query_id,
+            set_index: 0,
+            rows: typed_set(&[("property", "keyword")], &["Documents"]),
+        })
+        .expect("the set");
+    events
+        .send(Event::QueryDone {
+            query_id: *query_id,
+            elapsed: Duration::ZERO,
+            total_rows: 1,
+        })
+        .expect("the end");
+    app.drain_events();
+
+    assert!(matches!(
+        app.index_details.get(PROFILE, INDEX),
+        Some(index_details::IndexDetails::Ready(sets)) if sets.len() == 1
+    ));
+    assert_eq!(app.tabs.active().sets.len(), 1, "the hits stay alone");
+}

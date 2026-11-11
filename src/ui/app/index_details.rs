@@ -71,7 +71,8 @@ impl IndexDetailsStore {
             .by_index
             .iter_mut()
             .find(|((id, _), state)| {
-                *id == profile_id && matches!(state, IndexDetails::Loading(asked, _) if *asked == query_id)
+                *id == profile_id
+                    && matches!(state, IndexDetails::Loading(asked, _) if *asked == query_id)
             })
             .map(|(_, state)| state)
         else {
