@@ -3,6 +3,7 @@
 //! The order is a permutation of row indices; the arena of cell text is never reordered or copied,
 //! so a million rows cost one key per row and a `Vec<u32>`.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 
 use crate::model::result::ResultSet;
@@ -64,22 +65,36 @@ enum Key<'a> {
     Null,
     /// A cell of a Number column that read as a number.
     Number(f64),
-    /// Cell text: ignoring case in a Text column, by its bytes in any other, including the cells of a
+    /// Cell text: case-folded in a Text column, by its bytes in any other, including the cells of a
     /// Number column that did not parse.
-    Text(&'a str),
+    Text(Cow<'a, str>),
 }
 
-/// The key of every complete row of `col`: a Number column is parsed once per row, not per comparison.
+/// The key of every complete row of `col`: a Number column is parsed and a Text column is case-folded
+/// once per row, not per comparison.
 fn keys_of(rs: &ResultSet, col: usize, kind: ValueKind) -> Vec<Key<'_>> {
     (0..rs.row_count())
         .map(|row| match rs.cell(row, col) {
             None => Key::Null,
             Some(text) => match kind {
-                ValueKind::Number => text.parse::<f64>().map_or(Key::Text(text), Key::Number),
-                _ => Key::Text(text),
+                ValueKind::Number => text
+                    .parse::<f64>()
+                    .map_or(Key::Text(Cow::Borrowed(text)), Key::Number),
+                ValueKind::Text => Key::Text(folded(text)),
+                _ => Key::Text(Cow::Borrowed(text)),
             },
         })
         .collect()
+}
+
+/// Cell text of a Text column lowercased once: an ASCII row stays borrowed, its case folded by the
+/// comparison, a row with non-ASCII letters is lowercased into an owned `String`.
+fn folded(text: &str) -> Cow<'_, str> {
+    if text.is_ascii() {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(text.to_lowercase())
+    }
 }
 
 /// Order of two keys of a `kind` column: NULL first, then numbers in total order — so `NaN` and
@@ -92,16 +107,19 @@ fn compare(a: &Key<'_>, b: &Key<'_>, kind: ValueKind) -> Ordering {
         (Key::Number(x), Key::Number(y)) => x.total_cmp(y),
         (Key::Number(_), _) => Ordering::Less,
         (_, Key::Number(_)) => Ordering::Greater,
-        (Key::Text(x), Key::Text(y)) => {
-            if kind == ValueKind::Text {
-                x.chars()
-                    .flat_map(char::to_lowercase)
-                    .cmp(y.chars().flat_map(char::to_lowercase))
-            } else {
-                x.cmp(y)
-            }
-        }
+        (Key::Text(x), Key::Text(y)) => match kind {
+            ValueKind::Text => compare_folded(x, y),
+            _ => x.cmp(y),
+        },
     }
+}
+
+/// Order of two case-folded keys: their bytes with ASCII case folded, which is the whole Unicode fold
+/// of an ASCII row and a no-op on a row already lowercased when its key was made.
+fn compare_folded(a: &str, b: &str) -> Ordering {
+    a.bytes()
+        .map(|byte| byte.to_ascii_lowercase())
+        .cmp(b.bytes().map(|byte| byte.to_ascii_lowercase()))
 }
 
 #[cfg(test)]
@@ -244,6 +262,26 @@ mod tests {
         assert_eq!(
             sorted(&rs, &descending, 0),
             ["Cherry", "Banana", "apple", "appel"]
+        );
+    }
+
+    // a row folded once has to land where folding every comparison put it: an ASCII row compared by its
+    // raw bytes against a lowercased one puts `Bob` before `año` instead of after it.
+    #[test]
+    fn non_ascii_case_pairs_sort_like_folding_every_comparison() {
+        let rs = set(
+            &[("naam", "nvarchar")],
+            &["Zebra", "Élan", "élan", "Bob", "año"].map(Some),
+        );
+        let ascending = sort_order(&rs, 0, ValueKind::Text, false);
+        assert_eq!(
+            sorted(&rs, &ascending, 0),
+            ["año", "Bob", "Zebra", "Élan", "élan"]
+        );
+        let descending = sort_order(&rs, 0, ValueKind::Text, true);
+        assert_eq!(
+            sorted(&rs, &descending, 0),
+            ["Élan", "élan", "Zebra", "Bob", "año"]
         );
     }
 
