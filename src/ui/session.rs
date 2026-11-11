@@ -91,9 +91,9 @@ impl Session {
             Event::QueryFailed { query_id, message } if self.accepts(query_id) => {
                 self.status = Status::Failed(message);
             }
-            // The app routes these: the explorer, the database switch, the definitions, the plans
-            // and the completion catalog are not part of the session, and a result set is not: the
-            // tab that ran the query is where its sets appear.
+            // The app routes these: the explorer, the database switch, the definitions, the plans,
+            // the completion catalog and the key tree are not part of the session, and a result set
+            // is not: the tab that ran the query is where its sets appear.
             Event::ResultStarted { .. }
             | Event::Explored { .. }
             | Event::ExploreFailed { .. }
@@ -101,7 +101,9 @@ impl Session {
             | Event::Plan { .. }
             | Event::Definition { .. }
             | Event::DefinitionFailed { .. }
-            | Event::Catalog { .. } => {}
+            | Event::Catalog { .. }
+            | Event::KeysScanned { .. }
+            | Event::ScanFailed { .. } => {}
             // The worker keeps streaming to a query the UI replaced, and to one it gave up on —
             // it cannot know the UI stopped listening. Those events end here.
             Event::Rows { .. } | Event::QueryDone { .. } | Event::QueryFailed { .. } => {}

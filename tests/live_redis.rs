@@ -1,0 +1,782 @@
+//! Live tests against a Redis server named entirely by the environment: run with
+//! `REDIS_TEST_HOST=<host> REDIS_TEST_PORT=<port> REDIS_TEST_PASSWORD=<pw>` in front of
+//! `cargo test --test live_redis -- --ignored`. These tests write and delete keys, so the port has
+//! to name a scratch server, never the default one.
+
+use std::fmt::Write as _;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
+use std::time::Duration;
+
+use mssql_ui::conn::config::DbKey;
+use mssql_ui::db::catalog::Item;
+use mssql_ui::db::protocol::Event;
+use mssql_ui::kv::protocol::{KvCommand, KvConfig};
+use mssql_ui::kv::worker::{KvHandle, spawn};
+
+/// How long the server may take for one command.
+const QUERY_WITHIN: Duration = Duration::from_secs(10);
+/// How long the worker may stay silent after a query ended, which is how long its context event is
+/// given to arrive.
+const SILENCE: Duration = Duration::from_millis(300);
+/// The port Redis listens on by default: these tests write, so they never run against it.
+const DEFAULT_PORT: u16 = 6379;
+/// Keys one `MSET` or `UNLINK` line moves.
+const SEED_BATCH: usize = 1_000;
+/// Keys under one prefix for the scan that has to stop at the worker's limit of 10 000: enough that
+/// the limit is passed well before the cursor runs out.
+const SEED_LIMIT: usize = 12_000;
+/// Lines of `PING` the cancel test runs: enough that the flag lands long before the last one.
+const CANCEL_LINES: usize = 1_000;
+/// Keys under one prefix for the cancelled scan: enough rounds of `SCAN` that the flag lands between
+/// two of them.
+const SEED_CANCEL: usize = 5_000;
+/// Query ids: every query of this suite gets its own, so an event can be traced back to its query.
+static QUERY_ID: AtomicU64 = AtomicU64::new(1);
+
+/// The server these tests run against, named entirely by the environment: without one there is
+/// nothing to test, and a suite that skipped everything would read as one that passed.
+fn live_server() -> KvConfig {
+    let port = std::env::var("REDIS_TEST_PORT")
+        .expect("REDIS_TEST_PORT names the scratch Redis server these tests run against")
+        .parse::<u16>()
+        .expect("REDIS_TEST_PORT is not a port");
+    assert_ne!(
+        port, DEFAULT_PORT,
+        "REDIS_TEST_PORT names the default Redis port, which is not a scratch server"
+    );
+    KvConfig {
+        host: std::env::var("REDIS_TEST_HOST").unwrap_or_else(|_| "127.0.0.1".to_owned()),
+        port,
+        password: std::env::var("REDIS_TEST_PASSWORD")
+            .expect("REDIS_TEST_PASSWORD names the password of the scratch server"),
+        ..KvConfig::default()
+    }
+}
+
+/// A Redis thread with a live connection, set up as asked. A connect that fails is a failing test:
+/// these tests only run against a server that was named.
+fn connected(setup: impl FnOnce(&mut KvConfig)) -> KvHandle {
+    let mut cfg = live_server();
+    setup(&mut cfg);
+    let worker = spawn(|| {});
+    worker.commands.send(KvCommand::Connect(cfg)).unwrap();
+
+    let mut connected = false;
+    while let Ok(event) = worker.events.recv_timeout(QUERY_WITHIN) {
+        match event {
+            Event::Connected { .. } => connected = true,
+            Event::ContextChanged(_) if connected => break,
+            Event::ConnectFailed { message } => panic!("connecting failed: {message}"),
+            _ => {}
+        }
+    }
+    assert!(connected, "the connect never reached the server");
+    worker
+}
+
+/// Runs `script` as one query and returns its events, which end in `QueryDone` or `QueryFailed`.
+fn run(worker: &KvHandle, script: &str, allow_write: bool) -> Vec<Event> {
+    worker
+        .commands
+        .send(KvCommand::Execute {
+            query_id: QUERY_ID.fetch_add(1, Ordering::Relaxed),
+            script: script.to_owned(),
+            allow_write,
+        })
+        .unwrap();
+
+    let mut events = Vec::new();
+    loop {
+        let event = match worker.events.recv_timeout(QUERY_WITHIN) {
+            Ok(event) => event,
+            Err(RecvTimeoutError::Timeout) => panic!("no answer for {script}"),
+            Err(RecvTimeoutError::Disconnected) => panic!("the Redis thread went away"),
+        };
+        let ended = matches!(event, Event::QueryDone { .. } | Event::QueryFailed { .. });
+        events.push(event);
+        if ended {
+            break;
+        }
+    }
+    events
+}
+
+/// Runs `script` and keeps reading after it ended: a query that moved the session reports that
+/// behind its end event.
+fn run_moved(worker: &KvHandle, script: &str, allow_write: bool) -> Vec<Event> {
+    let mut events = run(worker, script, allow_write);
+    while let Ok(event) = worker.events.recv_timeout(SILENCE) {
+        events.push(event);
+    }
+    events
+}
+
+/// The events of a query as one line each: the set it opens with its columns, the rows it ships with
+/// their cells, and the end with its total. One comparison pins the order of the events, the numbers
+/// of the sets, the columns of each set and the rows the query counted.
+fn outline(events: &[Event]) -> Vec<String> {
+    events.iter().map(line_of).collect()
+}
+
+/// One event as the line [`outline`] draws it.
+fn line_of(event: &Event) -> String {
+    match event {
+        Event::ResultStarted {
+            set_index, columns, ..
+        } => format!(
+            "set {set_index} {}",
+            columns
+                .iter()
+                .map(|c| format!("{}:{}", c.name, c.type_name))
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        Event::Rows {
+            set_index, rows, ..
+        } => format!(
+            "rows {set_index} {}",
+            (0..rows.row_count())
+                .map(|row| (0..rows.columns().len())
+                    .map(|col| rows.cell(row, col).unwrap_or("<nil>"))
+                    .collect::<Vec<_>>()
+                    .join(","))
+                .collect::<Vec<_>>()
+                .join(" | ")
+        ),
+        Event::QueryDone { total_rows, .. } => format!("done {total_rows}"),
+        Event::QueryFailed { message, .. } => format!("failed {message}"),
+        Event::ContextChanged(DbKey { database, .. }) => format!("context {database}"),
+        other => format!("{other:?}"),
+    }
+}
+
+/// The message of the failure a query ended with; a query that ended any other way fails the test.
+fn failure(events: &[Event]) -> String {
+    match events.last() {
+        Some(Event::QueryFailed { message, .. }) => message.clone(),
+        other => panic!("the query did not fail, it ended in {other:?}"),
+    }
+}
+
+/// Puts `count` string keys under `prefix`, in lines of [`SEED_BATCH`] pairs.
+fn seed(worker: &KvHandle, prefix: &str, count: usize) {
+    for start in (0..count).step_by(SEED_BATCH) {
+        let mut line = String::from("MSET");
+        for n in start..(start + SEED_BATCH).min(count) {
+            let _ = write!(line, " {prefix}key{n} v");
+        }
+        assert!(
+            matches!(
+                run(worker, &line, true).last(),
+                Some(Event::QueryDone { .. })
+            ),
+            "{count} keys did not go in"
+        );
+    }
+}
+
+/// Deletes what [`seed`] put under `prefix`.
+fn unseed(worker: &KvHandle, prefix: &str, count: usize) {
+    for start in (0..count).step_by(SEED_BATCH) {
+        let mut line = String::from("UNLINK");
+        for n in start..(start + SEED_BATCH).min(count) {
+            let _ = write!(line, " {prefix}key{n}");
+        }
+        run(worker, &line, true);
+    }
+}
+
+/// Deletes the keys a test made by name, so the next run starts on an empty prefix.
+fn clear(worker: &KvHandle, keys: &[&str]) {
+    let script = format!("DEL {}", keys.join(" "));
+    assert!(
+        matches!(
+            run(worker, &script, true).last(),
+            Some(Event::QueryDone { .. })
+        ),
+        "{script} did not delete"
+    );
+}
+
+/// The answer of one scan of `prefix`.
+fn scan(worker: &KvHandle, prefix: &str) -> (Vec<Item>, bool) {
+    let request_id = QUERY_ID.fetch_add(1, Ordering::Relaxed);
+    worker
+        .commands
+        .send(KvCommand::Scan {
+            request_id,
+            prefix: prefix.to_owned(),
+        })
+        .unwrap();
+
+    match worker.events.recv_timeout(QUERY_WITHIN) {
+        Ok(Event::KeysScanned {
+            request_id: id,
+            prefix: scanned,
+            keys,
+            complete,
+        }) => {
+            assert_eq!(
+                id, request_id,
+                "the answer belongs to the folder that asked"
+            );
+            assert_eq!(scanned, prefix);
+            (keys, complete)
+        }
+        Ok(other) => panic!("the scan answered {other:?}"),
+        Err(error) => panic!("the scan never answered: {error}"),
+    }
+}
+
+// The status bar and the history key come from these two events: a version read from the wrong INFO
+// line, or a database named something other than `redis://host:port` and the index the URL opened,
+// files every query somewhere else.
+#[test]
+#[ignore]
+fn connect_names_the_server_and_the_database_it_opened() {
+    let cfg = live_server();
+    let cfg = KvConfig { db: 2, ..cfg };
+    let worker = spawn(|| {});
+    worker
+        .commands
+        .send(KvCommand::Connect(cfg.clone()))
+        .unwrap();
+
+    let mut server = None;
+    let mut context = None;
+    while let Ok(event) = worker.events.recv_timeout(QUERY_WITHIN) {
+        match event {
+            Event::Connected { server: name } => server = Some(name),
+            Event::ContextChanged(key) => context = Some(key),
+            Event::ConnectFailed { message } => panic!("connecting failed: {message}"),
+            _ => {}
+        }
+        if server.is_some() && context.is_some() {
+            break;
+        }
+    }
+
+    let info = info_server(&cfg);
+    let version = info
+        .split("redis_version:")
+        .nth(1)
+        .and_then(|rest| rest.lines().next())
+        .expect("the scratch server reports no redis_version")
+        .trim();
+    assert_eq!(
+        server.as_deref(),
+        Some(format!("Redis {version}").as_str()),
+        "the version line of an INFO reply carries other redis_ lines around it: {info}"
+    );
+    assert_eq!(
+        context,
+        Some(DbKey {
+            server_name: format!("redis://{}:{}", cfg.host, cfg.port),
+            database: "2".to_owned(),
+        })
+    );
+}
+
+/// The `INFO server` reply of the scratch server, read without the worker.
+fn info_server(cfg: &KvConfig) -> String {
+    let client = redis::Client::open(cfg.url()).unwrap();
+    let mut con = client.get_connection().unwrap();
+    redis::cmd("INFO").arg("server").query(&mut con).unwrap()
+}
+
+// A server that answers the first command with an error is not a connection: reporting it connected
+// leaves the bar saying one thing and every command answering NOAUTH.
+#[test]
+#[ignore]
+fn a_wrong_password_ends_the_connect() {
+    let cfg = live_server();
+    let worker = spawn(|| {});
+    worker
+        .commands
+        .send(KvCommand::Connect(KvConfig {
+            password: "not the password".to_owned(),
+            ..cfg
+        }))
+        .unwrap();
+
+    let event = worker.events.recv_timeout(QUERY_WITHIN).unwrap();
+    let Event::ConnectFailed { message } = event else {
+        panic!("the server took a wrong password and the UI was told {event:?}");
+    };
+    let words = message.to_uppercase();
+    assert!(
+        words.contains("PASS") || words.contains("AUTH"),
+        "the server's own words never reached the UI: {message}"
+    );
+}
+
+// A login no password was sent for is refused by the first command rather than by AUTH, so it is a
+// different error than the wrong password above and has to be recognised as one: a connection that
+// answers every command with NOAUTH is not a connection.
+#[test]
+#[ignore]
+fn a_missing_password_ends_the_connect() {
+    let cfg = live_server();
+    let worker = spawn(|| {});
+    worker
+        .commands
+        .send(KvCommand::Connect(KvConfig {
+            password: String::new(),
+            ..cfg
+        }))
+        .unwrap();
+
+    let event = worker.events.recv_timeout(QUERY_WITHIN).unwrap();
+    let Event::ConnectFailed { message } = event else {
+        panic!("the server asked for a password and the UI was told {event:?}");
+    };
+    assert!(
+        message.to_uppercase().contains("NOAUTH"),
+        "the server's refusal is not in its own words: {message}"
+    );
+}
+
+// `INFO` sits in the ACL categories `@slow` and `@dangerous`, so the natural account for a read-only
+// profile — `+@read` — is refused it. That may not cost the connection: every read command works,
+// only the version the status bar shows is missing.
+#[test]
+#[ignore]
+fn an_account_that_may_not_run_info_still_connects() {
+    let admin = connected(|_| {});
+    let reader = "mssql-ui-test-reader";
+    let key = "mssql-ui-test:info-not-allowed:key";
+
+    run(
+        &admin,
+        &format!("SET {key} readable\nACL SETUSER {reader} on >secret ~* -@all +@read"),
+        true,
+    );
+
+    let worker = spawn(|| {});
+    worker
+        .commands
+        .send(KvCommand::Connect(KvConfig {
+            user: reader.to_owned(),
+            password: "secret".to_owned(),
+            ..live_server()
+        }))
+        .unwrap();
+    let mut server = None;
+    while let Ok(event) = worker.events.recv_timeout(QUERY_WITHIN) {
+        match event {
+            Event::Connected { server: name } => server = Some(name),
+            Event::ContextChanged(_) if server.is_some() => break,
+            Event::ConnectFailed { message } => panic!("the reader was refused: {message}"),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        server.as_deref(),
+        Some("Redis"),
+        "INFO is not part of +@read, so there is no version to show"
+    );
+    assert_eq!(
+        outline(&run(&worker, &format!("GET {key}"), false)),
+        ["set 0 value:", "rows 0 readable", "done 1"],
+        "the account that may read everything cannot read"
+    );
+
+    run(&admin, &format!("ACL DELUSER {reader}"), true);
+    clear(&admin, &[key]);
+}
+
+// A GET and an HGETALL in one script are two sets, announced before their rows and numbered in order;
+// a blank line is no command, so it opens no set and costs the numbering nothing.
+#[test]
+#[ignore]
+fn get_and_hgetall_come_back_as_their_own_tables() {
+    let worker = connected(|_| {});
+    let key = "mssql-ui-test:get-and-hgetall:name";
+    let hash = "mssql-ui-test:get-and-hgetall:row";
+
+    run(
+        &worker,
+        &format!("SET {key} ada\nHSET {hash} name ada\nHSET {hash} city gent"),
+        true,
+    );
+    assert_eq!(
+        outline(&run(
+            &worker,
+            &format!("GET {key}\n\n   \nHGETALL {hash}"),
+            false
+        )),
+        [
+            "set 0 value:",
+            "rows 0 ada",
+            "set 1 field:,value:",
+            "rows 1 name,ada | city,gent",
+            "done 3",
+        ]
+    );
+
+    clear(&worker, &[key, hash]);
+}
+
+// A line the parser refuses ends the script: the user reading the grid cannot tell which of the
+// lines behind it ran, so none of them may.
+#[test]
+#[ignore]
+fn a_parse_error_ends_the_query_and_skips_the_rest_of_the_script() {
+    let worker = connected(|_| {});
+    let key = "mssql-ui-test:parse-error:key";
+
+    let lines = outline(&run(
+        &worker,
+        &format!("SET {key} one\nGET \"oops\nSET {key} two"),
+        true,
+    ));
+    assert_eq!(&lines[..2], ["set 0 value:", "rows 0 OK"], "line 1 ran");
+    assert!(lines[2].starts_with("failed"), "{}", lines[2]);
+    assert_eq!(
+        lines.len(),
+        3,
+        "a line behind the parse error ran: {lines:?}"
+    );
+
+    assert_eq!(
+        outline(&run(&worker, &format!("GET {key}"), false)),
+        ["set 0 value:", "rows 0 one", "done 1"],
+        "the line behind the parse error wrote anyway"
+    );
+    clear(&worker, &[key]);
+}
+
+// The gate is the only line Redis has: a refused command has to end the script, say so, and leave
+// the key it was aimed at as it was.
+#[test]
+#[ignore]
+fn a_read_only_refusal_skips_the_rest_of_the_script() {
+    let worker = connected(|_| {});
+    let key = "mssql-ui-test:read-only-refuses:key";
+    run(&worker, &format!("SET {key} before"), true);
+
+    let guarded = connected(|cfg| cfg.read_only = true);
+    let lines = outline(&run(
+        &guarded,
+        &format!("GET {key}\nSET {key} after\nGET {key}"),
+        false,
+    ));
+    assert_eq!(
+        &lines[..2],
+        ["set 0 value:", "rows 0 before"],
+        "the line before the refusal ran"
+    );
+    assert!(lines[2].starts_with("failed read-only"), "{}", lines[2]);
+    assert_eq!(lines.len(), 3, "a line behind the refusal ran: {lines:?}");
+
+    assert_eq!(
+        outline(&run(&guarded, &format!("GET {key}"), false)),
+        ["set 0 value:", "rows 0 before", "done 1"],
+        "the refused SET changed the key"
+    );
+    clear(&worker, &[key]);
+}
+
+// A command the gate lets through, answered by the server with an error, ends the script too, and
+// carries the server's own words to the UI rather than the driver's name for the kind of error.
+#[test]
+#[ignore]
+fn a_server_error_skips_the_rest_of_the_script() {
+    let worker = connected(|_| {});
+    let key = "mssql-ui-test:server-error:key";
+
+    let lines = outline(&run(
+        &worker,
+        &format!("SET {key} one\nGET\nSET {key} two"),
+        true,
+    ));
+    assert_eq!(&lines[..2], ["set 0 value:", "rows 0 OK"], "line 1 ran");
+    assert!(
+        lines[2].starts_with("failed ERR wrong number of arguments"),
+        "{}",
+        lines[2]
+    );
+    assert_eq!(lines.len(), 3, "a line behind the error ran: {lines:?}");
+
+    assert_eq!(
+        outline(&run(&worker, &format!("GET {key}"), false)),
+        ["set 0 value:", "rows 0 one", "done 1"],
+        "the line behind the error wrote anyway"
+    );
+    clear(&worker, &[key]);
+}
+
+// The override is for one Execute only: it lets that SET through, and the very next run of the same
+// line is refused again.
+#[test]
+#[ignore]
+fn the_write_override_lets_one_set_through() {
+    let worker = connected(|cfg| cfg.read_only = true);
+    let key = "mssql-ui-test:write-override:key";
+
+    assert_eq!(
+        outline(&run(&worker, &format!("SET {key} written"), true)),
+        ["set 0 value:", "rows 0 OK", "done 1"]
+    );
+    let message = failure(&run(&worker, &format!("SET {key} again"), false));
+    assert!(message.contains("read-only"), "{message}");
+    assert_eq!(
+        outline(&run(&worker, &format!("GET {key}"), false)),
+        ["set 0 value:", "rows 0 written", "done 1"]
+    );
+
+    clear(&worker, &[key]);
+}
+
+// A SELECT moves the session: the database the tab shows, and the database its next command runs in,
+// have to follow it, and the database left behind keeps its own keys.
+#[test]
+#[ignore]
+fn select_moves_the_session_and_the_context_the_ui_shows() {
+    let worker = connected(|_| {});
+    let key = "mssql-ui-test:select:key";
+
+    let lines = outline(&run_moved(
+        &worker,
+        &format!("SET {key} zero\nSELECT 3\nSET {key} three"),
+        true,
+    ));
+    assert!(
+        lines.contains(&"context 3".to_owned()),
+        "the UI is never told where the session went: {lines:?}"
+    );
+
+    assert_eq!(
+        outline(&run(
+            &worker,
+            &format!("GET {key}\nSELECT 0\nGET {key}"),
+            false
+        )),
+        [
+            "set 0 value:",
+            "rows 0 three",
+            "set 1 value:",
+            "rows 1 OK",
+            "set 2 value:",
+            "rows 2 zero",
+            "done 3",
+        ],
+        "db 3 and db 0 do not hold their own value"
+    );
+
+    clear(&worker, &[key]);
+    run(&worker, &format!("SELECT 3\nDEL {key}"), true);
+}
+
+// A query that failed part way can still have moved the session: the database the tab shows, and the
+// one its next query and the key tree run against, have to follow the connection.
+#[test]
+#[ignore]
+fn a_failing_line_after_a_select_still_reports_the_database() {
+    let worker = connected(|_| {});
+    let lines = outline(&run_moved(&worker, "SELECT 1\nNOSUCHCMD", false));
+
+    assert!(
+        lines.iter().any(|line| line.starts_with("failed")),
+        "the query did not fail: {lines:?}"
+    );
+    assert!(
+        !lines.iter().any(|line| line.starts_with("done")),
+        "the query ended as if every line had run: {lines:?}"
+    );
+    assert_eq!(
+        lines.last().map(String::as_str),
+        Some("context 1"),
+        "the session sits in db 1 while the UI still shows 0: {lines:?}"
+    );
+}
+
+// The flag is read between lines: a script the user stops has to end where it stands, not run its
+// remaining lines into the grid after the tab was told it was cancelled.
+#[test]
+#[ignore]
+fn a_cancelled_script_stops_at_the_line_it_reached() {
+    let worker = connected(|_| {});
+    worker
+        .commands
+        .send(KvCommand::Execute {
+            query_id: QUERY_ID.fetch_add(1, Ordering::Relaxed),
+            script: "PING\n".repeat(CANCEL_LINES),
+            allow_write: false,
+        })
+        .unwrap();
+
+    let mut sets = 0;
+    let mut end = None;
+    while let Ok(event) = worker.events.recv_timeout(QUERY_WITHIN) {
+        match event {
+            Event::Rows { .. } => {
+                sets += 1;
+                if sets == 1 {
+                    worker.cancel.store(true, Ordering::Relaxed);
+                }
+            }
+            Event::QueryDone { total_rows, .. } => {
+                end = Some(format!("done {total_rows}"));
+                break;
+            }
+            Event::QueryFailed { message, .. } => {
+                end = Some(format!("failed {message}"));
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    assert_eq!(
+        end.as_deref(),
+        Some("failed cancelled"),
+        "{sets} of {CANCEL_LINES} lines ran"
+    );
+    assert!(sets < CANCEL_LINES, "the script ran to its last line");
+}
+
+// The scan reads the flag between its rounds: a folder the user stopped has to say so, rather than
+// hand the tree a part of the keyspace that looks like the whole of it.
+#[test]
+#[ignore]
+fn a_cancelled_scan_reports_scan_failed() {
+    let worker = connected(|_| {});
+    let prefix = "mssql-ui-test:cancelled-scan:";
+    seed(&worker, prefix, SEED_CANCEL);
+
+    // The worker clears the flag when the scan starts, so a single raise can land before that clear
+    // and be swallowed: keep raising, from before the command goes out until the answer comes.
+    let answered = Arc::new(AtomicBool::new(false));
+    let raising = {
+        let cancel = Arc::clone(&worker.cancel);
+        let answered = Arc::clone(&answered);
+        std::thread::spawn(move || {
+            while !answered.load(Ordering::Relaxed) {
+                cancel.store(true, Ordering::Relaxed);
+                std::hint::spin_loop();
+            }
+        })
+    };
+    worker
+        .commands
+        .send(KvCommand::Scan {
+            request_id: 3,
+            prefix: prefix.to_owned(),
+        })
+        .unwrap();
+    let event = worker.events.recv_timeout(QUERY_WITHIN).unwrap();
+    answered.store(true, Ordering::Relaxed);
+    raising.join().unwrap();
+
+    match event {
+        Event::ScanFailed {
+            request_id: 3,
+            prefix: p,
+            message,
+        } => {
+            assert_eq!(p, prefix, "the answer belongs to the folder that asked");
+            assert_eq!(message, "cancelled");
+        }
+        other => panic!("the scan ran on: {other:?}"),
+    }
+    unseed(&worker, prefix, SEED_CANCEL);
+}
+
+// A folder lists exactly its own keys, sorted, each with the type the tree opens it with. The
+// sibling differs from the prefix by one character, so a scan that dropped its MATCH shows it.
+#[test]
+#[ignore]
+fn scan_lists_a_prefix_with_the_type_of_every_key() {
+    let worker = connected(|_| {});
+    let prefix = "mssql-ui-test:scan-of-a-prefix:";
+    let hash = format!("{prefix}b-hash");
+    let string = format!("{prefix}a-string");
+    let list = format!("{prefix}c-list");
+    let sibling = "mssql-ui-test:scan-of-a-prefix-x:outside";
+
+    run(
+        &worker,
+        &format!("SET {string} one\nHSET {hash} f v\nLPUSH {list} x\nSET {sibling} no"),
+        true,
+    );
+    let (keys, complete) = scan(&worker, prefix);
+    assert!(complete, "the cursor came back to 0");
+    assert_eq!(
+        keys,
+        [
+            Item {
+                name: string.clone(),
+                detail: "string".to_owned(),
+            },
+            Item {
+                name: hash.clone(),
+                detail: "hash".to_owned(),
+            },
+            Item {
+                name: list.clone(),
+                detail: "list".to_owned(),
+            },
+        ]
+    );
+
+    clear(
+        &worker,
+        &[string.as_str(), hash.as_str(), list.as_str(), sibling],
+    );
+}
+
+// A folder whose name holds a glob character is matched as written: an unescaped `*` turns into a
+// pattern that lists the keys of the folder next to it.
+#[test]
+#[ignore]
+fn a_prefix_holding_a_glob_character_is_matched_literally() {
+    let worker = connected(|_| {});
+    let prefix = r"mssql-ui-test:glob-escape:a*:";
+    let inside = format!("{prefix}x");
+    let neighbour = "mssql-ui-test:glob-escape:ab:x";
+
+    run(
+        &worker,
+        &format!("SET {inside} in\nSET {neighbour} out"),
+        true,
+    );
+    let (keys, complete) = scan(&worker, prefix);
+    assert!(complete, "the cursor came back to 0");
+    assert_eq!(
+        keys,
+        [Item {
+            name: inside.clone(),
+            detail: "string".to_owned(),
+        }],
+        "a folder named `a*:` is not the folder `ab:`"
+    );
+
+    clear(&worker, &[inside.as_str(), neighbour]);
+}
+
+// A scan stops at 10 000 keys and says the folder is not complete: a tree showing a partial folder
+// as the whole of it hides keys the user will never find.
+#[test]
+#[ignore]
+fn a_scan_that_reaches_the_limit_reports_an_incomplete_folder() {
+    let worker = connected(|_| {});
+    let prefix = "mssql-ui-test:scan-at-the-limit:";
+    seed(&worker, prefix, SEED_LIMIT);
+
+    let (keys, complete) = scan(&worker, prefix);
+    assert!(
+        !complete,
+        "the folder was reported complete at {} keys",
+        keys.len()
+    );
+    assert!(
+        keys.len() >= 10_000,
+        "the scan stopped after {} keys, below the limit",
+        keys.len()
+    );
+
+    unseed(&worker, prefix, SEED_LIMIT);
+}
