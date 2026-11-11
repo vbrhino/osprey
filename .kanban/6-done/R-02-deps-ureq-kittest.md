@@ -5,10 +5,10 @@ type: build
 complexity: mechanical
 depends_on: []
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -25,9 +25,9 @@ As the developer, I want the HTTP client and the UI test harness pinned, so that
 
 ## Acceptance criteria
 
-- [ ] `[dependencies]` gains exactly `ureq = { version = "=3.4.3", default-features = false, features = ["rustls"] }`
-- [ ] a new `[dev-dependencies]` section holds exactly `egui_kittest = { version = "=0.37.0", features = ["eframe", "snapshot", "wgpu"] }`
-- [ ] `cargo build`, clippy, fmt and `cargo test -q` green; `cargo tree -d -e normal | grep -i rustls` shows one rustls version (paste it in the report)
+- [x] `[dependencies]` gains exactly `ureq = { version = "=3.4.3", default-features = false, features = ["rustls"] }`
+- [x] a new `[dev-dependencies]` section holds exactly `egui_kittest = { version = "=0.37.0", features = ["eframe", "snapshot", "wgpu"] }`
+- [x] `cargo build`, clippy, fmt and `cargo test -q` green; `cargo tree -d -e normal | grep -i rustls` shows one rustls version (paste it in the report)
 
 ## Artifacts
 
@@ -43,3 +43,4 @@ As the developer, I want the HTTP client and the UI test harness pinned, so that
 - 2026-11-11 09:38 kanban-flow: implement on local
 - 2026-11-11 09:44 kanban-flow: implement on local
 - 2026-11-11 10:06 kanban-flow: facets accept after 1 round(s) on sonnet; merged; functional review: overseer
+- 2026-11-11 11:11 overseer: functional accept — one rustls; kittest dev-dep usable from examples and tests → 6-done
