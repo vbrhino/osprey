@@ -39,3 +39,4 @@ As a user who pasted `https://user:pass@host`, I want the password moved to the 
 - 2026-11-11 `1-requirement` — from the Fable fresh-eyes review of 2026-11-11.
 - 2026-11-11 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
+- 2026-11-11 22:43 kanban-flow: implement on sonnet
