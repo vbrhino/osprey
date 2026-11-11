@@ -8,6 +8,7 @@ use crate::db::catalog::Item;
 use crate::db::protocol::Event;
 use crate::es::protocol::EsCommand;
 use crate::ui::icons;
+use crate::ui::theme;
 
 /// Hint in the box that narrows the indices.
 const FILTER: &str = "filter indices";
@@ -270,12 +271,11 @@ fn show_row(
     match row {
         Row::Entry { item, open } => {
             ui.horizontal(|ui| {
-                let caret = if *open {
-                    icons::CARET_DOWN
+                let response = if *open {
+                    theme::icon_label(ui, icons::CARET_DOWN, "Collapse")
                 } else {
-                    icons::CARET_RIGHT
+                    theme::icon_label(ui, icons::CARET_RIGHT, "Expand")
                 };
-                let response = ui.add(egui::Label::new(caret).sense(egui::Sense::click()));
                 if response.clicked() {
                     *toggled = Some(item.name.clone());
                 }

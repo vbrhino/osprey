@@ -124,6 +124,16 @@ pub fn icon_button(ui: &mut Ui, icon: &str, name: &str) -> Response {
     response
 }
 
+/// A label showing only `icon`, named `name` for screen readers and tests, with `name` as hover
+/// text; it takes clicks, so a caret can toggle a row.
+pub fn icon_label(ui: &mut Ui, icon: &str, name: &str) -> Response {
+    let response = ui
+        .add(egui::Label::new(icon).sense(Sense::click()))
+        .on_hover_text(name);
+    response.widget_info(|| WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), name));
+    response
+}
+
 /// A rounded label with a fill tinted from `color` and text readable on it.
 pub fn pill(ui: &mut Ui, text: &str, color: Color32) -> Response {
     let text_color = pill_text_color(ui, color);
