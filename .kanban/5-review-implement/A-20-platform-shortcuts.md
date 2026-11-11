@@ -40,3 +40,4 @@ As a Mac user, I want Cmd+Enter, Cmd+P, Cmd+T, Cmd+W, so that the app feels nati
 - 2026-11-11 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-11 23:03 kanban-flow: implement on sonnet
+- 2026-11-11 23:08 kanban-flow: facets accept after 1 round(s) on sonnet; merged; functional review: overseer
