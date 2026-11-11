@@ -138,7 +138,13 @@ impl App {
         let ctx = ctx.clone();
         self.export = Some(Export::Running);
         std::thread::spawn(move || {
-            let _ = sender.send(export_outcome(&set, order.as_deref(), format, &table, &path));
+            let _ = sender.send(export_outcome(
+                &set,
+                order.as_deref(),
+                format,
+                &table,
+                &path,
+            ));
             ctx.request_repaint();
         });
     }

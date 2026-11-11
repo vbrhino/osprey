@@ -26,7 +26,9 @@ pub(super) struct Asking {
 
 /// What a sort thread reports back: the ask it answers, and the row order it found for it.
 pub(super) struct Answer {
+    /// The ask the thread was started for.
     asking: Asking,
+    /// Row order of that ask's set: display row `i` shows source row `order[i]`.
     order: Vec<u32>,
 }
 
@@ -65,24 +67,22 @@ impl App {
     }
 
     /// The direction the header of `col` cycles the tab on screen to, with the server type of that
-    /// column and a clone of the set to order; None when the tab streams its rows or has no such
-    /// column, and when it cycles its order off — which happens here, leaving nothing to compute.
+    /// column and a clone of the set to order; None when the tab streams its rows, has no such
+    /// column, or cycles its order off — which happens here, leaving nothing to compute.
     fn sort_request(&mut self, slot: ResultsTab, col: usize) -> Option<(bool, String, ResultSet)> {
         let tab = self.tabs.active();
         if matches!(tab.status, Status::Running { .. }) {
             return None;
         }
-        let descending = match tab.order.as_ref() {
-            Some(&(sorted, was_descending, _)) if sorted == col => !was_descending,
-            _ => false,
+        // the cycle: a column not sorted yet starts ascending, an ascending column turns around,
+        // a descending one turns the order off
+        let (descending, turning_off) = match tab.order.as_ref() {
+            Some(&(sorted, descending, _)) if sorted == col => (!descending, descending),
+            _ => (false, false),
         };
-        let Some(set) = set_of(tab, slot).cloned() else {
-            return None;
-        };
-        let Some(column) = set.columns().get(col) else {
-            return None;
-        };
-        if !descending {
+        let set = set_of(tab, slot).cloned()?;
+        let column = set.columns().get(col)?;
+        if turning_off {
             self.tabs.active().order = None;
             self.sort = None;
             return None;

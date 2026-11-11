@@ -569,5 +569,6 @@ mod gate;
 mod panels;
 mod plan;
 mod run;
+mod sort;
 mod table_tabs;
 mod tabs;
