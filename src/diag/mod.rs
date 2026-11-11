@@ -28,6 +28,26 @@ const BUNDLED: &[(Kind, &str, &str)] = &[
         include_str!("../../diagnostics/redis/config.redis"),
     ),
     (
+        Kind::Elastic,
+        "shards",
+        include_str!("../../diagnostics/elasticsearch/shards.es"),
+    ),
+    (
+        Kind::Elastic,
+        "allocation-explain",
+        include_str!("../../diagnostics/elasticsearch/allocation-explain.es"),
+    ),
+    (
+        Kind::Elastic,
+        "indices",
+        include_str!("../../diagnostics/elasticsearch/indices.es"),
+    ),
+    (
+        Kind::Elastic,
+        "nodes",
+        include_str!("../../diagnostics/elasticsearch/nodes.es"),
+    ),
+    (
         Kind::Mssql,
         "activity",
         include_str!("../../diagnostics/mssql/activity.sql"),
@@ -207,7 +227,9 @@ mod tests {
             ["Slow log", "Clients", "Command stats", "Configuration"]
         );
         assert_eq!(redis[2].delta_key.as_deref(), Some("command"));
-        assert_eq!(load(Kind::Elastic, None), []);
+        let elastic = load(Kind::Elastic, None);
+        let titles: Vec<&str> = elastic.iter().map(|d| d.title.as_str()).collect();
+        assert_eq!(titles, ["Shards", "Allocation explain", "Indices", "Nodes"]);
     }
 
     // a user script without a header still needs a name in the palette: an empty title gives a row

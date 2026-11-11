@@ -358,3 +358,25 @@ fn health_has_status_disk_and_heap() {
         );
     }
 }
+
+// The bundled diagnostics run on a read-only profile as they are, and the explain of a cluster
+// without unassigned shards is one message row, not a failed query.
+#[test]
+#[ignore]
+fn the_bundled_diagnostics_run_on_a_read_only_profile() {
+    let Some(mut config) = live_server() else {
+        return;
+    };
+    config.read_only = true;
+    let _index = TestIndex::new(&config, "diagnostics", &[r#"{"name":"a","total":1}"#]);
+    let (worker, _) = connected(&config);
+    for diagnostic in mssql_ui::diag::load(mssql_ui::engine::Kind::Elastic, None) {
+        let events = run(&worker, &diagnostic.text, false);
+        let last = events.last().unwrap();
+        assert!(
+            matches!(last, Event::QueryDone { total_rows, .. } if *total_rows > 0),
+            "{}: {last:?}",
+            diagnostic.title
+        );
+    }
+}

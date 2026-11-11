@@ -22,7 +22,7 @@ use crate::es::console::{Method, parse_console};
 use crate::es::health::assess;
 use crate::es::protocol::{EsCommand, EsConfig};
 use crate::es::readonly::check_read_only;
-use crate::es::reply::shape;
+use crate::es::reply::{no_unassigned_shards, shape};
 
 /// How long one request may take, connect to last byte, before it fails.
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -257,8 +257,11 @@ fn execute(
                     .as_deref()
                     .map(|body| (body, content_type(&req.path))),
             )?;
-            let body = success_json(&answer)?;
-            for set in shape(&req, &body) {
+            let sets = match no_unassigned_shards(&req.path, answer.status, &answer.body) {
+                Some(set) => vec![set],
+                None => shape(&req, &success_json(&answer)?),
+            };
+            for set in sets {
                 total_rows += set.row_count() as u64;
                 if !uplink.send(Event::ResultStarted {
                     query_id,
