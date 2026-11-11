@@ -23,7 +23,7 @@ fn a_saved_profile_is_listed_when_the_app_starts() {
         .save_profile(&profile(
             None,
             "clients",
-            "acerta",
+            "example",
             Environment::Acceptance,
             true,
         ))
@@ -31,7 +31,7 @@ fn a_saved_profile_is_listed_when_the_app_starts() {
 
     let (mut app, _sent, _events) = app_on_channels(Some(store), None);
 
-    assert!(shows(&mut app, "acerta"));
+    assert!(shows(&mut app, "example"));
 }
 
 // a query the history never saw is gone from the panel the moment its grid is replaced: the
@@ -113,7 +113,7 @@ fn connecting_a_profile_sends_its_configuration_and_keeps_no_password() {
     let saved = profile(
         Some(700),
         "clients",
-        "acerta",
+        "example",
         Environment::Acceptance,
         true,
     );
@@ -149,7 +149,7 @@ fn connecting_a_saved_profile_takes_its_password_from_the_keychain() {
         &profile(
             Some(701),
             "clients",
-            "acerta",
+            "example",
             Environment::Production,
             true,
         ),
@@ -202,7 +202,7 @@ fn a_keychain_that_fails_asks_the_password_and_keeps_it_for_reconnects() {
         &profile(
             Some(703),
             "clients",
-            "acerta",
+            "example",
             Environment::Production,
             true,
         ),
@@ -256,7 +256,7 @@ fn cancelling_the_password_prompt_connects_nothing_and_stores_nothing() {
         .push(751);
     save_profile(
         &mut app,
-        &profile(Some(751), "clients", "acerta", Environment::Test, true),
+        &profile(Some(751), "clients", "example", Environment::Test, true),
     );
     app.apply_tree_action(TreeAction::Connect(751));
 
@@ -275,7 +275,7 @@ fn a_working_keychain_never_opens_the_password_prompt() {
     seed_password(752, "secret");
     save_profile(
         &mut app,
-        &profile(Some(752), "clients", "acerta", Environment::Test, true),
+        &profile(Some(752), "clients", "example", Environment::Test, true),
     );
 
     app.apply_tree_action(TreeAction::Connect(752));
@@ -316,7 +316,7 @@ fn a_connect_failure_closes_its_link_and_is_shown_in_the_status_line() {
         &profile(
             Some(704),
             "clients",
-            "acerta",
+            "example",
             Environment::Acceptance,
             true,
         ),
@@ -357,7 +357,7 @@ fn disconnecting_retires_the_connected_profile_and_the_failure_before_it() {
         &profile(
             Some(705),
             "clients",
-            "acerta",
+            "example",
             Environment::Acceptance,
             true,
         ),
@@ -372,7 +372,7 @@ fn disconnecting_retires_the_connected_profile_and_the_failure_before_it() {
     app.drain_events();
     assert_eq!(
         link(&app).profile.name,
-        "acerta",
+        "example",
         "an open connection has a profile"
     );
 
@@ -399,7 +399,7 @@ fn the_bar_names_the_connected_profile_and_its_read_only_state() {
     link_mut(&mut app).profile = profile(
         Some(STORED_PROFILE),
         "clients",
-        "acerta",
+        "example",
         Environment::Acceptance,
         true,
     );
@@ -409,7 +409,7 @@ fn the_bar_names_the_connected_profile_and_its_read_only_state() {
         names(&drawn, "acc"),
         "the pill says the environment: {drawn:?}"
     );
-    assert!(names(&drawn, "clients / acerta"), "{drawn:?}");
+    assert!(names(&drawn, "clients / example"), "{drawn:?}");
     assert!(names(&drawn, READ_ONLY), "{drawn:?}");
     assert!(names(&drawn, icons::LOCK), "{drawn:?}");
 }
@@ -423,13 +423,13 @@ fn a_writable_profile_without_a_folder_is_named_without_the_chip() {
     link_mut(&mut app).profile = profile(
         Some(STORED_PROFILE),
         "",
-        "acerta",
+        "example",
         Environment::Acceptance,
         false,
     );
 
     let drawn = texts(|ui| app.show_connection(ui));
-    assert!(names(&drawn, "acerta"), "{drawn:?}");
+    assert!(names(&drawn, "example"), "{drawn:?}");
     assert!(
         !drawn.iter().any(|text| text == READ_ONLY),
         "a writable connection carries no chip"
@@ -448,8 +448,13 @@ fn a_writable_profile_without_a_folder_is_named_without_the_chip() {
 #[test]
 fn the_bar_names_the_database_its_queries_run_in() {
     let (mut app, _sent, events) = app_on_test_channels();
-    link_mut(&mut app).profile =
-        profile(Some(STORED_PROFILE), "", "acerta", Environment::Test, false);
+    link_mut(&mut app).profile = profile(
+        Some(STORED_PROFILE),
+        "",
+        "example",
+        Environment::Test,
+        false,
+    );
     link_mut(&mut app).session.server = Some("Microsoft SQL Server 2022".to_owned());
 
     let drawn = texts(|ui| app.show_connection(ui));
@@ -474,8 +479,13 @@ fn the_bar_names_the_database_its_queries_run_in() {
 fn the_bar_shows_the_server_line_in_weak_text() {
     let (mut app, _sent, _events) = app_on_test_channels();
     link_mut(&mut app).session.server = Some("Microsoft SQL Server 2022".to_owned());
-    link_mut(&mut app).profile =
-        profile(Some(STORED_PROFILE), "", "acerta", Environment::Test, false);
+    link_mut(&mut app).profile = profile(
+        Some(STORED_PROFILE),
+        "",
+        "example",
+        Environment::Test,
+        false,
+    );
 
     let drawn = colored(|ui| app.show_connection(ui));
     let server = drawn
@@ -498,7 +508,7 @@ fn the_bar_pills_the_environment_in_the_profile_colour() {
     let mut acc = profile(
         Some(STORED_PROFILE),
         "",
-        "acerta",
+        "example",
         Environment::Acceptance,
         false,
     );
@@ -531,7 +541,7 @@ fn only_a_production_profile_lines_the_bar_in_its_colour() {
     let mut prod = profile(
         Some(STORED_PROFILE),
         "",
-        "acerta",
+        "example",
         Environment::Production,
         true,
     );
@@ -575,7 +585,7 @@ fn only_a_production_profile_lines_the_bar_in_its_colour() {
         if environment == Environment::Production {
             continue;
         }
-        let mut other = profile(Some(STORED_PROFILE), "", "acerta", environment, true);
+        let mut other = profile(Some(STORED_PROFILE), "", "example", environment, true);
         other.color = prod.color;
         link_mut(&mut app).profile = other.clone();
         assert!(
@@ -670,7 +680,7 @@ fn a_keychain_that_refuses_a_password_says_so_and_keeps_the_profile() {
 fn saving_without_a_store_says_why_nothing_is_saved() {
     let (mut app, _sent, _events) = app_on_channels(None, Some(NOT_SAVED.to_owned()));
 
-    app.save(profile(None, "", "acerta", Environment::Test, true), None);
+    app.save(profile(None, "", "example", Environment::Test, true), None);
     assert!(status_says(&mut app, NOT_SAVED));
 
     app.delete(1);
@@ -688,7 +698,7 @@ fn a_fallback_store_leaves_the_keychain_of_the_real_store_alone() {
     seed_password(1, "the real password");
 
     app.save(
-        profile(None, "", "acerta", Environment::Test, true),
+        profile(None, "", "example", Environment::Test, true),
         Some("typed".to_owned()),
     );
 

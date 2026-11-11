@@ -541,7 +541,7 @@ fn on_exit_ends_every_db_thread() {
             let commands = handle.commands.clone();
             app.links.push(new_link(
                 handle,
-                profile(Some(*id), "", "acerta", Environment::Test, false),
+                profile(Some(*id), "", "example", Environment::Test, false),
             ));
             commands
         })

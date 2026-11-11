@@ -393,7 +393,7 @@ fn a_redis_command_sent_to_a_sql_connection_fails_the_tab() {
     let (sent, _events) = open_connection(
         &mut app,
         &workers,
-        profile(Some(7), "", "acerta", Environment::Test, false),
+        profile(Some(7), "", "example", Environment::Test, false),
     );
 
     connected_query(&mut app, "SELECT 1");

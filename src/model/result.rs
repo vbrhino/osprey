@@ -162,19 +162,19 @@ mod tests {
     #[test]
     fn cells_read_back_in_row_major_order() {
         let mut rs = ResultSet::new(columns(2));
-        for (id, naam) in [("1", "Rhino"), ("2", "日本語"), ("3", "héllo ✓")] {
+        for (id, naam) in [("1", "Alice"), ("2", "日本語"), ("3", "héllo ✓")] {
             push(&mut rs, Some(id));
             push(&mut rs, Some(naam));
         }
         assert_eq!(rs.columns(), columns(2));
         assert_eq!(rs.row_count(), 3);
         assert_eq!(rs.cell(0, 0), Some("1"));
-        assert_eq!(rs.cell(0, 1), Some("Rhino"));
+        assert_eq!(rs.cell(0, 1), Some("Alice"));
         assert_eq!(rs.cell(1, 0), Some("2"));
         assert_eq!(rs.cell(1, 1), Some("日本語"));
         assert_eq!(rs.cell(2, 0), Some("3"));
         assert_eq!(rs.cell(2, 1), Some("héllo ✓"));
-        assert_eq!(rs.text_bytes(), "1Rhino2日本語3héllo ✓".len());
+        assert_eq!(rs.text_bytes(), "1Alice2日本語3héllo ✓".len());
     }
 
     // a NULL and an empty string are both zero-length cells: only the null bit tells them apart,
