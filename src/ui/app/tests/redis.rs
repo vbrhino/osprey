@@ -93,6 +93,7 @@ fn command_kind(command: &KvCommand) -> &'static str {
         KvCommand::Connect(_) => "Connect",
         KvCommand::Execute { .. } => "Execute",
         KvCommand::Scan { .. } => "Scan",
+        KvCommand::Health => "Health",
         KvCommand::Disconnect => "Disconnect",
         KvCommand::Shutdown => "Shutdown",
     }

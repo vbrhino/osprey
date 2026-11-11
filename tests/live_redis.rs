@@ -12,6 +12,7 @@ use std::time::Duration;
 use mssql_ui::conn::config::DbKey;
 use mssql_ui::db::catalog::Item;
 use mssql_ui::db::protocol::Event;
+use mssql_ui::engine::health::Level;
 use mssql_ui::kv::protocol::{KvCommand, KvConfig};
 use mssql_ui::kv::worker::{KvHandle, spawn};
 
@@ -779,4 +780,27 @@ fn a_scan_that_reaches_the_limit_reports_an_incomplete_folder() {
     );
 
     unseed(&worker, prefix, SEED_LIMIT);
+}
+
+// Health is read from the real `INFO`: every figure the pill and its list promise has to come out
+// of a server's reply, and the read must not depend on the read-only gate.
+#[test]
+#[ignore]
+fn health_reports_memory_clients_uptime_persistence_and_keys() {
+    let worker = connected(|cfg| cfg.read_only = true);
+    worker.commands.send(KvCommand::Health).unwrap();
+
+    let health = match worker.events.recv_timeout(QUERY_WITHIN).unwrap() {
+        Event::Health(health) => health,
+        Event::HealthFailed(message) => panic!("health failed: {message}"),
+        _ => panic!("health was answered with another event"),
+    };
+    for label in ["Memory", "Clients", "Uptime", "Persistence", "Keys"] {
+        let item = health.items.iter().find(|item| item.label == label);
+        assert!(
+            item.is_some_and(|item| item.level != Level::Unknown),
+            "no readable {label} item in {:?}",
+            health.items
+        );
+    }
 }
