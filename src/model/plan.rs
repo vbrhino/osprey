@@ -97,6 +97,19 @@ pub struct Plan {
     pub roots: Vec<PlanNode>,
     /// The indexes the optimiser asked for, one per `MissingIndexGroup`.
     pub missing_indexes: Vec<MissingIndex>,
+    /// What the server reports about the plan as a whole.
+    pub properties: PlanProperties,
+}
+
+/// Facts about a whole plan that the operator tree does not carry; absent when the document omits them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PlanProperties {
+    /// Memory in KB the query was granted, or desired when no grant is recorded.
+    pub memory_grant_kb: Option<u64>,
+    /// Degree of parallelism of the plan.
+    pub dop: Option<u32>,
+    /// Version of the cardinality estimator that built the plan, e.g. 150.
+    pub ce_version: Option<u32>,
 }
 
 /// Parses showplan XML into one [`Plan`] per `StmtSimple`; invalid XML is an `Err`.
@@ -120,9 +133,162 @@ pub fn parse_showplan(xml: &str) -> Result<Vec<Plan>, String> {
                 total_cost: number(statement, "StatementSubTreeCost"),
                 roots,
                 missing_indexes: missing_indexes(statement),
+                properties: properties(statement),
             }
         })
         .collect())
+}
+
+/// The memory grant, degree of parallelism and estimator version of a statement.
+fn properties(statement: Node<'_, '_>) -> PlanProperties {
+    let query_plan = child(statement, "QueryPlan");
+    let memory = query_plan.and_then(|plan| child(plan, "MemoryGrantInfo"));
+    let kilobytes = |name: &str| {
+        memory
+            .and_then(|info| info.attribute(name))
+            .and_then(|value| value.parse::<u64>().ok())
+    };
+    PlanProperties {
+        memory_grant_kb: kilobytes("GrantedMemory")
+            .filter(|granted| *granted > 0)
+            .or_else(|| kilobytes("DesiredMemory"))
+            .or_else(|| kilobytes("SerialDesiredMemory")),
+        dop: query_plan
+            .and_then(|plan| plan.attribute("DegreeOfParallelism"))
+            .and_then(|value| value.parse().ok()),
+        ce_version: statement
+            .attribute("CardinalityEstimationModelVersion")
+            .and_then(|value| value.parse().ok()),
+    }
+}
+
+/// One line of a side-by-side comparison: the operators at the same position in both trees.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OperatorRow<'a> {
+    /// How deep the position sits in the tree; the top operators are 0.
+    pub depth: usize,
+    /// The operator of the left plan; None when only the right plan has this position.
+    pub left: Option<&'a PlanNode>,
+    /// The operator of the right plan; None when only the left plan has this position.
+    pub right: Option<&'a PlanNode>,
+    /// Whether the two differ in operator, object or warnings, or only one side has the position.
+    pub differs: bool,
+}
+
+/// One line of the property table of a comparison.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PropertyRow {
+    /// What is compared, e.g. `Cost`.
+    pub name: &'static str,
+    /// The value in the left plan, `-` when absent.
+    pub left: String,
+    /// The value in the right plan, `-` when absent.
+    pub right: String,
+    /// Whether the two values differ.
+    pub differs: bool,
+}
+
+/// Two plans set side by side.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlanDiff<'a> {
+    /// The operators of both trees in depth-first order, paired by position.
+    pub operators: Vec<OperatorRow<'a>>,
+    /// Cost, rows, memory grant, degree of parallelism and estimator version of both plans.
+    pub properties: Vec<PropertyRow>,
+}
+
+impl PlanDiff<'_> {
+    /// Whether the plans agree in every operator and every property.
+    pub fn is_identical(&self) -> bool {
+        !self.operators.iter().any(|row| row.differs)
+            && !self.properties.iter().any(|row| row.differs)
+    }
+}
+
+/// Sets two plans side by side. Operators are paired by position: the n-th child of a pair of
+/// operators meets the n-th child of the other, so an operator inserted early shifts the pairs
+/// behind it.
+pub fn diff_plans<'a>(left: &'a Plan, right: &'a Plan) -> PlanDiff<'a> {
+    let mut operators = Vec::new();
+    pair_siblings(&left.roots, &right.roots, 0, &mut operators);
+    let property = |name, left: Option<String>, right: Option<String>| {
+        let show = |value: Option<String>| value.unwrap_or_else(|| "-".to_owned());
+        let (left, right) = (show(left), show(right));
+        PropertyRow {
+            name,
+            differs: left != right,
+            left,
+            right,
+        }
+    };
+    let rows = |plan: &Plan| {
+        plan.roots
+            .iter()
+            .map(|root| root.estimated_rows)
+            .sum::<f64>()
+    };
+    let properties = vec![
+        property(
+            "Cost",
+            Some(format!("{:.4}", left.total_cost)),
+            Some(format!("{:.4}", right.total_cost)),
+        ),
+        property(
+            "Estimated rows",
+            Some(rows(left).round().to_string()),
+            Some(rows(right).round().to_string()),
+        ),
+        property(
+            "Memory grant (KB)",
+            left.properties.memory_grant_kb.map(|v| v.to_string()),
+            right.properties.memory_grant_kb.map(|v| v.to_string()),
+        ),
+        property(
+            "Degree of parallelism",
+            left.properties.dop.map(|v| v.to_string()),
+            right.properties.dop.map(|v| v.to_string()),
+        ),
+        property(
+            "Cardinality estimator",
+            left.properties.ce_version.map(|v| v.to_string()),
+            right.properties.ce_version.map(|v| v.to_string()),
+        ),
+    ];
+    PlanDiff {
+        operators,
+        properties,
+    }
+}
+
+/// Pairs `left[i]` with `right[i]` for every position and walks their children; a position only one
+/// side has yields the operators of its whole subtree against nothing.
+fn pair_siblings<'a>(
+    left: &'a [PlanNode],
+    right: &'a [PlanNode],
+    depth: usize,
+    rows: &mut Vec<OperatorRow<'a>>,
+) {
+    for index in 0..left.len().max(right.len()) {
+        let (l, r) = (left.get(index), right.get(index));
+        let differs = match (l, r) {
+            (Some(l), Some(r)) => {
+                l.physical_op != r.physical_op || l.object != r.object || l.warnings != r.warnings
+            }
+            _ => true,
+        };
+        rows.push(OperatorRow {
+            depth,
+            left: l,
+            right: r,
+            differs,
+        });
+        pair_siblings(
+            l.map_or(&[], |node| &node.children),
+            r.map_or(&[], |node| &node.children),
+            depth + 1,
+            rows,
+        );
+    }
 }
 
 /// The element names under the `Warnings` of a statement's `QueryPlan`, where the server puts the
@@ -768,5 +934,176 @@ mod tests {
             ["NoJoinPredicate", "MemoryGrantWarning"]
         );
         assert_eq!(plans[1].roots[0].warnings, ["ColumnsWithNoStatistics"]);
+    }
+
+    // two reads of the same plan must not cry difference, or every compare opens with noise
+    #[test]
+    fn identical_plans_have_no_differences() {
+        let plan = estimated_plan();
+        let again = estimated_plan();
+        let diff = diff_plans(&plan, &again);
+        assert!(diff.is_identical());
+    }
+
+    // a seek turned into a scan is the change the compare exists to show: only that pair may light up
+    #[test]
+    fn a_seek_against_a_scan_on_the_same_table_is_the_one_highlighted_pair() {
+        let scan = estimated_plan();
+        let seek = parse_showplan(&ESTIMATED.replacen(
+            "PhysicalOp=\"Clustered Index Scan\"",
+            "PhysicalOp=\"Clustered Index Seek\"",
+            1,
+        ))
+        .unwrap()
+        .remove(0);
+        let diff = diff_plans(&scan, &seek);
+        assert!(!diff.is_identical());
+        let differing: Vec<_> = diff.operators.iter().filter(|row| row.differs).collect();
+        assert_eq!(differing.len(), 1);
+        assert_eq!(
+            differing[0].left.map(|n| n.physical_op.as_str()),
+            Some("Clustered Index Scan")
+        );
+        assert_eq!(
+            differing[0].right.map(|n| n.physical_op.as_str()),
+            Some("Clustered Index Seek")
+        );
+        assert_eq!(
+            differing[0].left.and_then(|n| n.object.clone()),
+            differing[0].right.and_then(|n| n.object.clone())
+        );
+    }
+
+    // an operator one plan lacks must show against an empty side, with its subtree, not vanish
+    #[test]
+    fn operators_only_one_plan_has_stand_against_nothing() {
+        let full = estimated_plan();
+        let mut short = full.clone();
+        short.roots[0].children.truncate(1);
+        let diff = diff_plans(&full, &short);
+        let missing: Vec<_> = diff
+            .operators
+            .iter()
+            .filter(|row| row.right.is_none())
+            .collect();
+        assert_eq!(
+            missing.len(),
+            3,
+            "the nested loops and the two scans below it"
+        );
+        assert!(missing.iter().all(|row| row.differs));
+    }
+
+    /// One statement whose plan has `operator` as its only operator, with these extra parts.
+    fn statement_plan(
+        statement_attributes: &str,
+        query_plan: &str,
+        rows: u32,
+        extra: &str,
+    ) -> Plan {
+        parse_showplan(&format!(
+            r#"<ShowPlanXML xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan">
+                 <BatchSequence><Batch><Statements>
+                   <StmtSimple StatementText="q" StatementSubTreeCost="1" {statement_attributes}>
+                     <QueryPlan {query_plan}>
+                       <RelOp NodeId="0" PhysicalOp="Table Scan" LogicalOp="Table Scan"
+                              EstimateRows="{rows}" EstimatedTotalSubtreeCost="1" />
+                       {extra}
+                     </QueryPlan>
+                   </StmtSimple>
+                 </Statements></Batch></BatchSequence></ShowPlanXML>"#
+        ))
+        .unwrap()
+        .remove(0)
+    }
+
+    // the grant is what was granted, else what was desired, else the serial desire: a wrong order or
+    // a missing zero filter reports 0 KB for every estimated plan
+    #[test]
+    fn properties_are_read_from_the_places_the_server_puts_them() {
+        let grant = |info: &str| statement_plan("", "", 1, info).properties.memory_grant_kb;
+        assert_eq!(
+            grant(
+                r#"<MemoryGrantInfo GrantedMemory="512" DesiredMemory="900" SerialDesiredMemory="700" />"#
+            ),
+            Some(512)
+        );
+        assert_eq!(
+            grant(
+                r#"<MemoryGrantInfo GrantedMemory="0" DesiredMemory="900" SerialDesiredMemory="700" />"#
+            ),
+            Some(900)
+        );
+        assert_eq!(
+            grant(r#"<MemoryGrantInfo GrantedMemory="0" SerialDesiredMemory="700" />"#),
+            Some(700)
+        );
+        assert_eq!(grant(""), None);
+
+        let plan = statement_plan(
+            r#"CardinalityEstimationModelVersion="150""#,
+            r#"DegreeOfParallelism="4""#,
+            1,
+            "",
+        );
+        assert_eq!(plan.properties.dop, Some(4));
+        assert_eq!(plan.properties.ce_version, Some(150));
+    }
+
+    // every row of the property table must read its own value from the XML, not only cost and DOP
+    #[test]
+    fn parsed_properties_reach_the_property_table() {
+        let left = statement_plan(
+            r#"CardinalityEstimationModelVersion="120""#,
+            r#"DegreeOfParallelism="1""#,
+            1000,
+            r#"<MemoryGrantInfo GrantedMemory="100" />"#,
+        );
+        let right = statement_plan(
+            r#"CardinalityEstimationModelVersion="150""#,
+            r#"DegreeOfParallelism="4""#,
+            10,
+            r#"<MemoryGrantInfo GrantedMemory="200" />"#,
+        );
+        let diff = diff_plans(&left, &right);
+        let row = |name: &str| diff.properties.iter().find(|row| row.name == name).unwrap();
+        assert_eq!(
+            (
+                row("Estimated rows").left.as_str(),
+                row("Estimated rows").right.as_str()
+            ),
+            ("1000", "10")
+        );
+        assert_eq!(row("Memory grant (KB)").right, "200");
+        assert_eq!(row("Degree of parallelism").right, "4");
+        assert_eq!(row("Cardinality estimator").left, "120");
+        assert!(!row("Cost").differs);
+        assert_eq!(diff.properties.iter().filter(|row| row.differs).count(), 4);
+        assert!(
+            !diff_plans(&left, &left)
+                .properties
+                .iter()
+                .any(|row| row.differs)
+        );
+    }
+
+    // the same operator on another table, or with another warning, is a different plan
+    #[test]
+    fn a_changed_object_or_warning_marks_the_pair() {
+        let base = estimated_plan();
+        let mut other_table = base.clone();
+        other_table.roots[0].object = Some("[example].[dbo].[invoices]".to_owned());
+        let mut warned = base.clone();
+        warned.roots[0].warnings.push("SpillToTempDb".to_owned());
+
+        let marked = |other: &Plan| {
+            diff_plans(&base, other)
+                .operators
+                .iter()
+                .filter(|row| row.differs)
+                .count()
+        };
+        assert_eq!(marked(&other_table), 1);
+        assert_eq!(marked(&warned), 1);
     }
 }

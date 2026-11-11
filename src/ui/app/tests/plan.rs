@@ -1,6 +1,8 @@
 use super::super::export::{COPY, EXPORT};
+use super::super::plan_compare::CLOSE_COMPARE;
 use super::*;
 use crate::ui::icons;
+use crate::ui::plan_view::{DIFFERS, NO_DIFFERENCES};
 
 /// A showplan document of one statement: `op` over `object`, one batch.
 fn showplan(statement: &str, op: &str, object: &str) -> String {
@@ -895,4 +897,207 @@ fn the_dialogs_open_and_save_only_when_a_file_is_chosen() {
     std::fs::remove_file(plan_path("dialog.sqlplan")).ok();
     assert_eq!(app.tabs.saved().len(), tabs + 1);
     assert_eq!(app.tab, ResultsTab::Plan);
+}
+
+fn compared_file() -> Option<std::path::PathBuf> {
+    Some(plan_path("compared.sqlplan"))
+}
+
+// the plan of a run must compare with a file that was never connected to anything: a compare that
+// needs the file in a tab, or reads it as a second live plan, cannot answer "why did my query change".
+#[test]
+fn a_live_plan_compares_with_a_file_and_marks_what_differs() {
+    let (mut app, _sent, events) = app_on_test_channels();
+    let query_id = connected_query(&mut app, "SELECT id FROM dbo.orders");
+    events
+        .send(Event::Plan {
+            query_id,
+            xml: vec![showplan(
+                "SELECT id FROM dbo.orders",
+                "Table Scan",
+                "orders",
+            )],
+        })
+        .unwrap();
+    app.drain_events();
+    app.plan_files.dialog.open_file = compared_file;
+    let path = plan_path("compared.sqlplan");
+
+    std::fs::write(
+        &path,
+        showplan("SELECT id FROM dbo.orders", "Table Scan", "orders"),
+    )
+    .expect("the plan file");
+    app.compare_with_file();
+    let same = texts(|ui| app.show_results(ui));
+
+    std::fs::write(
+        &path,
+        showplan("SELECT id FROM dbo.orders", "Index Seek", "orders"),
+    )
+    .expect("the plan file");
+    app.compare_with_file();
+    let changed = texts(|ui| app.show_results(ui));
+    std::fs::remove_file(&path).ok();
+
+    assert!(names(&same, NO_DIFFERENCES), "{same:?}");
+    assert!(!names(&same, DIFFERS), "{same:?}");
+    assert!(!names(&changed, NO_DIFFERENCES), "{changed:?}");
+    assert!(names(&changed, DIFFERS), "{changed:?}");
+    assert!(changed.iter().any(|text| text.contains("Index Seek")));
+    assert_eq!(app.plan_error, None);
+}
+
+/// A connected app whose first tab holds the live plan of `Table Scan` over `orders`, shown on the
+/// Plan tab.
+fn app_with_live_plan() -> (App, Sender<Event>) {
+    let (mut app, _sent, events) = app_on_test_channels();
+    let query_id = connected_query(&mut app, "SELECT id FROM dbo.orders");
+    events
+        .send(Event::Plan {
+            query_id,
+            xml: vec![showplan(
+                "SELECT id FROM dbo.orders",
+                "Table Scan",
+                "orders",
+            )],
+        })
+        .unwrap();
+    events
+        .send(Event::QueryDone {
+            query_id,
+            elapsed: std::time::Duration::ZERO,
+            total_rows: 0,
+        })
+        .unwrap();
+    app.drain_events();
+    (app, events)
+}
+
+/// Writes a plan file of `Index Seek` over `orders` under `name` and returns its path.
+fn seek_file(name: &str) -> std::path::PathBuf {
+    let path = plan_path(name);
+    std::fs::write(
+        &path,
+        showplan("SELECT id FROM dbo.orders", "Index Seek", "orders"),
+    )
+    .expect("the plan file");
+    path
+}
+
+// the other half of "tabs or files": a plan opened in another tab must be the right-hand side, and
+// a document of that tab that no longer reads must not take the readable ones down with it.
+#[test]
+fn a_live_plan_compares_with_the_plans_of_another_tab() {
+    let (mut app, _events) = app_with_live_plan();
+    let live = app.tabs.active().id;
+    let path = seek_file("other-tab.sqlplan");
+    app.open_plan_file(&path);
+    std::fs::remove_file(&path).ok();
+    let other = app.tabs.active().id;
+    let seek = app.plan_files.documents[&other][0].clone();
+    app.plan_files.keep(other, vec![b"not xml".to_vec(), seek]);
+
+    app.tabs.select(0);
+    app.show_tab_results();
+    app.tab = ResultsTab::Plan;
+    assert_eq!(app.tabs.active().id, live);
+    app.compare_with_tab(other, "other".to_owned());
+    let drawn = texts(|ui| app.show_results(ui));
+
+    assert!(names(&drawn, DIFFERS), "{drawn:?}");
+    assert!(drawn.iter().any(|text| text.contains("Index Seek")));
+    assert!(drawn.iter().any(|text| text.contains("Table Scan")));
+}
+
+// a file that is no plan must not replace or clear the comparison on screen: the user would lose
+// the answer they were reading and get no reason
+#[test]
+fn an_unreadable_file_leaves_the_open_comparison_and_says_why() {
+    let (mut app, _events) = app_with_live_plan();
+    let path = seek_file("kept.sqlplan");
+    app.compare_with_path(&path);
+    std::fs::write(&path, "not xml").expect("the file");
+
+    app.compare_with_path(&path);
+    std::fs::remove_file(&path).ok();
+
+    let compare = app.plan_compare.as_ref().expect("the comparison stays");
+    assert_eq!(
+        compare.right.0,
+        "mssql-ui-plan-".to_owned() + &format!("{}-kept.sqlplan", std::process::id())
+    );
+    assert!(app.plan_error.is_some());
+}
+
+// zip would drop statements without a word; the user must be told that part was not compared
+#[test]
+fn statements_one_side_lacks_are_announced_not_dropped() {
+    let (mut app, _sent, events) = app_on_test_channels();
+    let query_id = connected_query(&mut app, "SELECT 1; SELECT 2");
+    events
+        .send(Event::Plan {
+            query_id,
+            xml: vec![
+                showplan("SELECT 1", "Table Scan", "orders"),
+                showplan("SELECT 2", "Table Scan", "orders"),
+            ],
+        })
+        .unwrap();
+    app.drain_events();
+    let path = seek_file("fewer.sqlplan");
+    app.compare_with_path(&path);
+    std::fs::remove_file(&path).ok();
+
+    let drawn = texts(|ui| app.show_results(ui));
+
+    assert!(
+        drawn
+            .iter()
+            .any(|text| text == "2 statements against 1: only the first 1 are compared"),
+        "{drawn:?}"
+    );
+}
+
+// a comparison left over from another tab or an earlier run would sit on top of the plan the user
+// is now looking at
+#[test]
+fn a_comparison_ends_when_another_tab_or_a_new_run_takes_over() {
+    let (mut app, _events) = app_with_live_plan();
+    let path = seek_file("stale.sqlplan");
+    app.compare_with_path(&path);
+    std::fs::remove_file(&path).ok();
+    assert!(app.plan_compare.is_some());
+
+    app.tabs.add();
+    app.show_tab_results();
+    assert!(app.plan_compare.is_none(), "another tab");
+
+    app.tabs.select(0);
+    app.show_tab_results();
+    app.tab = ResultsTab::Plan;
+    let path = seek_file("stale2.sqlplan");
+    app.compare_with_path(&path);
+    std::fs::remove_file(&path).ok();
+    assert!(app.plan_compare.is_some());
+    app.run("SELECT 2".to_owned());
+    assert!(app.plan_compare.is_none(), "a new run");
+}
+
+// closing the comparison must bring back the plain plan, or the user is stuck in the compare view
+#[test]
+fn closing_the_comparison_shows_the_plan_again() {
+    let (mut app, _events) = app_with_live_plan();
+    let path = seek_file("closed.sqlplan");
+    app.compare_with_path(&path);
+    std::fs::remove_file(&path).ok();
+
+    let ctx = egui::Context::default();
+    frame_of(|ui| app.show_results(ui), &ctx, Vec::new());
+    let close = text_center(&ctx, |ui| app.show_results(ui), CLOSE_COMPARE);
+    frame_of(|ui| app.show_results(ui), &ctx, press_and_release(close));
+
+    assert!(app.plan_compare.is_none());
+    let drawn = texts(|ui| app.show_results(ui));
+    assert!(!names(&drawn, CLOSE_COMPARE), "{drawn:?}");
 }

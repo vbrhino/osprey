@@ -1,6 +1,6 @@
 //! Drawing an execution plan tree.
 
-use crate::model::plan::{MissingIndex, Plan, PlanNode};
+use crate::model::plan::{MissingIndex, OperatorRow, Plan, PlanDiff, PlanNode, diff_plans};
 use crate::ui::icons;
 
 /// An actual row count this far above or below the estimate is drawn in red.
@@ -47,6 +47,87 @@ pub fn show_plan(ui: &mut egui::Ui, plan: &Plan) {
         show_node(ui, root, index, &view);
         index += size(root);
     }
+}
+
+/// Text of the line above a comparison whose plans agree everywhere.
+pub const NO_DIFFERENCES: &str = "No differences";
+
+/// Marks an operator pair that differs.
+pub const DIFFERS: &str = "≠";
+
+/// Draws two plans side by side: the property table, then the operators of both trees in pairs,
+/// differing pairs marked and in the warning colour. Plans that agree say so instead.
+pub fn show_compare(ui: &mut egui::Ui, left: &Plan, right: &Plan, names: [&str; 2]) {
+    let diff = diff_plans(left, right);
+    if diff.is_identical() {
+        ui.label(NO_DIFFERENCES);
+    }
+    show_properties(ui, &diff, names);
+    ui.separator();
+    egui::Grid::new(ui.scope_id().with("compare-operators"))
+        .striped(true)
+        .show(ui, |ui| {
+            ui.label("");
+            ui.strong(names[0]);
+            ui.strong(names[1]);
+            ui.end_row();
+            for row in &diff.operators {
+                show_pair(ui, row);
+            }
+        });
+}
+
+/// The property table of a comparison: one line per property, a differing one in the warning colour.
+fn show_properties(ui: &mut egui::Ui, diff: &PlanDiff<'_>, names: [&str; 2]) {
+    let warn = ui.visuals().warn_fg_color;
+    egui::Grid::new(ui.scope_id().with("compare-properties"))
+        .striped(true)
+        .show(ui, |ui| {
+            ui.label("");
+            ui.strong(names[0]);
+            ui.strong(names[1]);
+            ui.end_row();
+            for property in &diff.properties {
+                ui.label(property.name);
+                for value in [&property.left, &property.right] {
+                    let text = egui::RichText::new(value);
+                    ui.label(if property.differs {
+                        text.color(warn).strong()
+                    } else {
+                        text
+                    });
+                }
+                ui.end_row();
+            }
+        });
+}
+
+/// One line of the operator grid: the mark, then the operator of each plan.
+fn show_pair(ui: &mut egui::Ui, row: &OperatorRow<'_>) {
+    let warn = ui.visuals().warn_fg_color;
+    ui.label(if row.differs {
+        egui::RichText::new(DIFFERS).color(warn).strong()
+    } else {
+        egui::RichText::new("")
+    });
+    for side in [row.left, row.right] {
+        let text = side.map_or_else(
+            || "—".to_owned(),
+            |node| {
+                let object = node.object.as_deref().unwrap_or_default();
+                let indent = "    ".repeat(row.depth);
+                format!(
+                    "{indent}{} {object} · est {} rows · cost {:.4}",
+                    node.physical_op,
+                    rows(node.estimated_rows),
+                    node.subtree_cost
+                )
+            },
+        );
+        let text = egui::RichText::new(text).monospace();
+        ui.label(if row.differs { text.color(warn) } else { text });
+    }
+    ui.end_row();
 }
 
 /// One thing wrong with one operator, for the list above the tree.
@@ -317,6 +398,7 @@ mod tests {
             total_cost: 10.0,
             roots,
             missing_indexes: Vec::new(),
+            properties: Default::default(),
         }
     }
 
