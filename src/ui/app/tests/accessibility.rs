@@ -33,6 +33,18 @@ fn button_labels(root: egui_kittest::Node<'_>) -> Vec<String> {
         .collect()
 }
 
+/// What every button and label of `root` and its descendants is named: a button's label, a label's
+/// value. The text runs inside a label repeat its glyph and are no name of their own.
+fn all_labels(root: egui_kittest::Node<'_>) -> Vec<String> {
+    root.children_recursive()
+        .filter_map(|node| match node.accesskit_node().role() {
+            egui::Role::Button => node.accesskit_node().label(),
+            egui::Role::Label => node.accesskit_node().value(),
+            _ => None,
+        })
+        .collect()
+}
+
 /// A worker handle whose thread is not there: the connection of the fixture has a thread it never
 /// asks anything of.
 fn dead_handle() -> WorkerHandle {
@@ -53,6 +65,9 @@ fn dead_handle() -> WorkerHandle {
 fn app_with_every_button(cc: &mut eframe::CreationContext<'_>) -> App {
     let store = Store::open_in_memory().expect("in-memory store");
     seed_stored_profile(&store);
+    store
+        .save_profile(&profile(Some(2), "", "idle", Environment::Test, false))
+        .expect("a profile without a connection");
     let key = test_key("reporting");
     store
         .record_query(&key, "SELECT 1", 1)
@@ -72,7 +87,7 @@ fn app_with_every_button(cc: &mut eframe::CreationContext<'_>) -> App {
         .expect("the row is starred");
 
     let mut app = App::with_env(&cc.egui_ctx, store, fake_keychain());
-    let mut link = new_link(dead_handle(), stored_profile(Environment::Test, false));
+    let mut link = new_link(dead_handle(), stored_profile(Environment::Test, true));
     link.session.server = Some(SERVER.to_owned());
     link.session.context = Some(key);
     app.links.push(link);
@@ -143,5 +158,30 @@ fn the_settings_gear_is_found_by_its_name_and_opens_the_window() {
             .any(|node| node.accesskit_node().role() == egui::Role::Window
                 && node.accesskit_node().label().as_deref() == Some("Settings")),
         "the settings window is on the screen"
+    );
+}
+
+// A lock or a plug named by its glyph alone is read out as a private-use character: the tree of an
+// open, read-only profile has to name them by meaning, and no node of any role may be glyph-only.
+#[test]
+fn the_profile_tree_names_its_lock_and_plugs_by_meaning() {
+    let mut harness = harness();
+    harness.run_steps(3);
+
+    let labels = all_labels(harness.root());
+    for name in ["Read only", "Connected", "Not connected", "Filter"] {
+        assert!(
+            labels.iter().any(|label| label == name),
+            "{name} is a named node: {labels:?}"
+        );
+    }
+    let unnamed: Vec<&str> = labels
+        .iter()
+        .filter(|label| only_glyphs(label))
+        .map(String::as_str)
+        .collect();
+    assert!(
+        unnamed.is_empty(),
+        "nodes named only by a glyph: {unnamed:?}"
     );
 }

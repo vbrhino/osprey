@@ -186,13 +186,14 @@ fn show_profile(
         let name = ui.add(egui::Label::new(&profile.name).sense(egui::Sense::click()));
         theme::pill(ui, profile.environment.label(), profile_color(profile));
         if profile.cfg.read_only {
-            ui.label(icons::LOCK);
+            theme::icon_label(ui, icons::LOCK, "Read only");
         }
-        ui.label(if open {
-            icons::PLUGS_CONNECTED
+        let (plugs, state) = if open {
+            (icons::PLUGS_CONNECTED, "Connected")
         } else {
-            icons::PLUGS
-        });
+            (icons::PLUGS, "Not connected")
+        };
+        theme::icon_label(ui, plugs, state);
         name
     });
 

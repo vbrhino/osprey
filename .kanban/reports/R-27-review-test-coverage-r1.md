@@ -1,0 +1,17 @@
+# R-27 review — test-coverage, round 1
+
+Mutation check: replaced `response.on_hover_text(full).clicked()` with `response.clicked()` in `name_and_detail`; `a_row_is_labelled_with_the_full_name` still passed. Tree restored afterwards (`git status` clean).
+
+Findings:
+
+- src/ui/index_tree.rs:494 (`a_row_is_labelled_with_the_full_name`) — passes without the change. egui's AccessKit value of a truncated label is already the full text, so the test asserts pre-existing behaviour. The new `on_hover_text(full)` is not covered at all. A regression that drops the hover text or passes the wrong `full` (e.g. the icon-prefixed name, or `detail`) stays green. AC4 ("hover text and accessible label", tested) is not met. Fix: assert the hover text itself (hover the row with a pointer event and read the tooltip shapes/text), and assert that the `full` passed for an index row is `item.name` without the icon prefix.
+- src/ui/index_tree.rs:494 — also asserts `value().contains(..)` on any node. The node's value would also contain the name via the icon-prefixed label, so it cannot tell "full name" from "name cut to the width". Weak even as an a11y check.
+- src/es/worker.rs:~1000 (`list_indices_hides_dot_names_and_groups_aliases`) — the `_cat/count` fallback (`top_level_docs` returns `None` on a failed call, bad JSON or empty `count`, so the Lucene count stays) has no test. The fallback is an explicit design choice; breaking it (e.g. `?` on the error, so the whole listing fails) goes unnoticed. Add a case with a 500/empty answer from `_cat/count` and assert the `_cat/indices` count is kept.
+- src/es/worker.rs:~978 — the fake responses are consumed in sequence (indices, aliases, count). The count call now sits between the aliases call and the end, but `list_indices` issues it per index inside the loop, before the alias request is made in production order only if the fake queue is positional. The test does not assert the request paths (`/_cat/count/orders-1?format=json&h=count`), so a wrong path, a missing `encode_index`, or the count call going to the dotted index passes. Assert the recorded request path (the `_seen` handle is discarded) and add a second index to prove one call per listed index.
+- src/ui/editor.rs:881 — only Elastic is tested. AC1 names Redis too (`caps().explain == false`); the test sets the engine by `Kind`, but nothing proves the gate is the capability rather than `kind == Elastic`. Add `Kind::Redis`, or loop over every `Kind` and compare with `kind.caps().explain`, including `Mssql` → shown (the "still shown for SQL Server" half of the criterion is only implied by the default `explain: true`, not tested after `set_engine(Kind::Mssql)`).
+- src/ui/editor.rs:128 / src/ui/app/panels.rs:272 — switching a tab's editor from Elastic back to Mssql (or opening a new tab) must re-enable Explain; `set_engine` is called per frame so it works, but no test covers the reverse direction. Low risk, covered by the Mssql loop suggested above.
+- src/ui/app/tests/es.rs:373 (`the_es_bar_names_the_default_index_without_a_database_picker`) — the name says it asserts the weak default-index text, but it only asserts that a click on "orders" opens no picker; "shown as weak text" is not asserted (the label could be strong text and pass). The case where the default index is empty (nothing shown) is untested. The Redis side of the bar (`databases == false`) is untested. The SQL Server side (picker still there) is covered only by existing tests, not named here.
+
+VERDICT: rework
+
+KANBAN-DONE R-27

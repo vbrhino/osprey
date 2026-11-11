@@ -722,7 +722,7 @@ fn read_only_chip(ui: &mut egui::Ui, color: egui::Color32) {
         .inner_margin(egui::Margin::symmetric(CHIP_MARGIN_X, CHIP_MARGIN_Y))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(icons::LOCK);
+                theme::icon_label(ui, icons::LOCK, "Read only");
                 ui.label(RichText::new(READ_ONLY).strong());
             });
         });
