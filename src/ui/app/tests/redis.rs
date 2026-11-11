@@ -386,6 +386,21 @@ fn ctrl_p_still_opens_the_search_on_a_sql_tab() {
     );
 }
 
+// A tab of a Redis profile that was disconnected is still a Redis tab: caps read from the absent
+// link would answer SQL Server and put an AI panel over a buffer of Redis commands.
+#[test]
+fn a_disconnected_redis_tab_still_says_the_ai_does_not_work_there() {
+    let (mut app, workers) = app_on_kv_workers();
+    open_redis(&mut app, &workers, redis_profile(7, true, "0"));
+    app.disconnect_link(7);
+
+    let drawn = texts(|ui| app.show_ai_panel(ui));
+    assert!(
+        drawn.iter().any(|shown| shown == NO_AI_FOR_REDIS),
+        "the AI panel still says it does not work here: {drawn:?}"
+    );
+}
+
 // A Redis connection is closed on its own thread: routed through the SQL path the command is
 // dropped, and the window would say "not connected" over a Redis server that is still open.
 #[test]
