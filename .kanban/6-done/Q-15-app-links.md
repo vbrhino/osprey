@@ -5,10 +5,10 @@ type: build
 complexity: hard
 depends_on: [Q-13, Q-14]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -26,13 +26,13 @@ As a user, I want to keep several connections open and switch between them by sw
 
 ## Acceptance criteria
 
-- [ ] connecting profile B while A is open keeps A open; each has its own worker (tests spawn fakes through an injected spawner `Box<dyn FnMut() -> WorkerHandle>` in `with_worker`)
-- [ ] `drain_events` drains every link; rows of B's query land in B's tab while A's query runs (tested)
-- [ ] the connection bar, history, favorites, confirm-writes, catalog, completion, palette and AI context follow the active tab's link (tested: switching tabs switches the history list)
-- [ ] Run in a tab bound to a profile that is not open connects it first and runs when `Connected` arrives (tested)
-- [ ] the confirm and override dialogs remember the profile id and send to that link only (tested: switching tabs while the dialog is open still sends to the original link)
-- [ ] Disconnect closes only the active link; its tabs keep their results (`Tabs::disconnected`)
-- [ ] on exit every link's worker is shut down
+- [x] connecting profile B while A is open keeps A open; each has its own worker (tests spawn fakes through an injected spawner `Box<dyn FnMut() -> WorkerHandle>` in `with_worker`)
+- [x] `drain_events` drains every link; rows of B's query land in B's tab while A's query runs (tested)
+- [x] the connection bar, history, favorites, confirm-writes, catalog, completion, palette and AI context follow the active tab's link (tested: switching tabs switches the history list)
+- [x] Run in a tab bound to a profile that is not open connects it first and runs when `Connected` arrives (tested)
+- [x] the confirm and override dialogs remember the profile id and send to that link only (tested: switching tabs while the dialog is open still sends to the original link)
+- [x] Disconnect closes only the active link; its tabs keep their results (`Tabs::disconnected`)
+- [x] on exit every link's worker is shut down
 
 ## Artifacts
 
@@ -50,3 +50,4 @@ As a user, I want to keep several connections open and switch between them by sw
 - 2026-11-11 overseer: steered back to 4-implement; implementation committed, 5 tests and 4 clippy findings open (see brief, round 2).
 - 2026-11-11 03:39 kanban-flow: implement on local
 - 2026-11-11 04:47 kanban-flow: facets accept after 3 round(s) on local; merged; functional review: overseer
+- 2026-11-11 05:29 overseer: functional accept — links per profile, events drained per link, dialogs keep their profile, held run connects first, exit ends every worker; 808 unit + 43 live green → 6-done
