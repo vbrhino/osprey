@@ -529,6 +529,7 @@ mod tests {
             total_cost: 1.0,
             roots: Vec::new(),
             missing_indexes: Vec::new(),
+            properties: Default::default(),
         }
     }
 
