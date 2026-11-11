@@ -5,7 +5,7 @@ use crate::conn::config::DbKey;
 use crate::store::db::StoreError;
 use crate::store::favorites::TableRef;
 use crate::store::history::HistoryEntry;
-use crate::ui::explorer::ExplorerAction;
+use crate::ui::explorer::{ExplorerAction, select_top_sql};
 use crate::ui::history::HistoryAction;
 
 /// Queries the history panel asks the store for; the list is scrolled, never searched.
@@ -67,6 +67,17 @@ impl App {
         match action {
             ExplorerAction::Send(command) => self.send(command),
             ExplorerAction::InsertSql(sql) => self.tabs.active().editor.set_text(sql),
+            ExplorerAction::OpenTable {
+                database,
+                schema,
+                name,
+            } => {
+                // The rows of a table become a tab of their own later; until then the SELECT the
+                // tree would run is what reaches the editor.
+                let table = TableRef { schema, name };
+                let sql = select_top_sql(&database, &table);
+                self.tabs.active().editor.set_text(sql);
+            }
             ExplorerAction::ToggleFavorite { database, table } => {
                 self.toggle_favorite(&database, &table);
             }
