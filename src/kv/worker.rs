@@ -2,6 +2,7 @@
 //! script, shaping every reply into a result set, stopping a query the UI cancels, and scanning the
 //! keys of the key tree.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
@@ -627,7 +628,7 @@ fn analyse(
     uplink: Uplink<'_>,
 ) -> Result<Vec<ResultSet>, Failure> {
     let cancelled = || uplink.cancel.load(Ordering::Relaxed);
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     let mut keys: Vec<String> = Vec::new();
     let mut cursor = 0;
     loop {
@@ -680,9 +681,9 @@ fn usage_of(key: &str, replies: &[Value]) -> Option<KeyUsage> {
     let [kind, bytes, ttl] = replies else {
         return None;
     };
-    let kind: String = redis::from_redis_value(kind.clone()).ok()?;
-    let bytes: u64 = redis::from_redis_value(bytes.clone()).ok()?;
-    let ttl: i64 = redis::from_redis_value(ttl.clone()).ok()?;
+    let kind: String = redis::from_redis_value_ref(kind).ok()?;
+    let bytes: u64 = redis::from_redis_value_ref(bytes).ok()?;
+    let ttl: i64 = redis::from_redis_value_ref(ttl).ok()?;
     if kind == "none" || ttl == -2 {
         return None;
     }
@@ -902,6 +903,31 @@ mod tests {
         assert!(matches!(events[1], Event::ScanFailed { request_id: 2, .. }));
         assert!(matches!(events[2], Event::Disconnected));
         assert_eq!(notified.load(Ordering::Relaxed), 3);
+    }
+
+    // A key that expired between SCAN and the pipeline answers nil or "none"; weighing it as 0 bytes
+    // would rank a ghost, and a TTL of -1 read as a number would empty the no-TTL table.
+    #[test]
+    fn usage_of_drops_vanished_keys_and_maps_no_expiry_to_none() {
+        let reply = |kind: &str, bytes: Option<i64>, ttl: i64| {
+            [
+                Value::SimpleString(kind.to_owned()),
+                bytes.map_or(Value::Nil, Value::Int),
+                Value::Int(ttl),
+            ]
+        };
+        let kept = usage_of("a", &reply("hash", Some(64), -1)).unwrap();
+        assert_eq!(
+            (kept.kind.as_str(), kept.bytes, kept.ttl),
+            ("hash", 64, None)
+        );
+        assert_eq!(
+            usage_of("a", &reply("string", Some(8), 30)).unwrap().ttl,
+            Some(30)
+        );
+        assert_eq!(usage_of("a", &reply("none", None, -2)), None);
+        assert_eq!(usage_of("a", &reply("string", None, 30)), None);
+        assert_eq!(usage_of("a", &reply("string", Some(8), -2)), None);
     }
 
     // Shutdown has to leave the loop, or the thread and its connection outlive the window.

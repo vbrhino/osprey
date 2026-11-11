@@ -323,4 +323,68 @@ mod tests {
         assert_eq!(table.row_count(), 1);
         assert_eq!(cell(table, 0, 1), "forever");
     }
+
+    // The per-type table has to add bytes per type and scale both columns by the keyspace factor:
+    // 3 sampled of 6 keys doubles every figure.
+    #[test]
+    fn memory_per_type_sums_bytes_and_scales_both_columns() {
+        let usages = [
+            usage("a", "string", 10, None),
+            usage("b", "string", 30, None),
+            usage("c", "hash", 100, None),
+        ];
+        let kinds = &report(&usages, 6)[1];
+        assert_eq!(kinds.row_count(), 2);
+        let hash: Vec<_> = (0..5).map(|col| cell(kinds, 0, col)).collect();
+        assert_eq!(hash, ["hash", "1", "100", "2", "200"]);
+        let string: Vec<_> = (0..5).map(|col| cell(kinds, 1, col)).collect();
+        assert_eq!(string, ["string", "2", "40", "4", "80"]);
+    }
+
+    // Namespaces repeat the scaling of the types; a namespace table that showed sampled figures
+    // under an "extrapolated" header would understate every namespace.
+    #[test]
+    fn namespaces_scale_their_extrapolated_columns() {
+        let usages = [
+            usage("shop:1", "string", 10, None),
+            usage("shop:2", "string", 30, None),
+        ];
+        let spaces = &report(&usages, 8)[3];
+        let row: Vec<_> = (0..5).map(|col| cell(spaces, 0, col)).collect();
+        assert_eq!(row, ["shop:", "2", "40", "8", "160"]);
+    }
+
+    // Twenty-five keys must give twenty rows in each ranked table, or a big keyspace floods the grid.
+    #[test]
+    fn ranked_tables_stop_at_twenty_rows() {
+        let usages: Vec<_> = (0..25)
+            .map(|n| usage(&format!("ns{n}:key"), "string", n, None))
+            .collect();
+        let sets = report(&usages, 25);
+        for index in [2, 3, 4] {
+            assert_eq!(sets[index].row_count(), TOP, "table {index}");
+        }
+    }
+
+    // An empty database has nothing to scale: the division by the sample size must not panic and the
+    // summary must call the empty sample exact.
+    #[test]
+    fn an_empty_sample_reports_zero_and_exact() {
+        let summary = &report(&[], 0)[0];
+        assert!(cell(summary, 0, 1).contains("exact"));
+        assert_eq!(cell(summary, 1, 1), "0 of 0 keys");
+        assert!(cell(summary, 3, 1).starts_with("0 bytes"));
+    }
+
+    // The summary has to give the sampled memory and the keys without a TTL, sampled and scaled.
+    #[test]
+    fn the_summary_counts_sampled_memory_and_keys_without_a_ttl() {
+        let usages = [
+            usage("a", "string", 40, None),
+            usage("b", "string", 60, Some(9)),
+        ];
+        let summary = &report(&usages, 4)[0];
+        assert_eq!(cell(summary, 2, 1), "100 bytes");
+        assert_eq!(cell(summary, 4, 1), "1 sampled, 2 extrapolated");
+    }
 }

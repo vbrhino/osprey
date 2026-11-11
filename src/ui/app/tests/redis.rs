@@ -601,3 +601,43 @@ fn analyse_asks_the_redis_thread_for_the_default_sample() {
         "the tab shows the analysis as running"
     );
 }
+
+// A second click while the analysis runs must not start another: two scans of one connection would
+// answer under ids the tab has already moved past.
+#[test]
+fn analyse_on_a_busy_connection_sends_nothing() {
+    let (mut app, workers) = app_on_kv_workers();
+    let (sent, _events, _cancel) = open_redis(&mut app, &workers, redis_profile(7, true, "0"));
+    app.analyse();
+    sent.try_iter().for_each(drop);
+
+    app.analyse();
+
+    assert!(
+        sent.try_iter().next().is_none(),
+        "a second analysis went out"
+    );
+}
+
+// The Analyse button is drawn on Redis connections only, but the method is reachable from anywhere:
+// on a SQL connection it must send nothing.
+#[test]
+fn analyse_on_a_sql_connection_sends_nothing() {
+    let (mut app, workers) = app_on_workers(
+        Some(Store::open_in_memory().expect("in memory store")),
+        None,
+    );
+    let (sent, _events) = open_connection(
+        &mut app,
+        &workers,
+        profile(Some(7), "", "example", Environment::Test, false),
+    );
+    sent.try_iter().for_each(drop);
+
+    app.analyse();
+
+    assert!(
+        sent.try_iter().next().is_none(),
+        "the SQL thread was sent a command"
+    );
+}
