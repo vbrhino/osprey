@@ -505,3 +505,15 @@ fn a_new_query_forgets_the_cells_and_the_copy_failure() {
     assert!(app.cell.is_empty(), "a new query starts without cells");
     assert_eq!(app.copy_error, None, "and without a copy failure");
 }
+
+// the Copy as menu reading the wrong column, or ignoring the clicked one, pastes values of another column.
+#[test]
+fn copy_as_in_list_reads_the_clicked_column() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    app.tabs.active().sets = vec![sample_set()];
+    let ctx = egui::Context::default();
+    let output = ctx.run_ui(window_input(Vec::new()), |ui| {
+        app.copy_set_as(ui.ctx(), crate::model::copy_as::CopyAs::InList, 1);
+    });
+    assert_eq!(copied(output), "IN (N'two', N'four')");
+}

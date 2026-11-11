@@ -3,6 +3,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use crate::model::copy_as::{CopyAs, copy_as};
 use crate::model::export::{Format, export};
 use crate::model::result::ResultSet;
 use crate::sql::batch::split_batches;
@@ -174,6 +175,25 @@ impl App {
                 self.copy_error = Some(format!("the set is not on the clipboard: {error}"));
             }
         }
+    }
+    /// Puts the whole set on screen on the clipboard as `kind`, in the tab's row order; an `IN (...)`
+    /// list reads column `col`. A set too big for a clipboard is sent to Export instead.
+    pub(super) fn copy_set_as(&mut self, ctx: &egui::Context, kind: CopyAs, col: usize) {
+        let tab = self.tabs.active();
+        let Some(set) = set_of(tab, self.tab) else {
+            return;
+        };
+        let order = order_of(tab, self.sorted_slot, self.tab);
+        let rows = display_rows(set, order);
+        if rows > COPY_MAX_ROWS {
+            self.copy_error = Some(format!(
+                "{rows} rows is more than the clipboard takes: export the set instead"
+            ));
+            return;
+        }
+        let table = insert_table(self.query_sql.as_deref().unwrap_or_default());
+        self.copy_error = None;
+        ctx.copy_text(copy_as(set, order, kind, col, &table));
     }
     /// The viewer of the selected cell: a bottom panel the user resizes and closes, showing the cell
     /// of the set the results area draws, under the row order that set is shown in.
