@@ -60,6 +60,14 @@ const READ_FAMILY: &[&str] = &[
     "_xpack",
 ];
 
+/// Query parameters and `_sql`/`_query` body keys that make the cluster store or refresh something.
+const STATE_PARAMETERS: &[&str] = &[
+    "refresh",
+    "keep_on_completion",
+    "keep_alive",
+    "wait_for_completion_timeout",
+];
+
 /// Ok when `req` only reads; Elasticsearch has no rollback, so anything else is refused.
 pub fn check_read_only(req: &EsRequest) -> Result<(), Refused> {
     let (raw_path, query) = match req.path.split_once('?') {
@@ -85,11 +93,21 @@ pub fn check_read_only(req: &EsRequest) -> Result<(), Refused> {
             "with a .. segment leaves the base URL",
         ));
     }
-    if has_scroll(query) {
+    if has_parameter(query, "scroll") {
         return Err(refused(
             req.method,
             &path,
             "with scroll keeps a context on the server",
+        ));
+    }
+    if let Some(name) = STATE_PARAMETERS
+        .iter()
+        .find(|name| has_parameter(query, name))
+    {
+        return Err(refused(
+            req.method,
+            &path,
+            &format!("with {name} changes or keeps state on the server"),
         ));
     }
     let index_end = usize::from(segments.first() == Some(&"_all"));
@@ -104,6 +122,9 @@ pub fn check_read_only(req: &EsRequest) -> Result<(), Refused> {
         };
     };
     let endpoint = segments[at..].join("/");
+    if matches!(endpoint.as_str(), "_sql" | "_query") {
+        check_body(req, &path, &endpoint)?;
+    }
     if READ_ANY.iter().any(|entry| covers(&endpoint, entry)) {
         return Ok(());
     }
@@ -154,12 +175,41 @@ fn path_segments(path: &str) -> Vec<&str> {
         .collect()
 }
 
-/// Whether the query string carries a `scroll` parameter: a scroll context is state on the server.
-fn has_scroll(query: &str) -> bool {
+/// Whether the query string carries the parameter `wanted`, however its name is encoded.
+fn has_parameter(query: &str, wanted: &str) -> bool {
     query.split('&').any(|pair| {
         let name = pair.split('=').next().unwrap_or_default();
-        percent_decode(name).is_some_and(|name| name == "scroll")
+        percent_decode(name).is_some_and(|name| name == wanted)
     })
+}
+
+/// Ok when the JSON body of a `_sql` or `_query` request names no state-making key and, for `_sql`,
+/// no cursor; a body that is not a JSON object cannot be judged and is refused.
+fn check_body(req: &EsRequest, path: &str, endpoint: &str) -> Result<(), Refused> {
+    let Some(body) = req.body.as_deref().filter(|body| !body.trim().is_empty()) else {
+        return Ok(());
+    };
+    let Ok(serde_json::Value::Object(keys)) = serde_json::from_str::<serde_json::Value>(body)
+    else {
+        return Err(refused(
+            req.method,
+            path,
+            "has a body that is not a JSON object",
+        ));
+    };
+    let state_key = STATE_PARAMETERS
+        .iter()
+        .copied()
+        .chain((endpoint == "_sql").then_some("cursor"))
+        .find(|name| keys.contains_key(*name));
+    match state_key {
+        Some(name) => Err(refused(
+            req.method,
+            path,
+            &format!("with {name} in the body changes or keeps state on the server"),
+        )),
+        None => Ok(()),
+    }
 }
 
 /// `text` with every `%XX` replaced; None when an escape is not hex or the result is not UTF-8.
@@ -471,6 +521,96 @@ mod tests {
                 format!("read-only connection: {} {path} {why}", name(method))
             );
         }
+    }
+
+    // A `_sql` or `_query` body key that makes the server store a result or refresh must be refused
+    // like its query-string twin; `cursor` pages through a result the server kept.
+    #[test]
+    fn a_state_making_body_key_of_sql_or_query_is_refused() {
+        for (path, key) in [
+            ("/_sql", "refresh"),
+            ("/_sql", "keep_on_completion"),
+            ("/_sql", "keep_alive"),
+            ("/_sql", "wait_for_completion_timeout"),
+            ("/_sql", "cursor"),
+            ("/_query", "refresh"),
+            ("/_query", "keep_on_completion"),
+            ("/_query", "keep_alive"),
+            ("/_query", "wait_for_completion_timeout"),
+        ] {
+            let body = format!("{{\"query\": \"SELECT 1\", \"{key}\": \"1m\"}}");
+            let req = EsRequest {
+                method: Method::Post,
+                path: path.to_owned(),
+                body: Some(body),
+            };
+            assert_eq!(
+                check_read_only(&req)
+                    .expect_err("the gate must refuse this request")
+                    .to_string(),
+                format!(
+                    "read-only connection: POST {path} with {key} in the body changes or keeps state on the server"
+                )
+            );
+        }
+        let plain = EsRequest {
+            method: Method::Post,
+            path: "/_sql?format=txt".to_owned(),
+            body: Some("{\"query\": \"SELECT 1\", \"fetch_size\": 10}".to_owned()),
+        };
+        assert!(check_read_only(&plain).is_ok());
+        let cursor_in_query = EsRequest {
+            method: Method::Post,
+            path: "/_query".to_owned(),
+            body: Some("{\"query\": \"FROM a\", \"cursor\": 1}".to_owned()),
+        };
+        assert!(check_read_only(&cursor_in_query).is_ok());
+    }
+
+    // A body that cannot be parsed could hide a state key from the gate.
+    #[test]
+    fn a_sql_body_that_is_not_a_json_object_is_refused() {
+        for body in ["SELECT 1", "[1]", "{\"query\":"] {
+            let req = EsRequest {
+                method: Method::Post,
+                path: "/_sql".to_owned(),
+                body: Some(body.to_owned()),
+            };
+            assert_eq!(
+                check_read_only(&req)
+                    .expect_err("the gate must refuse this request")
+                    .to_string(),
+                "read-only connection: POST /_sql has a body that is not a JSON object"
+            );
+        }
+    }
+
+    // A state parameter in the query string stores or refreshes whatever endpoint it rides on, and its
+    // name can arrive percent-encoded.
+    #[test]
+    fn a_state_making_query_parameter_is_refused() {
+        for (path, name) in [
+            ("/_sql?refresh=true", "refresh"),
+            ("/orders/_doc/1?refresh=true", "refresh"),
+            ("/orders/_mget?refresh", "refresh"),
+            ("/_sql?keep_on_completion=true", "keep_on_completion"),
+            ("/_query?keep_alive=1d", "keep_alive"),
+            (
+                "/_sql?wait_for_completion_timeout=1s",
+                "wait_for_completion_timeout",
+            ),
+            ("/_sql?format=txt&%72efresh=true", "refresh"),
+        ] {
+            let endpoint = path.split('?').next().unwrap_or_default();
+            assert_eq!(
+                refusal(Method::Post, path),
+                format!(
+                    "read-only connection: POST {endpoint} with {name} changes or keeps state on the server"
+                ),
+                "{path} must be refused"
+            );
+        }
+        assert!(check_read_only(&request(Method::Post, "/_sql?refreshed=1")).is_ok());
     }
 
     fn request(method: Method, path: &str) -> EsRequest {
