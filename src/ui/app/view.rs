@@ -433,7 +433,11 @@ impl App {
     pub(super) fn show_results(&mut self, ui: &mut egui::Ui) {
         self.show_tab_results();
         self.sync_table_tab();
-        self.show_table_filter_bar(ui);
+        // the bar scrolls on its own: a chip row wider than the results area would widen it, and the
+        // grid below would count its right-hand columns as shown, out of reach of its scroll bar.
+        egui::ScrollArea::horizontal()
+            .id_salt("filter bar")
+            .show(ui, |ui| self.show_table_filter_bar(ui));
         let slots = self.result_slots();
         if slots.is_empty() {
             return;
