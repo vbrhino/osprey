@@ -97,6 +97,8 @@ pub enum EsCommand {
         /// The index or alias whose fields to list.
         index: String,
     },
+    /// Ask for the health of the cluster, answered with `Health` or `HealthFailed`.
+    Health,
     /// Forget the cluster.
     Disconnect,
     /// End the Elasticsearch thread.

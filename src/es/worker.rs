@@ -15,7 +15,9 @@ use ureq::tls::TlsConfig;
 use crate::conn::config::DbKey;
 use crate::db::catalog::Item;
 use crate::db::protocol::Event;
+use crate::engine::health::Health;
 use crate::es::console::{Method, parse_console};
+use crate::es::health::assess;
 use crate::es::protocol::{EsCommand, EsConfig};
 use crate::es::readonly::check_read_only;
 use crate::es::reply::shape;
@@ -33,6 +35,12 @@ const ERROR_EXCERPT: usize = 300;
 const CANCELLED: &str = "cancelled";
 /// What the UI is told about a command with no cluster to run on.
 const NOT_CONNECTED: &str = "not connected";
+/// The cluster status, node count and unassigned shards.
+const CLUSTER_HEALTH: &str = "/_cluster/health";
+/// The disk use per node, sizes in bytes.
+const CAT_ALLOCATION: &str = "/_cat/allocation?format=json&bytes=b";
+/// The JVM heap use per node.
+const NODES_JVM: &str = "/_nodes/stats/jvm";
 /// The index tree's list of indices.
 const CAT_INDICES: &str = "/_cat/indices?format=json&h=index,health,docs.count&s=index";
 /// The index tree's list of aliases.
@@ -168,6 +176,13 @@ fn handle(cmd: EsCommand, cluster: &mut Option<Cluster>, uplink: Uplink<'_>) -> 
             };
             uplink.send(listed(request_id, Some(index), answer))
         }
+        EsCommand::Health => uplink.send(match cluster.as_ref() {
+            None => Event::HealthFailed(NOT_CONNECTED.to_owned()),
+            Some(open) => match read_health(open) {
+                Ok(health) => Event::Health(health),
+                Err(message) => Event::HealthFailed(message),
+            },
+        }),
         EsCommand::Disconnect => {
             *cluster = None;
             uplink.send(Event::Disconnected)
@@ -269,6 +284,19 @@ fn execute(
         }),
         Err(message) => uplink.send(Event::QueryFailed { query_id, message }),
     }
+}
+
+/// The three health calls, judged; a call that fails leaves its figures `n/a`, and only when all
+/// three fail is the first failure the answer.
+fn read_health(open: &Cluster) -> Result<Health, String> {
+    let call =
+        |path: &str| send(open, http::Method::GET, path, None).and_then(|a| success_json(&a));
+    let answers = [CLUSTER_HEALTH, CAT_ALLOCATION, NODES_JVM].map(call);
+    if let [Err(message), Err(_), Err(_)] = &answers {
+        return Err(message.clone());
+    }
+    let [health, allocation, nodes] = answers.map(|a| a.unwrap_or(Value::Null));
+    Ok(assess(&health, &allocation, &nodes))
 }
 
 /// The indices, then the aliases, of the cluster, as the index tree lists them; names starting with
@@ -527,6 +555,7 @@ fn encode_index(index: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::health::Level;
     use std::io::{Read as _, Write as _};
     use std::net::TcpListener;
     use std::sync::atomic::AtomicUsize;
@@ -629,6 +658,46 @@ mod tests {
         events_until(&worker, |e| matches!(e, Event::ContextChanged(_)));
         seen.recv_timeout(ANSWER_WITHIN).unwrap();
         (worker, seen)
+    }
+
+    // One refused call (a login without the monitor privilege) must blank its own figures, not fail the
+    // whole health; the three GETs go out in the order the figures need.
+    #[test]
+    fn health_turns_a_failing_call_into_an_na_item() {
+        let (worker, seen) = connected(vec![
+            (
+                200,
+                r#"{"status":"yellow","number_of_nodes":1,"unassigned_shards":2}"#,
+            ),
+            (
+                403,
+                r#"{"error":{"type":"security_exception","reason":"no"},"status":403}"#,
+            ),
+            (
+                200,
+                r#"{"nodes":{"n":{"jvm":{"mem":{"heap_used_percent":80}}}}}"#,
+            ),
+        ]);
+        worker.commands.send(EsCommand::Health).unwrap();
+
+        let Event::Health(health) = worker.events.recv_timeout(ANSWER_WITHIN).unwrap() else {
+            panic!("expected Health");
+        };
+        let levels: Vec<_> = health
+            .items
+            .iter()
+            .map(|i| (i.label.as_str(), i.level))
+            .collect();
+        assert!(levels.contains(&("Status", Level::Warn)));
+        assert!(levels.contains(&("Disk", Level::Unknown)));
+        assert!(levels.contains(&("Heap", Level::Warn)));
+        let paths: Vec<String> = (0..3)
+            .map(|_| seen.recv_timeout(ANSWER_WITHIN).unwrap())
+            .map(|r| r.lines().next().unwrap().to_owned())
+            .collect();
+        assert!(paths[0].starts_with("GET /_cluster/health "));
+        assert!(paths[1].starts_with("GET /_cat/allocation?format=json&bytes=b "));
+        assert!(paths[2].starts_with("GET /_nodes/stats/jvm "));
     }
 
     // The status bar names product and version, OpenSearch included, and the context is the base URL
