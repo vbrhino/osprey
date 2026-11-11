@@ -437,6 +437,7 @@ impl App {
         if self.link_index(profile_id).is_none() {
             return;
         }
+        let event = self.explain_failure(profile_id, event);
         // A connection that names itself is only ready to run once its session has taken that
         // answer, which happens below: the DB thread sends `Connected` and `ContextChanged` in one
         // go, so the run waiting for this connection is asked for after the session moved.
@@ -822,6 +823,8 @@ impl App {
         let ctx = ui.ctx();
         if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::P)) {
             self.palette.open();
+            let titles = self.diagnostic_titles();
+            self.palette.set_diagnostics(titles);
         }
         let chosen = self
             .palette
@@ -852,6 +855,7 @@ impl App {
                 }
             }
             PaletteAction::InsertName(name) => self.insert_at_cursor(&name),
+            PaletteAction::Diagnostic(title) => self.open_diagnostic(&title),
         }
     }
 }
@@ -1064,6 +1068,7 @@ impl eframe::App for App {
 
 mod ai;
 mod connection;
+mod diag;
 mod export;
 mod health;
 mod panels;
