@@ -201,11 +201,14 @@ fn the_index_tree_lists_indices_and_a_click_runs_the_search_of_one() {
         profile_id: 31,
         index: "orders-2026".to_owned(),
     });
-    assert_eq!(app.tabs.active().index.as_deref(), Some("orders-2026"));
+    assert_eq!(
+        app.tabs.active().index,
+        Some(crate::es::index_query::IndexQuery::new("orders-2026"))
+    );
     let (script, allow_write) = sent_es_execute(&sent).expect("the search reached the thread");
     assert_eq!(
         script,
-        "GET /orders-2026/_search\n{\"size\": 1000, \"query\": {\"match_all\": {}}}"
+        "GET /orders-2026/_search\n{\n  \"query\": {\n    \"match_all\": {}\n  },\n  \"size\": 1000,\n  \"track_total_hits\": true\n}"
     );
     assert!(!allow_write);
 }
