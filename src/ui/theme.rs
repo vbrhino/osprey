@@ -145,6 +145,9 @@ pub fn pill(ui: &mut Ui, text: &str, color: Color32) -> Response {
     );
     ui.painter()
         .galley(rect.center() - galley.size() / 2.0, galley, text_color);
+    response.widget_info(|| {
+        WidgetInfo::labeled(egui::Role::Label, true, format!("environment {text}"))
+    });
     response
 }
 
@@ -473,5 +476,16 @@ mod tests {
             shown.iter().any(|text| text == "Settings"),
             "the name is the hover text: {shown:?}"
         );
+    }
+
+    // A pill painted from a bare galley has no AccessKit node: a screen reader never hears the environment.
+    #[test]
+    fn pill_is_named_after_its_environment() {
+        let harness = egui_kittest::Harness::builder()
+            .with_context_setup(install)
+            .build_ui(|ui| {
+                pill(ui, "prod", Color32::from_rgb(210, 0, 0));
+            });
+        harness.get_by_role_and_label(egui::Role::Label, "environment prod");
     }
 }

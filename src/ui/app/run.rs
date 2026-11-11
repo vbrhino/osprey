@@ -6,10 +6,11 @@ use std::sync::atomic::Ordering;
 use crate::conn::config::DbKey;
 use crate::db::catalog::Item;
 use crate::db::protocol::Command;
+use crate::engine::Kind;
 use crate::kv::protocol::KvCommand;
 use crate::sql::table_query::Filter;
 use crate::store::profiles::{Environment, Profile};
-use crate::ui::run_gate::{ConfirmDialog, ConfirmKind, Gate, decide, decide_kv};
+use crate::ui::run_gate::{ConfirmDialog, ConfirmKind, Gate, decide};
 
 use super::now_ms;
 use super::{App, Asked, Pending, Question, ResultsTab};
@@ -154,16 +155,24 @@ impl App {
             Gate::Confirm { kind, reason } => self.ask(profile_id, sql, kind, reason, Asked::Run),
         }
     }
-    /// Which gate a run of `sql` goes through on `profile_id`: the Redis gate classifies the script
-    /// line by line, the SQL gate reads it as one script.
+    /// Which gate a run of `sql` goes through on `profile_id`: the engine classifies its own script.
     fn gate_for(&self, profile_id: i64, sql: &str) -> Gate {
         let read_only = self.read_only(profile_id);
         let override_on = self.override_on(profile_id);
         let confirm_writes = self.confirm_writes_on(profile_id);
-        if self.link(profile_id).is_some_and(|link| link.is_kv()) {
-            return decide_kv(sql, read_only, override_on, confirm_writes);
-        }
-        decide(sql, read_only, override_on, confirm_writes)
+        decide(
+            self.kind(profile_id),
+            sql,
+            read_only,
+            override_on,
+            confirm_writes,
+        )
+    }
+    /// The engine `profile_id` runs on: the kind of the profile its connection was made from. The
+    /// gate is only asked of an open connection, so a connection that is not open answers default.
+    fn kind(&self, profile_id: i64) -> Kind {
+        self.link(profile_id)
+            .map_or(Kind::default(), |link| link.profile.kind)
     }
     /// Starts `sql` as a plan request for the tab on screen. An estimated plan runs nothing, so no
     /// question is asked of it; an actual plan runs the script and goes through the same gate as a
@@ -192,6 +201,7 @@ impl App {
             return;
         }
         match decide(
+            self.kind(profile_id),
             &sql,
             self.read_only(profile_id),
             self.override_on(profile_id),

@@ -255,6 +255,26 @@ fn a_redis_write_on_a_confirming_database_asks() {
     );
 }
 
+// The gate asks the engine's own classifier, not the SQL one: the SQL gate reads `GET a` as a
+// statement that may not start a batch, so a Redis run classified by it would open a write dialog
+// for a plain read and the command would never reach the server.
+#[test]
+fn a_redis_read_on_a_confirming_database_runs_without_asking() {
+    let (mut app, workers) = app_on_kv_workers();
+    let (sent, _events, _cancel) = open_redis(&mut app, &workers, redis_profile(7, false, "0"));
+    store(&app)
+        .set_confirm_writes(&redis_key("0"), true)
+        .expect("confirm writes on");
+    app.load_confirm_writes(7, &redis_key("0"));
+
+    app.run("GET a".to_owned());
+
+    assert!(app.confirm.is_none(), "a Redis read asks nothing");
+    let (script, allow_write) = sent_kv_execute(&sent);
+    assert_eq!(script, "GET a");
+    assert!(!allow_write, "a plain run never carries the override");
+}
+
 // The key tree of an open Redis profile lists what its scan returned, and a click on a key opens a
 // tab running the command for the kind the server reported for that key: a key opened with the
 // wrong command shows nothing.
