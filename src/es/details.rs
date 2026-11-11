@@ -124,13 +124,19 @@ fn collect_fields(properties: &Value, prefix: &str, rows: &mut Vec<Vec<String>>)
     for (name, field) in fields {
         let path = format!("{prefix}{name}");
         if let Some(kind) = field["type"].as_str() {
-            let flag = |key: &str| scalar(&field[key]).unwrap_or_else(|| "true".to_owned());
+            let flag = |key: &str, default: bool| {
+                scalar(&field[key]).unwrap_or_else(|| default.to_string())
+            };
+            let doc_values = !matches!(
+                kind,
+                "text" | "match_only_text" | "annotated_text" | "binary"
+            );
             rows.push(vec![
                 path.clone(),
                 kind.to_owned(),
                 scalar(&field["analyzer"]).unwrap_or_default(),
-                flag("index"),
-                flag("doc_values"),
+                flag("index", true),
+                flag("doc_values", doc_values),
             ]);
         }
         let nested = format!("{path}.");
@@ -173,7 +179,8 @@ mod tests {
             .collect()
     }
 
-    // A multi-field or a field inside an object shown by its leaf name instead of its dotted path.
+    // A multi-field, an object child or the child of a `nested` field shown by its leaf name instead of
+    // its dotted path; text claiming doc values it does not have.
     #[test]
     fn nested_and_multi_fields_show_with_dotted_paths() {
         let mapping = json!({"shop-orders": {"mappings": {"properties": {
@@ -181,20 +188,38 @@ mod tests {
                 "type": "text", "analyzer": "standard",
                 "fields": {"raw": {"type": "keyword"}}
             }}},
+            "lines": {"type": "nested", "properties": {"sku": {"type": "keyword"}}},
             "total": {"type": "double", "index": false, "doc_values": false}
         }}}});
         let sets = details_sets(&Value::Null, &mapping, &Value::Null, &Value::Null);
         assert_eq!(
             cells(&sets[1]),
             vec![
-                vec!["customer.name", "text", "standard", "true", "true"],
+                vec!["customer.name", "text", "standard", "true", "false"],
                 vec!["customer.name.raw", "keyword", "", "true", "true"],
+                vec!["lines", "nested", "", "true", "true"],
+                vec!["lines.sku", "keyword", "", "true", "true"],
                 vec!["total", "double", "", "false", "false"],
             ]
         );
     }
 
-    // A store size left as raw bytes, or an unknown one shown as zero, instead of human-readable.
+    // An alias over several indices listing a shared field twice, or out of order.
+    #[test]
+    fn a_field_of_several_indices_is_listed_once_in_order() {
+        let mapping = json!({
+            "orders-2": {"mappings": {"properties": {"total": {"type": "double"}, "a": {"type": "keyword"}}}},
+            "orders-1": {"mappings": {"properties": {"total": {"type": "double"}}}}
+        });
+        let sets = details_sets(&Value::Null, &mapping, &Value::Null, &Value::Null);
+        let names: Vec<String> = cells(&sets[1])
+            .into_iter()
+            .map(|row| row[0].clone())
+            .collect();
+        assert_eq!(names, ["a", "total"]);
+    }
+
+    // A store size left as raw bytes, a unit boundary off by one, or an unreadable size shown as a number.
     #[test]
     fn sizes_are_human_readable_and_unknown_figures_read_n_a() {
         let stats = json!([{"docs.count": "42", "store.size": "1572864"}]);
@@ -203,14 +228,22 @@ mod tests {
             cells(&sets[0])[..2],
             [["Documents", "42"], ["Store size", "1.5 MiB"]]
         );
-        assert_eq!(human_size(900), "900 B");
-        let sets = details_sets(&Value::Null, &Value::Null, &Value::Null, &Value::Null);
-        assert_eq!(cells(&sets[0])[1], ["Store size", "n/a"]);
+        let sizes = [0, 1023, 1024, 1_048_576, u64::MAX].map(human_size);
+        assert_eq!(
+            sizes,
+            ["0 B", "1023 B", "1.0 KiB", "1.0 MiB", "16384.0 PiB"]
+        );
+        let unreadable = json!([{"store.size": "lots"}]);
+        for stats in [Value::Null, unreadable] {
+            let sets = details_sets(&Value::Null, &Value::Null, &Value::Null, &stats);
+            assert_eq!(cells(&sets[0])[1], ["Store size", "n/a"]);
+        }
     }
 
-    // Shards and replicas read from the nested `settings` of the first index; refresh falling back to a blank.
+    // Shards and replicas read from the first index, an explicit refresh interval shown as set and an
+    // absent one as the cluster default.
     #[test]
-    fn settings_show_shards_replicas_and_the_refresh_default() {
+    fn settings_show_shards_replicas_and_the_refresh_interval() {
         let settings = json!({"shop-orders": {"settings": {
             "index.number_of_shards": "3", "index.number_of_replicas": "1"
         }}});
@@ -223,6 +256,9 @@ mod tests {
                 ["Refresh interval", "1s (default)"]
             ]
         );
+        let settings = json!({"shop-orders": {"settings": {"index.refresh_interval": "-1"}}});
+        let sets = details_sets(&settings, &Value::Null, &Value::Null, &Value::Null);
+        assert_eq!(cells(&sets[0])[4], ["Refresh interval", "-1"]);
     }
 
     // An alias filter dropped from the table, or an index without aliases failing the set.

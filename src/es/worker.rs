@@ -1347,6 +1347,98 @@ mod tests {
         );
     }
 
+    /// The sets and the end of the details query `query_id`, and the requests the cluster saw.
+    fn details_of(
+        answers: Vec<(u16, &str)>,
+        seen: &Receiver<String>,
+        worker: &EsHandle,
+    ) -> (Vec<Event>, Vec<String>) {
+        worker
+            .commands
+            .send(EsCommand::IndexDetails {
+                query_id: 4,
+                index: "orders".to_owned(),
+            })
+            .unwrap();
+        let events = events_until(worker, ended);
+        let requests = (0..answers.len())
+            .filter_map(|_| seen.recv_timeout(ANSWER_WITHIN).ok())
+            .collect();
+        (events, requests)
+    }
+
+    // One refused call (no privilege on `_cat`) must blank its own figures, not fail the details; all
+    // four calls are GETs, so a read-only profile asks them freely.
+    #[test]
+    fn index_details_blank_a_failed_call_and_send_only_gets() {
+        let answers = vec![
+            (
+                200,
+                r#"{"orders":{"settings":{"index.number_of_shards":"2"}}}"#,
+            ),
+            (
+                200,
+                r#"{"orders":{"mappings":{"properties":{"total":{"type":"double"}}}}}"#,
+            ),
+            (200, r#"{"orders":{"aliases":{}}}"#),
+            (
+                403,
+                r#"{"error":{"type":"security_exception","reason":"no"}}"#,
+            ),
+        ];
+        let (worker, seen) = connected(answers.clone());
+
+        let (events, requests) = details_of(answers, &seen, &worker);
+
+        assert!(matches!(
+            events.last(),
+            Some(Event::QueryDone { query_id: 4, .. })
+        ));
+        let sets: Vec<&crate::model::result::ResultSet> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Rows { rows, .. } => Some(rows),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sets.len(), 3);
+        assert_eq!(
+            sets[0].cell(1, 1),
+            Some("n/a"),
+            "store size of the failed call"
+        );
+        assert_eq!(
+            sets[0].cell(2, 1),
+            Some("2"),
+            "shards of a call that worked"
+        );
+        assert_eq!(sets[1].cell(0, 0), Some("total"));
+        assert_eq!(requests.len(), 4);
+        assert!(
+            requests.iter().all(|request| request.starts_with("GET /")),
+            "{requests:?}"
+        );
+    }
+
+    // When every call fails the details fail with the first message instead of showing a table of n/a.
+    #[test]
+    fn index_details_fail_when_every_call_fails() {
+        let refused = r#"{"error":{"type":"index_not_found_exception","reason":"no such index"}}"#;
+        let answers = vec![(404, refused); 4];
+        let (worker, seen) = connected(answers.clone());
+
+        let (events, _) = details_of(answers, &seen, &worker);
+
+        let Some(Event::QueryFailed {
+            query_id: 4,
+            message,
+        }) = events.last()
+        else {
+            panic!("expected QueryFailed: {events:?}");
+        };
+        assert_eq!(message, "index_not_found_exception: no such index");
+    }
+
     // The index tree matches the answer to the node it opened: without a cluster the index it asked
     // for still has to come back in the failure.
     #[test]

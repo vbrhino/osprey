@@ -453,8 +453,8 @@ fn explain_on_a_green_cluster_is_one_message_row() {
     }
 }
 
-// The details of an index come back on a read-only profile: dotted object paths, the replica
-// count the index was created with, and a human-readable store size.
+// The details of an index come back on a read-only profile: documents, a human-readable store
+// size, shards, the replica count the index was created with, dotted object paths and its alias.
 #[test]
 #[ignore]
 fn index_details_work_on_a_read_only_profile() {
@@ -462,7 +462,12 @@ fn index_details_work_on_a_read_only_profile() {
         return;
     };
     let index = TestIndex::new(&config, "details", &[r#"{"name":"a","total":1.5}"#]);
-    index.count();
+    assert_eq!(index.count(), 1);
+    let alias = format!("{}-alias", index.name);
+    assert_eq!(
+        index.call(http::Method::PUT, &format!("/_alias/{alias}"), None),
+        200
+    );
     config.read_only = true;
     let (worker, _) = connected(&config);
     worker
@@ -482,7 +487,10 @@ fn index_details_work_on_a_read_only_profile() {
         }
     }
     let cell = |set: usize, row: usize, col: usize| sets[set].cell(row, col).map(str::to_owned);
+    assert_eq!(cell(0, 0, 1).as_deref(), Some("1"), "documents");
     assert_eq!(cell(0, 1, 0).as_deref(), Some("Store size"));
+    assert_eq!(cell(0, 2, 1).as_deref(), Some("1"), "primary shards");
+    assert_eq!(cell(2, 0, 0), Some(alias), "alias");
     assert!(
         cell(0, 1, 1).is_some_and(|size| size.ends_with("B")),
         "human-readable size"

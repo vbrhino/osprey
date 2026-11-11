@@ -25,7 +25,7 @@ pub(super) enum IndexDetails {
 
 /// The details of every index the app asked for, per connection.
 pub(super) struct IndexDetailsStore {
-    by_index: HashMap<(i64, String), IndexDetails>,
+    by_index: HashMap<i64, HashMap<String, IndexDetails>>,
     next_id: u64,
 }
 
@@ -41,20 +41,37 @@ impl Default for IndexDetailsStore {
 impl IndexDetailsStore {
     /// Drops what was asked and learnt on `profile_id`: a new connection may reach another cluster.
     pub(super) fn forget(&mut self, profile_id: i64) {
-        self.by_index.retain(|(id, _), _| *id != profile_id);
+        self.by_index.remove(&profile_id);
     }
 
     /// What the app knows of `index` on `profile_id`.
     pub(super) fn get(&self, profile_id: i64, index: &str) -> Option<&IndexDetails> {
-        self.by_index.get(&(profile_id, index.to_owned()))
+        self.by_index.get(&profile_id)?.get(index)
     }
 
     /// Forgets a failure so the next frame asks again.
     pub(super) fn retry_failed(&mut self, profile_id: i64, index: &str) {
-        let key = (profile_id, index.to_owned());
-        if matches!(self.by_index.get(&key), Some(IndexDetails::Failed(_))) {
-            self.by_index.remove(&key);
+        if let Some(indices) = self.by_index.get_mut(&profile_id)
+            && matches!(indices.get(index), Some(IndexDetails::Failed(_)))
+        {
+            indices.remove(index);
         }
+    }
+
+    /// The query id to ask the details of `index` under, unless they are known, on their way or
+    /// failed; the index is then marked as asked.
+    fn ask(&mut self, profile_id: i64, index: &str) -> Option<u64> {
+        let indices = self.by_index.entry(profile_id).or_default();
+        if indices.contains_key(index) {
+            return None;
+        }
+        let query_id = self.next_id;
+        self.next_id += 1;
+        indices.insert(
+            index.to_owned(),
+            IndexDetails::Loading(query_id, Vec::new()),
+        );
+        Some(query_id)
     }
 
     /// Files the sets and the end of a query the app asked details under; any other event comes
@@ -67,15 +84,11 @@ impl IndexDetailsStore {
             | Event::QueryFailed { query_id, .. } => *query_id,
             _ => return Some(event),
         };
-        let Some(state) = self
-            .by_index
-            .iter_mut()
-            .find(|((id, _), state)| {
-                *id == profile_id
-                    && matches!(state, IndexDetails::Loading(asked, _) if *asked == query_id)
-            })
-            .map(|(_, state)| state)
-        else {
+        let Some(state) = self.by_index.get_mut(&profile_id).and_then(|indices| {
+            indices.values_mut().find(
+                |state| matches!(state, IndexDetails::Loading(asked, _) if *asked == query_id),
+            )
+        }) else {
             return Some(event);
         };
         match event {
@@ -105,20 +118,11 @@ impl App {
             return;
         };
         let index = query.index.clone();
-        let key = (profile_id, index.clone());
-        if self.index_details.by_index.contains_key(&key) {
-            return;
+        if let Some(query_id) = self.index_details.ask(profile_id, &index) {
+            self.send_es(profile_id, EsCommand::IndexDetails { query_id, index });
         }
-        let query_id = self.index_details.next_id;
-        self.index_details.next_id += 1;
-        self.index_details
-            .by_index
-            .insert(key, IndexDetails::Loading(query_id, Vec::new()));
-        self.send_es(profile_id, EsCommand::IndexDetails { query_id, index });
     }
-}
 
-impl App {
     /// Draws the details of the index the active tab searches.
     pub(super) fn show_index_details(&mut self, ui: &mut egui::Ui) {
         let tab = self.tabs.active();

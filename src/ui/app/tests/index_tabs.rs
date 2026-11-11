@@ -459,49 +459,105 @@ fn clear_drops_the_chips_and_the_search_and_runs_the_bare_request() {
     assert_eq!(sent_since(&sent).0, [request(&IndexQuery::new(INDEX))]);
 }
 
-// Details asked again on every frame, or answered into the tab's hits instead of its Details slot.
-#[test]
-fn index_details_are_asked_once_and_filed_apart_from_the_hits() {
-    let (mut app, sent, events) = on_index_tab();
-    app.load_index_details();
-    app.load_index_details();
-    let asked: Vec<u64> = sent
-        .try_iter()
+/// The query ids of the `IndexDetails` commands sent since the last look.
+fn details_asked(sent: &Receiver<EsCommand>) -> Vec<u64> {
+    sent.try_iter()
         .filter_map(|command| match command {
             EsCommand::IndexDetails { query_id, index } if index == INDEX => Some(query_id),
             _ => None,
         })
-        .collect();
+        .collect()
+}
+
+/// The events of an answer to details asked under `query_id`: one set with one row, then the end.
+fn details_answer(events: &Sender<Event>, query_id: u64) {
+    let columns = typed_set(&[("property", "keyword")], &["Documents"]);
+    for event in [
+        Event::ResultStarted {
+            query_id,
+            set_index: 0,
+            columns: columns.columns().to_vec(),
+        },
+        Event::Rows {
+            query_id,
+            set_index: 0,
+            rows: columns,
+        },
+        Event::QueryDone {
+            query_id,
+            elapsed: Duration::ZERO,
+            total_rows: 1,
+        },
+    ] {
+        events.send(event).expect("the details answer");
+    }
+}
+
+// Details asked again on every frame, no Details slot on an index tab, or the answer drawn into
+// the tab's hits instead of its Details slot.
+#[test]
+fn index_details_are_asked_once_and_drawn_apart_from_the_hits() {
+    let (mut app, sent, events) = on_index_tab();
+    let ctx = egui::Context::default();
+
+    click_in_results(&mut app, &ctx, "Details");
+    frame_of(|ui| app.show_results(ui), &ctx, Vec::new());
+    let asked = details_asked(&sent);
     let [query_id] = asked.as_slice() else {
         panic!("one ask for the details: {asked:?}");
     };
 
+    details_answer(&events, *query_id);
+    app.drain_events();
+    frame_of(|ui| app.show_results(ui), &ctx, Vec::new());
+
+    text_center(&ctx, |ui| app.show_results(ui), "Documents");
+    assert_eq!(app.tabs.active().sets.len(), 1, "the hits stay alone");
+    assert!(details_asked(&sent).is_empty(), "and no second ask");
+}
+
+// A failure that sticks forever, or one asked again on every frame; a reconnect keeping details of
+// a cluster that may be another one.
+#[test]
+fn failed_index_details_are_asked_again_by_a_click_and_forgotten_on_reconnect() {
+    let (mut app, sent, events) = on_index_tab();
+    let ctx = egui::Context::default();
+    click_in_results(&mut app, &ctx, "Details");
+    let [query_id] = details_asked(&sent)[..] else {
+        panic!("one ask for the details");
+    };
+
     events
-        .send(Event::ResultStarted {
-            query_id: *query_id,
-            set_index: 0,
-            columns: vec![],
+        .send(Event::QueryFailed {
+            query_id,
+            message: "boom".to_owned(),
         })
-        .expect("the set start");
-    events
-        .send(Event::Rows {
-            query_id: *query_id,
-            set_index: 0,
-            rows: typed_set(&[("property", "keyword")], &["Documents"]),
-        })
-        .expect("the set");
-    events
-        .send(Event::QueryDone {
-            query_id: *query_id,
-            elapsed: Duration::ZERO,
-            total_rows: 1,
-        })
-        .expect("the end");
+        .expect("the failure");
+    app.drain_events();
+    frame_of(|ui| app.show_results(ui), &ctx, Vec::new());
+    assert!(
+        details_asked(&sent).is_empty(),
+        "a failure is not retried by itself"
+    );
+
+    click_in_results(&mut app, &ctx, "Details");
+    frame_of(|ui| app.show_results(ui), &ctx, Vec::new());
+    let [query_id] = details_asked(&sent)[..] else {
+        panic!("a click asks again");
+    };
+    details_answer(&events, query_id);
     app.drain_events();
 
-    assert!(matches!(
-        app.index_details.get(PROFILE, INDEX),
-        Some(index_details::IndexDetails::Ready(sets)) if sets.len() == 1
-    ));
-    assert_eq!(app.tabs.active().sets.len(), 1, "the hits stay alone");
+    events
+        .send(Event::Connected {
+            server: "Elasticsearch 8.15.0".to_owned(),
+        })
+        .expect("the connected answer");
+    app.drain_events();
+    frame_of(|ui| app.show_results(ui), &ctx, Vec::new());
+    assert_eq!(
+        details_asked(&sent).len(),
+        1,
+        "details of the old cluster are asked again"
+    );
 }
