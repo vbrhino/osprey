@@ -15,6 +15,7 @@ use crate::ui::tabs::Tab;
 use crate::ui::theme;
 
 use super::now_ms;
+use super::sort::order_of;
 use super::{App, Asked, ResultsTab, Side, set_of, slot_count, slot_index};
 
 /// Rows of a result set sampled once for its column widths.
@@ -441,42 +442,49 @@ impl App {
         } else {
             &self.widths[index]
         };
-        // the arrow in a header is the table query's order, not a state of the grid: the server
-        // sorted these rows, and only its query knows which column that was.
-        let sorted = tab
-            .table
-            .as_ref()
-            .and_then(|table| table.order.as_ref())
-            .and_then(|(column, descending)| {
-                set.columns()
-                    .iter()
-                    .position(|held| held.name.eq_ignore_ascii_case(column))
-                    .map(|column| (column, *descending))
-            });
+        // the arrow in a header is the order these rows are drawn in: a table tab's comes from its
+        // query, a free query tab's from the order its own rows were sorted into.
+        let sorted = match tab.order.as_ref() {
+            Some(&(column, descending, _)) => Some((column, descending)),
+            None => tab
+                .table
+                .as_ref()
+                .and_then(|table| table.order.as_ref())
+                .and_then(|(column, descending)| {
+                    set.columns()
+                        .iter()
+                        .position(|held| held.name.eq_ignore_ascii_case(column))
+                        .map(|column| (column, *descending))
+                }),
+        };
         let (cell, asked) = show_grid(
             ui,
             set,
             widths,
             self.cell[index],
             &GridView {
-                order: None,
+                order: order_of(tab),
                 sorted,
                 filterable: tab.table.is_some(),
             },
         );
         self.cell[index] = cell;
         if let Some(asked) = asked {
-            self.apply_grid_action(slot, asked);
+            self.apply_grid_action(ui.ctx(), slot, asked);
         }
     }
-    /// What a click in the grid asks for: on a table tab a header cycles its query's order and
-    /// runs it again, and the menus add a filter chip. A tab whose SQL is typed by hand is drawn
-    /// without those menus and has no query order to cycle.
-    fn apply_grid_action(&mut self, slot: ResultsTab, action: GridAction) {
+    /// What a click in the grid asks for: on a table tab a header cycles its query's order and runs
+    /// it again, on a tab whose SQL is typed by hand a header sorts the rows the tab holds, and the
+    /// menus of either add a filter chip.
+    fn apply_grid_action(&mut self, ctx: &egui::Context, slot: ResultsTab, action: GridAction) {
         match action {
             GridAction::Sort(col) => {
-                if let Some((column, _)) = self.column_of(slot, col) {
-                    self.sort_table_tab(&column);
+                if self.tabs.active().table.is_some() {
+                    if let Some((column, _)) = self.column_of(slot, col) {
+                        self.sort_table_tab(&column);
+                    }
+                } else {
+                    self.sort_local(ctx, slot, col);
                 }
             }
             GridAction::FilterColumn(col) => {

@@ -10,6 +10,7 @@ use crate::sql::lex::{Token, TokenKind, tokenize};
 use crate::ui::cell_view::show_cell;
 use crate::ui::icons;
 
+use super::sort::{display_rows, order_of, source_row};
 use super::{App, ResultsTab, set_of, slot_index};
 
 /// Menu above the result sets that writes one out to a file.
@@ -118,33 +119,38 @@ impl App {
             self.write_export(ctx, format, path);
         }
     }
-    /// Writes the set on screen to `path` on a thread of its own, with a clone of the set: the
-    /// status line stays on `exporting…` until that thread reports back on the channel.
+    /// Writes the set on screen to `path` on a thread of its own, with a clone of the set and the
+    /// tab's row order: the status line stays on `exporting…` until that thread reports back on the
+    /// channel.
     pub(super) fn write_export(&mut self, ctx: &egui::Context, format: Format, path: PathBuf) {
         // One export at a time: two threads answering on one channel would let the one that
         // started first overwrite the status of the one that is still running.
         if matches!(self.export, Some(Export::Running)) {
             return;
         }
-        let Some(set) = set_of(self.tabs.active(), self.tab).cloned() else {
+        let tab = self.tabs.active();
+        let Some(set) = set_of(tab, self.tab).cloned() else {
             return;
         };
+        let order = order_of(tab).map(<[u32]>::to_vec);
         let table = insert_table(self.query_sql.as_deref().unwrap_or_default());
         let sender = self.export_tx.clone();
         let ctx = ctx.clone();
         self.export = Some(Export::Running);
         std::thread::spawn(move || {
-            let _ = sender.send(export_outcome(&set, format, &table, &path));
+            let _ = sender.send(export_outcome(&set, order.as_deref(), format, &table, &path));
             ctx.request_repaint();
         });
     }
-    /// Puts the whole set on screen on the clipboard in `format`; a set too big for a clipboard is
-    /// sent to Export instead of being attempted.
+    /// Puts the whole set on screen on the clipboard in `format`, in the tab's row order; a set too
+    /// big for a clipboard is sent to Export instead of being attempted.
     pub(super) fn copy_set(&mut self, ctx: &egui::Context, format: Format) {
-        let Some(set) = set_of(self.tabs.active(), self.tab) else {
+        let tab = self.tabs.active();
+        let Some(set) = set_of(tab, self.tab) else {
             return;
         };
-        let rows = set.row_count();
+        let order = order_of(tab);
+        let rows = display_rows(set, order);
         if rows > COPY_MAX_ROWS {
             self.copy_error = Some(format!(
                 "{rows} rows is more than the clipboard takes: export the set instead"
@@ -153,7 +159,7 @@ impl App {
         }
         let table = insert_table(self.query_sql.as_deref().unwrap_or_default());
         let mut out = Vec::new();
-        match export(set, None, None, format, &table, &mut out) {
+        match export(set, None, order, format, &table, &mut out) {
             Ok(()) => {
                 self.copy_error = None;
                 ctx.copy_text(text_of(out));
@@ -163,8 +169,8 @@ impl App {
             }
         }
     }
-    /// The viewer of the selected cell: a bottom panel the user resizes and closes, showing the
-    /// cell of the set the results area draws.
+    /// The viewer of the selected cell: a bottom panel the user resizes and closes, showing the cell
+    /// of the set the results area draws, under the row order that set is shown in.
     pub(super) fn show_cell_viewer(&mut self, ui: &mut egui::Ui) {
         let (ResultsTab::Set(_) | ResultsTab::Pinned(_)) = self.tab else {
             return;
@@ -173,15 +179,20 @@ impl App {
         let Some(cell) = self.cell.get(index).copied().flatten() else {
             return;
         };
-        let Some(set) = set_of(self.tabs.active(), self.tab) else {
+        let tab = self.tabs.active();
+        let Some(set) = set_of(tab, self.tab) else {
             return;
         };
-        if cell.row >= set.row_count() || cell.col >= set.columns().len() {
+        let Some(row) = source_row(order_of(tab), cell.row) else {
+            self.cell[index] = None;
+            return;
+        };
+        if row >= set.row_count() || cell.col >= set.columns().len() {
             self.cell[index] = None;
             return;
         }
         let column = &set.columns()[cell.col].name;
-        let value = set.cell(cell.row, cell.col);
+        let value = set.cell(row, cell.col);
         let mut close = false;
 
         egui::Panel::bottom("cell viewer")
@@ -246,14 +257,20 @@ fn text_of(bytes: Vec<u8>) -> String {
         .unwrap_or_else(|not_utf8| String::from_utf8_lossy(not_utf8.as_bytes()).into_owned())
 }
 
-/// Writes `set` to `path` in `format`, naming `table` in an `INSERT`: what the export thread
-/// reports back.
-fn export_outcome(set: &ResultSet, format: Format, table: &str, path: &Path) -> Export {
-    let rows = set.row_count();
+/// Writes `set` to `path` in `format`, in the row order `order` and naming `table` in an `INSERT`:
+/// what the export thread reports back, over the display rows it wrote.
+fn export_outcome(
+    set: &ResultSet,
+    order: Option<&[u32]>,
+    format: Format,
+    table: &str,
+    path: &Path,
+) -> Export {
+    let rows = display_rows(set, order);
     let written = std::fs::File::create(path)
         .map(std::io::BufWriter::new)
         .and_then(|mut file| {
-            export(set, None, None, format, table, &mut file)?;
+            export(set, None, order, format, table, &mut file)?;
             file.flush()
         });
     match written {
