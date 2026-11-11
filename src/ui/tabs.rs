@@ -20,6 +20,9 @@ const TITLE_LIMIT: usize = 40;
 /// Width of the box a tab is renamed in.
 const RENAME_WIDTH: f32 = 140.0;
 
+/// Radius of the dot a tab carries its profile's colour in.
+const DOT_RADIUS: f32 = 3.0;
+
 /// What the tab of a running query says when the connection under it went down.
 const DISCONNECTED: &str = "disconnected";
 
@@ -312,9 +315,15 @@ impl Tabs {
             .collect()
     }
 
-    /// Draws the tab strip: a click shows a tab, `×` closes it, `+` opens one, a double click
-    /// renames it in place, and the tab a query runs in shows a spinner.
-    pub fn show_bar(&mut self, ui: &mut egui::Ui) {
+    /// Draws the tab strip: every title starts with a dot in the colour of the profile its tab is
+    /// bound to, weak for a tab bound to no profile the app knows; a click shows a tab, `×` closes
+    /// it, `+` opens one, a double click renames it in place, and the tab a query runs in shows a
+    /// spinner. `color_of` says what a profile id is drawn in.
+    pub fn show_bar(
+        &mut self,
+        ui: &mut egui::Ui,
+        color_of: impl Fn(Option<i64>) -> Option<egui::Color32>,
+    ) {
         let active = self.active;
         let renaming = self.renaming;
         let mut shown = None;
@@ -332,6 +341,8 @@ impl Tabs {
                     }
                     self.draft_focused = true;
                 } else {
+                    let weak = ui.visuals().weak_text_color();
+                    colour_dot(ui, color_of(tab.profile_id).unwrap_or(weak));
                     let title = ui
                         .selectable_label(index == active, &tab.title)
                         .on_hover_text(&tab.title);
@@ -392,6 +403,15 @@ fn same_table(table: Option<&TableQuery>, query: &TableQuery) -> bool {
             && table.schema == query.schema
             && table.table == query.table
     })
+}
+
+/// The dot a tab carries its profile's colour in, in front of its title.
+fn colour_dot(ui: &mut egui::Ui, color: egui::Color32) {
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(2.0 * DOT_RADIUS, 2.0 * DOT_RADIUS),
+        egui::Sense::hover(),
+    );
+    ui.painter().circle_filled(rect.center(), DOT_RADIUS, color);
 }
 
 /// Draws the box a tab title is retyped in; `focus` hands it the keyboard this frame. True when
@@ -1160,16 +1180,7 @@ mod tests {
 
     /// One frame of the strip in `ctx` with `events` as its input: the text it drew.
     fn strip(tabs: &mut Tabs, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<String> {
-        let input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(800.0, 100.0),
-            )),
-            focused: true,
-            events,
-            ..Default::default()
-        };
-        let output = ctx.run_ui(input, |ui| tabs.show_bar(ui));
+        let output = run(tabs, ctx, events);
         let text = output
             .shapes
             .iter()
@@ -1182,6 +1193,25 @@ mod tests {
         text
     }
 
+    /// One frame of the strip in a 800 × 100 window.
+    fn run(tabs: &mut Tabs, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 100.0),
+            )),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| tabs.show_bar(ui, colour_of))
+    }
+
+    /// The colour the app draws a profile id in: every profile these tests know is amber.
+    fn colour_of(profile_id: Option<i64>) -> Option<egui::Color32> {
+        profile_id.map(|_| egui::Color32::from_rgb(0xe3, 0xb3, 0x41))
+    }
+
     /// The text an idle strip draws, from the second frame: egui lays a widget out in the frame
     /// after the one that added it.
     fn drawn(tabs: &mut Tabs) -> Vec<String> {
@@ -1192,15 +1222,7 @@ mod tests {
 
     /// The centre of the drawn `wanted`, to click on it.
     fn center_of(tabs: &mut Tabs, ctx: &egui::Context, wanted: &str) -> egui::Pos2 {
-        let input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(800.0, 100.0),
-            )),
-            focused: true,
-            ..Default::default()
-        };
-        let output = ctx.run_ui(input, |ui| tabs.show_bar(ui));
+        let output = run(tabs, ctx, Vec::new());
         let shapes = output.shapes.clone();
         output.drop_without_applying_deltas();
         shapes
@@ -1310,5 +1332,44 @@ mod tests {
         strip(&mut tabs, &ctx, Vec::new());
 
         assert_eq!(tabs.saved(), [saved("orders", "")]);
+    }
+
+    // A strip without the dot gives no way to see which connection a tab runs on, and a tab bound
+    // to no connection painted in a profile's colour claims a connection it does not have.
+    #[test]
+    fn a_tab_carries_its_profiles_colour_and_a_tab_without_one_stays_weak() {
+        let mut tabs = Tabs::new(vec![
+            SavedTab {
+                title: "orders".into(),
+                sql: String::new(),
+                profile_id: Some(PROFILE),
+            },
+            SavedTab {
+                title: "loose".into(),
+                sql: String::new(),
+                profile_id: None,
+            },
+        ]);
+        let ctx = egui::Context::default();
+        strip(&mut tabs, &ctx, Vec::new());
+        let output = run(&mut tabs, &ctx, Vec::new());
+        let dots: Vec<egui::Color32> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Circle(dot) => Some(dot.fill),
+                _ => None,
+            })
+            .collect();
+        output.drop_without_applying_deltas();
+
+        assert_eq!(
+            dots,
+            [
+                egui::Color32::from_rgb(0xe3, 0xb3, 0x41),
+                egui::Style::default().visuals.weak_text_color()
+            ],
+            "{dots:?}"
+        );
     }
 }

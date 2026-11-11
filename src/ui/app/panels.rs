@@ -1,6 +1,8 @@
 //! The panels and the editor: the query log and the starred tables of the connection a tab runs on,
 //! the objects its server listed, and what the tree, the log and the buffer ask for.
 
+use std::collections::HashMap;
+
 use super::App;
 use crate::conn::config::DbKey;
 use crate::db::protocol::Command;
@@ -8,11 +10,21 @@ use crate::sql::table_query::TableQuery;
 use crate::store::db::StoreError;
 use crate::store::favorites::TableRef;
 use crate::store::history::HistoryEntry;
+use crate::store::profiles::Profile;
 use crate::ui::editor::EditorAction;
 use crate::ui::explorer::ExplorerAction;
 use crate::ui::history::HistoryAction;
+use crate::ui::profiles::profile_color;
 
 use super::{byte_at, cached_objects, editor_caret, named};
+
+/// The colour every saved profile is drawn in, by its id.
+fn profile_colors(profiles: &[Profile]) -> HashMap<i64, egui::Color32> {
+    profiles
+        .iter()
+        .filter_map(|profile| Some((profile.id?, profile_color(profile))))
+        .collect()
+}
 
 /// Queries the history panel asks the store for; the list is scrolled, never searched.
 pub(super) const HISTORY_LIMIT: usize = 500;
@@ -73,51 +85,42 @@ impl App {
             _ => {}
         }
     }
-    /// Carries out what the tree of the connection on screen asked for: its catalog queries, its
-    /// SELECTs, and its stars.
-    pub(super) fn apply_explorer_action(&mut self, action: ExplorerAction) {
+    /// Carries out what the object tree of `profile_id` asked for: its catalog queries, its SELECTs,
+    /// and its stars. They go to that connection, whichever tab is on screen.
+    pub(super) fn apply_explorer_action(&mut self, profile_id: i64, action: ExplorerAction) {
         match action {
-            ExplorerAction::Send(command) => self.send(command),
+            ExplorerAction::Send(command) => self.send_to(profile_id, command),
             ExplorerAction::InsertSql(sql) => self.tabs.active().editor.set_text(sql),
             ExplorerAction::OpenTable {
                 database,
                 schema,
                 name,
-            } => self.open_table_tab(&database, &schema, &name),
+            } => self.open_table_tab(profile_id, &database, &schema, &name),
             ExplorerAction::ToggleFavorite { database, table } => {
-                self.toggle_favorite(&database, &table);
+                self.toggle_favorite(profile_id, &database, &table);
             }
             ExplorerAction::ScriptDefinition {
                 database,
                 schema,
                 name,
-            } => self.request_definition(&database, &schema, &name),
+            } => self.request_definition(profile_id, &database, &schema, &name),
             ExplorerAction::SetConfirmWrites { database, on } => {
-                let Some(profile_id) = self.sync_active_tab() else {
-                    return;
-                };
                 self.set_confirm_writes(profile_id, &database, on);
             }
         }
     }
-    /// A click on a table name: its rows get a tab of their own, and the query that tab generates
-    /// goes through the same gate as SQL the user typed. Clicking the table again focuses the tab it
-    /// already has, filters and all.
-    fn open_table_tab(&mut self, database: &str, schema: &str, name: &str) {
-        let Some(profile_id) = self.sync_active_tab() else {
-            return;
-        };
+    /// A click on a table name: its rows get a tab of their own, bound to the connection the tree
+    /// hangs under, and the query that tab generates goes through the same gate as SQL the user
+    /// typed. Clicking the table again focuses the tab it already has, filters and all.
+    fn open_table_tab(&mut self, profile_id: i64, database: &str, schema: &str, name: &str) {
         self.tabs
             .open_table(profile_id, TableQuery::new(database, schema, name));
         self.run_table_query();
     }
-    /// Stars or un-stars `table` in `database` of the server the tab on screen is connected to, then
-    /// reads the stars back so the tree shows what the store now holds; the tree names the database,
-    /// which need not be the one queries run in.
-    fn toggle_favorite(&mut self, database: &str, table: &TableRef) {
-        let Some(profile_id) = self.sync_active_tab() else {
-            return;
-        };
+    /// Stars or un-stars `table` in `database` of the server `profile_id` is connected to, then reads
+    /// the stars back so the tree shows what the store now holds; the tree names the database, which
+    /// need not be the one queries run in.
+    fn toggle_favorite(&mut self, profile_id: i64, database: &str, table: &TableRef) {
         let Some(server_name) = self
             .link(profile_id)
             .and_then(|link| link.session.context.as_ref())
@@ -220,7 +223,16 @@ impl App {
     /// cursor egui keeps for the buffer is remembered with it, because that is where a name from the
     /// search goes.
     pub(super) fn show_editor(&mut self, ui: &mut egui::Ui) -> Option<EditorAction> {
-        self.tabs.show_bar(ui);
+        if ui
+            .ctx()
+            .input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::T))
+        {
+            self.tabs.add();
+        }
+        let colors = profile_colors(&self.profiles);
+        self.tabs.show_bar(ui, |profile_id| {
+            profile_id.and_then(|profile_id| colors.get(&profile_id).copied())
+        });
         self.sync_active_tab();
         self.show_editor_bar(ui);
         let objects = cached_objects(self.active, &self.links);
@@ -252,6 +264,9 @@ impl App {
     /// under that name, `dbo` first. A name the catalog does not know is said so instead of asking
     /// the server for an object that cannot be there.
     pub(super) fn go_to_definition(&mut self, schema: Option<&str>, name: &str) {
+        let Some(profile_id) = self.sync_active_tab() else {
+            return;
+        };
         let found = {
             let objects = self.catalog_objects();
             match schema {
@@ -267,23 +282,32 @@ impl App {
         };
         match (found, self.current_database()) {
             (Some((schema, object)), Some(database)) => {
-                self.request_definition(&database, &schema, &object);
+                self.request_definition(profile_id, &database, &schema, &object);
             }
             _ => self.definition_error = Some(format!("not found: {name}")),
         }
     }
-    /// Asks the DB thread of the connection on screen for the source of one object, under an id that
-    /// retires the answer of every earlier question, and for a tab titled after that object.
-    pub(super) fn request_definition(&mut self, database: &str, schema: &str, object: &str) {
+    /// Asks the DB thread of `profile_id` for the source of one object, under an id that retires the
+    /// answer of every earlier question, and for a tab titled after that object.
+    pub(super) fn request_definition(
+        &mut self,
+        profile_id: i64,
+        database: &str,
+        schema: &str,
+        object: &str,
+    ) {
         self.definition_id += 1;
         self.definition_title = Some(object.to_owned());
         self.definition_error = None;
-        self.send(Command::Definition {
-            request_id: self.definition_id,
-            database: database.to_owned(),
-            schema: schema.to_owned(),
-            object: object.to_owned(),
-        });
+        self.send_to(
+            profile_id,
+            Command::Definition {
+                request_id: self.definition_id,
+                database: database.to_owned(),
+                schema: schema.to_owned(),
+                object: object.to_owned(),
+            },
+        );
     }
     /// Shows the source of an object in a new tab titled after it, leaving the buffer the user was
     /// typing where it was.

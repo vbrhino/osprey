@@ -465,9 +465,12 @@ fn a_stopped_database_thread_ends_the_query_in_flight() {
     app.drain_events();
     drop(sent);
 
-    app.send(Command::LoadCatalog {
-        database: "reporting".to_owned(),
-    });
+    app.send_to(
+        APP_PROFILE,
+        Command::LoadCatalog {
+            database: "reporting".to_owned(),
+        },
+    );
 
     assert!(
         app.tabs.running(APP_PROFILE, query_id).is_none(),
@@ -713,7 +716,7 @@ fn a_definition_answer_opens_a_new_tab_titled_after_the_object() {
     connect_to(&mut app, "example.test", "reporting");
     app.tabs.active().editor.set_text("SELECT 1".to_owned());
 
-    app.request_definition("reporting", "dbo", "orders");
+    app.request_definition(APP_PROFILE, "reporting", "dbo", "orders");
     let request_id = sent_definition(&sent);
     events
         .send(Event::Definition {

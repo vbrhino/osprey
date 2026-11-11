@@ -8,7 +8,6 @@ use crate::db::catalog::Item;
 use crate::db::protocol::Command;
 use crate::sql::table_query::Filter;
 use crate::store::profiles::{Environment, Profile};
-use crate::ui::profiles::ProfileAction;
 use crate::ui::run_gate::{ConfirmDialog, ConfirmKind, Gate, decide};
 
 use super::now_ms;
@@ -431,14 +430,6 @@ impl App {
                 self.history_error = Some(format!("history is not saved: {error}"));
             }
             None => {}
-        }
-    }
-    /// Carries out what the connection manager asked for, against the store and the keychain.
-    pub(super) fn apply_action(&mut self, action: ProfileAction) {
-        match action {
-            ProfileAction::Connect(profile) => self.connect(profile),
-            ProfileAction::Save { profile, password } => self.save(profile, password),
-            ProfileAction::Delete(id) => self.delete(id),
         }
     }
     /// Asks the DB thread of the connection of the tab on screen to stop the query it is running:

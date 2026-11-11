@@ -109,39 +109,30 @@ fn a_query_that_cannot_be_recorded_says_so_and_still_runs() {
 #[test]
 fn connecting_a_profile_sends_its_configuration_and_keeps_no_password() {
     let (mut app, workers) = app_on_test_workers();
-    // id None: the profile was never saved, so there is no keychain entry to read and the
-    // connection opens with an empty password.
-    let typed = profile(None, "clients", "acerta", Environment::Acceptance, true);
-    let typed = Profile {
-        cfg: ConnConfig {
-            password: "secret".to_owned(),
-            ..typed.cfg
-        },
-        ..typed
-    };
+    let saved = profile(
+        Some(700),
+        "clients",
+        "acerta",
+        Environment::Acceptance,
+        true,
+    );
+    save_profile(&mut app, &saved);
 
-    app.apply_action(ProfileAction::Connect(typed.clone()));
+    app.apply_tree_action(TreeAction::Connect(700));
 
     let (sent, _events) = workers
         .last()
         .expect("the connection runs on a worker of its own");
     let Command::Connect(cfg) = sent.try_recv().expect("Connect sends Command::Connect") else {
-        panic!("the manager's Connect asks the worker to connect");
+        panic!("the tree's Connect asks the worker to connect");
     };
     assert_eq!(
-        cfg,
-        ConnConfig {
-            password: String::new(),
-            ..typed.cfg.clone()
-        },
+        cfg, saved.cfg,
         "host, port, database, user and read_only go to the worker as the profile has them"
     );
-
-    let mut kept = typed.clone();
-    kept.cfg.password.clear();
     assert_eq!(
         link(&app).profile,
-        kept,
+        saved,
         "the connected profile keeps no password"
     );
 }
@@ -152,17 +143,21 @@ fn connecting_a_profile_sends_its_configuration_and_keeps_no_password() {
 fn connecting_a_saved_profile_takes_its_password_from_the_keychain() {
     let (mut app, workers) = app_on_test_workers();
     seed_password(701, "secret");
+    save_profile(
+        &mut app,
+        &profile(
+            Some(701),
+            "clients",
+            "acerta",
+            Environment::Production,
+            true,
+        ),
+    );
 
-    app.apply_action(ProfileAction::Connect(profile(
-        Some(701),
-        "clients",
-        "acerta",
-        Environment::Production,
-        true,
-    )));
+    app.apply_tree_action(TreeAction::Connect(701));
     let (sent, _events) = workers.last().expect("the worker of the first connection");
     let Command::Connect(cfg) = sent.try_recv().expect("Connect sends Command::Connect") else {
-        panic!("the manager's Connect asks the worker to connect");
+        panic!("the tree's Connect asks the worker to connect");
     };
     assert_eq!(
         cfg.password, "secret",
@@ -174,18 +169,16 @@ fn connecting_a_saved_profile_takes_its_password_from_the_keychain() {
         "the app itself keeps no password"
     );
 
-    app.apply_action(ProfileAction::Connect(profile(
-        Some(702),
-        "clients",
-        "spare",
-        Environment::Production,
-        true,
-    )));
+    save_profile(
+        &mut app,
+        &profile(Some(702), "clients", "spare", Environment::Production, true),
+    );
+    app.apply_tree_action(TreeAction::Connect(702));
     let (sent, _events) = workers
         .last()
         .expect("the second connection got a worker of its own");
     let Command::Connect(cfg) = sent.try_recv().expect("the second attempt goes out") else {
-        panic!("the manager's Connect asks the worker to connect");
+        panic!("the tree's Connect asks the worker to connect");
     };
     assert_eq!(
         cfg.password, "",
@@ -202,35 +195,46 @@ fn a_keychain_that_fails_shows_the_reason_and_connects_nothing() {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .push(703);
+    save_profile(
+        &mut app,
+        &profile(
+            Some(703),
+            "clients",
+            "acerta",
+            Environment::Production,
+            true,
+        ),
+    );
 
-    app.apply_action(ProfileAction::Connect(profile(
-        Some(703),
-        "clients",
-        "acerta",
-        Environment::Production,
-        true,
-    )));
+    app.apply_tree_action(TreeAction::Connect(703));
 
     assert!(workers.last().is_none(), "no thread was started for it");
     assert!(
         app.links.is_empty(),
         "a failed attempt leaves no open connection"
     );
-    assert!(shows(&mut app, "keychain: cannot unlock the keychain"));
+    assert!(status_says(
+        &mut app,
+        "keychain: cannot unlock the keychain"
+    ));
 }
 
-// the manager is where a connect failure is shown, and the link of the attempt that failed must
-// not stay behind: the window would show a bar for a connection that never opened.
+// the status line is where a connect failure is shown, and the link of the attempt that failed
+// must not stay behind: the window would show a bar for a connection that never opened.
 #[test]
-fn a_connect_failure_closes_its_link_and_is_shown_in_the_manager() {
+fn a_connect_failure_closes_its_link_and_is_shown_in_the_status_line() {
     let (mut app, workers) = app_on_test_workers();
-    app.apply_action(ProfileAction::Connect(profile(
-        None,
-        "clients",
-        "acerta",
-        Environment::Acceptance,
-        true,
-    )));
+    save_profile(
+        &mut app,
+        &profile(
+            Some(704),
+            "clients",
+            "acerta",
+            Environment::Acceptance,
+            true,
+        ),
+    );
+    app.apply_tree_action(TreeAction::Connect(704));
     let (_sent, events) = workers.last().expect("the worker of the attempt");
 
     events
@@ -245,35 +249,33 @@ fn a_connect_failure_closes_its_link_and_is_shown_in_the_manager() {
         "a failed attempt leaves no open connection"
     );
     assert!(
-        shows(&mut app, "tcp connect failed"),
+        status_says(&mut app, "tcp connect failed"),
         "the failure is shown where the connection was asked for"
     );
 
-    app.apply_action(ProfileAction::Connect(profile(
-        None,
-        "clients",
-        "acerta",
-        Environment::Acceptance,
-        true,
-    )));
+    app.apply_tree_action(TreeAction::Connect(704));
     assert!(
-        !shows(&mut app, "tcp connect failed"),
+        !status_says(&mut app, "tcp connect failed"),
         "asking again retires the failure of the attempt before it"
     );
 }
 
 // the bar belongs to the open connection: after a Disconnect it names no profile any more,
-// and the list the user reopens starts without the failure of a connection that has closed.
+// and the tree the user reopens starts without the failure of a connection that has closed.
 #[test]
 fn disconnecting_retires_the_connected_profile_and_the_failure_before_it() {
     let (mut app, workers) = app_on_test_workers();
-    app.apply_action(ProfileAction::Connect(profile(
-        None,
-        "clients",
-        "acerta",
-        Environment::Acceptance,
-        true,
-    )));
+    save_profile(
+        &mut app,
+        &profile(
+            Some(705),
+            "clients",
+            "acerta",
+            Environment::Acceptance,
+            true,
+        ),
+    );
+    app.apply_tree_action(TreeAction::Connect(705));
     let (_sent, events) = workers.last().expect("the worker of the connection");
     events
         .send(Event::Connected {
@@ -287,8 +289,7 @@ fn disconnecting_retires_the_connected_profile_and_the_failure_before_it() {
         "an open connection has a profile"
     );
 
-    app.profiles
-        .set_error(Some("tcp connect failed".to_owned()));
+    app.profile_error = Some("tcp connect failed".to_owned());
     events.send(Event::Disconnected).unwrap();
     app.drain_events();
 
@@ -297,8 +298,8 @@ fn disconnecting_retires_the_connected_profile_and_the_failure_before_it() {
         "the bar has no profile once the connection closed"
     );
     assert!(
-        !shows(&mut app, "tcp connect failed"),
-        "the reopened list starts clean"
+        !status_says(&mut app, "tcp connect failed"),
+        "the reopened tree starts clean"
     );
 }
 
@@ -505,10 +506,10 @@ fn only_a_production_profile_lines_the_bar_in_its_colour() {
 fn saving_a_profile_writes_its_row_and_lists_it_again() {
     let (mut app, _sent, _events) = app_on_test_channels();
 
-    app.apply_action(ProfileAction::Save {
-        profile: profile(Some(711), "clients", "acerta", Environment::Test, true),
-        password: None,
-    });
+    app.save(
+        profile(Some(711), "clients", "reporting", Environment::Test, true),
+        None,
+    );
 
     let names: Vec<String> = store(&app)
         .profiles()
@@ -516,10 +517,10 @@ fn saving_a_profile_writes_its_row_and_lists_it_again() {
         .iter()
         .map(|saved| saved.name.clone())
         .collect();
-    assert!(names.iter().any(|name| name == "acerta"), "{names:?}");
+    assert!(names.iter().any(|name| name == "reporting"), "{names:?}");
     assert!(
-        shows(&mut app, "acerta"),
-        "the list shows it without a restart"
+        shows(&mut app, "reporting"),
+        "the tree shows it without a restart"
     );
 }
 
@@ -529,16 +530,16 @@ fn saving_a_profile_writes_its_row_and_lists_it_again() {
 fn saving_a_profile_with_a_password_writes_it_and_a_blank_field_leaves_it_alone() {
     let (mut app, _sent, _events) = app_on_test_channels();
 
-    app.apply_action(ProfileAction::Save {
-        profile: profile(Some(721), "clients", "typed", Environment::Test, true),
-        password: Some("secret".to_owned()),
-    });
+    app.save(
+        profile(Some(721), "clients", "typed", Environment::Test, true),
+        Some("secret".to_owned()),
+    );
     assert_eq!(stored_password(721).as_deref(), Some("secret"));
 
-    app.apply_action(ProfileAction::Save {
-        profile: profile(Some(722), "clients", "kept", Environment::Test, true),
-        password: None,
-    });
+    app.save(
+        profile(Some(722), "clients", "kept", Environment::Test, true),
+        None,
+    );
     assert_eq!(
         stored_password(722),
         None,
@@ -556,10 +557,10 @@ fn a_keychain_that_refuses_a_password_says_so_and_keeps_the_profile() {
         .unwrap_or_else(PoisonError::into_inner)
         .push(731);
 
-    app.apply_action(ProfileAction::Save {
-        profile: profile(Some(731), "clients", "acerta", Environment::Test, true),
-        password: Some("secret".to_owned()),
-    });
+    app.save(
+        profile(Some(731), "clients", "guarded", Environment::Test, true),
+        Some("secret".to_owned()),
+    );
 
     assert_eq!(
         stored_password(731),
@@ -567,26 +568,26 @@ fn a_keychain_that_refuses_a_password_says_so_and_keeps_the_profile() {
         "the refused password is not stored"
     );
     assert!(
-        shows(&mut app, "acerta"),
+        shows(&mut app, "guarded"),
         "the profile itself is saved and listed"
     );
-    assert!(shows(&mut app, "keychain: cannot unlock the keychain"));
+    assert!(status_says(
+        &mut app,
+        "keychain: cannot unlock the keychain"
+    ));
 }
 
-// an app with no store can save nothing: the manager has to say why the profile the user
+// an app with no store can save nothing: the status line has to say why the profile the user
 // filled in did not appear, for a save and for a delete alike.
 #[test]
 fn saving_without_a_store_says_why_nothing_is_saved() {
     let (mut app, _sent, _events) = app_on_channels(None, Some(NOT_SAVED.to_owned()));
 
-    app.apply_action(ProfileAction::Save {
-        profile: profile(None, "", "acerta", Environment::Test, true),
-        password: None,
-    });
-    assert!(shows(&mut app, NOT_SAVED));
+    app.save(profile(None, "", "acerta", Environment::Test, true), None);
+    assert!(status_says(&mut app, NOT_SAVED));
 
-    app.apply_action(ProfileAction::Delete(1));
-    assert!(shows(&mut app, NOT_SAVED));
+    app.delete(1);
+    assert!(status_says(&mut app, NOT_SAVED));
 }
 
 // an in-memory store numbers its profiles from 1 again: writing a password there would land on
@@ -599,17 +600,17 @@ fn a_fallback_store_leaves_the_keychain_of_the_real_store_alone() {
     );
     seed_password(1, "the real password");
 
-    app.apply_action(ProfileAction::Save {
-        profile: profile(None, "", "acerta", Environment::Test, true),
-        password: Some("typed".to_owned()),
-    });
+    app.save(
+        profile(None, "", "acerta", Environment::Test, true),
+        Some("typed".to_owned()),
+    );
 
     assert_eq!(
         stored_password(1).as_deref(),
         Some("the real password"),
         "the entry of the store on disk is untouched"
     );
-    assert!(shows(&mut app, PASSWORD_NOT_TOUCHED));
+    assert!(status_says(&mut app, PASSWORD_NOT_TOUCHED));
 }
 
 // a Delete that leaves the row behind keeps offering a connection the user removed, and a
@@ -618,13 +619,13 @@ fn a_fallback_store_leaves_the_keychain_of_the_real_store_alone() {
 fn deleting_a_profile_removes_its_row_and_its_password() {
     let (mut app, _sent, _events) = app_on_test_channels();
     seed_password(741, "secret");
-    app.apply_action(ProfileAction::Save {
-        profile: profile(Some(741), "", "acerta", Environment::Test, true),
-        password: None,
-    });
-    assert!(shows(&mut app, "acerta"));
+    app.save(
+        profile(Some(741), "", "sales", Environment::Test, true),
+        None,
+    );
+    assert!(shows(&mut app, "sales"));
 
-    app.apply_action(ProfileAction::Delete(741));
+    app.delete(741);
 
     let names: Vec<String> = store(&app)
         .profiles()
@@ -632,9 +633,9 @@ fn deleting_a_profile_removes_its_row_and_its_password() {
         .iter()
         .map(|saved| saved.name.clone())
         .collect();
-    assert!(!names.iter().any(|name| name == "acerta"), "{names:?}");
+    assert!(!names.iter().any(|name| name == "sales"), "{names:?}");
     assert_eq!(stored_password(741), None, "the entry goes with the row");
-    assert!(!shows(&mut app, "acerta"), "the list shows the row is gone");
+    assert!(!shows(&mut app, "sales"), "the tree shows the row is gone");
 }
 
 // a connection joins the ones that are open instead of replacing them: closing the other one drops
@@ -723,8 +724,6 @@ fn disconnecting_closes_the_active_connection_and_keeps_the_results_of_its_tabs(
         !disconnect_sent(&sent_orders),
         "and no other open connection"
     );
-    events_shop.send(Event::Disconnected).unwrap();
-    app.drain_events();
 
     assert_eq!(
         app.links.len(),
