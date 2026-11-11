@@ -43,3 +43,4 @@ As the owner, I want frame times of the heavy widgets measured, so that the UI s
 - 2026-11-11 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-11 overseer: tier pinned to sonnet (owner: Claude takes what the local model is not expected to do).
+- 2026-11-11 10:16 kanban-flow: implement on sonnet
