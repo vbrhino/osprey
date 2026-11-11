@@ -43,10 +43,13 @@ const TABS_SAVED_AFTER: Duration = Duration::from_secs(30);
 pub(super) const NO_PROFILE: i64 = 0;
 
 /// Where the app reads and writes profile passwords.
-struct Keychain {
-    password: fn(i64) -> Result<Option<String>, SecretError>,
-    set_password: fn(i64, &str) -> Result<(), SecretError>,
-    delete_password: fn(i64) -> Result<(), SecretError>,
+pub struct Keychain {
+    /// Reads the password of a profile; None when it has none.
+    pub password: fn(i64) -> Result<Option<String>, SecretError>,
+    /// Stores the password of a profile.
+    pub set_password: fn(i64, &str) -> Result<(), SecretError>,
+    /// Removes the password of a profile.
+    pub delete_password: fn(i64) -> Result<(), SecretError>,
 }
 
 impl Default for Keychain {
@@ -249,15 +252,31 @@ impl App {
     /// Starts a DB thread for every connection the app opens, each asking the window for a repaint
     /// whenever it sends an event, and opens the store the profiles and history live in.
     pub fn new(cc: &CreationContext<'_>) -> Self {
-        theme::install(&cc.egui_ctx);
-        let ctx = cc.egui_ctx.clone();
-        let kv_ctx = cc.egui_ctx.clone();
-        let ai_ctx = cc.egui_ctx.clone();
         let (store, store_error) = open_store(Store::open_default);
+        Self::start(&cc.egui_ctx, store, store_error, Keychain::default())
+    }
+
+    /// The app on `store` and `keychain`, its threads asking `ctx` for a repaint; installs the theme.
+    pub fn with_env(ctx: &egui::Context, store: Store, keychain: Keychain) -> Self {
+        Self::start(ctx, Some(store), None, keychain)
+    }
+
+    /// Installs the theme and starts the AI thread; every connection the app opens later gets its
+    /// own thread, asking `ctx` for a repaint.
+    fn start(
+        ctx: &egui::Context,
+        store: Option<Store>,
+        store_error: Option<String>,
+        keychain: Keychain,
+    ) -> Self {
+        theme::install(ctx);
+        let worker_ctx = ctx.clone();
+        let kv_ctx = ctx.clone();
+        let ai_ctx = ctx.clone();
         Self::with_worker(
             Box::new(move || {
                 worker::spawn({
-                    let ctx = ctx.clone();
+                    let ctx = worker_ctx.clone();
                     move || ctx.request_repaint()
                 })
             }),
@@ -270,6 +289,7 @@ impl App {
             runner::spawn(move || ai_ctx.request_repaint()),
             store,
             store_error,
+            keychain,
         )
     }
 
@@ -283,6 +303,7 @@ impl App {
         ai: AiHandle,
         store: Option<Store>,
         store_error: Option<String>,
+        keychain: Keychain,
     ) -> Self {
         let (export_tx, export_rx) = std::sync::mpsc::channel();
         let (sort_tx, sort_rx) = std::sync::mpsc::channel();
@@ -299,7 +320,7 @@ impl App {
             store,
             store_error,
             history_error: None,
-            keychain: Keychain::default(),
+            keychain,
             profiles: Vec::new(),
             profile_error: None,
             profile_form: None,

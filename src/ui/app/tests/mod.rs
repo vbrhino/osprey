@@ -173,14 +173,14 @@ fn app_on_workers(store: Option<Store>, store_error: Option<String>) -> (App, Wo
         seed_stored_profile(store);
     }
     let workers = Workers::default();
-    let mut app = App::with_worker(
+    let app = App::with_worker(
         queued_spawner(&workers),
         dead_kv_spawner(),
         ai_without_a_thread(),
         store,
         store_error,
+        fake_keychain(),
     );
-    app.keychain = fake_keychain();
     (app, workers)
 }
 
@@ -246,14 +246,14 @@ fn app_on_kv_worker_store(store: Option<Store>, store_error: Option<String>) -> 
         seed_stored_profile(store);
     }
     let workers = KvWorkers::default();
-    let mut app = App::with_worker(
+    let app = App::with_worker(
         dead_spawner(),
         queued_kv_spawner(&workers),
         ai_without_a_thread(),
         store,
         store_error,
+        fake_keychain(),
     );
-    app.keychain = fake_keychain();
     (app, workers)
 }
 
@@ -827,6 +827,7 @@ fn rects(pane: impl FnMut(&mut egui::Ui)) -> Vec<egui::epaint::RectShape> {
 mod ai;
 mod catalog;
 mod connection;
+mod env;
 mod export;
 mod gate;
 mod panels;
