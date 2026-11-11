@@ -42,3 +42,4 @@ As a user, I want an index tab to remember its search, filters and order, so tha
 - 2026-11-11 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-11 21:37 kanban-flow: implement on sonnet
+- 2026-11-11 21:45 kanban-flow: facets accept after 1 round(s) on sonnet; merged; functional review: overseer
