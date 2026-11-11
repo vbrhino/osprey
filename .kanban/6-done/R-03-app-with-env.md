@@ -6,10 +6,10 @@ complexity: standard
 tier: sonnet
 depends_on: [R-02]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -27,10 +27,10 @@ As a tester, I want to start the real app on a store and keychain of my choosing
 
 ## Acceptance criteria
 
-- [ ] `pub struct Keychain` with the three public `fn` fields of the architecture; `Default` is the OS keychain as today
-- [ ] `pub fn with_env(ctx: &egui::Context, store: Store, keychain: Keychain) -> App` installs the theme, spawns the same threads `App::new` spawns (repaint on `ctx`), uses `store` and `keychain`
-- [ ] `App::new(cc)` is `with_env(&cc.egui_ctx, <default store>, Keychain::default())` plus today's handling of a store that fails to open (keep that path; `with_env` takes an opened `Store`)
-- [ ] a test (egui_kittest `Harness::builder().build_eframe(|cc| App::with_env(&cc.egui_ctx, Store::open_in_memory()?, keychain))`) with a keychain whose functions panic shows the startup screen (a `Run` button exists) without calling the keychain
+- [x] `pub struct Keychain` with the three public `fn` fields of the architecture; `Default` is the OS keychain as today
+- [x] `pub fn with_env(ctx: &egui::Context, store: Store, keychain: Keychain) -> App` installs the theme, spawns the same threads `App::new` spawns (repaint on `ctx`), uses `store` and `keychain`
+- [x] `App::new(cc)` is `with_env(&cc.egui_ctx, <default store>, Keychain::default())` plus today's handling of a store that fails to open (keep that path; `with_env` takes an opened `Store`)
+- [x] a test (egui_kittest `Harness::builder().build_eframe(|cc| App::with_env(&cc.egui_ctx, Store::open_in_memory()?, keychain))`) with a keychain whose functions panic shows the startup screen (a `Run` button exists) without calling the keychain
 
 ## Artifacts
 
@@ -48,3 +48,4 @@ As a tester, I want to start the real app on a store and keychain of my choosing
 - 2026-11-11 overseer: local session never started (rc=1); on the critical path, pinned to sonnet; back to 4-implement.
 - 2026-11-11 11:11 kanban-flow: implement on sonnet
 - 2026-11-11 11:15 kanban-flow: facets accept after 2 round(s) on sonnet; merged; functional review: overseer
+- 2026-11-11 13:06 overseer: functional accept — UAT runs on with_env: temp store, no keychain → 6-done
