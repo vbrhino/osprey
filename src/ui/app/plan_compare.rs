@@ -82,7 +82,7 @@ impl App {
     }
 
     /// Compares the plans on screen with the plan file at `path`.
-    fn compare_with_path(&mut self, path: &std::path::Path) {
+    pub(super) fn compare_with_path(&mut self, path: &std::path::Path) {
         let name = path.file_name().map_or_else(
             || "plan".to_owned(),
             |name| name.to_string_lossy().into_owned(),
@@ -116,6 +116,13 @@ impl App {
             return;
         }
         let names = [compare.left.0.as_str(), compare.right.0.as_str()];
+        let (on_left, on_right) = (compare.left.1.len(), compare.right.1.len());
+        if on_left != on_right {
+            ui.label(format!(
+                "{on_left} statements against {on_right}: only the first {} are compared",
+                on_left.min(on_right)
+            ));
+        }
         for (left, right) in compare.left.1.iter().zip(&compare.right.1) {
             ui.separator();
             let first_line = left.statement.lines().next().unwrap_or_default();

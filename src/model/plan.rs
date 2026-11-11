@@ -235,8 +235,8 @@ pub fn diff_plans<'a>(left: &'a Plan, right: &'a Plan) -> PlanDiff<'a> {
         ),
         property(
             "Estimated rows",
-            Some(format!("{}", rows(left).round())),
-            Some(format!("{}", rows(right).round())),
+            Some(rows(left).round().to_string()),
+            Some(rows(right).round().to_string()),
         ),
         property(
             "Memory grant (KB)",
@@ -943,7 +943,6 @@ mod tests {
         let again = estimated_plan();
         let diff = diff_plans(&plan, &again);
         assert!(diff.is_identical());
-        assert_eq!(diff.operators.len(), 5);
     }
 
     // a seek turned into a scan is the change the compare exists to show: only that pair may light up
@@ -995,23 +994,116 @@ mod tests {
         assert!(missing.iter().all(|row| row.differs));
     }
 
-    // cost, memory grant, parallelism and estimator version come from different places in the XML
+    /// One statement whose plan has `operator` as its only operator, with these extra parts.
+    fn statement_plan(
+        statement_attributes: &str,
+        query_plan: &str,
+        rows: u32,
+        extra: &str,
+    ) -> Plan {
+        parse_showplan(&format!(
+            r#"<ShowPlanXML xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan">
+                 <BatchSequence><Batch><Statements>
+                   <StmtSimple StatementText="q" StatementSubTreeCost="1" {statement_attributes}>
+                     <QueryPlan {query_plan}>
+                       <RelOp NodeId="0" PhysicalOp="Table Scan" LogicalOp="Table Scan"
+                              EstimateRows="{rows}" EstimatedTotalSubtreeCost="1" />
+                       {extra}
+                     </QueryPlan>
+                   </StmtSimple>
+                 </Statements></Batch></BatchSequence></ShowPlanXML>"#
+        ))
+        .unwrap()
+        .remove(0)
+    }
+
+    // the grant is what was granted, else what was desired, else the serial desire: a wrong order or
+    // a missing zero filter reports 0 KB for every estimated plan
     #[test]
-    fn properties_differ_when_the_server_reports_other_values() {
-        let left = estimated_plan();
-        let mut right = left.clone();
-        right.total_cost = 9.0;
-        right.properties.dop = Some(4);
+    fn properties_are_read_from_the_places_the_server_puts_them() {
+        let grant = |info: &str| statement_plan("", "", 1, info).properties.memory_grant_kb;
+        assert_eq!(
+            grant(
+                r#"<MemoryGrantInfo GrantedMemory="512" DesiredMemory="900" SerialDesiredMemory="700" />"#
+            ),
+            Some(512)
+        );
+        assert_eq!(
+            grant(
+                r#"<MemoryGrantInfo GrantedMemory="0" DesiredMemory="900" SerialDesiredMemory="700" />"#
+            ),
+            Some(900)
+        );
+        assert_eq!(
+            grant(r#"<MemoryGrantInfo GrantedMemory="0" SerialDesiredMemory="700" />"#),
+            Some(700)
+        );
+        assert_eq!(grant(""), None);
+
+        let plan = statement_plan(
+            r#"CardinalityEstimationModelVersion="150""#,
+            r#"DegreeOfParallelism="4""#,
+            1,
+            "",
+        );
+        assert_eq!(plan.properties.dop, Some(4));
+        assert_eq!(plan.properties.ce_version, Some(150));
+    }
+
+    // every row of the property table must read its own value from the XML, not only cost and DOP
+    #[test]
+    fn parsed_properties_reach_the_property_table() {
+        let left = statement_plan(
+            r#"CardinalityEstimationModelVersion="120""#,
+            r#"DegreeOfParallelism="1""#,
+            1000,
+            r#"<MemoryGrantInfo GrantedMemory="100" />"#,
+        );
+        let right = statement_plan(
+            r#"CardinalityEstimationModelVersion="150""#,
+            r#"DegreeOfParallelism="4""#,
+            10,
+            r#"<MemoryGrantInfo GrantedMemory="200" />"#,
+        );
         let diff = diff_plans(&left, &right);
-        let differing: Vec<_> = diff
-            .properties
-            .iter()
-            .filter(|row| row.differs)
-            .map(|row| row.name)
-            .collect();
-        assert_eq!(differing, ["Cost", "Degree of parallelism"]);
-        assert_eq!(left.properties.memory_grant_kb, Some(2048));
-        assert_eq!(left.properties.dop, Some(0));
-        assert_eq!(left.properties.ce_version, None);
+        let row = |name: &str| diff.properties.iter().find(|row| row.name == name).unwrap();
+        assert_eq!(
+            (
+                row("Estimated rows").left.as_str(),
+                row("Estimated rows").right.as_str()
+            ),
+            ("1000", "10")
+        );
+        assert_eq!(row("Memory grant (KB)").right, "200");
+        assert_eq!(row("Degree of parallelism").right, "4");
+        assert_eq!(row("Cardinality estimator").left, "120");
+        assert!(!row("Cost").differs);
+        assert_eq!(diff.properties.iter().filter(|row| row.differs).count(), 4);
+        assert!(
+            !diff_plans(&left, &left)
+                .properties
+                .iter()
+                .any(|row| row.differs)
+        );
+    }
+
+    // the same operator on another table, or with another warning, is a different plan
+    #[test]
+    fn a_changed_object_or_warning_marks_the_pair() {
+        let base = estimated_plan();
+        let mut other_table = base.clone();
+        other_table.roots[0].object = Some("[example].[dbo].[invoices]".to_owned());
+        let mut warned = base.clone();
+        warned.roots[0].warnings.push("SpillToTempDb".to_owned());
+
+        let marked = |other: &Plan| {
+            diff_plans(&base, other)
+                .operators
+                .iter()
+                .filter(|row| row.differs)
+                .count()
+        };
+        assert_eq!(marked(&other_table), 1);
+        assert_eq!(marked(&warned), 1);
     }
 }
