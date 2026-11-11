@@ -5,10 +5,10 @@ type: build
 complexity: hard
 depends_on: [Q-25]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -28,9 +28,9 @@ As an implementer of the multi-connection cards, I want everything that belongs 
 
 ## Acceptance criteria
 
-- [ ] `App` no longer has the fields `worker`, `session`, `explorer`, `favorites`, `confirm_writes`, `catalog`, `catalog_pending`, `override_on`, `cancelling`, `connected`; `App.link: Link` holds them (`connected` becomes `link.profile: Option<Profile>` for this card)
-- [ ] a move: no new behaviour, the same tests pass by name and count; test helpers reach the fields through `app.link`
-- [ ] `Link::events()` and `cancel_flag()` exist and the app reads the worker only through them or `link.backend`
+- [x] `App` no longer has the fields `worker`, `session`, `explorer`, `favorites`, `confirm_writes`, `catalog`, `catalog_pending`, `override_on`, `cancelling`, `connected`; `App.link: Link` holds them (`connected` becomes `link.profile: Option<Profile>` for this card)
+- [x] a move: no new behaviour, the same tests pass by name and count; test helpers reach the fields through `app.link`
+- [x] `Link::events()` and `cancel_flag()` exist and the app reads the worker only through them or `link.backend`
 
 ## Artifacts
 
@@ -45,3 +45,4 @@ As an implementer of the multi-connection cards, I want everything that belongs 
 - 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-11 02:34 kanban-flow: implement on local
 - 2026-11-11 02:44 kanban-flow: facets accept after 1 round(s) on local; merged; functional review: overseer
+- 2026-11-11 03:42 overseer: functional accept — pure move, fields through app.link → 6-done
