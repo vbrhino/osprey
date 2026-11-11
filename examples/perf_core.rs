@@ -124,10 +124,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     {
         return Err(format!("PERF_ONLY: unknown scenario `{name}`").into());
     }
-    let runs_override = env::var("PERF_RUNS")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .filter(|runs| *runs > 0);
+    let runs_override = match env::var("PERF_RUNS") {
+        Ok(value) => match value.parse::<usize>() {
+            Ok(runs) if runs > 0 => Some(runs),
+            _ => return Err(format!("PERF_RUNS: `{value}` is not a positive number").into()),
+        },
+        Err(_) => None,
+    };
     let mut out = match env::var("PERF_OUT") {
         Ok(path) => Some(OpenOptions::new().create(true).append(true).open(path)?),
         Err(_) => None,
@@ -142,9 +145,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         if only.as_deref().is_some_and(|name| name != scenario.name) {
             continue;
         }
-        let runs = runs_override.unwrap_or(if scenario.big { BIG_RUNS } else { SMALL_RUNS });
+        let runs = runs_for(scenario, runs_override);
         let stats = run(scenario, runs, &mut set)?;
-        let over = stats.median_ms > scenario.budget_ms;
+        let over = is_over(&stats, scenario);
         let line = json_line(scenario, &stats, over);
         println!("{line}");
         if let Some(file) = out.as_mut() {
@@ -163,6 +166,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         );
     }
     Ok(())
+}
+
+/// Runs of `scenario`: the `PERF_RUNS` override, else the default for its size.
+fn runs_for(scenario: &Scenario, runs_override: Option<usize>) -> usize {
+    runs_override.unwrap_or(if scenario.big { BIG_RUNS } else { SMALL_RUNS })
+}
+
+/// Whether the median of `stats` exceeds the budget of `scenario`.
+fn is_over(stats: &Stats, scenario: &Scenario) -> bool {
+    stats.median_ms > scenario.budget_ms
 }
 
 /// Times `scenario` over `runs` runs; the 1M set is built once into `set` and reused by later scenarios.
@@ -267,6 +280,7 @@ fn json_line(scenario: &Scenario, stats: &Stats, over: bool) -> String {
 }
 
 /// Streams `rows` generated rows the way the worker does: cells into a [`Batcher`], chunks appended to one set.
+/// Row generation is part of the timed work.
 fn ingest(rows: usize) -> Result<ResultSet, mssql_ui::model::result::CapacityError> {
     let words = words();
     let mut state = SEED;
@@ -325,20 +339,16 @@ fn row<'a>(state: &mut u64, words: &'a [String]) -> [ColumnData<'a>; COLUMNS] {
     ]
 }
 
-/// [`WORD_COUNT`] distinct words of two or three syllables, mixed case and non-ASCII.
+/// [`WORD_COUNT`] distinct words of two syllables, mixed case and non-ASCII.
 fn words() -> Vec<String> {
     let count = SYLLABLES.len();
     (0..WORD_COUNT)
         .map(|index| {
-            let mut word = format!(
+            format!(
                 "{}{}",
                 SYLLABLES[index % count],
-                SYLLABLES[(index * 5 + 3) % count]
-            );
-            if index % 3 == 0 {
-                word.push_str(SYLLABLES[(index * 7 + 1) % count]);
-            }
-            word
+                SYLLABLES[(index / count + 3) % count]
+            )
         })
         .collect()
 }
@@ -352,4 +362,127 @@ fn columns() -> Vec<ColumnMeta> {
             type_name: (*type_name).to_owned(),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cells(set: &ResultSet) -> Vec<Option<String>> {
+        (0..set.row_count() * COLUMNS)
+            .map(|at| set.cell(at / COLUMNS, at % COLUMNS).map(str::to_owned))
+            .collect()
+    }
+
+    // dropping the closing flush loses the last partial chunk, so every scenario times a smaller set
+    // than its name says.
+    #[test]
+    fn ingest_keeps_the_rows_of_the_last_partial_chunk() {
+        let set = ingest(MAX_ROWS + 5).unwrap();
+        assert_eq!(set.row_count(), MAX_ROWS + 5);
+    }
+
+    // values out of step with SCHEMA put words in the number column; an unseeded generator makes two
+    // runs measure different data.
+    #[test]
+    fn a_row_is_five_numbers_then_five_words_and_the_same_every_run() {
+        let set = ingest(1).unwrap();
+        for col in 0..5 {
+            assert!(set.cell(0, col).unwrap().parse::<i32>().is_ok());
+        }
+        for col in 5..COLUMNS {
+            assert!(!set.cell(0, col).unwrap().is_empty());
+        }
+        assert_eq!(cells(&set), cells(&ingest(1).unwrap()));
+    }
+
+    // colliding index formulas shrink the vocabulary, and a vocabulary without uppercase or non-ASCII
+    // words turns sort_text_1m into a cheap byte sort.
+    #[test]
+    fn words_are_distinct_mixed_case_and_non_ascii() {
+        let words = words();
+        let distinct: std::collections::HashSet<_> = words.iter().collect();
+        assert_eq!(distinct.len(), WORD_COUNT);
+        assert!(words.iter().any(|word| !word.is_ascii()));
+        assert!(
+            words
+                .iter()
+                .any(|word| word.starts_with(char::is_uppercase))
+        );
+        assert!(
+            words
+                .iter()
+                .any(|word| word.starts_with(char::is_lowercase))
+        );
+    }
+
+    // an off-by-one rank reads the max as the median, or the median as p95, at the default run counts.
+    #[test]
+    fn summary_of_one_two_three_and_five_runs() {
+        let ms =
+            |values: &[u64]| summarize(values.iter().copied().map(Duration::from_millis).collect());
+        let one = ms(&[7]);
+        assert_eq!((one.median_ms, one.p95_ms, one.max_ms), (7.0, 7.0, 7.0));
+        let two = ms(&[10, 2]);
+        assert_eq!((two.median_ms, two.p95_ms, two.max_ms), (6.0, 10.0, 10.0));
+        let three = ms(&[9, 1, 5]);
+        assert_eq!(
+            (three.median_ms, three.p95_ms, three.max_ms),
+            (5.0, 9.0, 9.0)
+        );
+        let five = ms(&[50, 10, 40, 20, 30]);
+        assert_eq!(
+            (five.median_ms, five.p95_ms, five.max_ms),
+            (30.0, 50.0, 50.0)
+        );
+    }
+
+    // the PERF_OUT consumers read these seven keys; a renamed key or a string `over` breaks them.
+    #[test]
+    fn the_json_line_has_the_seven_keys_and_rounds_to_two_decimals() {
+        let stats = Stats {
+            median_ms: 1.23456,
+            p95_ms: 2.0,
+            max_ms: 3.0,
+        };
+        let line = json_line(&SCENARIOS[5], &stats, true);
+        let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+        let object = value.as_object().unwrap();
+        let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "budget_ms",
+                "max_ms",
+                "median_ms",
+                "n",
+                "over",
+                "p95_ms",
+                "scenario"
+            ]
+        );
+        assert_eq!(object["median_ms"], 1.23);
+        assert_eq!(object["over"], true);
+    }
+
+    // the override must beat the size default, and a median equal to the budget is not over it.
+    #[test]
+    fn runs_follow_the_override_and_over_means_strictly_above_budget() {
+        assert_eq!(runs_for(&SCENARIOS[0], None), BIG_RUNS);
+        assert_eq!(runs_for(&SCENARIOS[5], None), SMALL_RUNS);
+        assert_eq!(runs_for(&SCENARIOS[0], Some(2)), 2);
+        let at_budget = Stats {
+            median_ms: 100.0,
+            p95_ms: 0.0,
+            max_ms: 0.0,
+        };
+        assert!(!is_over(&at_budget, &SCENARIOS[5]));
+        let above = Stats {
+            median_ms: 100.5,
+            p95_ms: 0.0,
+            max_ms: 0.0,
+        };
+        assert!(is_over(&above, &SCENARIOS[5]));
+    }
 }
