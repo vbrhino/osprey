@@ -42,3 +42,4 @@ As a user, I want to sort the rows of any query by clicking a header, without th
 - 2026-11-10 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-11 02:04 kanban-flow: implement on local
+- 2026-11-11 02:34 kanban-flow: facets accept after 2 round(s) on local; merged; functional review: overseer
