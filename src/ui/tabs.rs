@@ -183,6 +183,11 @@ impl Tabs {
         }
     }
 
+    /// Closes the tab now shown, as [`Tabs::close`] does.
+    pub fn close_active(&mut self) {
+        self.close(self.active);
+    }
+
     /// Shows tab `index`; an index of no tab changes nothing.
     pub fn select(&mut self, index: usize) {
         if index < self.tabs.len() {

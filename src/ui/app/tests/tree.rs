@@ -412,7 +412,7 @@ fn ctrl_t_opens_a_tab_bound_to_the_connection_of_the_tab_it_comes_from() {
             physical_key: None,
             pressed: true,
             repeat: false,
-            modifiers: egui::Modifiers::CTRL,
+            modifiers: egui::Modifiers::COMMAND,
         }],
     );
 

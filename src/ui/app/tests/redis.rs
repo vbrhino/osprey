@@ -448,7 +448,7 @@ fn pressed_ctrl_p(ctx: &egui::Context, app: &mut App) -> Vec<String> {
         physical_key: None,
         pressed,
         repeat: false,
-        modifiers: egui::Modifiers::CTRL,
+        modifiers: egui::Modifiers::COMMAND,
     };
     frame_of(|ui| app.show_search(ui), ctx, vec![key(true), key(false)]);
     frame_of(|ui| app.show_search(ui), ctx, Vec::new())

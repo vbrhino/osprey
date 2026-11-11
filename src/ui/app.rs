@@ -811,16 +811,16 @@ impl App {
         self.active_link().map_or(0, |link| link.session.query_id)
     }
 
-    /// The search of the current frame: Ctrl+P opens it over the objects of the database the tab on
+    /// The search of the current frame: Cmd/Ctrl+P opens it over the objects of the database the tab on
     /// screen runs its queries in, and what it chose is carried out. A tab of an engine the search
-    /// does not cover has no objects to search, so its Ctrl+P asks for nothing.
+    /// does not cover has no objects to search, so its Cmd/Ctrl+P asks for nothing.
     pub(super) fn show_search(&mut self, ui: &egui::Ui) {
         self.sync_active_tab();
         if !self.tab_caps().palette {
             return;
         }
         let ctx = ui.ctx();
-        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::P)) {
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::P)) {
             self.palette.open();
         }
         let chosen = self
