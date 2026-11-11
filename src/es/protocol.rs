@@ -37,7 +37,7 @@ impl EsConfig {
         let host = cfg.host.trim();
         let lower = host.to_ascii_lowercase();
         let base_url = if lower.starts_with("http://") || lower.starts_with("https://") {
-            host.trim_end_matches('/').to_owned()
+            without_userinfo(host.trim_end_matches('/'))
         } else {
             let scheme = if cfg.encrypt { "https" } else { "http" };
             // An IPv6 address keeps its colons only inside brackets.
@@ -69,6 +69,18 @@ impl EsConfig {
                 .unwrap_or_default()
                 .to_owned(),
         }
+    }
+}
+
+/// `url` without a `user:password@` in its authority, which would otherwise end up in the history key.
+fn without_userinfo(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_owned();
+    };
+    let end = rest.find('/').unwrap_or(rest.len());
+    match rest[..end].rsplit_once('@') {
+        Some((_, hostname)) => format!("{scheme}://{hostname}{}", &rest[end..]),
+        None => url.to_owned(),
     }
 }
 
@@ -174,6 +186,16 @@ mod tests {
         assert_eq!(
             EsConfig::from_conn(&cfg).base_url,
             "https://search.example.test/es"
+        );
+    }
+
+    // The base url is the history key's server_name: a profile stored with `u:p@` in its host leaks the password there.
+    #[test]
+    fn userinfo_in_a_url_host_never_reaches_the_base_url() {
+        let cfg = conn("http://u:p@example.test:9200/es/");
+        assert_eq!(
+            EsConfig::from_conn(&cfg).base_url,
+            "http://example.test:9200/es"
         );
     }
 
