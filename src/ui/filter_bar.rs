@@ -77,7 +77,7 @@ pub fn show_filter_bar(
     }
     let mut asked: Option<FilterBarAction> = None;
     ui.horizontal_wrapped(|ui| {
-        ui.label(icons::FUNNEL);
+        theme::icon_label(ui, icons::FUNNEL, "Filter");
         for (index, filter) in filters.iter_mut().enumerate() {
             asked = asked.or(chip(ui, index, filter, focus == Some(index)));
         }

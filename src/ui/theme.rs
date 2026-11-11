@@ -124,6 +124,16 @@ pub fn icon_button(ui: &mut Ui, icon: &str, name: &str) -> Response {
     response
 }
 
+/// A label showing only `icon`, named `name` for screen readers and tests, with `name` as hover
+/// text; it takes clicks, so a caret can toggle a row.
+pub fn icon_label(ui: &mut Ui, icon: &str, name: &str) -> Response {
+    let response = ui
+        .add(egui::Label::new(icon).sense(Sense::click()))
+        .on_hover_text(name);
+    response.widget_info(|| WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), name));
+    response
+}
+
 /// A rounded label with a fill tinted from `color` and text readable on it.
 pub fn pill(ui: &mut Ui, text: &str, color: Color32) -> Response {
     let text_color = pill_text_color(ui, color);
@@ -474,6 +484,27 @@ mod tests {
         let shown = drawn_texts(harness.output());
         assert!(
             shown.iter().any(|text| text == "Settings"),
+            "the name is the hover text: {shown:?}"
+        );
+    }
+
+    // A glyph label without hover text leaves a sighted user guessing what the lock or plug means,
+    // and one without a role-label node is read out as its glyph.
+    #[test]
+    fn icon_label_is_named_and_says_its_name_on_hover() {
+        let mut harness = egui_kittest::Harness::builder()
+            .with_context_setup(install)
+            .build_ui(|ui| {
+                icon_label(ui, icons::LOCK, "Read only");
+            });
+        harness.run_steps(2);
+        harness
+            .get_by_role_and_label(egui::Role::Label, "Read only")
+            .hover();
+        harness.run_steps(4);
+        let shown = drawn_texts(harness.output());
+        assert!(
+            shown.iter().any(|text| text == "Read only"),
             "the name is the hover text: {shown:?}"
         );
     }

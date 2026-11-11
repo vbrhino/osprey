@@ -8,6 +8,7 @@ use crate::db::catalog::Item;
 use crate::db::protocol::Event;
 use crate::es::protocol::EsCommand;
 use crate::ui::icons;
+use crate::ui::theme;
 
 /// Hint in the box that narrows the indices.
 const FILTER: &str = "filter indices";
@@ -270,12 +271,11 @@ fn show_row(
     match row {
         Row::Entry { item, open } => {
             ui.horizontal(|ui| {
-                let caret = if *open {
-                    icons::CARET_DOWN
+                let response = if *open {
+                    theme::icon_label(ui, icons::CARET_DOWN, "Collapse")
                 } else {
-                    icons::CARET_RIGHT
+                    theme::icon_label(ui, icons::CARET_RIGHT, "Expand")
                 };
-                let response = ui.add(egui::Label::new(caret).sense(egui::Sense::click()));
                 if response.clicked() {
                     *toggled = Some(item.name.clone());
                 }
@@ -484,6 +484,34 @@ mod tests {
         assert!(tree.apply(&indices_answer(id, items)));
         let drawn = frame(&mut tree, &ctx, Vec::new());
         (tree, ctx, drawn)
+    }
+
+    // A caret named by its glyph is read out as a private-use character, and one that keeps the
+    // name of the other state tells a screen reader the wrong thing about the row.
+    #[test]
+    fn the_caret_is_named_by_what_a_click_does() {
+        use egui_kittest::kittest::Queryable;
+        let mut tree = IndexTree::new();
+        let id = list_id(tree.request());
+        assert!(tree.apply(&indices_answer(id, &[item("a", "index")])));
+        let mut harness = egui_kittest::Harness::builder()
+            .with_context_setup(|ctx| {
+                crate::ui::theme::install(ctx);
+                ctx.global_style_mut(|style| style.animation_time = 0.0);
+            })
+            .build_ui_state(
+                |ui, tree: &mut IndexTree| {
+                    tree.show(ui);
+                },
+                tree,
+            );
+        harness.run_steps(2);
+        assert!(harness.query_by_label("Collapse").is_none());
+
+        harness.get_by_label("Expand").click();
+        harness.run_steps(2);
+        harness.get_by_label("Collapse");
+        assert!(harness.query_by_label("Expand").is_none());
     }
 
     // asking again while the listing is on its way or stored queues a request per frame; an answer
