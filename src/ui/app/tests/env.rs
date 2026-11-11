@@ -1,33 +1,57 @@
-use super::*;
+use std::sync::atomic::AtomicUsize;
+
 use egui_kittest::kittest::Queryable;
 
-fn panics_password(_: i64) -> Result<Option<String>, SecretError> {
-    panic!("the keychain was read at startup");
+use super::*;
+
+static READS: AtomicUsize = AtomicUsize::new(0);
+static WRITES: AtomicUsize = AtomicUsize::new(0);
+static DELETES: AtomicUsize = AtomicUsize::new(0);
+
+fn counted_password(_: i64) -> Result<Option<String>, SecretError> {
+    READS.fetch_add(1, Ordering::SeqCst);
+    Ok(None)
 }
 
-fn panics_set(_: i64, _: &str) -> Result<(), SecretError> {
-    panic!("the keychain was written at startup");
+fn counted_set(_: i64, _: &str) -> Result<(), SecretError> {
+    WRITES.fetch_add(1, Ordering::SeqCst);
+    Ok(())
 }
 
-fn panics_delete(_: i64) -> Result<(), SecretError> {
-    panic!("the keychain was cleared at startup");
+fn counted_delete(_: i64) -> Result<(), SecretError> {
+    DELETES.fetch_add(1, Ordering::SeqCst);
+    Ok(())
 }
 
-// an app that reached for the OS keychain at startup would prompt the user (or fail) in every UI
-// test; with_env must start on the given store and keychain and leave the keychain alone.
+// a with_env that ignored its store or keychain would show the user's real profiles and write
+// their OS keychain from every UI test; the seeded profile must be listed, startup must not read
+// the keychain, and save and delete must reach the injected functions.
 #[test]
-fn with_env_starts_without_touching_the_keychain() {
+fn with_env_runs_on_the_given_store_and_keychain() {
     let keychain = Keychain {
-        password: panics_password,
-        set_password: panics_set,
-        delete_password: panics_delete,
+        password: counted_password,
+        set_password: counted_set,
+        delete_password: counted_delete,
     };
     let mut harness = egui_kittest::Harness::builder()
         .with_size(egui::vec2(1200.0, 800.0))
         .build_eframe(|cc| {
             let store = Store::open_in_memory().expect("in-memory store");
+            seed_stored_profile(&store);
             App::with_env(&cc.egui_ctx, store, keychain)
         });
     harness.run_steps(5);
+
     harness.get_by_label("Run");
+    harness.get_by_label("seed");
+    assert_eq!(READS.load(Ordering::SeqCst), 0, "startup reads no password");
+
+    let app = harness.state_mut();
+    app.save(
+        stored_profile(Environment::Test, false),
+        Some("secret".to_owned()),
+    );
+    app.delete(STORED_PROFILE);
+    assert_eq!(WRITES.load(Ordering::SeqCst), 1);
+    assert_eq!(DELETES.load(Ordering::SeqCst), 1);
 }
