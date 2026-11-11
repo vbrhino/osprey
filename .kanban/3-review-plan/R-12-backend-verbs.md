@@ -1,0 +1,44 @@
+---
+id: R-12
+title: Backend verbs; a misrouted command fails the tab
+type: build
+complexity: standard
+depends_on: [R-11]
+reviews:
+  architecture: pending
+  code-guidelines: pending
+  functional: pending
+  test-coverage: pending
+---
+
+## Story
+
+As a user, I want a command my connection cannot run to fail visibly, so that a tab never hangs on Running.
+
+## Scope
+
+- `src/ui/link.rs`: `Backend::{kind, events, cancel_flag, connect, execute, disconnect, shutdown}`, `Unsupported`
+- `src/ui/app/connection.rs`, `src/ui/app/run.rs`, `src/ui/app.rs` (`on_exit`): use the verbs; `misrouted` deleted
+
+## Out of scope
+
+- the Elastic variant (R-18)
+
+## Acceptance criteria
+
+- [ ] `open_connection`, `send_run`, `disconnect_link` and `on_exit` contain no `match` on `Backend`/`Kind`
+- [ ] `Backend::connect(cfg)` builds the engine's config; for Redis a bad database index becomes the engine's `ConnectFailed` (as today, tested)
+- [ ] every former `misrouted(..)` call site fails the tab (or the request) with `Unsupported("<what> is not available on <Kind::display>")` shown in the tab status; tested for Explain on a Redis tab
+- [ ] `grep -rn misrouted src` is empty; all other tests unchanged
+
+## Artifacts
+
+- brief (= plan): `.kanban/briefs/R-12.md`
+- design: `.kanban/architecture.md`
+- reports: `.kanban/reports/R-12-*.md`
+
+## Log
+
+- 2026-11-11 `1-requirement` — card written from the user's fourth request (Elasticsearch engine, modularity review, performance suite, UAT suite).
+- 2026-11-11 `2-plan` — brief written by the overseer (plan = brief).
+- 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.

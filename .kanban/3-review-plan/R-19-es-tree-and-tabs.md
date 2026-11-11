@@ -1,0 +1,46 @@
+---
+id: R-19
+title: Elasticsearch in the connections tree; index tabs
+type: build
+complexity: standard
+depends_on: [R-17, R-18]
+reviews:
+  architecture: pending
+  code-guidelines: pending
+  functional: pending
+  test-coverage: pending
+---
+
+## Story
+
+As a user, I want to browse an open Elasticsearch connection in the tree and open an index with one click, so that it works like the SQL and Redis connections.
+
+## Scope
+
+- `src/ui/link.rs`: `Link.indices: IndexTree`
+- `src/ui/conn_tree.rs`: index tree under an open ES profile
+- `src/ui/tabs.rs`: `Tab.index`, `Tabs::open_index`
+- `src/ui/app/**`: routing
+
+## Out of scope
+
+- filtering/sorting index tabs on the server
+
+## Acceptance criteria
+
+- [ ] an open ES profile shows its `IndexTree` in the connections tree; its `Send(cmd)` goes to that link's ES thread; `EsListed`/`EsListFailed` reach that link's tree; the tree resets on a new connection
+- [ ] `Open(index)` → `tabs.open_index(profile_id, index)` (reuse per profile, title = index, script `GET /<index>/_search` + body `{"size": 1000, "query": {"match_all": {}}`) and runs it
+- [ ] `TreeAction` gains what it needs following the existing `OpenKey` pattern (tested on the action handler)
+- [ ] the table of hits sorts locally on header click like any free query tab
+
+## Artifacts
+
+- brief (= plan): `.kanban/briefs/R-19.md`
+- design: `.kanban/architecture.md`
+- reports: `.kanban/reports/R-19-*.md`
+
+## Log
+
+- 2026-11-11 `1-requirement` — card written from the user's fourth request (Elasticsearch engine, modularity review, performance suite, UAT suite).
+- 2026-11-11 `2-plan` — brief written by the overseer (plan = brief).
+- 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.

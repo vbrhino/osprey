@@ -20,6 +20,8 @@ keychain, and a read-only connection is gated by the app itself, never by the lo
 | file dialogs | `rfd =0.18.0` | native save dialog for exports |
 | XML | `roxmltree =0.21.2` | showplan XML → plan tree, pretty XML in the cell viewer |
 | Redis | `redis =1.8.1` (`tls-rustls`, `tls-rustls-insecure`, `tls-rustls-webpki-roots`, no default features) | sync client on the connection's thread, `rediss://` |
+| HTTP (Elasticsearch) | `ureq =3.4.3` (`rustls`, no default features) | sync client on the connection's thread; same rustls 0.23 as redis/tiberius |
+| UI tests (dev) | `egui_kittest =0.37.0` (`eframe`, `snapshot`, `wgpu`) | drives the real `App` headless through AccessKit; renders screenshots |
 
 Rejected: `mssql-client` (one org, first release 2025-12, ~7.5k downloads); a JSONL history (no upsert, no
 indexed filter); a master-password vault (user choice: OS keychain); sync between machines (per machine).
@@ -150,7 +152,7 @@ password, so no panic, log or `{:?}` leaks one.
 
 ```
 src/
-  lib.rs            pub mod sql; pub mod model; pub mod conn; pub mod db; pub mod kv; pub mod store; pub mod ai; pub mod ui;
+  lib.rs            pub mod sql; pub mod model; pub mod conn; pub mod db; pub mod kv; pub mod es; pub mod engine; pub mod store; pub mod ai; pub mod ui;
   main.rs           eframe::run_native → ui::app::App
   sql/mod.rs        pub mod batch; pub mod lex; pub mod readonly;
   sql/batch.rs      M-02
@@ -212,8 +214,18 @@ src/
   kv/command.rs     Q-18          kv/readonly.rs     Q-19
   kv/reply.rs       Q-20          kv/protocol.rs, kv/worker.rs Q-21
   assets/fonts/     Inter, JetBrains Mono, Phosphor + licences (overseer)
+  engine/mod.rs     R-10, R-18 (Kind, Caps, check_read_only)
+  es/mod.rs         pub mod console; pub mod readonly; pub mod reply; pub mod protocol; pub mod worker;
+  es/console.rs     R-13          es/readonly.rs     R-14
+  es/reply.rs       R-15          es/protocol.rs, es/worker.rs R-16
+  ui/index_tree.rs  R-17          ui/link.rs Backend verbs R-12, Es R-18, indices R-19
 examples/bench_ingest.rs   M-14
 tests/live.rs              M-08, M-15, N-08, N-09 (ignored; MSSQL_TEST_HOST/PORT/PASSWORD, user sa)
+tests/live_redis.rs        Q-21 (ignored; REDIS_TEST_*)
+tests/live_es.rs           R-16 (ignored; ES_TEST_*, user elastic)
+tests/fixtures/demo_shop.sql, examples/seed_fixtures.rs   R-05
+tests/uat/                 R-08, R-09 (ignored; all test env vars; screenshots in target/uat/)
+examples/perf_core.rs      R-04          examples/perf_frames.rs   R-07
 ```
 
 ## Public interfaces (fixed; implement exactly these signatures)
@@ -813,7 +825,7 @@ pub const STAR: &str = "\u{E46A}";  /* … one const per icon in use … */
 pub const ALL: &[&str];             // every const above, for the glyph test
 
 // ui/theme.rs
-pub fn fonts() -> egui::FontDefinitions;   // Inter proportional, JetBrains Mono monospace, Phosphor fallback in both
+pub fn fonts() -> egui::FontDefinitions;   // Phosphor first in both families, then Inter (proportional) / JetBrains Mono (monospace)
 pub fn apply_style(style: &mut egui::Style);
 pub fn install(ctx: &egui::Context);       // fonts() + apply_style, once at start
 /// A rounded label with a fill tinted from `color` and text readable on it.
@@ -892,10 +904,9 @@ impl Tabs {
 // a table or view row: arrow toggles the columns, a click on the name sends OpenTable.
 
 // ui/link.rs — one open connection
-pub enum Backend { Sql(WorkerHandle), Kv(KvHandle) }
-pub struct Link {
+pub struct Link {   // Backend: see "Interfaces: engines"
     pub profile: Profile,                     // password cleared
-    pub backend: Backend, pub session: Session, pub explorer: Explorer, pub keys: KeyTree,
+    pub backend: Backend, pub session: Session, pub explorer: Explorer, pub keys: KeyTree, pub indices: IndexTree,
     pub favorites: BTreeMap<String, Vec<TableRef>>, pub confirm_writes: BTreeMap<String, bool>,
     pub catalog: HashMap<DbKey, Vec<CatalogObject>>, pub catalog_pending: Option<DbKey>,
     pub override_on: bool, pub cancelling: bool,
@@ -952,6 +963,179 @@ impl KeyTree { pub fn new() -> Self; pub fn reset(&mut self); pub fn request(&mu
 pub enum KeyTreeAction { Send(KvCommand), Open(String) }
 ```
 
+## Engines, Elasticsearch, test suites
+
+### Engines
+
+An engine is a kind of datasource. `engine::Kind` is a closed enum (`Mssql`, `Redis`, `Elastic`); every
+engine difference the app asks about is a method on `Kind` (`caps`, `default_port`, `check_read_only`,
+labels), so a branch on "is this Redis" does not exist: code asks `kind.caps().explain`, and a new variant
+makes the compiler list every place that must answer for it. Engine-specific commands (explore, scan, list
+indices) are sent only from `ui/link.rs`; a command an engine cannot run fails the tab with
+`"<what> is not available on <engine>"` instead of being dropped.
+
+| | SQL Server | Redis | Elasticsearch |
+|---|---|---|---|
+| thread | `db::worker` (tokio, tiberius) | `kv::worker` (redis) | `es::worker` (ureq) |
+| script | T-SQL batches | one redis-cli command per line | Kibana Dev Tools console requests |
+| read-only gate | `sql::readonly` + rollback backstop | `kv::readonly` allow list | `es::readonly` allow list on (method, endpoint) |
+| tree | `Explorer` (databases → schemas → objects) | `KeyTree` (`:` folders) | `IndexTree` (indices, aliases → fields) |
+| click in tree | table tab (`TableQuery`) | key tab (`view_command`) | index tab (`GET /<index>/_search`, size 1000) |
+| default port | 1433 | 6379 | 9200 |
+| caps on | explain, ai, completion, palette, databases, catalog, table_tabs | — | — |
+
+### Elasticsearch (`src/es/`)
+
+A profile of kind `elasticsearch` uses host (a bare host, or a full `http(s)://host[:port][/prefix]` URL
+which then wins over port and `encrypt`), port, `encrypt` (→ `https`), `trust_cert` (→ no certificate
+check), user + password (keychain) for basic auth, or an empty user with a password = an API key
+(`Authorization: ApiKey <password>`), database = default index (optional, shown in the bar), `read_only`.
+`DbKey`: `server_name` = the base URL, `database` = the default index or empty. AI, Explain, completion and
+the palette are off for Elasticsearch tabs.
+
+- A tab's script is Dev Tools console text: a line `METHOD path` at column 0 starts a request, the lines up to
+  the next request line are its JSON (or NDJSON) body; `#` and `//` lines outside a body are comments. Each
+  request runs in order; each response becomes result sets through `es::reply::shape`.
+- **Read-only** (`es::readonly::check_read_only`, on the worker, per request, before it is sent) is an allow
+  list on method and endpoint and fails closed. The path is percent-decoded, `//` collapsed, query string
+  split off; a `..` segment is refused. The endpoint is the path from its first segment that starts with `_`
+  (index names cannot start with `_`); the part before it (index names, patterns, comma lists) is free.
+  - GET, HEAD or POST: `_search`, `_msearch`, `_count`, `_mget`, `_explain/<id>`, `_validate/query`,
+    `_field_caps`, `_terms_enum`, `_search/template`, `_msearch/template`, `_render/template`,
+    `_termvectors[/<id>]`, `_mtermvectors`, `_analyze`, `_sql`, `_sql/translate`, `_query` (ES|QL), `_rank_eval`.
+  - GET or HEAD only: the root `/`, an index path without endpoint (`/orders`), and endpoints whose first
+    segment is `_doc`, `_source`, `_mapping`, `_settings`, `_alias`, `_aliases`, `_cat`, `_cluster`, `_nodes`,
+    `_stats`, `_segments`, `_recovery`, `_shard_stores`, `_data_stream`, `_index_template`, `_template`,
+    `_component_template`, `_ingest`, `_snapshot`, `_tasks`, `_resolve`, `_license`, `_xpack`, `_health_report`,
+    `_remote`; and exactly `_security/_authenticate`.
+  - Refused: PUT, DELETE, PATCH; everything not listed, explicitly `_bulk`, `_update_by_query`,
+    `_delete_by_query`, `_reindex`, `_update`, `_create`, `_flush`, `_refresh`, `_cache/clear`, `_forcemerge`,
+    `_open`, `_close`, `_rollover`, `_async_search`, `_pit`, `_search/scroll`, `_sql/close`, `_query/async`;
+    and any request with a `scroll` query parameter (scroll contexts are server-side state).
+  The single-use override and confirm-before-write work as for SQL (the classifier is this function on every
+  request of the script; text that does not parse counts as a write).
+- `_cat/*` requests get `format=json` added when the query has no `format`. Responses over 64 MiB are refused
+  with a message (protects the UI's memory). A non-2xx response fails the query with `error.type: reason`
+  (or the status and the first 300 bytes of the body).
+- Index tree: `GET /_cat/indices?format=json&h=index,health,docs.count&s=index` and
+  `GET /_cat/aliases?format=json&h=alias,index`; names starting with `.` are hidden. Expanding an index loads
+  its fields from `GET /<index>/_mapping` (dotted paths through `properties`, type as detail).
+
+### Test suites
+
+- **Unit tests** (`cargo test`): inline `#[cfg(test)]`, as everywhere.
+- **Live tests** (`tests/live*.rs`, `#[ignore]`): one per engine, env `MSSQL_TEST_*`, `REDIS_TEST_*`,
+  `ES_TEST_HOST`/`ES_TEST_PORT`/`ES_TEST_PASSWORD` (user `elastic`).
+- **Fixtures**: `examples/seed_fixtures.rs` loads the business demo data (SQL `demo_shop`, Redis `shop:*` keys,
+  ES `shop-customers`/`shop-orders-2026` + alias `shop-orders`) into the local test servers named by the same
+  env vars. It refuses any host that is not loopback and port 1433, and only drops what it creates.
+- **UAT** (`tests/uat/`, `#[ignore]`): business scenarios through the real `App` in an `egui_kittest`
+  harness: clicks and typing by accessible label, assertions on what the accessibility tree shows (labels,
+  values, row counts in the status line), on the seeded data. The app runs on a temporary store and a
+  keychain stand-in (`App::with_env`), never on the user's store or OS keychain. Every scenario step renders
+  a screenshot to `target/uat/<scenario>/<nn>-<step>.png` as evidence; screenshots are not compared.
+  Every icon-only button has an accessible name (`ui::theme::icon_button`), which is also what UAT clicks.
+- **Performance** (`examples/perf_core.rs`, `examples/perf_frames.rs`, release): scenarios print one JSON line
+  each (`{"scenario", "n", "median_ms", "p95_ms", "max_ms", "budget_ms"}`) and a table; no wall-time assert
+  runs in `cargo test`. Output is kept outside the repo.
+
+### Interfaces: engines, Elasticsearch, test seam (fixed)
+
+```rust
+// engine/mod.rs — Kind moves here from store/profiles.rs (which re-exports it: `pub use crate::engine::Kind;`)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
+pub enum Kind { #[default] Mssql, Redis, Elastic }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Caps { pub explain: bool, pub ai: bool, pub completion: bool, pub palette: bool,
+                  pub databases: bool, pub catalog: bool, pub table_tabs: bool }
+impl Kind {
+    pub const ALL: [Kind; 3];
+    pub fn label(self) -> &'static str;          // stored text: "mssql", "redis", "elasticsearch"
+    pub fn parse(s: &str) -> Option<Self>;
+    pub fn display(self) -> &'static str;        // "SQL Server", "Redis", "Elasticsearch"
+    pub fn caps(self) -> Caps;                   // table above
+    pub fn default_port(self) -> u16;            // 1433, 6379, 9200
+    /// Ok when every statement / command / request of `script` only reads (the run gate's classifier).
+    pub fn check_read_only(self, script: &str) -> Result<(), crate::sql::readonly::Refused>;
+}
+// ui/run_gate.rs: `pub fn decide(kind: Kind, script: &str, read_only: bool, override_on: bool, confirm_writes: bool) -> Gate`
+// replaces `decide` + `decide_kv`.
+
+// ui/link.rs
+pub enum Backend { Sql(WorkerHandle), Kv(KvHandle), Es(EsHandle) }
+#[derive(Debug, PartialEq, Eq)]
+pub struct Unsupported(pub String);            // "<what> is not available on <engine>"
+impl Backend {
+    pub fn kind(&self) -> Kind;
+    pub fn events(&self) -> &Receiver<Event>;
+    pub fn cancel_flag(&self) -> &Arc<AtomicBool>;
+    pub fn connect(&self, cfg: &ConnConfig) -> Result<(), Unsupported>;   // builds the engine's config; a bad
+                                                                           // config is the engine's ConnectFailed
+    pub fn execute(&self, query_id: u64, script: String, allow_write: bool);
+    pub fn disconnect(&self);
+    pub fn shutdown(&self);
+}
+
+// ui/app.rs — test seam
+pub struct Keychain { pub password: fn(i64) -> Result<Option<String>, SecretError>,
+                      pub set_password: fn(i64, &str) -> Result<(), SecretError>,
+                      pub delete_password: fn(i64) -> Result<(), SecretError> }   // Default = the OS keychain
+impl App {
+    /// The app on `store` and `keychain`, its threads asking `ctx` for a repaint; installs the theme.
+    /// `App::new` is this with the default store file and the OS keychain.
+    pub fn with_env(ctx: &egui::Context, store: Store, keychain: Keychain) -> Self;
+}
+// ui/theme.rs
+/// A button showing only `icon`, named `name` for screen readers and tests, with `name` as hover text.
+pub fn icon_button(ui: &mut egui::Ui, icon: &str, name: &str) -> egui::Response;
+
+// es/console.rs
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Method { Get, Head, Post, Put, Delete, Patch }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EsRequest { pub method: Method, pub path: String /* starts with '/', query string kept */,
+                       pub body: Option<String> }
+pub fn parse_console(text: &str) -> Result<Vec<EsRequest>, String>;
+
+// es/readonly.rs
+pub fn check_read_only(req: &EsRequest) -> Result<(), crate::sql::readonly::Refused>;
+
+// es/reply.rs
+/// The JSON response to `req` as result sets (see "Elasticsearch"): hits, one set per aggregation, `_cat`
+/// arrays, SQL / ES|QL columnar answers, else `path`,`value` leaves.
+pub fn shape(req: &EsRequest, body: &serde_json::Value) -> Vec<ResultSet>;
+// model/sort.rs value_kind also maps ES types: long integer short byte double float half_float scaled_float
+// unsigned_long → Number; keyword text wildcard constant_keyword match_only_text → Text; date date_nanos →
+// Date; boolean → Bit.
+
+// es/protocol.rs
+pub struct EsConfig { pub base_url: String, pub auth: Option<String> /* full Authorization header value */,
+                      pub insecure: bool, pub read_only: bool, pub default_index: String }  // Debug: auth as ***
+impl EsConfig { pub fn from_conn(cfg: &ConnConfig) -> Self; }
+pub enum EsCommand { Connect(EsConfig), Execute { query_id: u64, script: String, allow_write: bool },
+                     ListIndices { request_id: u64 }, ListFields { request_id: u64, index: String },
+                     Disconnect, Shutdown }
+// db/protocol.rs Event gains:
+//   EsListed { request_id: u64, index: Option<String> /* None = indices, Some = its fields */, items: Vec<Item> }
+//   EsListFailed { request_id: u64, index: Option<String>, message: String }
+// Item for an index: name = index or alias, detail = "index · <docs> docs · <health>" / "alias → <index>";
+// for a field: name = dotted path, detail = mapping type.
+
+// es/worker.rs
+pub struct EsHandle { pub commands: Sender<EsCommand>, pub events: Receiver<Event>, pub cancel: Arc<AtomicBool> }
+pub fn spawn(notify: impl Fn() + Send + 'static) -> EsHandle;
+// Connected { server: "Elasticsearch <version.number>" } (or "OpenSearch …" when version.distribution says so)
+
+// ui/index_tree.rs
+pub struct IndexTree { /* private */ }
+pub enum IndexTreeAction { Send(EsCommand), Open(String) }   // Open(index or alias)
+impl IndexTree { pub fn new() -> Self; pub fn reset(&mut self); pub fn request(&mut self) -> Option<EsCommand>;
+                 pub fn apply(&mut self, ev: &Event) -> bool; pub fn show(&mut self, ui: &mut egui::Ui) -> Vec<IndexTreeAction>; }
+// ui/tabs.rs: Tab gains `pub index: Option<String>`;
+// Tabs::open_index(profile_id, index) -> usize: reuses that profile's tab of the index, else adds one titled
+// the index with `GET /<index>/_search` + body `{"size": 1000, "query": {"match_all": {}}}`.
+```
+
 ## Performance rules
 
 - Cell text is formatted once on the DB thread (`write_cell` into the arena). The UI never formats a cell.
@@ -961,6 +1145,8 @@ pub enum KeyTreeAction { Send(KvCommand), Open(String) }
   once per result set from a sample, not per frame.
 - Explorer nodes load once on first expand; the tree draws from the cache. History and favorites load on
   context change or filter change, never per frame.
+- Icons render from Phosphor: it is the first font of both families (it covers only private-use codepoints,
+  which Inter would otherwise fill with its own glyphs).
 - Targets (M-14): ingest 1 000 000 rows × 10 columns through `Batcher` + `ResultSet::append` in < 1 s
   release; memory ≤ text bytes + 4 B/cell + 1 bit/cell.
 
@@ -968,4 +1154,5 @@ pub enum KeyTreeAction { Send(KvCommand), Open(String) }
 
 Query timeouts, Windows/Kerberos auth, syntax highlighting, SQL formatter (the AI formats), snippets,
 parameters, comparing results or plans, HTTP AI providers, AI tool loop, sync between machines, editing data,
-filtering free-query results, AI/Explain/completion for Redis, Redis pub/sub and cluster mode.
+filtering free-query results, AI/Explain/completion for Redis and Elasticsearch, Redis pub/sub and cluster mode,
+Elasticsearch writes through the UI, scroll / PIT paging, async search, OpenSearch-specific APIs.
