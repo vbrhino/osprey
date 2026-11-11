@@ -24,6 +24,7 @@ pub struct Palette {
     open: bool,
     query: String,
     selected: usize,
+    /// The diagnostic rows, `Diagnostics: <title>`.
     diagnostics: Vec<String>,
 }
 
@@ -50,7 +51,7 @@ pub enum PaletteAction {
     Diagnostic(String),
 }
 
-/// One row of the palette: a catalog object or the title of a diagnostic script.
+/// One row of the palette: a catalog object or a diagnostic row, `Diagnostics: <title>`.
 #[derive(Clone, Copy)]
 enum Row<'a> {
     Object(&'a CatalogObject),
@@ -71,7 +72,10 @@ impl Palette {
     /// The titles of the diagnostic scripts the palette lists as `Diagnostics: <title>`, after the
     /// objects.
     pub fn set_diagnostics(&mut self, titles: Vec<String>) {
-        self.diagnostics = titles;
+        self.diagnostics = titles
+            .into_iter()
+            .map(|title| format!("{DIAGNOSTICS}{title}"))
+            .collect();
     }
 
     /// Shows the palette on the next frame, as a fresh search.
@@ -111,11 +115,16 @@ impl Palette {
     /// The window's content: the keys of this frame, then the search box and the rows matching
     /// the query.
     fn draw(&mut self, ui: &mut egui::Ui, catalog: &[CatalogObject]) -> Option<PaletteAction> {
-        let titles = matching_diagnostics(&self.query, &self.diagnostics);
+        // taken out for the frame, so its rows can borrow it while the keys and the box change self.
+        let diagnostics = std::mem::take(&mut self.diagnostics);
         let results: Vec<Row<'_>> = rank(&self.query, catalog, LIMIT)
             .into_iter()
             .map(Row::Object)
-            .chain(titles.iter().map(|title| Row::Diagnostic(title)))
+            .chain(
+                matching_diagnostics(&self.query, &diagnostics)
+                    .into_iter()
+                    .map(Row::Diagnostic),
+            )
             .collect();
         self.selected = self.selected.min(results.len().saturating_sub(1));
         let pressed = self.keys(ui, results.len());
@@ -143,10 +152,14 @@ impl Palette {
                 .copied()
                 .map(|row| (modifiers, row));
         }
-        chosen.map(|(modifiers, row)| match row {
+        let chosen = chosen.map(|(modifiers, row)| match row {
             Row::Object(object) => action(modifiers, object),
-            Row::Diagnostic(title) => PaletteAction::Diagnostic(title.to_owned()),
-        })
+            Row::Diagnostic(label) => {
+                PaletteAction::Diagnostic(label[DIAGNOSTICS.len()..].to_owned())
+            }
+        });
+        self.diagnostics = diagnostics;
+        chosen
     }
 
     /// The keys answered this frame: the modifiers Enter came with, when it was pressed. Up and
@@ -231,15 +244,14 @@ fn classify(name: &str, query: &str, words: &[&str]) -> Option<Match> {
     }
 }
 
-/// The titles of `diagnostics` whose row text, `Diagnostics: <title>`, matches `query`, in the
-/// order they came.
-fn matching_diagnostics(query: &str, diagnostics: &[String]) -> Vec<String> {
+/// The diagnostic rows, `Diagnostics: <title>`, matching `query`, in the order they came.
+fn matching_diagnostics<'a>(query: &str, labels: &'a [String]) -> Vec<&'a str> {
     let query = query.trim();
     let words: Vec<&str> = query.split_whitespace().collect();
-    diagnostics
+    labels
         .iter()
-        .filter(|title| classify(&format!("{DIAGNOSTICS}{title}"), query, &words).is_some())
-        .cloned()
+        .map(String::as_str)
+        .filter(|label| classify(label, query, &words).is_some())
         .collect()
 }
 
@@ -308,7 +320,7 @@ fn lower(text: &str) -> impl Iterator<Item = char> {
 fn row_label(row: Row<'_>) -> String {
     match row {
         Row::Object(object) => format!("{} {}.{}", icon(object.kind), object.schema, object.name),
-        Row::Diagnostic(title) => format!("{} {DIAGNOSTICS}{title}", icons::HARD_DRIVES),
+        Row::Diagnostic(label) => format!("{} {label}", icons::HARD_DRIVES),
     }
 }
 

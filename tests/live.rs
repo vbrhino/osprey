@@ -2447,6 +2447,27 @@ fn activity_lists_a_waiting_session_and_marks_its_own() {
     );
     collect(&waiter, QUERY_WITHIN);
 
+    let names: Vec<&str> = rows[0].iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "session",
+            "login",
+            "host",
+            "program",
+            "database",
+            "status",
+            "command",
+            "wait_type",
+            "wait_ms",
+            "blocked_by",
+            "cpu",
+            "reads",
+            "open_tx",
+            "statement_text",
+            "is_me",
+        ]
+    );
     let waiting = rows
         .iter()
         .find(|row| value(row, "session") == Some(waiter_spid.as_str()))

@@ -5,21 +5,24 @@ use std::path::{Path, PathBuf};
 
 use crate::engine::Kind;
 
-/// The scripts compiled into the app: file name and text.
-const BUNDLED: &[(&str, &str)] = &[
+/// The scripts compiled into the app: engine, file name and text.
+const BUNDLED: &[(Kind, &str, &str)] = &[
     (
+        Kind::Mssql,
         "activity",
         include_str!("../../diagnostics/mssql/activity.sql"),
     ),
     (
+        Kind::Mssql,
         "blocking",
         include_str!("../../diagnostics/mssql/blocking.sql"),
     ),
 ];
 
-/// The SQL Server errors that say the login lacks a permission: 297 (no permission for the action),
-/// 300 (a permission was denied on an object), 229 (a permission was denied on an object of a schema).
-const PERMISSION_CODES: &[u32] = &[297, 300, 229];
+/// How the driver writes the SQL Server errors that say the login lacks a permission: 297 (no
+/// permission for the action), 300 (a permission was denied on an object), 229 (a permission was
+/// denied on an object of a schema).
+const PERMISSION_CODES: &[&str] = &["(code: 297,", "(code: 300,", "(code: 229,"];
 
 /// One diagnostic script: what its header says, and its text.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,13 +45,9 @@ pub struct Diagnostic {
 /// header names another engine, or one this build does not know.
 pub fn parse(text: &str, name: &str, engine: Kind) -> Option<Diagnostic> {
     let marker = comment_marker(engine);
-    let mut diagnostic = Diagnostic {
-        title: name.to_owned(),
-        engine,
-        needs: None,
-        delta_key: None,
-        text: text.to_owned(),
-    };
+    let mut title = None;
+    let mut needs = None;
+    let mut delta_key = None;
     let header = text
         .lines()
         .map(str::trim)
@@ -63,26 +62,37 @@ pub fn parse(text: &str, name: &str, engine: Kind) -> Option<Diagnostic> {
             continue;
         }
         match key.trim().to_ascii_lowercase().as_str() {
-            "title" => diagnostic.title = value.to_owned(),
+            "title" => title = Some(value),
             "engine" if Kind::parse(value) != Some(engine) => return None,
-            "needs" => diagnostic.needs = Some(value.to_owned()),
-            "delta-key" => diagnostic.delta_key = Some(value.to_owned()),
+            "needs" => needs = Some(value),
+            "delta-key" => delta_key = Some(value),
             _ => {}
         }
     }
-    Some(diagnostic)
+    Some(Diagnostic {
+        title: title.unwrap_or(name).to_owned(),
+        engine,
+        needs: needs.map(str::to_owned),
+        delta_key: delta_key.map(str::to_owned),
+        text: text.to_owned(),
+    })
 }
 
 /// The scripts of `engine`: the bundled ones, then the user's in `<user_dir>/<engine>/`, read from
 /// disk on every call so a file dropped there is listed without a restart. A file that cannot be
-/// read, or whose header names another engine, is left out.
+/// read, whose header names another engine, or whose title is already listed, is left out.
 pub fn load(engine: Kind, user_dir: Option<&Path>) -> Vec<Diagnostic> {
     let mut found: Vec<Diagnostic> = BUNDLED
         .iter()
-        .filter_map(|(name, text)| parse(text, name, engine))
+        .filter(|(kind, _, _)| *kind == engine)
+        .filter_map(|(_, name, text)| parse(text, name, engine))
         .collect();
     if let Some(dir) = user_dir {
-        found.extend(user_scripts(&dir.join(engine.label()), engine));
+        for script in user_scripts(&dir.join(engine.label()), engine) {
+            if !found.iter().any(|listed| listed.title == script.title) {
+                found.push(script);
+            }
+        }
     }
     found
 }
@@ -103,12 +113,9 @@ pub fn explain_failure(message: &str, needs: Option<&str>) -> String {
     }
 }
 
-/// Whether `message` carries one of the [`PERMISSION_CODES`], as the driver writes a server error:
-/// `… (code: 300, state: …`.
+/// Whether `message` carries one of the [`PERMISSION_CODES`].
 fn is_permission_error(message: &str) -> bool {
-    PERMISSION_CODES
-        .iter()
-        .any(|code| message.contains(&format!("(code: {code},")))
+    PERMISSION_CODES.iter().any(|code| message.contains(code))
 }
 
 /// What starts a header line in a script of `engine`.
@@ -162,14 +169,27 @@ mod tests {
     // asks for the override and the DBA's one-keystroke view becomes a question.
     #[test]
     fn every_bundled_script_passes_the_read_only_gate() {
-        for (name, text) in BUNDLED {
-            let script = parse(text, name, Kind::Mssql).expect("a bundled mssql script");
-            assert_eq!(
-                script.engine.check_read_only(&script.text),
-                Ok(()),
-                "{name}"
-            );
+        for (engine, name, text) in BUNDLED {
+            let script = parse(text, name, *engine).expect("a script of its own engine");
+            assert_eq!(engine.check_read_only(&script.text), Ok(()), "{name}");
         }
+    }
+
+    // a Redis or Elasticsearch tab must not list the T-SQL scripts: their `--` header is no `#`
+    // header, so without the bundled engine they pass as scripts of any engine and go to Redis.
+    #[test]
+    fn the_bundled_sql_scripts_are_listed_for_sql_server_only() {
+        assert_eq!(load(Kind::Mssql, None).len(), 2);
+        assert_eq!(load(Kind::Redis, None), []);
+        assert_eq!(load(Kind::Elastic, None), []);
+    }
+
+    // a user script without a header still needs a name in the palette: an empty title gives a row
+    // reading `Diagnostics: ` that nobody can tell apart.
+    #[test]
+    fn a_script_without_a_title_is_listed_under_its_file_name() {
+        let script = parse("SELECT 1;\n", "locks", Kind::Mssql).expect("a script");
+        assert_eq!(script.title, "locks");
     }
 
     // the header has to be read field by field: a parser that stops at the first line loses the
@@ -214,38 +234,86 @@ mod tests {
     // script after a restart.
     #[test]
     fn a_user_script_dropped_between_two_loads_is_listed_by_the_second() {
-        let root = std::env::temp_dir().join(format!("mssql-ui-diag-{}", std::process::id()));
-        let dir = root.join("mssql");
-        std::fs::create_dir_all(&dir).expect("a scratch dir");
-        let titles = |found: Vec<Diagnostic>| -> Vec<String> {
-            found.into_iter().map(|script| script.title).collect()
-        };
+        let scratch = Scratch::new("reload");
         assert_eq!(
-            titles(load(Kind::Mssql, Some(&root))),
+            titles(load(Kind::Mssql, Some(&scratch.0))),
             ["Activity", "Blocking"]
         );
 
-        std::fs::write(dir.join("locks.sql"), "-- title: Locks\nSELECT 1;\n").expect("a script");
-        std::fs::write(dir.join("notes.txt"), "-- title: Notes\n").expect("a note");
-        let found = titles(load(Kind::Mssql, Some(&root)));
-        std::fs::remove_dir_all(&root).expect("the scratch dir removed");
-        assert_eq!(found, ["Activity", "Blocking", "Locks"]);
+        scratch.write("locks.sql", "-- title: Locks\nSELECT 1;\n");
+        scratch.write("notes.txt", "-- title: Notes\n");
+        assert_eq!(
+            titles(load(Kind::Mssql, Some(&scratch.0))),
+            ["Activity", "Blocking", "Locks"]
+        );
+    }
+
+    // a user script titled like a listed one would give two rows of one title, and choosing either
+    // opens the first: the second row is a lie.
+    #[test]
+    fn a_user_script_titled_like_a_listed_one_is_left_out() {
+        let scratch = Scratch::new("duplicate");
+        scratch.write("mine.sql", "-- title: Activity\nSELECT 1;\n");
+        assert_eq!(
+            titles(load(Kind::Mssql, Some(&scratch.0))),
+            ["Activity", "Blocking"]
+        );
+        assert_ne!(
+            load(Kind::Mssql, Some(&scratch.0))[0].text,
+            "-- title: Activity\nSELECT 1;\n"
+        );
     }
 
     // only a refusal for lack of permission names the permission: on a syntax error "needs VIEW
     // SERVER STATE" sends the user to the DBA for nothing.
     #[test]
     fn only_a_permission_error_names_what_the_script_needs() {
-        let denied = "Token error: 'VIEW SERVER STATE permission was denied on object 'server', \
-                      database 'master'.' on server example.test executing  on line 1 (code: 300, \
-                      state: 1, class: 14)";
-        assert_eq!(
-            explain_failure(denied, Some("VIEW SERVER STATE")),
-            format!("needs VIEW SERVER STATE: {denied}")
-        );
+        for code in [297, 300, 229] {
+            let denied = format!(
+                "Token error: 'The permission was denied.' on server example.test executing  on \
+                 line 1 (code: {code}, state: 1, class: 14)"
+            );
+            assert_eq!(
+                explain_failure(&denied, Some("VIEW SERVER STATE")),
+                format!("needs VIEW SERVER STATE: {denied}"),
+                "{code}"
+            );
+        }
+        let denied = "Token error: 'denied' on server example.test executing  on line 1 (code: \
+                      300, state: 1, class: 14)";
         let syntax = "Token error: 'Incorrect syntax near 'x'.' on server example.test executing  \
                       on line 1 (code: 102, state: 1, class: 15)";
         assert_eq!(explain_failure(syntax, Some("VIEW SERVER STATE")), syntax);
         assert_eq!(explain_failure(denied, None), denied);
+    }
+
+    /// The titles of `found`, in order.
+    fn titles(found: Vec<Diagnostic>) -> Vec<String> {
+        found.into_iter().map(|script| script.title).collect()
+    }
+
+    /// A scratch user directory with an empty `mssql/` in it, removed when dropped, also when a
+    /// test fails.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        /// A fresh scratch directory named after `test`.
+        fn new(test: &str) -> Self {
+            let root =
+                std::env::temp_dir().join(format!("mssql-ui-diag-{test}-{}", std::process::id()));
+            std::fs::create_dir_all(root.join("mssql")).expect("a scratch dir");
+            Self(root)
+        }
+
+        /// Writes `text` to `mssql/<name>`.
+        fn write(&self, name: &str, text: &str) {
+            std::fs::write(self.0.join("mssql").join(name), text).expect("a scratch file");
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 }

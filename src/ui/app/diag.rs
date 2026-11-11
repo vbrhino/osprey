@@ -15,7 +15,7 @@ impl App {
         if self.sync_active_tab().is_none() {
             return Vec::new();
         }
-        diag::load(self.tab_kind(), diag::user_dir().as_deref())
+        diag::load(self.tab_kind(), self.diagnostics_dir.as_deref())
             .into_iter()
             .map(|script| script.title)
             .collect()
@@ -27,7 +27,7 @@ impl App {
         let Some(profile_id) = self.sync_active_tab() else {
             return;
         };
-        let Some(script) = diag::load(self.tab_kind(), diag::user_dir().as_deref())
+        let Some(script) = diag::load(self.tab_kind(), self.diagnostics_dir.as_deref())
             .into_iter()
             .find(|script| script.title == title)
         else {
