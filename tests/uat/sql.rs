@@ -36,6 +36,7 @@ fn open_orders(uat: &mut Uat) {
     uat.wait_for("orders", ANSWER);
     uat.click("orders");
     uat.wait_for("1000 rows in", ANSWER);
+    uat.wait_for_health(ANSWER);
 }
 
 #[test]
@@ -50,6 +51,7 @@ fn browsing_a_table_shows_its_first_thousand_rows() {
     uat.click("Demo tst");
     uat.wait_for("Disconnect", ANSWER);
     uat.wait_for("demo_shop", ANSWER);
+    uat.wait_for_health(ANSWER);
     uat.shot("connected");
 
     uat.click("demo_shop");
@@ -89,6 +91,7 @@ fn a_read_only_production_profile_refuses_a_delete() {
     uat.right_click("Demo prod");
     uat.click("New query");
     uat.wait_for("Disconnect", ANSWER);
+    uat.wait_for_health(ANSWER);
     uat.shot("connected");
 
     uat.click_editor();
@@ -173,6 +176,28 @@ fn sorting_orders_newest_first() {
 // a tab runs on the connection it was made for: a bar that followed the last profile clicked in
 // the tree instead of the tab on screen would let a query run against the server the user is not
 // looking at.
+// the pill in the bar opens the list of figures the server reported; a login without a permission
+// shows `n/a` for that figure but the item is still listed.
+#[test]
+#[ignore]
+fn the_health_pill_lists_the_figures_of_the_server() {
+    let Some(profile) = demo_profile("Demo tst", Environment::Test, false) else {
+        return;
+    };
+    let mut uat = Uat::start(
+        "the_health_pill_lists_the_figures_of_the_server",
+        &[profile],
+    );
+
+    uat.click("Demo tst");
+    uat.wait_for("Disconnect", ANSWER);
+    uat.wait_for_health(ANSWER);
+    uat.click_containing("Server health");
+    uat.wait_for("Log", ANSWER);
+    assert!(uat.sees_exactly("Log"), "the list has an item Log");
+    uat.shot("health-popup");
+}
+
 #[test]
 #[ignore]
 fn two_connections_side_by_side() {
@@ -192,6 +217,7 @@ fn two_connections_side_by_side() {
         bar.iter().any(|shown| shown == "Demo tst"),
         "the bar names tst: {bar:?}"
     );
+    uat.wait_for_health(ANSWER);
     uat.shot("tst-tab");
 
     uat.click("Demo prod");

@@ -9,6 +9,7 @@ use crate::store::profiles::{Environment, Profile};
 use crate::ui::conn_tree;
 use crate::ui::filter_bar::{FilterBarAction, show_filter_bar};
 use crate::ui::grid::{GridAction, GridView, column_widths, show_grid};
+use crate::ui::health_widget::show_health;
 use crate::ui::icons;
 use crate::ui::plan_view::show_plan;
 use crate::ui::profiles::profile_color;
@@ -203,6 +204,10 @@ impl App {
         let name = profile_label(profile);
         let environment = profile.environment.label();
 
+        let show_pill = self.settings.server_health;
+        let pill = (!link.health_poll.failed)
+            .then_some(link.health.as_ref())
+            .flatten();
         let mut disconnect = false;
         let mut toggle_writes = false;
         let mut settings = false;
@@ -235,6 +240,9 @@ impl App {
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if show_pill {
+                            show_health(ui, pill);
+                        }
                         settings = theme::icon_button(ui, SETTINGS, SETTINGS_NAME).clicked();
                         disconnect = ui.button("Disconnect").clicked();
                         ui.label(RichText::new(server).weak());

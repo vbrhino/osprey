@@ -371,6 +371,7 @@ mod tests {
     use crate::ui::index_tree::IndexTree;
     use crate::ui::key_tree::KeyTree;
     use crate::ui::link::Backend;
+    use crate::ui::link::HealthPoll;
     use crate::ui::profiles::environment_color;
     use crate::ui::session::Session;
 
@@ -419,6 +420,8 @@ mod tests {
             catalog_pending: None,
             override_on: false,
             cancelling: false,
+            health: None,
+            health_poll: HealthPoll::default(),
         }
     }
 

@@ -33,7 +33,7 @@ use crate::ui::history::HistoryAction;
 use crate::ui::icons;
 use crate::ui::index_tree::IndexTree;
 use crate::ui::key_tree::KeyTree;
-use crate::ui::link::Backend;
+use crate::ui::link::{Backend, HealthPoll};
 use crate::ui::profiles::{environment_color, profile_color};
 use crate::ui::run_gate::ConfirmKind;
 use crate::ui::session::{Session, Status};
@@ -431,6 +431,8 @@ fn new_link(handle: WorkerHandle, profile: Profile) -> Link {
         catalog_pending: None,
         override_on: false,
         cancelling: false,
+        health: None,
+        health_poll: HealthPoll::default(),
     }
 }
 
@@ -905,6 +907,7 @@ mod env;
 mod es;
 mod export;
 mod gate;
+mod health;
 mod index_tabs;
 mod panels;
 mod plan;

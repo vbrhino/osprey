@@ -290,6 +290,23 @@ impl Uat {
         }
     }
 
+    /// Steps the app until the health pill shows figures, not the grey `?`; panics with every
+    /// visible text when `timeout` passes first.
+    pub fn wait_for_health(&mut self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while !(self.sees("Server health") && !self.sees("Server health unknown")) {
+            if Instant::now() > deadline {
+                panic!(
+                    "{}: no health pill within {timeout:?}; visible: {:#?}",
+                    self.scenario,
+                    self.texts()
+                );
+            }
+            self.harness.step();
+            std::thread::sleep(TICK);
+        }
+    }
+
     /// Whether some node's label or value contains `text`.
     pub fn sees(&self, text: &str) -> bool {
         self.texts().iter().any(|shown| shown.contains(text))

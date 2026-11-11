@@ -45,6 +45,8 @@ impl Form {
 
 /// The configured AI providers, and the form editing one of them.
 pub struct Settings {
+    /// Whether the connection bar polls and shows the server health.
+    pub server_health: bool,
     providers: Vec<AiProvider>,
     form: Option<Form>,
 }
@@ -53,6 +55,7 @@ impl Settings {
     /// The window over the providers already in the store.
     pub fn new(providers: Vec<AiProvider>) -> Self {
         Self {
+            server_health: true,
             providers,
             form: None,
         }
@@ -80,6 +83,8 @@ impl Settings {
     /// The providers on the left, the form of the open one on the right.
     fn draw(&mut self, ui: &mut egui::Ui) -> Option<SettingsAction> {
         let mut action = None;
+        ui.checkbox(&mut self.server_health, "Server health");
+        ui.separator();
         ui.columns(2, |columns| {
             self.show_list(&mut columns[0]);
             action = self.show_form(&mut columns[1]);
