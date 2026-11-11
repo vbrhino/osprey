@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui::password_prompt::PromptAction;
 
 // a store file that cannot be opened must not stop the app: it works on an in-memory store and
 // says in red that nothing is saved; a store that opened has nothing to warn about.
@@ -186,10 +187,11 @@ fn connecting_a_saved_profile_takes_its_password_from_the_keychain() {
     );
 }
 
-// a keychain that cannot be read must not open a connection without a password: the worker
-// would fail on the server and the user would not know the password was the reason.
+// a keychain that cannot be read must not open a connection without a password, and without a
+// prompt the user on a system with no keychain could never connect; the typed password must serve
+// the reconnect too, or the user is asked again after every disconnect.
 #[test]
-fn a_keychain_that_fails_shows_the_reason_and_connects_nothing() {
+fn a_keychain_that_fails_asks_the_password_and_keeps_it_for_reconnects() {
     let (mut app, workers) = app_on_test_workers();
     BROKEN
         .lock()
@@ -217,6 +219,91 @@ fn a_keychain_that_fails_shows_the_reason_and_connects_nothing() {
         &mut app,
         "keychain: cannot unlock the keychain"
     ));
+    let prompt = app.password_prompt.as_ref().expect("the user is asked");
+    assert_eq!(prompt.profile.id, Some(703));
+
+    app.answer_password(PromptAction::Connect("secret".to_owned()));
+
+    let (sent, _events) = workers
+        .last()
+        .expect("the typed password opens the connection");
+    let Command::Connect(cfg) = sent.try_recv().expect("Connect goes out") else {
+        panic!("the worker is asked to connect");
+    };
+    assert_eq!(cfg.password, "secret");
+    assert!(app.password_prompt.is_none());
+
+    app.disconnect_link(703);
+    app.apply_tree_action(TreeAction::Connect(703));
+    assert!(app.password_prompt.is_none(), "the reconnect asks nothing");
+    let (sent, _events) = workers.last().expect("the reconnect got a worker");
+    let Command::Connect(cfg) = sent.try_recv().expect("Connect goes out") else {
+        panic!("the worker is asked to connect");
+    };
+    assert_eq!(
+        cfg.password, "secret",
+        "the reconnect reuses the typed password"
+    );
+}
+
+// Esc must leave no trace: a Cancel that stores a password or connects anyway defeats the choice.
+#[test]
+fn cancelling_the_password_prompt_connects_nothing_and_stores_nothing() {
+    let (mut app, workers) = app_on_test_workers();
+    BROKEN
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(751);
+    save_profile(
+        &mut app,
+        &profile(Some(751), "clients", "acerta", Environment::Test, true),
+    );
+    app.apply_tree_action(TreeAction::Connect(751));
+
+    app.answer_password(PromptAction::Cancel);
+
+    assert!(app.password_prompt.is_none());
+    assert!(app.session_passwords.is_empty());
+    assert!(workers.last().is_none());
+    assert!(app.links.is_empty());
+}
+
+// a working keychain must never bring up the prompt, or every user would be asked each connect.
+#[test]
+fn a_working_keychain_never_opens_the_password_prompt() {
+    let (mut app, _workers) = app_on_test_workers();
+    seed_password(752, "secret");
+    save_profile(
+        &mut app,
+        &profile(Some(752), "clients", "acerta", Environment::Test, true),
+    );
+
+    app.apply_tree_action(TreeAction::Connect(752));
+
+    assert!(app.password_prompt.is_none());
+    assert!(app.session_passwords.is_empty());
+}
+
+// a typed password that outlives its profile, or shadows a newly saved one, is reused wrongly.
+#[test]
+fn a_typed_password_ends_with_a_delete_a_save_or_a_failed_connect() {
+    let (mut app, _workers) = app_on_test_workers();
+    for id in [753, 754, 755] {
+        save_profile(
+            &mut app,
+            &profile(Some(id), "clients", "p", Environment::Test, true),
+        );
+        app.session_passwords.insert(id, "old".to_owned());
+    }
+
+    app.delete(753);
+    app.save(
+        profile(Some(754), "clients", "p", Environment::Test, true),
+        Some("new".to_owned()),
+    );
+    app.connect_failed(755, "login failed".to_owned());
+
+    assert!(app.session_passwords.is_empty());
 }
 
 // the status line is where a connect failure is shown, and the link of the attempt that failed
@@ -573,7 +660,7 @@ fn a_keychain_that_refuses_a_password_says_so_and_keeps_the_profile() {
     );
     assert!(status_says(
         &mut app,
-        "keychain: cannot unlock the keychain"
+        "Password not stored: no keychain on this system"
     ));
 }
 

@@ -28,6 +28,7 @@ use crate::ui::grid::Selection;
 use crate::ui::history::HistoryPanel;
 use crate::ui::link::Link;
 use crate::ui::palette::{Palette, PaletteAction};
+use crate::ui::password_prompt::PasswordPrompt;
 use crate::ui::profiles::ProfileForm;
 use crate::ui::run_gate::ConfirmDialog;
 use crate::ui::session::Status;
@@ -155,6 +156,10 @@ pub struct App {
     profile_error: Option<String>,
     /// The profile the tree is having the user fill in: New, Edit or Duplicate.
     profile_form: Option<ProfileForm>,
+    /// The profile that asks for its password because the keychain could not give it.
+    password_prompt: Option<PasswordPrompt>,
+    /// Passwords typed this run for profiles the keychain could not serve; never written anywhere.
+    session_passwords: HashMap<i64, String>,
     /// The profile whose delete the app is asking about.
     deleting: Option<i64>,
     /// The filter box of the connections tree, kept by the app so it survives the frames.
@@ -336,6 +341,8 @@ impl App {
             profiles: Vec::new(),
             profile_error: None,
             profile_form: None,
+            password_prompt: None,
+            session_passwords: HashMap::new(),
             deleting: None,
             tree_filter: String::new(),
             databases: HashMap::new(),
@@ -1030,6 +1037,7 @@ impl eframe::App for App {
         self.show_settings(ui);
         self.show_profile_form(ui.ctx());
         self.show_delete_question(ui.ctx());
+        self.show_password_prompt(ui.ctx());
     }
 
     /// Ends every open connection's DB thread, so a window that closes leaves no thread behind.

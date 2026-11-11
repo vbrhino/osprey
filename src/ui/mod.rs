@@ -17,6 +17,7 @@ pub mod index_tree;
 pub mod key_tree;
 pub mod link;
 pub mod palette;
+pub mod password_prompt;
 pub mod plan_view;
 pub mod profiles;
 pub mod run_gate;
