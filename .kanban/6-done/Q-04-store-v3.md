@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: []
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -29,10 +29,10 @@ As a user, I want profiles to carry a kind and a colour and tabs to remember the
 
 ## Acceptance criteria
 
-- [ ] migration 3 adds `profiles.kind TEXT NOT NULL DEFAULT 'mssql'`, `profiles.color TEXT`, `tabs.profile_id INTEGER` and sets `user_version = 3`
-- [ ] a version-2 store with a profile and a saved tab opens, migrates to 3, keeps both; the profile reads back `Kind::Mssql`, `color: None`; the tab `profile_id: None`
-- [ ] `save_profile` / `profiles` round-trip `kind` and `color` (`#rrggbb` lower-case in the column); an unreadable colour text reads back as `None`; an unknown kind text makes `profiles()` return a `StoreError`
-- [ ] `save_tabs` / `tabs` round-trip `profile_id`
+- [x] migration 3 adds `profiles.kind TEXT NOT NULL DEFAULT 'mssql'`, `profiles.color TEXT`, `tabs.profile_id INTEGER` and sets `user_version = 3`
+- [x] a version-2 store with a profile and a saved tab opens, migrates to 3, keeps both; the profile reads back `Kind::Mssql`, `color: None`; the tab `profile_id: None`
+- [x] `save_profile` / `profiles` round-trip `kind` and `color` (`#rrggbb` lower-case in the column); an unreadable colour text reads back as `None`; an unknown kind text makes `profiles()` return a `StoreError`
+- [x] `save_tabs` / `tabs` round-trip `profile_id`
 
 ## Artifacts
 
@@ -47,3 +47,4 @@ As a user, I want profiles to carry a kind and a colour and tabs to remember the
 - 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-10 22:13 kanban-flow: implement on local
 - 2026-11-10 22:40 kanban-flow: facets accept after 1 round(s) on local; merged; functional review: overseer
+- 2026-11-11 03:42 overseer: functional accept — v2→v3 migration keeps data; kind/colour/profile_id round-trip → 6-done
