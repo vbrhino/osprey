@@ -1,0 +1,1074 @@
+//! The connections panel: saved profiles by folder, and below every open one its object tree.
+
+use crate::store::profiles::Profile;
+use crate::ui::explorer::ExplorerAction;
+use crate::ui::icons;
+use crate::ui::link::Link;
+use crate::ui::profiles::{grouped, profile_color};
+use crate::ui::theme;
+use egui::collapsing_header::CollapsingState;
+
+/// Hint of the box that narrows the panel down to the profiles it names.
+const FILTER_HINT: &str = "filter connections";
+
+/// Panel button that asks for a connection in no folder in particular.
+const NEW_CONNECTION: &str = "New connection";
+
+/// Folder menu entry that asks for a connection in that folder.
+const NEW_IN_FOLDER: &str = "New connection here";
+
+/// Profile menu entry that opens a query tab on it.
+const NEW_QUERY: &str = "New query";
+
+/// Profile menu entry that opens a connection with it.
+const CONNECT: &str = "Connect";
+
+/// Profile menu entry that closes the connection it has open.
+const DISCONNECT: &str = "Disconnect";
+
+/// Profile menu entry that opens its form.
+const EDIT: &str = "Edit";
+
+/// Profile menu entry that saves a copy of it.
+const DUPLICATE: &str = "Duplicate";
+
+/// Profile menu entry that removes it.
+const DELETE: &str = "Delete";
+
+/// Radius of the dot a profile carries its colour in.
+const DOT_RADIUS: f32 = 4.0;
+
+/// How tall the object tree of an open connection is drawn: enough for the databases of a server,
+/// and enough air that the profiles below it stay on screen.
+const TREE_HEIGHT: f32 = 240.0;
+
+/// What the connections panel asks the app to do.
+pub enum TreeAction {
+    /// Open a connection with this profile.
+    Connect(i64),
+    /// Close the connection this profile has open.
+    Disconnect(i64),
+    /// A query tab on this profile; connecting it first is the app's job.
+    NewQuery(i64),
+    /// A new profile in `folder`, no folder for the panel's own button.
+    New {
+        /// The folder the new profile belongs in.
+        folder: String,
+    },
+    /// Edit this profile.
+    Edit(i64),
+    /// Save a copy of this profile.
+    Duplicate(i64),
+    /// Remove this profile.
+    Delete(i64),
+    /// What the object tree of this profile's connection asked for.
+    Explorer {
+        /// The profile whose connection the object tree belongs to.
+        profile_id: i64,
+        /// What its tree asked for.
+        action: ExplorerAction,
+    },
+    /// Show this key of this profile's Redis connection.
+    OpenKey {
+        /// The profile whose connection the key belongs to.
+        profile_id: i64,
+        /// The key to show.
+        key: String,
+    },
+}
+
+/// The saved profiles by folder, and below every open one the object tree of its connection.
+///
+/// `filter` is the panel's filter box, kept by the app so it survives the frames the panel is
+/// closed; `current_db` names the database queries of a profile run in, drawn bold in its tree.
+pub fn show_tree(
+    ui: &mut egui::Ui,
+    profiles: &[Profile],
+    links: &mut [Link],
+    filter: &mut String,
+    current_db: impl Fn(i64) -> Option<String>,
+) -> Vec<TreeAction> {
+    let mut actions = Vec::new();
+
+    ui.horizontal(|ui| {
+        if ui.button(NEW_CONNECTION).clicked() {
+            actions.push(TreeAction::New {
+                folder: String::new(),
+            });
+        }
+        ui.add(
+            egui::TextEdit::singleline(filter)
+                .hint_text(FILTER_HINT)
+                .desired_width(f32::INFINITY),
+        );
+    });
+
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            for (label, members) in listed(profiles, filter) {
+                let folder = members
+                    .first()
+                    .map_or("", |(_, profile)| profile.folder.as_str());
+                let response = egui::CollapsingHeader::new(format!("{} {label}", icons::FOLDER))
+                    .id_salt(("folder", label))
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        for (id, profile) in members {
+                            show_profile(ui, id, profile, links, &current_db, &mut actions);
+                        }
+                    });
+                response.header_response.context_menu(|ui| {
+                    if ui.button(NEW_IN_FOLDER).clicked() {
+                        actions.push(TreeAction::New {
+                            folder: folder.to_owned(),
+                        });
+                        ui.close();
+                    }
+                });
+            }
+        });
+
+    actions
+}
+
+/// One profile: its colour, name, environment, lock and plugs; expanded, the object tree of the
+/// connection it has open.
+fn show_profile(
+    ui: &mut egui::Ui,
+    id: i64,
+    profile: &Profile,
+    links: &mut [Link],
+    current_db: &impl Fn(i64) -> Option<String>,
+    actions: &mut Vec<TreeAction>,
+) {
+    let open = links.iter().any(|link| link_profile(link) == Some(id));
+    let row = ui.make_persistent_id(("profile", id));
+
+    let mut state = CollapsingState::load_with_default_open(ui.ctx(), row, open);
+    if connection_arrived(ui, row, open) {
+        state.set_open(true);
+    }
+
+    let header = state.show_header(ui, |ui| {
+        colour_dot(ui, profile_color(profile));
+        let name = ui.add(egui::Label::new(&profile.name).sense(egui::Sense::click()));
+        theme::pill(ui, profile.environment.label(), profile_color(profile));
+        if profile.cfg.read_only {
+            ui.label(icons::LOCK);
+        }
+        ui.label(if open {
+            icons::PLUGS_CONNECTED
+        } else {
+            icons::PLUGS
+        });
+        name
+    });
+
+    let (arrow, header, _) = header.body(|ui| {
+        let Some(link) = links.iter_mut().find(|link| link_profile(link) == Some(id)) else {
+            return;
+        };
+        let width = ui.available_width();
+        ui.allocate_ui(egui::vec2(width, TREE_HEIGHT), |ui| {
+            let Link {
+                explorer,
+                favorites,
+                confirm_writes,
+                ..
+            } = link;
+            let asked = explorer.show(ui, current_db(id).as_deref(), favorites, confirm_writes);
+            actions.extend(asked.into_iter().map(|action| TreeAction::Explorer {
+                profile_id: id,
+                action,
+            }));
+        });
+    });
+
+    if header.inner.double_clicked() {
+        actions.push(TreeAction::NewQuery(id));
+    } else if !open && (header.inner.clicked() || arrow.clicked()) {
+        actions.push(TreeAction::Connect(id));
+    }
+
+    header
+        .response
+        .container_context_menu(|ui| profile_menu(ui, id, open, actions));
+}
+
+/// What a profile offers in its context menu: a query on it, its connection, and its entry in the
+/// store.
+fn profile_menu(ui: &mut egui::Ui, id: i64, open: bool, actions: &mut Vec<TreeAction>) {
+    if ui.button(NEW_QUERY).clicked() {
+        actions.push(TreeAction::NewQuery(id));
+        ui.close();
+    }
+    let (entry, asked) = if open {
+        (DISCONNECT, TreeAction::Disconnect(id))
+    } else {
+        (CONNECT, TreeAction::Connect(id))
+    };
+    if ui.button(entry).clicked() {
+        actions.push(asked);
+        ui.close();
+    }
+    if ui.button(EDIT).clicked() {
+        actions.push(TreeAction::Edit(id));
+        ui.close();
+    }
+    if ui.button(DUPLICATE).clicked() {
+        actions.push(TreeAction::Duplicate(id));
+        ui.close();
+    }
+    if ui.button(DELETE).clicked() {
+        actions.push(TreeAction::Delete(id));
+        ui.close();
+    }
+}
+
+/// The dot a profile's colour is carried in, in front of its name.
+fn colour_dot(ui: &mut egui::Ui, color: egui::Color32) {
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(2.0 * DOT_RADIUS, 2.0 * DOT_RADIUS),
+        egui::Sense::hover(),
+    );
+    ui.painter().circle_filled(rect.center(), DOT_RADIUS, color);
+}
+
+/// The profile a connection was made from, None for a connection the store has no profile for.
+fn link_profile(link: &Link) -> Option<i64> {
+    link.profile.as_ref().and_then(|profile| profile.id)
+}
+
+/// The folders of the panel, sorted, each holding its saved profiles by environment then name and
+/// only those `filter` names; a folder whose profiles all miss the filter is left out.
+fn listed<'a>(profiles: &'a [Profile], filter: &str) -> Vec<(&'a str, Vec<(i64, &'a Profile)>)> {
+    grouped(profiles)
+        .into_iter()
+        .filter_map(|(folder, members)| {
+            let kept: Vec<(i64, &Profile)> = members
+                .into_iter()
+                .filter(|profile| named(&profile.name, filter))
+                .filter_map(|profile| profile.id.map(|id| (id, profile)))
+                .collect();
+            (!kept.is_empty()).then_some((folder, kept))
+        })
+        .collect()
+}
+
+/// Does `name` hold `filter` somewhere, ignoring case? An empty filter names every profile.
+fn named(name: &str, filter: &str) -> bool {
+    filter.is_empty()
+        || name
+            .char_indices()
+            .any(|(start, _)| starts_with(&name[start..], filter))
+}
+
+/// Does `name` start with `filter`, ignoring case?
+fn starts_with(name: &str, filter: &str) -> bool {
+    let mut letters = name.chars().flat_map(char::to_lowercase);
+    filter
+        .chars()
+        .flat_map(char::to_lowercase)
+        .all(|letter| letters.next() == Some(letter))
+}
+
+/// Whether this is the frame the connection of a profile arrived: then its branch opens itself,
+/// while a branch the user collapsed since stays collapsed.
+fn connection_arrived(ui: &egui::Ui, row: egui::Id, open: bool) -> bool {
+    let was_open = ui.ctx().data_mut(|data| {
+        let was_open = data.get_temp::<bool>(row).unwrap_or(open);
+        data.insert_temp(row, open);
+        was_open
+    });
+    open && !was_open
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, HashMap};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc;
+
+    use super::*;
+    use crate::conn::config::ConnConfig;
+    use crate::db::catalog::Node;
+    use crate::db::protocol::Command;
+    use crate::db::worker::WorkerHandle;
+    use crate::store::profiles::{Environment, Kind};
+    use crate::ui::explorer::Explorer;
+    use crate::ui::link::Backend;
+    use crate::ui::profiles::environment_color;
+    use crate::ui::session::Session;
+
+    /// A saved profile in `folder`, pointing at a server nobody is on.
+    fn profile(id: i64, folder: &str, name: &str, environment: Environment) -> Profile {
+        Profile {
+            id: Some(id),
+            folder: folder.into(),
+            name: name.into(),
+            environment,
+            ai_local_only: false,
+            cfg: ConnConfig {
+                host: "example.test".into(),
+                port: 1433,
+                database: None,
+                user: "sa".into(),
+                password: String::new(),
+                trust_cert: true,
+                encrypt: true,
+                read_only: true,
+            },
+            kind: Kind::Mssql,
+            color: None,
+        }
+    }
+
+    /// The open connection of `profile`, on channels nobody answers.
+    fn link(profile: &Profile) -> Link {
+        let (commands, sent) = mpsc::channel();
+        let (events, received) = mpsc::channel();
+        drop((sent, events));
+        Link {
+            profile: Some(profile.clone()),
+            backend: Backend::Sql(WorkerHandle {
+                commands,
+                events: received,
+                cancel: Arc::new(AtomicBool::new(false)),
+            }),
+            session: Session::default(),
+            explorer: Explorer::new(),
+            favorites: BTreeMap::new(),
+            confirm_writes: BTreeMap::new(),
+            catalog: HashMap::new(),
+            catalog_pending: None,
+            override_on: false,
+            cancelling: false,
+        }
+    }
+
+    /// What one frame of the panel did: what it asked for, and what it painted where.
+    struct Drawn {
+        actions: Vec<TreeAction>,
+        painted: Vec<(String, egui::Rect)>,
+        dots: Vec<(egui::Rect, egui::Color32)>,
+    }
+
+    impl Drawn {
+        /// Every text the panel painted this frame.
+        fn texts(&self) -> Vec<&str> {
+            self.painted.iter().map(|(text, _)| text.as_str()).collect()
+        }
+
+        /// Where this frame drew `wanted`.
+        fn rect(&self, wanted: &str) -> egui::Rect {
+            self.painted
+                .iter()
+                .find(|(text, _)| text == wanted)
+                .map(|(_, rect)| *rect)
+                .unwrap_or_else(|| panic!("{wanted} is drawn: {:?}", self.texts()))
+        }
+
+        /// The centre of the `wanted` text: the point to click to hit it.
+        fn center(&self, wanted: &str) -> egui::Pos2 {
+            self.rect(wanted).center()
+        }
+
+        /// The point that hits the arrow in front of the row named `wanted`: the arrow owns the
+        /// indent before the row's colour dot, and nothing else in the row.
+        fn arrow_of(&self, ctx: &egui::Context, wanted: &str) -> egui::Pos2 {
+            let name = self.rect(wanted);
+            let dot = self
+                .dots
+                .iter()
+                .find(|(dot, _)| (dot.center().y - name.center().y).abs() < 2.0)
+                .map(|(dot, _)| *dot)
+                .unwrap_or_else(|| panic!("the row of {wanted} carries a colour dot"));
+            let spacing = ctx.global_style();
+            egui::pos2(
+                dot.left() - spacing.spacing.item_spacing.x - spacing.spacing.indent / 2.0,
+                name.center().y,
+            )
+        }
+
+        /// The profiles a frame asked a connection for.
+        fn connects(&self) -> Vec<i64> {
+            self.actions
+                .iter()
+                .filter_map(|action| match action {
+                    TreeAction::Connect(id) => Some(*id),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// The profiles a frame asked a query tab for.
+        fn queries(&self) -> Vec<i64> {
+            self.actions
+                .iter()
+                .filter_map(|action| match action {
+                    TreeAction::NewQuery(id) => Some(*id),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// The folders a frame asked a new connection for.
+        fn news(&self) -> Vec<String> {
+            self.actions
+                .iter()
+                .filter_map(|action| match action {
+                    TreeAction::New { folder } => Some(folder.clone()),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// What a frame asked of an object tree: the profile it came from and what that tree asked.
+        fn explorer_asks(&self) -> Vec<(i64, Node)> {
+            self.actions
+                .iter()
+                .filter_map(|action| match action {
+                    TreeAction::Explorer {
+                        profile_id,
+                        action: ExplorerAction::Send(Command::Explore { node, .. }),
+                    } => Some((*profile_id, node.clone())),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// The profiles a frame asked a single profile action for.
+        fn profile_actions(&self) -> Vec<(TreeActionKind, i64)> {
+            self.actions
+                .iter()
+                .filter_map(|action| match action {
+                    TreeAction::Connect(id) => Some((TreeActionKind::Connect, *id)),
+                    TreeAction::Disconnect(id) => Some((TreeActionKind::Disconnect, *id)),
+                    TreeAction::NewQuery(id) => Some((TreeActionKind::NewQuery, *id)),
+                    TreeAction::Edit(id) => Some((TreeActionKind::Edit, *id)),
+                    TreeAction::Duplicate(id) => Some((TreeActionKind::Duplicate, *id)),
+                    TreeAction::Delete(id) => Some((TreeActionKind::Delete, *id)),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    /// Which store or connection action a frame asked for, so a test can name it without needing
+    /// `Debug` on the action itself.
+    #[derive(PartialEq, Eq, Debug)]
+    enum TreeActionKind {
+        Connect,
+        Disconnect,
+        NewQuery,
+        Edit,
+        Duplicate,
+        Delete,
+    }
+
+    /// One frame of the panel in `ctx`, with `events` as its only input.
+    fn frame(
+        profiles: &[Profile],
+        links: &mut [Link],
+        filter: &mut String,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> Drawn {
+        let mut actions = Vec::new();
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 600.0),
+                )),
+                focused: true,
+                events,
+                ..Default::default()
+            },
+            |ui| actions = show_tree(ui, profiles, links, filter, |_| None),
+        );
+        let painted = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some((
+                    text.galley.text().to_owned(),
+                    clipped.shape.visual_bounding_rect(),
+                )),
+                _ => None,
+            })
+            .collect();
+        let dots = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Circle(circle) => Some((
+                    egui::Rect::from_center_size(
+                        circle.center,
+                        egui::vec2(2.0 * circle.radius, 2.0 * circle.radius),
+                    )
+                    .expand(circle.stroke.width),
+                    circle.fill,
+                )),
+                _ => None,
+            })
+            .collect();
+        output.drop_without_applying_deltas();
+        Drawn {
+            actions,
+            painted,
+            dots,
+        }
+    }
+
+    /// A press and a release of the primary button at `pos`.
+    fn click_at(pos: egui::Pos2) -> Vec<egui::Event> {
+        button_at(pos, egui::PointerButton::Primary)
+    }
+
+    /// A press and a release of the right button at `pos`: what opens a context menu.
+    fn right_click_at(pos: egui::Pos2) -> Vec<egui::Event> {
+        button_at(pos, egui::PointerButton::Secondary)
+    }
+
+    /// A press and a release of `button` at `pos`.
+    fn button_at(pos: egui::Pos2, button: egui::PointerButton) -> Vec<egui::Event> {
+        let pressed = |pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button,
+            modifiers: egui::Modifiers::NONE,
+        };
+        vec![pressed(true), pressed(false)]
+    }
+
+    /// A context that draws a branch open the frame it is opened: egui tweens a branch open over
+    /// `animation_time`, so a test would have to run frames of advancing time before the row it
+    /// wants to click is on screen.
+    fn ctx_without_animation() -> egui::Context {
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|style| style.animation_time = 0.0);
+        ctx
+    }
+
+    /// Click the box hinted `hint` and type `text` into it.
+    fn type_in(
+        profiles: &[Profile],
+        links: &mut [Link],
+        filter: &mut String,
+        ctx: &egui::Context,
+        hint: &str,
+        text: &str,
+    ) {
+        let drawn = frame(profiles, links, filter, ctx, Vec::new());
+        frame(profiles, links, filter, ctx, click_at(drawn.center(hint)));
+        let typed = text
+            .chars()
+            .map(|letter| egui::Event::Text(letter.to_string()));
+        frame(profiles, links, filter, ctx, typed.collect());
+    }
+
+    /// Right-click the row named `row` and press its menu entry `entry`: the frame that answers.
+    fn menu(
+        profiles: &[Profile],
+        links: &mut [Link],
+        filter: &mut String,
+        ctx: &egui::Context,
+        row: &str,
+        entry: &str,
+    ) -> Drawn {
+        let drawn = frame(profiles, links, filter, ctx, Vec::new());
+        frame(
+            profiles,
+            links,
+            filter,
+            ctx,
+            right_click_at(drawn.center(row)),
+        );
+        let drawn = frame(profiles, links, filter, ctx, Vec::new());
+        frame(profiles, links, filter, ctx, click_at(drawn.center(entry)))
+    }
+
+    /// The panel opened on `profiles`, with `links` open, at the frame that draws them.
+    fn panel(profiles: &[Profile], links: &mut [Link], ctx: &egui::Context) -> Drawn {
+        let mut filter = String::new();
+        frame(profiles, links, &mut filter, ctx, Vec::new())
+    }
+
+    // The panel is built from this list: a filter that leaves a folder with nothing in it paints a
+    // header over an empty branch, a case-sensitive one hides "orders" from someone typing
+    // "Orders", one that only looks at the start of a name hides "orders dev" from "dev", and an
+    // unsorted one splits a folder in two pieces.
+    #[test]
+    fn the_panel_groups_saved_profiles_by_folder_and_filters_their_names() {
+        let profiles = [
+            profile(1, "ops", "cache", Environment::Production),
+            profile(2, "clients", "orders tst", Environment::Test),
+            profile(3, "clients", "orders dev", Environment::Dev),
+            profile(4, "clients", "billing", Environment::Dev),
+        ];
+
+        let folders = |filter: &str| {
+            listed(&profiles, filter)
+                .iter()
+                .map(|(folder, members)| {
+                    let names = members
+                        .iter()
+                        .map(|(_, profile)| profile.name.as_str())
+                        .collect::<Vec<_>>();
+                    format!("{folder}: {}", names.join(" "))
+                })
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            folders(""),
+            ["clients: billing orders dev orders tst", "ops: cache",]
+        );
+        assert_eq!(folders("ORDER"), ["clients: orders dev orders tst"]);
+        assert_eq!(folders("rders"), ["clients: orders dev orders tst"]);
+        assert_eq!(folders("dev"), ["clients: orders dev"]);
+        assert_eq!(folders("cache"), ["ops: cache"]);
+        assert!(folders("nothing").is_empty());
+        assert!(
+            folders("orders dev and more").is_empty(),
+            "a filter longer than the name matches nothing"
+        );
+    }
+
+    // Every action the panel asks for names a profile by id: a profile the store has no row for
+    // yet would be listed with menu entries that point at nothing.
+    #[test]
+    fn a_profile_the_store_has_no_row_for_is_not_listed() {
+        let draft = Profile {
+            id: None,
+            ..profile(1, "clients", "draft", Environment::Local)
+        };
+
+        assert!(listed(&[draft], "").is_empty());
+    }
+
+    // an action leaking every frame, e.g. a click guard dropped, opens a connection or a tab per
+    // frame in front of the user.
+    #[test]
+    fn a_frame_without_a_press_asks_for_nothing() {
+        let ctx = ctx_without_animation();
+        let profiles = [profile(1, "clients", "acerta", Environment::Acceptance)];
+
+        let drawn = panel(&profiles, &mut [], &ctx);
+        assert!(drawn.actions.is_empty());
+    }
+
+    // the row is the way into a connection from the panel: a name that senses no click, or an
+    // arrow that never asks, leaves a closed profile to its context menu alone.
+    #[test]
+    fn a_click_on_a_closed_profile_asks_to_connect_it() {
+        let ctx = ctx_without_animation();
+        let profiles = [profile(1, "clients", "acerta", Environment::Production)];
+        let mut filter = String::new();
+
+        let drawn = panel(&profiles, &mut [], &ctx);
+        let name = drawn.center("acerta");
+        let drawn = frame(&profiles, &mut [], &mut filter, &ctx, click_at(name));
+        assert_eq!(drawn.connects(), [1], "a click on the name");
+
+        let arrow = drawn.arrow_of(&ctx, "acerta");
+        let drawn = frame(&profiles, &mut [], &mut filter, &ctx, click_at(arrow));
+        assert_eq!(drawn.connects(), [1], "a click on the arrow");
+        assert!(drawn.queries().is_empty(), "a single click opens no tab");
+    }
+
+    // a click on a profile that is already connected only selects it: without the guard on the open
+    // state, clicking to collapse an open tree sends a reconnect for a server that is already there.
+    #[test]
+    fn a_click_on_an_open_profile_asks_for_nothing() {
+        let ctx = ctx_without_animation();
+        let profiles = [profile(1, "clients", "acerta", Environment::Acceptance)];
+        let mut links = [link(&profiles[0])];
+        let mut filter = String::new();
+
+        let drawn = panel(&profiles, &mut links, &ctx);
+        let name = drawn.center("acerta");
+        let arrow = drawn.arrow_of(&ctx, "acerta");
+
+        let drawn = frame(&profiles, &mut links, &mut filter, &ctx, click_at(name));
+        assert!(drawn.connects().is_empty(), "the name of an open profile");
+
+        let drawn = frame(&profiles, &mut links, &mut filter, &ctx, click_at(arrow));
+        assert!(drawn.connects().is_empty(), "the arrow of an open profile");
+    }
+
+    // a double-click is the fast way to a query on a server, open or not: a row that answers the
+    // second click with a connect, or that never sees the double at all, leaves the user one click
+    // short of a tab.
+    #[test]
+    fn a_double_click_on_a_profile_asks_for_a_query_on_it() {
+        let ctx = ctx_without_animation();
+        let profiles = [profile(1, "clients", "acerta", Environment::Acceptance)];
+        let mut links = [link(&profiles[0])];
+        let mut filter = String::new();
+
+        let drawn = panel(&profiles, &mut links, &ctx);
+        let name = drawn.center("acerta");
+        let drawn = frame(&profiles, &mut links, &mut filter, &ctx, click_at(name));
+        assert!(drawn.queries().is_empty(), "the first click opens nothing");
+
+        let drawn = frame(&profiles, &mut links, &mut filter, &ctx, click_at(name));
+        assert_eq!(drawn.queries(), [1]);
+        assert!(
+            drawn.connects().is_empty(),
+            "the double-click asks for no connect"
+        );
+
+        // a context of its own: egui counts clicks over the frames of one context, so the pair of
+        // clicks above would make the pair below a third click and no double at all.
+        let fresh = ctx_without_animation();
+        let closed = [profile(3, "clients", "gamma", Environment::Local)];
+        let drawn = panel(&closed, &mut [], &fresh);
+        let name = drawn.center("gamma");
+        let drawn = frame(&closed, &mut [], &mut filter, &fresh, click_at(name));
+        assert_eq!(
+            drawn.connects(),
+            [3],
+            "the first click of the pair connects it"
+        );
+
+        let drawn = frame(&closed, &mut [], &mut filter, &fresh, click_at(name));
+        assert_eq!(drawn.queries(), [3], "the second asks for a query on it");
+        assert!(
+            drawn.connects().is_empty(),
+            "a closed profile is not asked for twice"
+        );
+    }
+
+    // the object tree of a connection hangs under its own profile: an action wrapped with the id of
+    // another connection sends its commands to the wrong server.
+    #[test]
+    fn an_open_profile_shows_its_tree_and_wraps_every_action_with_its_id() {
+        let ctx = ctx_without_animation();
+        let first = profile(1, "clients", "alpha", Environment::Acceptance);
+        let second = profile(2, "clients", "beta", Environment::Acceptance);
+        let profiles = [first.clone(), second.clone()];
+        let mut links = [link(&first), link(&second)];
+
+        let drawn = panel(&profiles, &mut links, &ctx);
+
+        assert!(drawn.texts().contains(&"Databases"), "both trees are open");
+        assert_eq!(
+            drawn.explorer_asks(),
+            [(1, Node::Databases), (2, Node::Databases)],
+            "each tree asks under its own profile"
+        );
+    }
+
+    // a connection that arrives while its profile is drawn closed opens its own branch: without
+    // it, the object tree the user just connected for stays hidden behind a click.
+    #[test]
+    fn a_connection_that_arrives_opens_its_profile() {
+        let ctx = ctx_without_animation();
+        let profiles = [profile(1, "clients", "acerta", Environment::Acceptance)];
+        let mut filter = String::new();
+
+        let drawn = panel(&profiles, &mut [], &ctx);
+        assert!(!drawn.texts().contains(&"Databases"), "closed: no tree");
+
+        let mut links = [link(&profiles[0])];
+        let drawn = frame(&profiles, &mut links, &mut filter, &ctx, Vec::new());
+        assert!(
+            drawn.texts().contains(&"Databases"),
+            "the branch opened itself"
+        );
+    }
+
+    // a branch the user collapsed stays collapsed: one that forces itself open every frame it is
+    // connected takes the tree away from a user who is done looking at it.
+    #[test]
+    fn a_branch_the_user_collapses_stays_collapsed() {
+        let ctx = ctx_without_animation();
+        let profiles = [profile(1, "clients", "acerta", Environment::Acceptance)];
+        let mut filter = String::new();
+
+        panel(&profiles, &mut [], &ctx);
+        let mut links = [link(&profiles[0])];
+        let drawn = frame(&profiles, &mut links, &mut filter, &ctx, Vec::new());
+        let arrow = drawn.arrow_of(&ctx, "acerta");
+
+        let drawn = frame(&profiles, &mut links, &mut filter, &ctx, click_at(arrow));
+        assert!(drawn.connects().is_empty(), "collapsing connects nothing");
+
+        let drawn = frame(&profiles, &mut links, &mut filter, &ctx, Vec::new());
+        assert!(
+            !drawn.texts().contains(&"Databases"),
+            "the collapse stays: {:?}",
+            drawn.texts()
+        );
+    }
+
+    // the menu is where a connection is closed and a profile edited, copied or removed: a menu
+    // hung on the wrong response never opens on a right click, and one that always offers Connect
+    // leaves an open connection no way to close.
+    #[test]
+    fn right_clicking_a_profile_offers_its_actions() {
+        let ctx = ctx_without_animation();
+        let closed = profile(1, "clients", "alpha", Environment::Acceptance);
+        let open = profile(2, "clients", "beta", Environment::Test);
+        let profiles = [closed.clone(), open.clone()];
+        let mut links = [link(&open)];
+        let mut filter = String::new();
+
+        let drawn = panel(&profiles, &mut links, &ctx);
+        frame(
+            &profiles,
+            &mut links,
+            &mut filter,
+            &ctx,
+            right_click_at(drawn.center("alpha")),
+        );
+        let drawn = frame(&profiles, &mut links, &mut filter, &ctx, Vec::new());
+        for entry in [NEW_QUERY, CONNECT, EDIT, DUPLICATE, DELETE] {
+            assert!(
+                drawn.texts().contains(&entry),
+                "{entry}: {:?}",
+                drawn.texts()
+            );
+        }
+        assert!(
+            !drawn.texts().contains(&DISCONNECT),
+            "a closed profile offers no disconnect"
+        );
+
+        let drawn = frame(
+            &profiles,
+            &mut links,
+            &mut filter,
+            &ctx,
+            click_at(drawn.center(DELETE)),
+        );
+        assert_eq!(drawn.profile_actions(), [(TreeActionKind::Delete, 1)]);
+
+        let drawn = panel(&profiles, &mut links, &ctx);
+        frame(
+            &profiles,
+            &mut links,
+            &mut filter,
+            &ctx,
+            right_click_at(drawn.center("beta")),
+        );
+        let drawn = frame(&profiles, &mut links, &mut filter, &ctx, Vec::new());
+        assert!(
+            drawn.texts().contains(&DISCONNECT) && !drawn.texts().contains(&CONNECT),
+            "an open profile is closed from its menu: {:?}",
+            drawn.texts()
+        );
+        let drawn = frame(
+            &profiles,
+            &mut links,
+            &mut filter,
+            &ctx,
+            click_at(drawn.center(DISCONNECT)),
+        );
+        assert_eq!(drawn.profile_actions(), [(TreeActionKind::Disconnect, 2)]);
+    }
+
+    // every entry has to answer with its own action: one arm wired to the wrong variant copies a
+    // profile the user meant to edit, or opens a tab where a connection was asked for.
+    #[test]
+    fn each_menu_entry_asks_its_own_action() {
+        let ctx = ctx_without_animation();
+        let closed = profile(1, "clients", "alpha", Environment::Acceptance);
+        let open = profile(2, "clients", "beta", Environment::Acceptance);
+        let profiles = [closed, open.clone()];
+        let mut links = [link(&open)];
+        let mut filter = String::new();
+
+        for (entry, asked) in [
+            (NEW_QUERY, TreeActionKind::NewQuery),
+            (CONNECT, TreeActionKind::Connect),
+            (EDIT, TreeActionKind::Edit),
+            (DUPLICATE, TreeActionKind::Duplicate),
+            (DELETE, TreeActionKind::Delete),
+        ] {
+            let drawn = menu(&profiles, &mut links, &mut filter, &ctx, "alpha", entry);
+            assert_eq!(drawn.profile_actions(), [(asked, 1)], "{entry}");
+        }
+
+        let drawn = menu(&profiles, &mut links, &mut filter, &ctx, "beta", DISCONNECT);
+        assert_eq!(drawn.profile_actions(), [(TreeActionKind::Disconnect, 2)]);
+    }
+
+    // a folder knows which folder a new connection belongs in: a menu that never opens, or one
+    // that asks without the folder, drops every new profile out of the folder it was made from.
+    #[test]
+    fn a_folder_menu_asks_for_a_connection_in_that_folder() {
+        let ctx = ctx_without_animation();
+        let profiles = [profile(1, "clients", "acerta", Environment::Acceptance)];
+        let mut filter = String::new();
+
+        let drawn = panel(&profiles, &mut [], &ctx);
+        let folder = format!("{} clients", icons::FOLDER);
+        frame(
+            &profiles,
+            &mut [],
+            &mut filter,
+            &ctx,
+            right_click_at(drawn.center(&folder)),
+        );
+        let drawn = frame(&profiles, &mut [], &mut filter, &ctx, Vec::new());
+        assert!(
+            drawn.texts().contains(&NEW_IN_FOLDER),
+            "{NEW_IN_FOLDER}: {:?}",
+            drawn.texts()
+        );
+
+        let drawn = frame(
+            &profiles,
+            &mut [],
+            &mut filter,
+            &ctx,
+            click_at(drawn.center(NEW_IN_FOLDER)),
+        );
+        assert_eq!(drawn.news(), ["clients".to_owned()]);
+
+        let drawn = frame(
+            &profiles,
+            &mut [],
+            &mut filter,
+            &ctx,
+            click_at(drawn.center(NEW_CONNECTION)),
+        );
+        assert_eq!(drawn.news(), [String::new()]);
+    }
+
+    // the folderless profiles are labelled "(no folder)" but a new connection beside them belongs
+    // in no folder: asking for a folder named after the label invents a folder the form never shows.
+    #[test]
+    fn the_folderless_menu_asks_for_a_connection_in_no_folder() {
+        let ctx = ctx_without_animation();
+        let profiles = [profile(1, "", "acerta", Environment::Acceptance)];
+        let mut filter = String::new();
+
+        let drawn = panel(&profiles, &mut [], &ctx);
+        let header = format!("{} (no folder)", icons::FOLDER);
+        frame(
+            &profiles,
+            &mut [],
+            &mut filter,
+            &ctx,
+            right_click_at(drawn.center(&header)),
+        );
+        let drawn = frame(&profiles, &mut [], &mut filter, &ctx, Vec::new());
+        let drawn = frame(
+            &profiles,
+            &mut [],
+            &mut filter,
+            &ctx,
+            click_at(drawn.center(NEW_IN_FOLDER)),
+        );
+        assert_eq!(drawn.news(), [String::new()]);
+    }
+
+    // the folders are how a long list of connections is put away: a header that never collapses
+    // leaves every folder open at once, and one that starts closed hides the connections under it.
+    #[test]
+    fn a_folder_hides_its_profiles_when_collapsed() {
+        let ctx = ctx_without_animation();
+        let profiles = [profile(1, "clients", "acerta", Environment::Acceptance)];
+        let mut filter = String::new();
+
+        let drawn = panel(&profiles, &mut [], &ctx);
+        let header = drawn.center(&format!("{} clients", icons::FOLDER));
+
+        let drawn = frame(&profiles, &mut [], &mut filter, &ctx, click_at(header));
+        assert!(
+            !drawn.texts().contains(&"acerta"),
+            "the header closed the folder: {:?}",
+            drawn.texts()
+        );
+
+        let drawn = frame(&profiles, &mut [], &mut filter, &ctx, click_at(header));
+        assert!(drawn.texts().contains(&"acerta"), "and opened it again");
+    }
+
+    // the box feeds the list below it: text typed into a filter the panel never reads leaves
+    // every profile on screen while the user believes the list is narrowed down.
+    #[test]
+    fn the_filter_box_narrows_the_panel_to_the_profiles_it_names() {
+        let ctx = ctx_without_animation();
+        let profiles = [
+            profile(1, "clients", "alpha", Environment::Acceptance),
+            profile(2, "clients", "beta", Environment::Test),
+        ];
+        let mut filter = String::new();
+
+        type_in(&profiles, &mut [], &mut filter, &ctx, FILTER_HINT, "beta");
+
+        let drawn = frame(&profiles, &mut [], &mut filter, &ctx, Vec::new());
+        assert_eq!(filter, "beta", "the panel keeps what is typed");
+        assert!(drawn.texts().contains(&"beta"));
+        assert!(!drawn.texts().contains(&"alpha"), "{:?}", drawn.texts());
+    }
+
+    // the row says what it is before anything is clicked: plugs that stay closed on an open
+    // connection, a missing lock on a read-only one, a row that never names its environment, or a
+    // dot in the environment colour instead of the profile's own hides what the row points at.
+    #[test]
+    fn a_row_carries_its_colour_its_lock_and_its_plugs() {
+        let ctx = ctx_without_animation();
+        let mut open = profile(1, "clients", "acerta", Environment::Production);
+        open.color = Some([0x12, 0x34, 0x56]);
+        let mut writable = profile(2, "clients", "cache", Environment::Local);
+        writable.cfg.read_only = false;
+        let profiles = [open.clone(), writable.clone()];
+        let mut links = [link(&open)];
+
+        let drawn = panel(&profiles, &mut links, &ctx);
+
+        assert!(drawn.texts().contains(&icons::LOCK), "read only");
+        assert!(drawn.texts().contains(&icons::PLUGS_CONNECTED), "open");
+        assert!(drawn.texts().contains(&icons::PLUGS), "closed");
+        assert!(
+            drawn.texts().contains(&Environment::Production.label())
+                && drawn.texts().contains(&Environment::Local.label()),
+            "every row carries its environment pill: {:?}",
+            drawn.texts()
+        );
+        assert_eq!(
+            drawn
+                .texts()
+                .iter()
+                .filter(|text| **text == icons::LOCK)
+                .count(),
+            1,
+            "only the read-only profile carries the lock"
+        );
+
+        let picked = egui::Color32::from_rgb(0x12, 0x34, 0x56);
+        let environment = environment_color(Environment::Local);
+        let dots: Vec<egui::Color32> = drawn.dots.iter().map(|(_, color)| *color).collect();
+        assert!(dots.contains(&picked), "the picked colour: {dots:?}");
+        assert!(
+            dots.contains(&environment),
+            "the environment colour: {dots:?}"
+        );
+    }
+
+    // a profile that is open in the panel but has no connection yet (connecting, or a connect that
+    // failed) shows no tree: drawing one from another link would offer another server's databases.
+    #[test]
+    fn a_profile_without_a_connection_shows_no_tree() {
+        let ctx = ctx_without_animation();
+        let profiles = [profile(1, "clients", "acerta", Environment::Acceptance)];
+        let mut filter = String::new();
+
+        let drawn = panel(&profiles, &mut [], &ctx);
+        let arrow = drawn.arrow_of(&ctx, "acerta");
+        let drawn = frame(&profiles, &mut [], &mut filter, &ctx, click_at(arrow));
+        assert_eq!(drawn.connects(), [1]);
+
+        let drawn = frame(&profiles, &mut [], &mut filter, &ctx, Vec::new());
+        assert!(!drawn.texts().contains(&"Databases"), "nothing to show yet");
+        assert!(drawn.actions.is_empty(), "an open branch asks for nothing");
+    }
+}
