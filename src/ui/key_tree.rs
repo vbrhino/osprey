@@ -463,12 +463,17 @@ mod tests {
 
     /// A key press.
     fn press(key: egui::Key) -> egui::Event {
+        press_with(key, egui::Modifiers::NONE)
+    }
+
+    /// A key press with `modifiers` held.
+    fn press_with(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
         egui::Event::Key {
             key,
             physical_key: None,
             pressed: true,
             repeat: false,
-            modifiers: egui::Modifiers::NONE,
+            modifiers,
         }
     }
 
@@ -761,14 +766,25 @@ mod tests {
         assert_eq!(drawn.opened(), ["healthbeat"]);
     }
 
-    // Enter in the box has to scan what was typed: without it a user with 100 000 keys still has
-    // to walk the tree folder by folder.
+    // Enter in the box has to scan what was typed and move the tree to it: without it a user with
+    // 100 000 keys still walks the tree folder by folder. Enter again, or with the box cleared,
+    // must not queue a second scan of what the tree already has.
     #[test]
-    fn enter_in_the_filter_box_scans_what_is_typed() {
+    fn enter_in_the_filter_box_moves_the_tree_to_what_is_typed() {
         let ctx = egui::Context::default();
         let mut tree = KeyTree::new();
         let drawn = frame(&mut tree, &ctx, Vec::new());
         assert_eq!(drawn.asked(), [""], "the root is scanned at first");
+        answer(
+            &mut tree,
+            &drawn,
+            &[
+                key("user:1", "string"),
+                key("user:2:cart", "hash"),
+                key("order:9", "string"),
+            ],
+            true,
+        );
 
         let drawn = frame(&mut tree, &ctx, click_at(drawn.center(NARROW)));
         assert_eq!(
@@ -781,18 +797,45 @@ mod tests {
         events.push(press(egui::Key::Enter));
         let drawn = frame(&mut tree, &ctx, events);
         assert_eq!(drawn.asked(), ["user:"]);
-
         answer(
             &mut tree,
             &drawn,
             &[key("user:1", "string"), key("user:2:cart", "hash")],
             true,
         );
+
         let drawn = frame(&mut tree, &ctx, Vec::new());
         assert!(drawn.texts().contains(&"2 1"), "{:?}", drawn.texts());
         assert!(
             !drawn.texts().contains(&"user 2"),
             "the tree lists the narrowed prefix, not the root it started on: {:?}",
+            drawn.texts()
+        );
+
+        frame(&mut tree, &ctx, click_at(drawn.center("user:")));
+        let again = frame(&mut tree, &ctx, vec![press(egui::Key::Enter)]);
+        assert_eq!(
+            again.asked(),
+            Vec::<&str>::new(),
+            "a prefix the tree already has is not scanned again"
+        );
+
+        frame(&mut tree, &ctx, click_at(again.center("user:")));
+        let events = vec![
+            press_with(egui::Key::A, egui::Modifiers::COMMAND),
+            press(egui::Key::Backspace),
+            press(egui::Key::Enter),
+        ];
+        let drawn = frame(&mut tree, &ctx, events);
+        assert_eq!(
+            drawn.asked(),
+            Vec::<&str>::new(),
+            "a cleared box asks nothing: the root is scanned already"
+        );
+        let drawn = frame(&mut tree, &ctx, Vec::new());
+        assert!(
+            drawn.texts().contains(&"user 2"),
+            "a cleared box takes the tree back to its root: {:?}",
             drawn.texts()
         );
     }
