@@ -10,7 +10,7 @@ use super::connection::PASSWORD_NOT_TOUCHED;
 use super::panels::HISTORY_LIMIT;
 use super::view::{
     AI_TAB, CANCEL, CANCELLING, CONNECTIONS_WIDTH, HISTORY_TAB, OVERRIDE, PLAN_TAB, READ_ONLY,
-    SETTINGS, SIDE_WIDTH, status_text,
+    SETTINGS, SETTINGS_NAME, SIDE_WIDTH, status_text,
 };
 use super::*;
 use crate::ai::runner::{AiCommand, AiEvent, AiHandle};
@@ -824,6 +824,7 @@ fn rects(pane: impl FnMut(&mut egui::Ui)) -> Vec<egui::epaint::RectShape> {
         .collect()
 }
 
+mod accessibility;
 mod ai;
 mod catalog;
 mod connection;
