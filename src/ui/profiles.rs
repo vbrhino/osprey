@@ -386,6 +386,9 @@ mod tests {
     /// What the form names a Redis profile.
     const REDIS: &str = "Redis";
 
+    /// What the form names an Elasticsearch profile.
+    const ELASTIC: &str = "Elasticsearch";
+
     /// A profile as the form gets it: pointing at a server nobody is on.
     fn profile(folder: &str, name: &str, environment: Environment) -> Profile {
         Profile {
@@ -845,6 +848,53 @@ mod tests {
         let drawn = texts(&shapes);
         assert!(drawn.contains(&"Database"), "a SQL Server database");
         assert!(drawn.contains(&"User"), "a SQL Server login");
+    }
+
+    // a kind missing from the selector cannot be picked at all; one switched without its port knocks
+    // on the SQL Server port of a cluster. Its labels left as SQL Server's ask for a login and a
+    // database Elasticsearch does not have, and hide that a URL and an API key are accepted.
+    #[test]
+    fn the_elasticsearch_kind_is_offered_with_its_port_and_labels() {
+        let (mut form, ctx) = open(profile("", "acerta", Environment::Dev));
+        pick_kind(&mut form, &ctx, MSSQL, ELASTIC);
+        assert_eq!(form.profile.kind, Kind::Elastic);
+        assert_eq!(form.profile.cfg.port, 9200);
+
+        let (_, shapes) = frame(&mut form, &ctx, []);
+        let drawn = texts(&shapes);
+        for label in [
+            "Host or URL",
+            "Default index (optional)",
+            "User (empty = API key in password)",
+        ] {
+            assert!(drawn.contains(&label), "{label} is missing");
+        }
+    }
+
+    // the SQL Server check asks for a user name, which refuses every API-key profile; an empty host
+    // is still no cluster to knock on.
+    #[test]
+    fn an_elasticsearch_profile_saves_without_a_user_but_not_without_a_host() {
+        let cluster = Profile {
+            kind: Kind::Elastic,
+            cfg: ConnConfig {
+                user: String::new(),
+                port: 9200,
+                ..saved(3, "search").cfg
+            },
+            ..saved(3, "search")
+        };
+        let (mut form, ctx) = open(cluster.clone());
+        assert!(matches!(
+            press(&mut form, &ctx, "Save"),
+            Some(FormAction::Save { .. })
+        ));
+
+        let mut nowhere = cluster;
+        nowhere.cfg.host = String::new();
+        let (mut form, ctx) = open(nowhere);
+        assert_eq!(press(&mut form, &ctx, "Save"), None);
+        assert_eq!(form.error.as_deref(), Some("Enter a host name or address."));
     }
 
     // a Default that only repaints the swatch keeps a colour the user handed back to the environment.

@@ -18,6 +18,7 @@ use crate::ai::tasks::Task;
 use crate::conn::config::{ConnConfig, DbKey};
 use crate::db::catalog::{Item, Node, ObjectKind};
 use crate::db::protocol::Command;
+use crate::es::protocol::EsCommand;
 use crate::es::worker::EsHandle;
 use crate::kv::protocol::KvCommand;
 use crate::kv::worker::KvHandle;
@@ -233,6 +234,57 @@ fn dead_kv_spawner() -> Box<dyn FnMut() -> KvHandle> {
             cancel: Arc::new(AtomicBool::new(false)),
         }
     })
+}
+
+/// What a fake Elasticsearch thread answers with: the commands it was sent, the channel to answer
+/// on, and the flag its thread watches for a cancel.
+type EsEnds = (Receiver<EsCommand>, Sender<Event>, Arc<AtomicBool>);
+
+/// The fake Elasticsearch threads an app spawns: one per Elasticsearch connection it opens.
+#[derive(Default)]
+struct EsWorkers(Arc<Mutex<VecDeque<EsEnds>>>);
+
+impl EsWorkers {
+    /// The ends of the connection the app opened last; None when it opened none.
+    fn last(&self) -> Option<EsEnds> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop_front()
+    }
+}
+
+/// An app on a store of its own whose Elasticsearch connections each get a fake Elasticsearch
+/// thread of their own.
+fn app_on_es_workers() -> (App, EsWorkers) {
+    let store = Store::open_in_memory().expect("in memory store");
+    seed_stored_profile(&store);
+    let workers = EsWorkers::default();
+    let queue = Arc::clone(&workers.0);
+    let spawn_es: Box<dyn FnMut() -> EsHandle> = Box::new(move || {
+        let (commands, sent) = mpsc::channel();
+        let (events, received) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push_back((sent, events, Arc::clone(&cancel)));
+        EsHandle {
+            commands,
+            events: received,
+            cancel,
+        }
+    });
+    let app = App::with_worker(
+        dead_spawner(),
+        dead_kv_spawner(),
+        spawn_es,
+        ai_without_a_thread(),
+        Some(store),
+        None,
+        fake_keychain(),
+    );
+    (app, workers)
 }
 
 /// A spawner whose Elasticsearch thread is not there: its commands go nowhere.
@@ -848,6 +900,7 @@ mod ai;
 mod catalog;
 mod connection;
 mod env;
+mod es;
 mod export;
 mod gate;
 mod panels;
