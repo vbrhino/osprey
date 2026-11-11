@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use crate::model::plan::parse_showplan;
+use crate::model::plan::{Plan, parse_showplan};
 
 use super::{App, ResultsTab};
 
@@ -98,15 +98,7 @@ impl App {
             || "plan".to_owned(),
             |name| name.to_string_lossy().into_owned(),
         );
-        let opened = std::fs::read(path)
-            .map_err(|error| error.to_string())
-            .and_then(|bytes| {
-                let plans = parse_showplan(&decode(&bytes)?)?;
-                if plans.is_empty() {
-                    return Err("it holds no statement with a plan".to_owned());
-                }
-                Ok((bytes, plans))
-            });
+        let opened = read_plans(path);
         match opened {
             Ok((bytes, plans)) => {
                 self.tabs.add();
@@ -169,6 +161,26 @@ impl App {
         }
         self.plan_error = failure;
     }
+}
+
+/// The bytes of the plan file at `path` and the plans in them; an unreadable file, or one without
+/// a statement that has a plan, says why.
+pub(super) fn read_plans(path: &Path) -> Result<(Vec<u8>, Vec<Plan>), String> {
+    let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+    let plans = parse_showplan(&decode(&bytes)?)?;
+    if plans.is_empty() {
+        return Err("it holds no statement with a plan".to_owned());
+    }
+    Ok((bytes, plans))
+}
+
+/// The plans in showplan documents kept as received; a document that no longer reads is skipped.
+pub(super) fn plans_in(documents: &[Vec<u8>]) -> Vec<Plan> {
+    documents
+        .iter()
+        .filter_map(|bytes| parse_showplan(&decode(bytes).ok()?).ok())
+        .flatten()
+        .collect()
 }
 
 /// Whether `path` names a plan file.

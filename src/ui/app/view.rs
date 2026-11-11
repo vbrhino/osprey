@@ -99,6 +99,7 @@ impl App {
         self.extent.clear();
         self.query_sql = None;
         self.plan_error = None;
+        self.plan_compare = None;
         self.editor_text.clone_from(&self.tabs.active().editor.text);
     }
     /// A buffer the user changed since the last frame is a hand edit: the tab stops browsing its
@@ -507,6 +508,7 @@ impl App {
         ui.separator();
 
         match self.tab {
+            ResultsTab::Plan if self.plan_compare.is_some() => self.show_compare(ui),
             ResultsTab::Plan => {
                 for plan in &self.tabs.active().plans {
                     show_plan(ui, plan);

@@ -1,6 +1,7 @@
 use super::super::export::{COPY, EXPORT};
 use super::*;
 use crate::ui::icons;
+use crate::ui::plan_view::{DIFFERS, NO_DIFFERENCES};
 
 /// A showplan document of one statement: `op` over `object`, one batch.
 fn showplan(statement: &str, op: &str, object: &str) -> String {
@@ -895,4 +896,53 @@ fn the_dialogs_open_and_save_only_when_a_file_is_chosen() {
     std::fs::remove_file(plan_path("dialog.sqlplan")).ok();
     assert_eq!(app.tabs.saved().len(), tabs + 1);
     assert_eq!(app.tab, ResultsTab::Plan);
+}
+
+fn compared_file() -> Option<std::path::PathBuf> {
+    Some(plan_path("compared.sqlplan"))
+}
+
+// the plan of a run must compare with a file that was never connected to anything: a compare that
+// needs the file in a tab, or reads it as a second live plan, cannot answer "why did my query change".
+#[test]
+fn a_live_plan_compares_with_a_file_and_marks_what_differs() {
+    let (mut app, _sent, events) = app_on_test_channels();
+    let query_id = connected_query(&mut app, "SELECT id FROM dbo.orders");
+    events
+        .send(Event::Plan {
+            query_id,
+            xml: vec![showplan(
+                "SELECT id FROM dbo.orders",
+                "Table Scan",
+                "orders",
+            )],
+        })
+        .unwrap();
+    app.drain_events();
+    app.plan_files.dialog.open_file = compared_file;
+    let path = plan_path("compared.sqlplan");
+
+    std::fs::write(
+        &path,
+        showplan("SELECT id FROM dbo.orders", "Table Scan", "orders"),
+    )
+    .expect("the plan file");
+    app.compare_with_file();
+    let same = texts(|ui| app.show_results(ui));
+
+    std::fs::write(
+        &path,
+        showplan("SELECT id FROM dbo.orders", "Index Seek", "orders"),
+    )
+    .expect("the plan file");
+    app.compare_with_file();
+    let changed = texts(|ui| app.show_results(ui));
+    std::fs::remove_file(&path).ok();
+
+    assert!(names(&same, NO_DIFFERENCES), "{same:?}");
+    assert!(!names(&same, DIFFERS), "{same:?}");
+    assert!(!names(&changed, NO_DIFFERENCES), "{changed:?}");
+    assert!(names(&changed, DIFFERS), "{changed:?}");
+    assert!(changed.iter().any(|text| text.contains("Index Seek")));
+    assert_eq!(app.plan_error, None);
 }

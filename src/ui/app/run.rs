@@ -375,6 +375,7 @@ impl App {
         self.cell.clear();
         self.copy_error = None;
         self.plan_error = None;
+        self.plan_compare = None;
     }
     /// Writes the SQL the table tab on screen stands for into its editor and runs it. The query is
     /// a SELECT, so it goes through the same gate as typed SQL; a filter whose value the query will

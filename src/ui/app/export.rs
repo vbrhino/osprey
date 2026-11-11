@@ -76,11 +76,11 @@ impl App {
     /// the menus are not drawn.
     pub(super) fn show_result_menus(&mut self, ui: &mut egui::Ui) {
         if set_of(self.tabs.active(), self.tab).is_none() {
-            if self.tab == ResultsTab::Plan
-                && self.plan_is_savable()
-                && ui.button(SAVE_PLAN).clicked()
-            {
-                self.save_plan_dialog();
+            if self.tab == ResultsTab::Plan && self.plan_is_savable() {
+                if ui.button(SAVE_PLAN).clicked() {
+                    self.save_plan_dialog();
+                }
+                self.show_compare_menu(ui);
             }
             return;
         }

@@ -231,6 +231,8 @@ pub struct App {
     plan_error: Option<String>,
     /// The showplan documents behind the plans on screen, and the dialogs of the plan files.
     plan_files: plan_file::PlanFiles,
+    /// The two plans set side by side in the results area, while a comparison is open.
+    plan_compare: Option<plan_compare::Compare>,
     /// The script the result sets of the tab on screen came from; an `INSERT` export names its
     /// table after it.
     query_sql: Option<String>,
@@ -395,6 +397,7 @@ impl App {
             append_limit: ARENA_LIMIT,
             plan_error: None,
             plan_files: plan_file::PlanFiles::default(),
+            plan_compare: None,
             query_sql: None,
             cell: Vec::new(),
             filter_focus: None,
@@ -1109,6 +1112,7 @@ mod diag;
 mod export;
 mod health;
 mod panels;
+mod plan_compare;
 mod plan_file;
 mod run;
 mod search;
