@@ -70,6 +70,7 @@ impl App {
             return;
         }
         let descending = next == Next::Descending;
+        let query_id = self.active_query_id();
         let tab = self.tabs.active();
         let Some(set) = set_of(tab, slot) else {
             return;
@@ -79,7 +80,7 @@ impl App {
         };
         let asking = Asking {
             tab: tab.id,
-            query_id: self.link.session.query_id,
+            query_id,
             slot,
             col,
             descending,
@@ -133,11 +134,9 @@ impl App {
             return;
         };
         self.sort = None;
+        let query_id = self.active_query_id();
         let tab = self.tabs.active();
-        if tab.id != asking.tab
-            || self.tab != asking.slot
-            || self.link.session.query_id != asking.query_id
-        {
+        if tab.id != asking.tab || self.tab != asking.slot || query_id != asking.query_id {
             return;
         }
         tab.order = Some((asking.col, asking.descending, answer.order));

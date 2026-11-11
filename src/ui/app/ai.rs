@@ -95,41 +95,36 @@ impl App {
         true
     }
 
-    /// Whether the profile of the open connection only allows AI providers that run on this
-    /// machine: the rule behind both what the panel may list and what a request may use.
+    /// Whether the profile of the connection the tab on screen runs on only allows AI providers that
+    /// run on this machine: the rule behind both what the panel may list and what a request may use.
     fn ai_local_only(&self) -> bool {
-        self.link
-            .profile
-            .as_ref()
-            .is_some_and(|profile| profile.ai_local_only)
+        self.active_link()
+            .is_some_and(|link| link.profile.ai_local_only)
     }
 
     /// The context of the tab on screen: its SQL and the selection in it, why its last query
-    /// failed, its first result set, and the objects of the database queries run in that its SQL
-    /// names.
+    /// failed, its first result set, and the objects of the database its connection runs in that
+    /// its SQL names.
     fn ai_context(&mut self, include_rows: bool) -> AiContext {
-        let environment = self
-            .link
-            .profile
-            .as_ref()
-            .map(|profile| profile.environment);
-        let read_only = self
-            .link
-            .profile
-            .as_ref()
-            .is_some_and(|profile| profile.cfg.read_only);
-        let catalog = &self.link.catalog;
-        let context = self.link.session.context.as_ref();
+        let (environment, read_only, context, catalog) = match self.active_link() {
+            Some(link) => (
+                Some(link.profile.environment),
+                link.profile.cfg.read_only,
+                link.session.context.clone(),
+                objects_of(&link.catalog, link.session.context.as_ref()).to_vec(),
+            ),
+            None => (None, false, None, Vec::new()),
+        };
         let selected = self.editor_selection;
         let tab = self.tabs.active();
         build(&ContextInput {
-            database: context,
+            database: context.as_ref(),
             environment,
             read_only,
             sql: &tab.editor.text,
             selection: selected.map(|(from, to)| chars_between(&tab.editor.text, from, to)),
             last_error: failure(&tab.status),
-            catalog: objects_of(catalog, context),
+            catalog: &catalog,
             result: tab.sets.first(),
             include_rows,
         })

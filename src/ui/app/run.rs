@@ -1,47 +1,71 @@
-//! A run: the gate that lets it through, the command it sends, and what it leaves in the log.
+//! A run: the gate that lets it through, the connection it is sent on, and what it leaves in the
+//! log.
 
 use std::sync::atomic::Ordering;
 
 use crate::conn::config::DbKey;
+use crate::db::catalog::Item;
 use crate::db::protocol::Command;
 use crate::sql::table_query::Filter;
-use crate::store::profiles::Environment;
+use crate::store::profiles::{Environment, Profile};
 use crate::ui::profiles::ProfileAction;
 use crate::ui::run_gate::{ConfirmDialog, ConfirmKind, Gate, decide};
-use crate::ui::session::Status;
 
 use super::now_ms;
-use super::{App, Asked, Backend, Question, ResultsTab};
+use super::{App, Asked, Pending, Question, ResultsTab};
 
-/// What the status line says about a run the app refused because a query already runs.
+/// What the status line says about a run the app refused because a query already runs on that
+/// connection.
 pub(super) const ANOTHER_RUNNING: &str = "another query is running";
 
 /// What the status line says about a run the app refused because its tab belongs to another
 /// connection.
 pub(super) const TAB_OF_ANOTHER_CONNECTION: &str = "this tab belongs to another connection";
 
+/// What the status line says about a run in a tab bound to a profile the store no longer holds:
+/// there is no connection to open for it.
+pub(super) const PROFILE_GONE: &str = "that connection is not saved any more";
+
 impl App {
-    /// The run state a connection leaves behind: its open question, the override that was ticked
-    /// for it, and the setting of the database it ran in belong to that connection, not the next.
-    pub(super) fn retire_run_state(&mut self) {
-        self.confirm = None;
-        self.link.override_on = false;
-        self.link.confirm_writes.clear();
+    /// The run state a connection leaves behind when it opens again: its open question, the
+    /// override that was ticked for it, and the setting of the database it ran in belong to that
+    /// connection, not the next.
+    pub(super) fn retire_run_state(&mut self, profile_id: i64) {
+        self.drop_question_of(profile_id);
+        if let Some(link) = self.link_mut(profile_id) {
+            link.override_on = false;
+            link.confirm_writes.clear();
+        }
     }
-    /// Whether the open connection is one the worker gates: the profile it was made from.
-    pub(super) fn read_only(&self) -> bool {
-        self.link
-            .profile
+    /// Retires the open question of `profile_id`: its answer would run a script on a connection that
+    /// is gone, or in a database it was never asked for.
+    pub(super) fn drop_question_of(&mut self, profile_id: i64) {
+        if self
+            .confirm
             .as_ref()
-            .is_some_and(|profile| profile.cfg.read_only)
+            .is_some_and(|question| question.profile_id == profile_id)
+        {
+            self.confirm = None;
+        }
     }
-    /// The confirm-before-write setting of `key` as the app shows and uses it: what the store holds,
-    /// or the default it stores for a database reached through an environment where writes are
-    /// sensitive. Unset means off, and nothing is stored for an environment that is not sensitive.
-    pub(super) fn load_confirm_writes(&mut self, key: &DbKey) {
-        let sensitive = self.link.profile.as_ref().is_some_and(|profile| {
+    /// Whether the connection of `profile_id` is one the worker gates: the profile it was made from.
+    pub(super) fn read_only(&self, profile_id: i64) -> bool {
+        self.link(profile_id)
+            .is_some_and(|link| link.profile.cfg.read_only)
+    }
+    /// The write override of the connection of `profile_id`, ticked in its editor bar for the next
+    /// run on it.
+    fn override_on(&self, profile_id: i64) -> bool {
+        self.link(profile_id).is_some_and(|link| link.override_on)
+    }
+    /// The confirm-before-write setting of `key` as the app shows and uses it on `profile_id`: what
+    /// the store holds, or the default it stores for a database reached through an environment where
+    /// writes are sensitive. Unset means off, and nothing is stored for an environment that is not
+    /// sensitive.
+    pub(super) fn load_confirm_writes(&mut self, profile_id: i64, key: &DbKey) {
+        let sensitive = self.link(profile_id).is_some_and(|link| {
             matches!(
-                profile.environment,
+                link.profile.environment,
                 Environment::Acceptance | Environment::Production
             )
         });
@@ -84,126 +108,196 @@ impl App {
             // refuses.
             None => false,
         };
-        self.link.confirm_writes.insert(key.database.clone(), on);
+        if let Some(link) = self.link_mut(profile_id) {
+            link.confirm_writes.insert(key.database.clone(), on);
+        }
     }
-    /// Turns confirm-before-write for the database queries run in over in the store, and shows what
-    /// the store took; a store that refuses leaves the bar on what it still holds, and an app with no
-    /// store at all already says in red why nothing is saved.
+    /// Turns confirm-before-write for the database the tab on screen runs in over in the store, and
+    /// shows what the store took; a store that refuses leaves the bar on what it still holds, and an
+    /// app with no store at all already says in red why nothing is saved.
     pub(super) fn toggle_confirm_writes(&mut self) {
-        let Some(database) = self
-            .link
-            .session
-            .context
-            .as_ref()
-            .map(|context| context.database.clone())
-        else {
+        let Some(profile_id) = self.active_profile_id() else {
             return;
         };
-        let on = !self.confirm_writes_on();
-        self.set_confirm_writes(&database, on);
+        let Some(database) = self.current_database() else {
+            return;
+        };
+        let on = !self.confirm_writes_on(profile_id);
+        self.set_confirm_writes(profile_id, &database, on);
     }
-    /// Starts `sql` as a query in the tab on screen, through the run gate: what the gate wants
-    /// asked about opens a dialog instead of running. While another query runs the run is refused
-    /// with a word in the status line; a question already open, or no connection to run it on,
-    /// ignores it.
+    /// Starts `sql` as a query in the tab on screen, through the run gate: what the gate wants asked
+    /// about opens a dialog instead of running. A tab whose connection is closed opens that
+    /// connection and runs when it is there; while another query runs on it the run is refused with a
+    /// word in the status line.
     pub(super) fn run(&mut self, sql: String) {
-        if self.blocked() {
+        let Some(profile_id) = self.active_profile_id() else {
+            return;
+        };
+        if self.link(profile_id).is_none() {
+            self.open_for_run(profile_id, sql, None);
             return;
         }
-        if self.refused_while_running() {
+        if self.blocked(profile_id) {
+            return;
+        }
+        if self.refused_while_running(profile_id) {
             return;
         }
         match decide(
             &sql,
-            self.read_only(),
-            self.link.override_on,
-            self.confirm_writes_on(),
+            self.read_only(profile_id),
+            self.override_on(profile_id),
+            self.confirm_writes_on(profile_id),
         ) {
-            Gate::Run { allow_write } => self.send_run(sql, allow_write),
-            Gate::Confirm { kind, reason } => self.ask(sql, kind, reason, Asked::Run),
+            Gate::Run { allow_write } => self.send_run(profile_id, sql, allow_write),
+            Gate::Confirm { kind, reason } => self.ask(profile_id, sql, kind, reason, Asked::Run),
         }
     }
     /// Starts `sql` as a plan request for the tab on screen. An estimated plan runs nothing, so no
     /// question is asked of it; an actual plan runs the script and goes through the same gate as a
-    /// run. While another query runs, the request is refused with the same word as a run.
+    /// run. A tab whose connection is closed opens that connection first; while another query runs,
+    /// the request is refused with the same word as a run.
     pub(super) fn explain(&mut self, sql: String, actual: bool) {
-        if self.blocked() {
+        let Some(profile_id) = self.active_profile_id() else {
+            return;
+        };
+        if self.link(profile_id).is_none() {
+            self.open_for_run(profile_id, sql, Some(actual));
             return;
         }
-        if self.refused_while_running() {
+        if self.blocked(profile_id) {
+            return;
+        }
+        if self.refused_while_running(profile_id) {
             return;
         }
         if !actual {
-            self.send_explain(sql, false);
+            self.send_explain(profile_id, sql, false);
             return;
         }
         match decide(
             &sql,
-            self.read_only(),
-            self.link.override_on,
-            self.confirm_writes_on(),
+            self.read_only(profile_id),
+            self.override_on(profile_id),
+            self.confirm_writes_on(profile_id),
         ) {
             // A plan request carries no `allow_write`: on a read-only connection the worker keeps
             // every plan request inside the backstop transaction.
-            Gate::Run { .. } => self.send_explain(sql, true),
-            Gate::Confirm { kind, reason } => self.ask(sql, kind, reason, Asked::ActualPlan),
+            Gate::Run { .. } => self.send_explain(profile_id, sql, true),
+            Gate::Confirm { kind, reason } => self.ask(profile_id, sql, kind, reason, Asked::ActualPlan),
         }
     }
-    /// Whether nothing can start now: a question is open, or there is no connection to send on.
-    fn blocked(&self) -> bool {
-        self.link.session.server.is_none() || self.confirm.is_some()
+    /// Holds the request the tab on screen asked for and opens the connection it belongs to: the
+    /// profile comes back from the store, its password from its keychain entry, and nothing is sent
+    /// for a profile the store no longer holds.
+    fn open_for_run(&mut self, profile_id: i64, sql: String, plan: Option<bool>) {
+        let Some(profile) = self.stored_profile(profile_id) else {
+            self.run_error = Some(PROFILE_GONE.to_owned());
+            return;
+        };
+        self.pending = Some(Pending {
+            tab: self.tabs.active().id,
+            profile_id,
+            sql,
+            plan,
+        });
+        self.connect(profile);
+        if self.link(profile_id).is_none() {
+            self.pending = None;
+        }
     }
-    /// Whether a run or a plan request is refused because a query already runs: the reason goes in
-    /// the status line, and a request that may go through clears the reason of the last refusal.
-    fn refused_while_running(&mut self) -> bool {
-        if !self.link.session.is_running() {
+    /// The saved profile of `profile_id`, as the store holds it.
+    fn stored_profile(&self, profile_id: i64) -> Option<Profile> {
+        let profiles = self.store.as_ref().and_then(|store| store.profiles().ok())?;
+        profiles
+            .into_iter()
+            .find(|profile| profile.id == Some(profile_id))
+    }
+    /// Carries out what a tab asked for while its connection was still opening, once that connection
+    /// names the database it runs in: a tab the user left behind is not run in.
+    pub(super) fn run_pending(&mut self) {
+        let Some(held) = self.pending.take() else {
+            return;
+        };
+        let active = self.tabs.active();
+        if active.id != held.tab || active.profile_id != Some(held.profile_id) {
+            return;
+        }
+        if !self.link_ready(held.profile_id) {
+            self.pending = Some(held);
+            return;
+        }
+        match held.plan {
+            None => self.run(held.sql),
+            Some(actual) => self.explain(held.sql, actual),
+        }
+    }
+    /// Whether nothing can start on `profile_id` now: a question is open, or its connection does not
+    /// yet know the database queries run in.
+    fn blocked(&self, profile_id: i64) -> bool {
+        self.confirm.is_some() || !self.link_ready(profile_id)
+    }
+    /// Whether a run or a plan request is refused because a query already runs on `profile_id`: the
+    /// reason goes in the status line, and a request that may go through clears the reason of the
+    /// last refusal.
+    fn refused_while_running(&mut self, profile_id: i64) -> bool {
+        if !self
+            .link(profile_id)
+            .is_some_and(|link| link.session.is_running())
+        {
             self.run_error = None;
             return false;
         }
         self.run_error = Some(ANOTHER_RUNNING.to_owned());
         true
     }
-    /// Opens the question the gate wants asked, naming the database its script runs in and what
-    /// confirming it sends; the override is spent by the question it was ticked for.
-    fn ask(&mut self, sql: String, kind: ConfirmKind, reason: String, asked: Asked) {
-        self.link.override_on = false;
+    /// Opens the question the gate wants asked, naming the database its script runs in, the
+    /// connection it goes back to, and what confirming it sends; the override is spent by the
+    /// question it was ticked for.
+    fn ask(&mut self, profile_id: i64, sql: String, kind: ConfirmKind, reason: String, asked: Asked) {
+        if let Some(link) = self.link_mut(profile_id) {
+            link.override_on = false;
+        }
         let database = self
-            .link
-            .session
-            .context
-            .as_ref()
+            .link(profile_id)
+            .and_then(|link| link.session.context.as_ref())
             .map_or(String::new(), |context| context.database.clone());
         self.confirm = Some(Question {
             dialog: ConfirmDialog::new(sql, database, kind, reason),
             asked,
+            profile_id,
         });
     }
-    /// Starts the query of a run or a plan request in the tab on screen, under the id the session
-    /// hands out: None when that tab belongs to another connection, which leaves the session on what
-    /// it said about its last query and puts the reason in the status line.
-    fn start_query_in_tab(&mut self) -> Option<u64> {
-        let last = self.link.session.status.clone();
-        let query_id = self.link.session.start_query();
-        if self.tabs.start(self.tab_profile_id(), query_id) {
+    /// Starts the query of a run or a plan request in the tab on screen, under the id the session of
+    /// `profile_id` hands out: None when that tab belongs to another connection, which leaves the
+    /// session on what it said about its last query and puts the reason in the status line.
+    fn start_query_in_tab(&mut self, profile_id: i64) -> Option<u64> {
+        let last = self.link(profile_id)?.session.status.clone();
+        let query_id = self.with_link(profile_id, |_, link| link.session.start_query())?;
+        if self.tabs.start(profile_id, query_id) {
             return Some(query_id);
         }
-        self.link.session.status = last;
+        if let Some(link) = self.link_mut(profile_id) {
+            link.session.status = last;
+        }
         self.run_error = Some(TAB_OF_ANOTHER_CONNECTION.to_owned());
         None
     }
     /// Sends the run the gate allowed: the override is spent by it, the script is filed under the
     /// database it runs in, and the tab on screen is the one its rows belong to. A tab of another
     /// connection gets the refusal in the status line and sends nothing.
-    pub(super) fn send_run(&mut self, sql: String, allow_write: bool) {
-        self.link.override_on = false;
+    pub(super) fn send_run(&mut self, profile_id: i64, sql: String, allow_write: bool) {
+        if let Some(link) = self.link_mut(profile_id) {
+            link.override_on = false;
+        }
         self.run_error = None;
-        let Some(query_id) = self.start_query_in_tab() else {
+        let Some(query_id) = self.start_query_in_tab(profile_id) else {
             return;
         };
-        self.record(&sql);
+        self.record(profile_id, &sql);
         self.clear_results();
         self.query_sql = Some(sql.clone());
-        self.send(Command::Execute {
+        self.send_to(profile_id, Command::Execute {
             query_id,
             sql,
             allow_write,
@@ -211,20 +305,22 @@ impl App {
     }
     /// Sends the plan request under a new query id, retiring the results of the tab's query it
     /// replaces; the script is not filed in the log — a plan request is not a query the user ran.
-    pub(super) fn send_explain(&mut self, sql: String, actual: bool) {
+    pub(super) fn send_explain(&mut self, profile_id: i64, sql: String, actual: bool) {
         // An actual plan runs its script and went through the gate like a run, so it spends the
         // write override like a run; an estimated plan runs nothing and leaves the tick for the run
         // it was ticked for.
         if actual {
-            self.link.override_on = false;
+            if let Some(link) = self.link_mut(profile_id) {
+                link.override_on = false;
+            }
         }
         self.run_error = None;
-        let Some(query_id) = self.start_query_in_tab() else {
+        let Some(query_id) = self.start_query_in_tab(profile_id) else {
             return;
         };
         self.clear_results();
         self.query_sql = Some(sql.clone());
-        self.send(Command::Explain {
+        self.send_to(profile_id, Command::Explain {
             query_id,
             sql,
             actual,
@@ -240,8 +336,8 @@ impl App {
         self.plan_error = None;
     }
     /// Writes the SQL the table tab on screen stands for into its editor and runs it. The query is
-    /// a SELECT, so it goes through the same gate as typed SQL; a filter whose value the query
-    /// will not take says so in the status line and sends nothing.
+    /// a SELECT, so it goes through the same gate as typed SQL; a filter whose value the query will
+    /// not take says so in the status line and sends nothing.
     pub(super) fn run_table_query(&mut self) {
         let Some(table) = self.tabs.active().table.clone() else {
             return;
@@ -266,8 +362,8 @@ impl App {
         self.run_table_query();
     }
     /// `Filter on column` in a header's menu: a chip for that column with its type's default
-    /// operator, its value box taking the keyboard next frame. Nothing runs: an empty value
-    /// filters on nothing.
+    /// operator, its value box taking the keyboard next frame. Nothing runs: an empty value filters
+    /// on nothing.
     pub(super) fn add_column_filter(&mut self, column: &str, type_name: &str) {
         let Some(table) = self.tabs.active().table.as_mut() else {
             return;
@@ -294,16 +390,19 @@ impl App {
     }
     /// Files `sql` under the database it runs in and shows it in the log; a query with no database
     /// yet is not recorded, and a store that will not take it says so in the status line.
-    fn record(&mut self, sql: &str) {
-        let written = match self.link.session.context.as_ref() {
+    fn record(&mut self, profile_id: i64, sql: &str) {
+        let written = match self
+            .link(profile_id)
+            .and_then(|link| link.session.context.clone())
+        {
             Some(key) => self
                 .store
                 .as_ref()
-                .map(|store| store.record_query(key, sql, now_ms())),
+                .map(|store| store.record_query(&key, sql, now_ms())),
             None => None,
         };
         match written {
-            Some(Ok(())) => self.reload_history_of_context(),
+            Some(Ok(())) => self.reload_history_of_context(profile_id),
             Some(Err(error)) => {
                 self.history_error = Some(format!("history is not saved: {error}"));
             }
@@ -318,26 +417,96 @@ impl App {
             ProfileAction::Delete(id) => self.delete(id),
         }
     }
-    /// Sends `command` to the DB thread; a closed channel means that thread stopped, which ends
-    /// the query it was running in the session and in the tab that ran it.
-    pub(super) fn send(&mut self, command: Command) {
-        let sent = match &self.link.backend {
-            Backend::Sql(handle) => handle.commands.send(command),
-        };
-        if sent.is_ok() {
-            return;
-        }
-        let message = "the database thread stopped";
-        self.link.session.status = Status::Failed(message.to_owned());
-        self.end_running_tab(message);
-    }
-    /// Asks the DB thread to stop the query it is running: the flag is the only way to reach a
-    /// thread that reads no commands while it is inside a query.
+    /// Asks the DB thread of the connection of the tab on screen to stop the query it is running:
+    /// the flag is the only way to reach a thread that reads no commands while it is inside a query.
     pub(super) fn request_cancel(&mut self) {
-        if !self.link.session.is_running() {
+        let Some(profile_id) = self.active_profile_id() else {
+            return;
+        };
+        if !self
+            .link(profile_id)
+            .is_some_and(|link| link.session.is_running())
+        {
             return;
         }
-        self.link.cancel_flag().store(true, Ordering::Relaxed);
-        self.link.cancelling = true;
+        if let Some(link) = self.link_mut(profile_id) {
+            link.cancel_flag().store(true, Ordering::Relaxed);
+            link.cancelling = true;
+        }
+    }
+    /// Whether writes to the database the tab on screen runs in are confirmed first: what its
+    /// connection holds for it, which is what the bar above it shows.
+    pub(super) fn confirm_writes_on(&self, profile_id: i64) -> bool {
+        self.link(profile_id).is_some_and(|link| {
+            link.session.context.as_ref().is_some_and(|context| {
+                link.confirm_writes
+                    .get(&context.database)
+                    .is_some_and(|on| *on)
+            })
+        })
+    }
+    /// Turns confirm-before-write for `database` of `profile_id` over in the store and shows the
+    /// tree what it took; a store that refuses leaves the app on what it still holds.
+    pub(super) fn set_confirm_writes(&mut self, profile_id: i64, database: &str, on: bool) {
+        let Some(server_name) = self
+            .link(profile_id)
+            .and_then(|link| link.session.context.as_ref())
+            .map(|context| context.server_name.clone())
+        else {
+            return;
+        };
+        let key = DbKey {
+            server_name,
+            database: database.to_owned(),
+        };
+        let written = self
+            .store
+            .as_ref()
+            .map(|store| store.set_confirm_writes(&key, on));
+        match written {
+            Some(Ok(())) => {
+                if let Some(link) = self.link_mut(profile_id) {
+                    link.confirm_writes.insert(key.database, on);
+                }
+                self.settings_error = None;
+            }
+            Some(Err(error)) => {
+                self.settings_error = Some(format!("confirm writes is not saved: {error}"));
+            }
+            None => {}
+        }
+    }
+    /// The stored setting of every database the tree of `profile_id` just listed, so its menu shows
+    /// the check where the store has one.
+    pub(super) fn show_confirm_writes_of(&mut self, profile_id: i64, databases: &[Item]) {
+        let read = match (
+            self.link(profile_id)
+                .and_then(|link| link.session.context.clone()),
+            self.store.as_ref(),
+        ) {
+            (Some(context), Some(store)) => databases
+                .iter()
+                .map(|database| {
+                    let key = DbKey {
+                        server_name: context.server_name.clone(),
+                        database: database.name.clone(),
+                    };
+                    (database.name.clone(), store.confirm_writes(&key))
+                })
+                .collect::<Vec<_>>(),
+            _ => return,
+        };
+        for (database, setting) in read {
+            match setting {
+                Ok(on) => {
+                    if let Some(link) = self.link_mut(profile_id) {
+                        link.confirm_writes.insert(database, on.unwrap_or(false));
+                    }
+                }
+                Err(error) => {
+                    self.settings_error = Some(format!("confirm writes is not shown: {error}"));
+                }
+            }
+        }
     }
 }
