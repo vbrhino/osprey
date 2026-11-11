@@ -6,13 +6,17 @@ use crate::ui::details_view::Details;
 
 impl App {
     /// Asks the DB thread for the details of the table the active tab browses, unless the tab
-    /// already has them or is waiting for them; an answer that failed is asked for again.
+    /// already has them, is waiting for them or was told they failed; a click on the Details tab
+    /// forgets a failure, so the next frame asks again.
     pub(super) fn load_details(&mut self) {
         let tab = self.tabs.active();
         let (Some(profile_id), Some(table)) = (tab.profile_id, tab.table.as_ref()) else {
             return;
         };
-        if matches!(tab.details, Some(Details::Loading(_) | Details::Ready(_))) {
+        if matches!(
+            tab.details,
+            Some(Details::Loading(_) | Details::Ready(_) | Details::Failed(_))
+        ) {
             return;
         }
         let (database, schema, table) = (

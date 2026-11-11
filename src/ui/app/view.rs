@@ -499,6 +499,10 @@ impl App {
 
         if let Some(slot) = chosen {
             self.tab = slot;
+            let tab = self.tabs.active();
+            if slot == ResultsTab::Details && matches!(tab.details, Some(Details::Failed(_))) {
+                tab.details = None;
+            }
         }
         if self.tab == ResultsTab::Details && self.tabs.active().table.is_none() {
             self.tab = ResultsTab::Set(0);

@@ -663,31 +663,41 @@ async fn table_size(
     database: &str,
     name: &[String],
 ) -> Result<TableSize, String> {
+    if let Ok(size) = measured_size(client, database, name).await {
+        return Ok(size);
+    }
+    let rows = first_result(client, &row_count_query(database), name).await?;
+    let count = rows.first().map(|row| text(row, 0)).transpose()?;
+    Ok(TableSize {
+        rows: count.and_then(|count| count.parse().ok()),
+        ..TableSize::default()
+    })
+}
+
+/// Rows and megabytes from the partition statistics; an error when the login may not read them.
+async fn measured_size(
+    client: &mut Client<Compat<TcpStream>>,
+    database: &str,
+    name: &[String],
+) -> Result<TableSize, String> {
     let allowed = first_result(client, SIZE_PERMISSION, &[database.to_owned()]).await?;
     let may_measure = allowed
         .first()
         .map(|row| text(row, 0))
         .transpose()?
         .is_some_and(|flag| flag == "1");
-
-    if may_measure {
-        let rows = first_result(client, &size_query(database), name).await?;
-        let Some(row) = rows.first() else {
-            return Ok(TableSize::default());
-        };
-        Ok(TableSize {
-            rows: text(row, 0)?.parse().ok(),
-            data_mb: text(row, 1)?.parse().ok(),
-            index_mb: text(row, 2)?.parse().ok(),
-        })
-    } else {
-        let rows = first_result(client, &row_count_query(database), name).await?;
-        let count = rows.first().map(|row| text(row, 0)).transpose()?;
-        Ok(TableSize {
-            rows: count.and_then(|count| count.parse().ok()),
-            ..TableSize::default()
-        })
+    if !may_measure {
+        return Err("VIEW DATABASE STATE is missing".to_owned());
     }
+    let rows = first_result(client, &size_query(database), name).await?;
+    let Some(row) = rows.first() else {
+        return Ok(TableSize::default());
+    };
+    Ok(TableSize {
+        rows: text(row, 0)?.parse().ok(),
+        data_mb: text(row, 1)?.parse().ok(),
+        index_mb: text(row, 2)?.parse().ok(),
+    })
 }
 
 /// One row of the index query as the fold reads it.
@@ -1142,5 +1152,33 @@ mod tests {
     fn the_row_count_fallback_reads_no_database_state() {
         assert!(!row_count_query("shop").contains("dm_db"));
         assert!(size_query("shop").contains("dm_db_partition_stats"));
+    }
+
+    // Two indexes folded by position instead of by name merge into one, and a fold that drops the
+    // flags or the filter shows a unique filtered index as a plain one.
+    #[test]
+    fn two_indexes_keep_their_own_flags_filter_and_key_order() {
+        let row = |name: &str, column: &str, unique: bool, filter: &str| IndexRow {
+            name: name.to_owned(),
+            kind: "NONCLUSTERED".to_owned(),
+            unique,
+            primary_key: false,
+            filter: filter.to_owned(),
+            column: Some(column.to_owned()),
+            included: false,
+        };
+
+        let indexes = fold_indexes(vec![
+            row("ix_a", "b", true, "([b] > 0)"),
+            row("ix_a", "a", true, "([b] > 0)"),
+            row("ix_b", "c", false, ""),
+        ]);
+
+        assert_eq!(indexes.len(), 2);
+        assert_eq!(indexes[0].keys, ["b", "a"]);
+        assert!(indexes[0].unique);
+        assert_eq!(indexes[0].filter, "([b] > 0)");
+        assert!(!indexes[1].unique);
+        assert_eq!(indexes[1].keys, ["c"]);
     }
 }
