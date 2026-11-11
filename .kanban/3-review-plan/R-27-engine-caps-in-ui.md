@@ -28,7 +28,7 @@ As a user of a Redis or Elasticsearch connection, I want no Explain button and n
 
 - [ ] the Explain button is not shown on a tab whose link kind has `caps().explain == false` (Redis, Elasticsearch); still shown for SQL Server (tested)
 - [ ] the connection bar's database picker is not shown when `caps().databases == false`; for Elasticsearch the bar shows the default index as weak text when set (tested)
-- [ ] the index tree's doc count is the number of top-level documents: use `GET /_cat/indices?format=json&h=index,health,docs.count&pri` is not enough (nested docs count); take `GET /<index>/_count` per index or `_stats/docs` primaries minus nested — simplest correct: `/_cat/count/<index>?format=json` per listed index, asked in the same ListIndices round (tested with a fake response)
+- [ ] the index tree's doc count is the number of top-level documents (`GET /_cat/count/<index>?format=json` per listed index, in the same ListIndices round), not Lucene docs including nested ones (tested with a fake response)
 - [ ] an index or alias name the tree truncates keeps its full name as hover text and as accessible label (tested: the label of the `shop-orders-2026` row contains the full name)
 
 ## Artifacts
