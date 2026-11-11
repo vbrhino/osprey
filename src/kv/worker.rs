@@ -13,6 +13,7 @@ use crate::conn::config::DbKey;
 use crate::db::catalog::Item;
 use crate::db::protocol::Event;
 use crate::kv::command::parse_line;
+use crate::kv::health;
 use crate::kv::protocol::{KvCommand, KvConfig};
 use crate::kv::readonly::check_read_only;
 use crate::kv::reply::shape;
@@ -170,6 +171,14 @@ fn handle(cmd: KvCommand, connection: &mut Option<Connection>, uplink: Uplink<'_
                 },
             })
         }
+        // A fixed read of `INFO` that does not pass the read-only gate, like a catalog query.
+        KvCommand::Health => uplink.send(match connection.as_mut() {
+            None => Event::HealthFailed(NOT_CONNECTED.to_owned()),
+            Some(open) => match health::read(&mut open.con) {
+                Ok(health) => Event::Health(health),
+                Err(error) => Event::HealthFailed(error_text(&error)),
+            },
+        }),
         KvCommand::Disconnect => {
             *connection = None;
             uplink.send(Event::Disconnected)
@@ -483,6 +492,17 @@ mod tests {
             matches!(event, Event::ScanFailed { request_id: 4, prefix, message }
                 if prefix == "mssql-ui:" && message == NOT_CONNECTED)
         );
+    }
+
+    // The UI waits for Health or HealthFailed; a health request without a connection must answer
+    // instead of staying silent.
+    #[test]
+    fn health_without_a_connection_fails_with_not_connected() {
+        let worker = spawn(|| {});
+        worker.commands.send(KvCommand::Health).unwrap();
+
+        let event = worker.events.recv_timeout(ANSWER_WITHIN).unwrap();
+        assert!(matches!(event, Event::HealthFailed(message) if message == NOT_CONNECTED));
     }
 
     // A cancel flag the UI set too early, or for a query that ended without looking at it, would

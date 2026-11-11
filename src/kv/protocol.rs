@@ -123,6 +123,8 @@ pub enum KvCommand {
         /// The folder whose keys to list, as the tree shows it.
         prefix: String,
     },
+    /// Ask for the health of the server, answered with `Health` or `HealthFailed`.
+    Health,
     /// Close the current connection.
     Disconnect,
     /// End the Redis thread.
