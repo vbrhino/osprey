@@ -1,0 +1,41 @@
+---
+id: A-15
+title: ES gate: refuse state-making parameters
+type: build
+complexity: mechanical
+depends_on: []
+reviews:
+  architecture: pending
+  code-guidelines: pending
+  functional: pending
+  test-coverage: pending
+---
+
+## Story
+
+As a user of a read-only cluster, I want parameters that store or refresh refused, so that read-only leaves no state behind.
+
+## Scope
+
+- `src/es/readonly.rs`: refuse `refresh`, `keep_on_completion`, `keep_alive`, `wait_for_completion_timeout` query parameters, and the same keys in a JSON body of `_sql`/`_query`; `cursor` requests of `_sql` refused
+
+## Out of scope
+
+- anything the acceptance criteria do not name
+
+## Acceptance criteria
+
+- [ ] a test per flag (query and body)
+- [ ] existing gate tests pass
+
+## Artifacts
+
+- brief (= plan): `.kanban/briefs/A-15.md`
+- design: `.kanban/architecture.md`
+- reports: `.kanban/reports/A-15-*.md`
+
+## Log
+
+- 2026-11-11 `1-requirement` — from the Fable fresh-eyes review of 2026-11-11.
+- 2026-11-11 `2-plan` — brief written by the overseer (plan = brief).
+- 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.

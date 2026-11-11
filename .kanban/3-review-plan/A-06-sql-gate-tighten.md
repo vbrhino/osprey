@@ -1,0 +1,41 @@
+---
+id: A-06
+title: Tighten the SQL read-only gate
+type: build
+complexity: standard
+depends_on: []
+reviews:
+  architecture: pending
+  code-guidelines: pending
+  functional: pending
+  test-coverage: pending
+---
+
+## Story
+
+As a user of a read-only connection, I want loops, waits and escapes refused too, so that read-only cannot block or misuse a shared server.
+
+## Scope
+
+- `src/sql/readonly.rs`: deny list and EXEC name rule
+
+## Out of scope
+
+- anything the acceptance criteria do not name
+
+## Acceptance criteria
+
+- [ ] refused with a test each: `WAITFOR`, `WHILE`, `GOTO`, `RAISERROR`, `THROW`, `ADD SIGNATURE`, `OPEN`, `REVERT`, `REPEATABLEREAD`, `READCOMMITTEDLOCK`, `QUERYTRACEON`, `EXEC sp_help.evil_proc`, `EXEC sp_tables.dbo.evil`, `SET DEADLOCK_PRIORITY HIGH`
+- [ ] every existing allowed case still passes; bundled diagnostic scripts (if present) still pass
+
+## Artifacts
+
+- brief (= plan): `.kanban/briefs/A-06.md`
+- design: `.kanban/architecture.md`
+- reports: `.kanban/reports/A-06-*.md`
+
+## Log
+
+- 2026-11-11 `1-requirement` — from the Fable fresh-eyes review of 2026-11-11.
+- 2026-11-11 `2-plan` — brief written by the overseer (plan = brief).
+- 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
