@@ -8,8 +8,9 @@ fn main() -> eframe::Result {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("mssql-ui")
         .with_inner_size([1200.0, 800.0]);
-    if let Ok(icon) = eframe::icon_data::from_png_bytes(ICON_PNG) {
-        viewport = viewport.with_icon(icon);
+    match eframe::icon_data::from_png_bytes(ICON_PNG) {
+        Ok(icon) => viewport = viewport.with_icon(icon),
+        Err(err) => eprintln!("window icon not loaded: {err}"),
     }
     let options = eframe::NativeOptions {
         viewport,
@@ -20,4 +21,16 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| Ok(Box::new(App::new(cc)))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ICON_PNG;
+
+    // A corrupted or replaced icon file would ship an iconless window with every check green.
+    #[test]
+    fn embedded_icon_decodes_at_256_px() {
+        let icon = eframe::icon_data::from_png_bytes(ICON_PNG).unwrap();
+        assert_eq!((icon.width, icon.height), (256, 256));
+    }
 }
