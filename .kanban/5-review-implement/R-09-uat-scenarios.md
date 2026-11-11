@@ -45,3 +45,4 @@ As the owner, I want the main daily flows covered by business scenarios, so that
 - 2026-11-11 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-11 11:55 kanban-flow: implement on local
+- 2026-11-11 12:15 kanban-flow: STOPPED for the overseer: implement ended rc=4 (blocked)
