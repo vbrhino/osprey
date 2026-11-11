@@ -28,6 +28,26 @@ const BUNDLED: &[(Kind, &str, &str)] = &[
         include_str!("../../diagnostics/redis/config.redis"),
     ),
     (
+        Kind::Elastic,
+        "shards",
+        include_str!("../../diagnostics/elasticsearch/shards.es"),
+    ),
+    (
+        Kind::Elastic,
+        "allocation-explain",
+        include_str!("../../diagnostics/elasticsearch/allocation-explain.es"),
+    ),
+    (
+        Kind::Elastic,
+        "indices",
+        include_str!("../../diagnostics/elasticsearch/indices.es"),
+    ),
+    (
+        Kind::Elastic,
+        "nodes",
+        include_str!("../../diagnostics/elasticsearch/nodes.es"),
+    ),
+    (
         Kind::Mssql,
         "activity",
         include_str!("../../diagnostics/mssql/activity.sql"),
@@ -207,7 +227,41 @@ mod tests {
             ["Slow log", "Clients", "Command stats", "Configuration"]
         );
         assert_eq!(redis[2].delta_key.as_deref(), Some("command"));
-        assert_eq!(load(Kind::Elastic, None), []);
+        let elastic = load(Kind::Elastic, None);
+        let titles: Vec<&str> = elastic.iter().map(|d| d.title.as_str()).collect();
+        assert_eq!(titles, ["Shards", "Allocation explain", "Indices", "Nodes"]);
+    }
+
+    // the card names what each script shows; an edited path, `h=` column or lost `format=json` would
+    // leave the titles intact and the grid without state, settings, heap or disk.
+    #[test]
+    fn the_elasticsearch_scripts_request_what_the_card_names() {
+        let requests: Vec<Vec<String>> = load(Kind::Elastic, None)
+            .iter()
+            .map(|d| {
+                crate::es::console::parse_console(&d.text)
+                    .expect("a console script")
+                    .into_iter()
+                    .map(|r| r.path)
+                    .collect()
+            })
+            .collect();
+        let [shards, explain, indices, nodes] = &requests[..] else {
+            panic!("four scripts: {requests:?}");
+        };
+        assert!(shards[0].starts_with("/_cat/shards?format=json") && shards[0].contains("state"));
+        assert_eq!(explain, &["/_cluster/allocation/explain"]);
+        assert!(indices[0].starts_with("/_cat/indices?format=json"));
+        for column in ["pri", "rep", "docs.count", "store.size"] {
+            assert!(indices[0].contains(column), "{column}");
+        }
+        for setting in ["number_of_shards", "number_of_replicas", "refresh_interval"] {
+            assert!(indices[1].starts_with("/_all/_settings/") && indices[1].contains(setting));
+        }
+        assert!(nodes[0].starts_with("/_cat/nodes?format=json"));
+        for column in ["heap.percent", "disk.used_percent"] {
+            assert!(nodes[0].contains(column), "{column}");
+        }
     }
 
     // a user script without a header still needs a name in the palette: an empty title gives a row

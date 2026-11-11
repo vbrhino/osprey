@@ -62,7 +62,7 @@ impl TestIndex {
             http::Method::PUT,
             "",
             Some(
-                r#"{"mappings":{"properties":{"name":{"type":"keyword"},"total":{"type":"double"},
+                r#"{"settings":{"number_of_replicas":0},"mappings":{"properties":{"name":{"type":"keyword"},"total":{"type":"double"},
                     "customer":{"properties":{"city":{"type":"text"}}}}}}"#,
             ),
         );
@@ -356,5 +356,99 @@ fn health_has_status_disk_and_heap() {
             health.items.iter().any(|item| item.label == label),
             "{label}"
         );
+    }
+}
+
+/// The first result set of every request of the bundled diagnostic `title`, run on a read-only
+/// profile: its column names and its row count.
+fn diagnostic_sets(title: &str) -> Vec<(Vec<String>, usize, String)> {
+    let Some(mut config) = live_server() else {
+        return Vec::new();
+    };
+    config.read_only = true;
+    let _index = TestIndex::new(&config, "diagnostics", &[r#"{"name":"a","total":1}"#]);
+    let (worker, _) = connected(&config);
+    let script = mssql_ui::diag::load(mssql_ui::engine::Kind::Elastic, None)
+        .into_iter()
+        .find(|d| d.title == title)
+        .unwrap_or_else(|| panic!("no diagnostic {title}"))
+        .text;
+    let mut sets: Vec<(Vec<String>, usize, String)> = Vec::new();
+    for event in run(&worker, &script, false) {
+        match event {
+            Event::ResultStarted { columns, .. } => {
+                sets.push((
+                    columns.iter().map(|c| c.name.to_string()).collect(),
+                    0,
+                    String::new(),
+                ));
+            }
+            Event::Rows { rows, .. } => {
+                let (_, count, text) = sets.last_mut().unwrap();
+                *count += rows.row_count();
+                for row in 0..rows.row_count() {
+                    for col in 0..rows.columns().len() {
+                        text.push_str(rows.cell(row, col).unwrap_or_default());
+                        text.push('\n');
+                    }
+                }
+            }
+            Event::QueryFailed { message, .. } => panic!("{title}: {message}"),
+            _ => {}
+        }
+    }
+    sets
+}
+
+// Shards come with their state, one row per shard of the test index at least.
+#[test]
+#[ignore]
+fn the_shards_diagnostic_lists_shards_with_state() {
+    let sets = diagnostic_sets("Shards");
+    if let Some((columns, rows, _)) = sets.first() {
+        assert!(columns.iter().any(|c| c == "state"), "{columns:?}");
+        assert!(*rows > 0);
+    }
+}
+
+// Indices come with stats, and the second set carries the three settings the card names.
+#[test]
+#[ignore]
+fn the_indices_diagnostic_lists_stats_and_settings() {
+    let sets = diagnostic_sets("Indices");
+    if sets.is_empty() {
+        return;
+    }
+    assert_eq!(sets.len(), 2, "{sets:?}");
+    assert!(sets[0].0.iter().any(|c| c == "docs.count"), "{sets:?}");
+    assert!(sets[0].1 > 0);
+    for setting in ["number_of_shards", "number_of_replicas", "refresh_interval"] {
+        assert!(sets[1].2.contains(setting), "{setting}: {sets:?}");
+    }
+}
+
+// Nodes come with heap and disk columns.
+#[test]
+#[ignore]
+fn the_nodes_diagnostic_lists_heap_and_disk() {
+    let sets = diagnostic_sets("Nodes");
+    if let Some((columns, rows, _)) = sets.first() {
+        for column in ["heap.percent", "disk.used_percent"] {
+            assert!(columns.iter().any(|c| c == column), "{column}: {columns:?}");
+        }
+        assert!(*rows > 0);
+    }
+}
+
+// On a green cluster (every test index has no replica) the explain 400 becomes one message row
+// through the worker, not a failed query.
+#[test]
+#[ignore]
+fn explain_on_a_green_cluster_is_one_message_row() {
+    let sets = diagnostic_sets("Allocation explain");
+    if !sets.is_empty() {
+        assert_eq!(sets.len(), 1);
+        assert_eq!(sets[0].0, ["message"]);
+        assert_eq!(sets[0].1, 1);
     }
 }
