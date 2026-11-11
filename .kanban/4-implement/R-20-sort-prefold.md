@@ -41,3 +41,4 @@ As a user, I want sorting a million text rows to take under a second, so that lo
 - 2026-11-11 `1-requirement` — card written from the user's fourth request (Elasticsearch engine, modularity review, performance suite, UAT suite).
 - 2026-11-11 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
+- 2026-11-11 11:15 kanban-flow: implement on local
