@@ -269,6 +269,110 @@ fn a_background_connection_that_moves_does_not_replace_the_log_on_screen() {
     );
 }
 
+// the status line speaks for the connection of the tab on screen: a connection running in the
+// background that cannot use one of its databases, or that opens again, has nothing to say there.
+#[test]
+fn a_background_connection_says_nothing_in_the_status_line() {
+    let (mut app, workers) = app_on_test_workers();
+    let (_sent_shop, events_shop) = connect(
+        &mut app,
+        &workers,
+        profile(Some(73), "", "shop", Environment::Production, false),
+        "shop",
+    );
+    let (_sent_orders, events_orders) = connect(
+        &mut app,
+        &workers,
+        profile(Some(74), "", "orders", Environment::Production, false),
+        "reporting",
+    );
+    app.tabs.select(0);
+
+    events_shop
+        .send(Event::UseFailed {
+            database: "warehouse".to_owned(),
+            message: "cannot open".to_owned(),
+        })
+        .unwrap();
+    app.drain_events();
+    assert!(
+        status_says(&mut app, "cannot use warehouse: cannot open"),
+        "the connection on screen says what it cannot use"
+    );
+
+    events_orders
+        .send(Event::UseFailed {
+            database: "sandbox".to_owned(),
+            message: "cannot open".to_owned(),
+        })
+        .unwrap();
+    app.drain_events();
+    assert!(
+        !status_says(&mut app, "cannot use sandbox: cannot open"),
+        "the connection in the background keeps its own failure to itself"
+    );
+
+    events_orders
+        .send(Event::Connected {
+            server: SERVER.to_owned(),
+        })
+        .unwrap();
+    app.drain_events();
+    assert!(
+        status_says(&mut app, "cannot use warehouse: cannot open"),
+        "and a connection opening elsewhere does not wipe the failure on screen"
+    );
+}
+
+// a store that will not answer for one connection is a failure of that connection: the setting and
+// the starred tables of a connection in the background leave the status line of the one on screen
+// alone, and are said when that connection comes over.
+#[test]
+fn a_background_connection_keeps_its_store_failures_to_itself() {
+    let (mut app, workers) = app_on_test_workers();
+    let (_sent_shop, events_shop) = connect(
+        &mut app,
+        &workers,
+        profile(Some(75), "", "shop", Environment::Production, false),
+        "shop",
+    );
+    let (_sent_orders, events_orders) = connect(
+        &mut app,
+        &workers,
+        profile(Some(76), "", "orders", Environment::Production, false),
+        "reporting",
+    );
+    app.tabs.select(0);
+    store_that_takes_no_settings(store(&app));
+    store_that_reads_no_favorites(store(&app));
+
+    events_orders
+        .send(Event::ContextChanged(test_key("sandbox")))
+        .unwrap();
+    app.drain_events();
+    assert!(
+        !status_says(&mut app, "confirm writes is not saved"),
+        "the setting of the background connection is not said here"
+    );
+    assert!(
+        !status_says(&mut app, "favorites are not shown"),
+        "and neither are its starred tables"
+    );
+
+    events_shop
+        .send(Event::ContextChanged(test_key("warehouse")))
+        .unwrap();
+    app.drain_events();
+    assert!(
+        status_says(&mut app, "confirm writes is not saved"),
+        "the connection on screen says the setting is not kept"
+    );
+    assert!(
+        status_says(&mut app, "favorites are not shown"),
+        "the connection on screen says both"
+    );
+}
+
 // the starred tables are read per server: without a reload when the connection names itself,
 // the ★ Favorites branch stays empty until the app restarts.
 #[test]

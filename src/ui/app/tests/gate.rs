@@ -448,6 +448,7 @@ fn answering_an_override_after_switching_tabs_allows_the_write_on_that_connectio
         profile(Some(58), "", "orders", Environment::Test, true),
         "sandbox",
     );
+    link_mut(&mut app).override_on = true;
 
     let ctx = egui::Context::default();
     frame_of(|ui| app.show_confirm(ui), &ctx, Vec::new());
@@ -465,8 +466,8 @@ fn answering_an_override_after_switching_tabs_allows_the_write_on_that_connectio
         "the other connection runs nothing"
     );
     assert!(
-        !app.link(58).expect("the other connection").override_on,
-        "and keeps no override of the connection before it"
+        app.link(58).expect("the other connection").override_on,
+        "and spends no override the other connection ticked for its own run"
     );
 }
 

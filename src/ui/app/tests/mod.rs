@@ -583,6 +583,21 @@ fn test_key(database: &str) -> DbKey {
     }
 }
 
+/// Whether the status line says something starting with `text`.
+fn status_says(app: &mut App, text: &str) -> bool {
+    texts(|ui| app.show_status(ui))
+        .iter()
+        .any(|shown| shown.starts_with(text))
+}
+
+/// A store whose starred tables cannot be read: the panel has nothing to show for them.
+fn store_that_reads_no_favorites(store: &Store) {
+    store
+        .conn()
+        .execute("DROP TABLE favorite_tables", [])
+        .expect("favorite_tables gone");
+}
+
 /// A `db_settings` that reads empty and takes no insert: the setting of every database is
 /// unknown and no default can be stored for it.
 fn store_that_takes_no_settings(store: &Store) {
