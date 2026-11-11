@@ -41,3 +41,4 @@ As a user of databases with thousands of tables, I want the object tree to stay 
 - 2026-11-11 `1-requirement` — promoted from backlog Z-07/Z-08 after the perf baseline of 2026-11-11 showed the UI frames 1,5–5× over budget.
 - 2026-11-11 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
+- 2026-11-11 12:15 kanban-flow: implement on local
