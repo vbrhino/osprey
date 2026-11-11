@@ -356,6 +356,49 @@ mod tests {
                 json!({"must_not": [{"term": {"f": false}}]}),
             ),
             (
+                "match_only_text",
+                Like,
+                "ab",
+                json!({"filter": [{"match": {"f": {"query": "ab", "operator": "and"}}}]}),
+            ),
+            (
+                "constant_keyword",
+                Equals,
+                "ab",
+                json!({"filter": [{"term": {"f": "ab"}}]}),
+            ),
+            (
+                "wildcard",
+                Like,
+                "ab",
+                json!({"filter": [{"wildcard": {"f": {"value": "*ab*", "case_insensitive": true}}}]}),
+            ),
+            (
+                "float",
+                AtLeast,
+                "1.5",
+                json!({"filter": [{"range": {"f": {"gte": 1.5}}}]}),
+            ),
+            (
+                "scaled_float",
+                Equals,
+                "2.5",
+                json!({"filter": [{"term": {"f": 2.5}}]}),
+            ),
+            (
+                "unsigned_long",
+                AtMost,
+                "9",
+                json!({"filter": [{"range": {"f": {"lte": 9}}}]}),
+            ),
+            (
+                "date_nanos",
+                AtLeast,
+                "2026-01-01",
+                json!({"filter": [{"range": {"f": {"gte": "2026-01-01"}}}]}),
+            ),
+            ("", Equals, "x", json!({"filter": [{"term": {"f": "x"}}]})),
+            (
                 "ip",
                 Equals,
                 "10.0.0.1",
@@ -420,29 +463,6 @@ mod tests {
         assert!(error.contains("qty"), "{error}");
     }
 
-    // Sorting full text is an ES error; the click must use the keyword sub-field or say why not.
-    #[test]
-    fn sort_on_text_uses_keyword_subfield() {
-        let mut query = IndexQuery::new("orders");
-        query.order = Some(("title".to_owned(), true));
-        let with = types(&[("title", "text"), ("title.keyword", "keyword")]);
-        assert_eq!(
-            body_of(&query.console(&with).unwrap())["sort"],
-            json!([{"title.keyword": "desc"}])
-        );
-        let without = types(&[("title", "text")]);
-        assert_eq!(
-            query.console(&without).unwrap_err(),
-            "\"title\" is full text and cannot be sorted"
-        );
-        query.order = Some(("qty".to_owned(), false));
-        let plain = types(&[("qty", "long")]);
-        assert_eq!(
-            body_of(&query.console(&plain).unwrap())["sort"],
-            json!([{"qty": "asc"}])
-        );
-    }
-
     // The header click must walk asc → desc → off, and a new field must restart at asc.
     #[test]
     fn cycle_order_walks_three_states() {
@@ -456,20 +476,190 @@ mod tests {
         query.cycle_order("a");
         query.cycle_order("b");
         assert_eq!(query.order, Some(("b".to_owned(), false)));
+        query.cycle_order("b");
+        query.cycle_order("a");
+        assert_eq!(query.order, Some(("a".to_owned(), false)));
     }
 
-    // The chip's first operator is its default; it must match the architecture table per type.
+    // A wrong list, order or family mapping would offer the user an operator ES cannot answer.
     #[test]
-    fn operators_default_first() {
+    fn operators_per_type_default_first() {
         use FilterOp::*;
-        assert_eq!(operators("text")[0], Like);
-        assert_eq!(operators("keyword")[0], Like);
-        assert_eq!(operators("long")[0], Equals);
-        assert_eq!(operators("date")[0], AtLeast);
-        assert_eq!(operators("boolean")[0], Equals);
-        assert_eq!(operators("geo_point")[0], Equals);
-        assert!(operators("long").contains(&AtMost));
-        assert!(!operators("boolean").contains(&AtLeast));
-        assert!(!operators("text").contains(&AtLeast));
+        let text = [Like, Equals, NotEquals, IsNull, IsNotNull];
+        let number = [Equals, NotEquals, AtLeast, AtMost, IsNull, IsNotNull];
+        let date = [AtLeast, AtMost, Equals, NotEquals, IsNull, IsNotNull];
+        let other = [Equals, NotEquals, IsNull, IsNotNull];
+        let cases: [(&str, &[FilterOp]); 21] = [
+            ("text", &text),
+            ("match_only_text", &text),
+            ("keyword", &text),
+            ("constant_keyword", &text),
+            ("wildcard", &text),
+            ("long", &number),
+            ("integer", &number),
+            ("short", &number),
+            ("byte", &number),
+            ("double", &number),
+            ("float", &number),
+            ("half_float", &number),
+            ("scaled_float", &number),
+            ("unsigned_long", &number),
+            ("date", &date),
+            ("date_nanos", &date),
+            ("boolean", &other),
+            ("ip", &other),
+            ("geo_point", &other),
+            ("", &other),
+            ("object", &other),
+        ];
+        for (es_type, expected) in cases {
+            assert_eq!(operators(es_type), expected, "{es_type}");
+        }
+    }
+
+    // An operator the type does not offer must be refused, not silently dropped or sent wrong.
+    #[test]
+    fn unavailable_operator_is_refused_naming_the_field() {
+        use FilterOp::*;
+        let cases = [
+            ("long", Like),
+            ("date", Like),
+            ("boolean", Like),
+            ("boolean", AtLeast),
+            ("boolean", AtMost),
+            ("text", AtLeast),
+            ("keyword", AtMost),
+            ("ip", AtLeast),
+        ];
+        for (es_type, op) in cases {
+            let types = types(&[("fld", es_type)]);
+            let mut query = IndexQuery::new("orders");
+            query.filters.push(chip("fld", es_type, op, "1"));
+            let error = query.console(&types).unwrap_err();
+            assert!(error.contains("fld"), "{es_type} {op:?}: {error}");
+        }
+    }
+
+    // A user-typed `*` or `?` must stay literal, or "contains" turns into a pattern.
+    #[test]
+    fn keyword_contains_escapes_wildcards() {
+        let query = query_of(chip("f", "keyword", FilterOp::Like, "a*b?c\\d"), "keyword");
+        assert_eq!(
+            query["bool"]["filter"][0]["wildcard"]["f"]["value"],
+            "*a\\*b\\?c\\\\d*"
+        );
+    }
+
+    // A flag must map 1/0 like true/false and refuse anything else, naming the field.
+    #[test]
+    fn boolean_values() {
+        for (value, expected) in [("1", true), ("0", false), ("true", true), ("false", false)] {
+            let query = query_of(chip("f", "boolean", FilterOp::Equals, value), "boolean");
+            assert_eq!(query["bool"]["filter"][0]["term"]["f"], expected, "{value}");
+        }
+        let types = types(&[("flag", "boolean")]);
+        let mut query = IndexQuery::new("orders");
+        query
+            .filters
+            .push(chip("flag", "boolean", FilterOp::Equals, "maybe"));
+        assert!(query.console(&types).unwrap_err().contains("flag"));
+    }
+
+    // Range and term paths share one number check; none may ship a non-number as a string.
+    #[test]
+    fn bad_number_refused_for_every_operator() {
+        use FilterOp::*;
+        let types = types(&[("qty", "long")]);
+        for op in [Equals, NotEquals, AtLeast, AtMost] {
+            for bad in ["1; x", "abc", "+1", "NaN"] {
+                let mut query = IndexQuery::new("orders");
+                query.filters.push(chip("qty", "long", op, bad));
+                let error = query.console(&types).unwrap_err();
+                assert!(error.contains("qty"), "{op:?} {bad}: {error}");
+            }
+        }
+    }
+
+    // Every chip kind must reach its own bucket and the search text its own, all ANDed in order.
+    #[test]
+    fn search_filters_and_exclusions_combine() {
+        let types = types(&[("a", "keyword"), ("n", "long"), ("o", "keyword")]);
+        let mut query = IndexQuery::new("orders");
+        query.search = "x".to_owned();
+        query.filters = vec![
+            chip("a", "keyword", FilterOp::Equals, "1"),
+            chip("n", "long", FilterOp::AtLeast, "2"),
+            chip("o", "keyword", FilterOp::NotEquals, "3"),
+            chip("a", "keyword", FilterOp::IsNull, ""),
+        ];
+        let body = body_of(&query.console(&types).unwrap());
+        let bool_query = &body["query"]["bool"];
+        assert_eq!(bool_query["must"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            bool_query["filter"],
+            json!([{"term": {"a": "1"}}, {"range": {"n": {"gte": 2}}}])
+        );
+        assert_eq!(
+            bool_query["must_not"],
+            json!([{"term": {"o": "3"}}, {"exists": {"field": "a"}}])
+        );
+    }
+
+    // A chip without a value must add nothing for any valued operator, `NotEquals` included.
+    #[test]
+    fn empty_value_chips_are_left_out() {
+        use FilterOp::*;
+        for op in [Like, Equals, NotEquals, AtLeast, AtMost] {
+            let mut query = IndexQuery::new("orders");
+            query.filters.push(chip("f", "date", op, ""));
+            let body = body_of(&query.console(&types(&[("f", "date")])).unwrap());
+            assert_eq!(body["query"], json!({"match_all": {}}), "{op:?}");
+        }
+    }
+
+    // The sort must follow the field's type: plain, keyword sub-field, or refused, next to a filter.
+    #[test]
+    fn sort_field_by_type() {
+        let sort_of = |field: &str, pairs: &[(&str, &str)]| {
+            let mut query = IndexQuery::new("orders");
+            query.order = Some((field.to_owned(), true));
+            query.filters.push(chip("q", "long", FilterOp::Equals, "1"));
+            query.console(&types(pairs)).map(|request| {
+                let body = body_of(&request);
+                assert!(body["query"]["bool"]["filter"].is_array());
+                body["sort"].clone()
+            })
+        };
+        let refused = |field: &str| format!("\"{field}\" is full text and cannot be sorted");
+        assert_eq!(
+            sort_of("title", &[("title", "text"), ("title.keyword", "keyword")]),
+            Ok(json!([{"title.keyword": "desc"}]))
+        );
+        assert_eq!(
+            sort_of("title", &[("title", "text")]),
+            Err(refused("title"))
+        );
+        assert_eq!(
+            sort_of("title", &[("title", "match_only_text")]),
+            Err(refused("title"))
+        );
+        assert_eq!(
+            sort_of("title", &[("title.keyword", "keyword")]),
+            Ok(json!([{"title": "desc"}]))
+        );
+        assert_eq!(
+            sort_of("sku", &[("sku", "keyword")]),
+            Ok(json!([{"sku": "desc"}]))
+        );
+        assert_eq!(sort_of("ghost", &[]), Ok(json!([{"ghost": "desc"}])));
+    }
+
+    // The body must read `size` from the query, not a literal.
+    #[test]
+    fn size_is_read_from_the_query() {
+        let mut query = IndexQuery::new("orders");
+        query.size = 25;
+        let body = body_of(&query.console(&BTreeMap::new()).unwrap());
+        assert_eq!(body["size"], 25);
     }
 }
