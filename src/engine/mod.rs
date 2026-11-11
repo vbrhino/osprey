@@ -1,5 +1,7 @@
 //! The engines: every difference the app asks about an engine is a method on its kind.
 
+pub mod health;
+
 use crate::es::console::parse_console;
 use crate::es::readonly::check_read_only as check_es_request;
 use crate::kv::command::parse_line;

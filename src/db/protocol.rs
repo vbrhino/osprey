@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use crate::conn::config::{ConnConfig, DbKey};
 use crate::db::catalog::{CatalogObject, Item, Node};
+use crate::engine::health::Health;
 use crate::model::result::{ColumnMeta, ResultSet};
 
 /// A request for the DB thread. Not `Debug`: a derived `Debug` would print the password of `ConnConfig`.
@@ -128,6 +129,10 @@ pub enum Event {
         /// Message to show the user.
         message: String,
     },
+    /// The health of the server.
+    Health(Health),
+    /// Reading the server health failed.
+    HealthFailed(String),
     /// Switching database failed.
     UseFailed {
         /// The database that was asked for.

@@ -105,7 +105,9 @@ impl Session {
             | Event::KeysScanned { .. }
             | Event::ScanFailed { .. }
             | Event::EsListed { .. }
-            | Event::EsListFailed { .. } => {}
+            | Event::EsListFailed { .. }
+            | Event::Health(_)
+            | Event::HealthFailed(_) => {}
             // The worker keeps streaming to a query the UI replaced, and to one it gave up on —
             // it cannot know the UI stopped listening. Those events end here.
             Event::Rows { .. } | Event::QueryDone { .. } | Event::QueryFailed { .. } => {}
