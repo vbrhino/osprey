@@ -2641,21 +2641,26 @@ fn blocking_puts_the_sleeping_head_blocker_first_and_its_waiter_under_it() {
     assert_eq!(value(waiter, "blocked_by"), Some(holder_spid.as_str()));
 }
 
-/// The table the lock and open-transaction tests hold a row lock on.
+/// The table the lock and open-transaction tests hold row locks on.
 const LOCKS_TABLE: &str = "tempdb.dbo.mssql_ui_live_locks";
+/// How many rows `hold_row_lock` locks.
+const LOCKED_ROWS: usize = 3;
 
 /// The column names of the first row of `rows`.
 fn column_names(rows: &[Vec<(String, Option<String>)>]) -> Vec<&str> {
-    rows[0].iter().map(|(name, _)| name.as_str()).collect()
+    rows.first()
+        .map(|row| row.iter().map(|(name, _)| name.as_str()).collect())
+        .unwrap_or_default()
 }
 
-/// Opens a transaction on `holder` that holds a row lock on `LOCKS_TABLE`.
+/// Opens a transaction on `holder` that holds row locks on all `LOCKED_ROWS` rows of `LOCKS_TABLE`.
 fn hold_row_lock(holder: &WorkerHandle) {
     run_query(
         holder,
         &format!(
             "IF OBJECT_ID('{LOCKS_TABLE}') IS NULL \
-             BEGIN CREATE TABLE {LOCKS_TABLE} (id int); INSERT {LOCKS_TABLE} VALUES (1); END"
+             BEGIN CREATE TABLE {LOCKS_TABLE} (id int); \
+             INSERT {LOCKS_TABLE} VALUES (1), (2), (3); END"
         ),
     );
     let held = run_query(
@@ -2668,12 +2673,15 @@ fn hold_row_lock(holder: &WorkerHandle) {
     );
 }
 
-// Locks has to list the WAIT row of a blocked session before the GRANT rows of the holder, and
-// name the object (of the current database): a script ordered by session shows a DBA the holder first and the victim last.
+// Locks has to list the WAIT row of a blocked session before the GRANT rows of the holder, name
+// the object (of the current database), count the holder's row locks as one group and mark only
+// the app's own session: a script ordered by session shows the holder first and the victim last,
+// and one without GROUP BY lists a thousand rows for a thousand-row update.
 #[test]
 #[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
-fn locks_list_the_waiting_request_first_with_the_object_it_waits_for() {
+fn locks_list_the_waiting_request_first_and_group_the_holders_row_locks() {
     let holder = connected_worker();
+    let holder_spid = spid_of(&holder);
     hold_row_lock(&holder);
     let blocked = connected_worker();
     let blocked_spid = spid_of(&blocked);
@@ -2719,19 +2727,41 @@ fn locks_list_the_waiting_request_first_with_the_object_it_waits_for() {
     assert_eq!(value(first, "status"), Some("WAIT"));
     assert_eq!(value(first, "session"), Some(blocked_spid.as_str()));
     assert_eq!(value(first, "object"), Some("mssql_ui_live_locks"));
+    assert_eq!(value(first, "is_me"), Some("0"));
+    let row_locks = rows
+        .iter()
+        .find(|row| {
+            value(row, "session") == Some(holder_spid.as_str())
+                && value(row, "resource_type") == Some("RID")
+                && value(row, "status") == Some("GRANT")
+        })
+        .expect("the holder's row locks");
+    assert_eq!(value(row_locks, "mode"), Some("X"));
+    assert_eq!(
+        value(row_locks, "locks"),
+        Some(LOCKED_ROWS.to_string().as_str())
+    );
+    assert!(
+        rows.iter().any(|row| value(row, "is_me") == Some("1")),
+        "the reader's own session is marked: {rows:?}"
+    );
 }
 
 // Open transactions has to list a session that sleeps with its transaction open, with the
-// database it wrote to and the log it holds; a script joining only the session view misses both.
+// database it wrote to, the log it holds, its age and its last statement, mark the app's own
+// session, and give the log reuse wait of every database; a script joining only the session view
+// misses the database and the log.
 #[test]
 #[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
-fn open_transactions_list_a_sleeping_holder_with_its_database_and_log_bytes() {
+fn open_transactions_list_a_sleeping_holder_and_mark_the_own_session() {
     let holder = connected_worker();
     let holder_spid = spid_of(&holder);
     hold_row_lock(&holder);
+    let script = diagnostic("Open transactions");
 
     let reader = read_only_worker();
-    let events = run_query(&reader, &diagnostic("Open transactions"));
+    let events = run_query(&reader, &script);
+    let own = rows_of(&run_query(&holder, &script));
     run_query(&holder, "ROLLBACK");
     run_query(&holder, &format!("DROP TABLE {LOCKS_TABLE}"));
 
@@ -2751,45 +2781,70 @@ fn open_transactions_list_a_sleeping_holder_with_its_database_and_log_bytes() {
             "is_me",
         ]
     );
-    let held = rows
-        .iter()
-        .find(|row| {
-            value(row, "session") == Some(holder_spid.as_str())
-                && value(row, "database") == Some("tempdb")
-        })
-        .expect("the holder's transaction in tempdb");
-    assert_eq!(value(held, "sleeping"), Some("1"));
-    assert_eq!(value(held, "is_me"), Some("0"));
+    let in_tempdb = |rows: &'_ [Vec<(String, Option<String>)>]| {
+        rows.iter()
+            .find(|row| {
+                value(row, "session") == Some(holder_spid.as_str())
+                    && value(row, "database") == Some("tempdb")
+            })
+            .cloned()
+            .expect("the holder's transaction in tempdb")
+    };
+    let held = in_tempdb(&rows);
+    assert_eq!(value(&held, "sleeping"), Some("1"));
+    assert_eq!(value(&held, "is_me"), Some("0"));
     assert!(
-        value(held, "log_bytes").is_some_and(|bytes| bytes != "0"),
+        value(&held, "log_bytes").is_some_and(|bytes| bytes != "0"),
         "{held:?}"
     );
-    let databases: Vec<_> = events
+    assert!(value(&held, "started").is_some(), "{held:?}");
+    assert!(value(&held, "age_s").is_some(), "{held:?}");
+    assert!(
+        value(&held, "last_statement").is_some_and(|text| !text.is_empty()),
+        "{held:?}"
+    );
+    assert_eq!(value(&in_tempdb(&own), "is_me"), Some("1"));
+
+    let databases = events
         .iter()
-        .filter_map(|event| match event {
+        .find_map(|event| match event {
             Event::Rows {
                 set_index: 1, rows, ..
             } => Some(rows),
             _ => None,
         })
+        .expect("the log reuse wait per database");
+    let names: Vec<_> = databases
+        .columns()
+        .iter()
+        .map(|c| c.name.as_str())
         .collect();
-    assert_eq!(
-        databases[0]
-            .columns()
-            .iter()
-            .map(|c| c.name.as_str())
-            .collect::<Vec<_>>(),
-        ["database", "log_reuse_wait_desc"]
+    assert_eq!(names, ["database", "log_reuse_wait_desc"]);
+    assert!(databases.row_count() >= 4, "master, tempdb, model, msdb");
+    assert!(
+        (0..databases.row_count()).all(|row| databases.cell(row, 1).is_some()),
+        "every database has a log reuse wait"
     );
 }
 
-// Waits has to leave the benign waits out: the idle `SLEEP_TASK` and `WAITFOR` of a quiet server
-// top the list otherwise and hide every wait that matters.
+// Waits has to leave the benign waits out and rank by wait time: the idle `WAITFOR` of a quiet
+// server tops the list otherwise and hides every wait that matters. The test makes sure the wait
+// is in the server's counters, or the absence proves nothing.
 #[test]
 #[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
-fn waits_leave_out_the_benign_waits() {
+fn waits_leave_out_the_benign_waits_and_rank_by_wait_time() {
     let worker = read_only_worker();
-    run_query(&worker, "SELECT 1 AS one");
+    run_query(&worker, "WAITFOR DELAY '00:00:01'");
+    let raw = rows_of(&run_query(
+        &worker,
+        "SELECT wait_type FROM sys.dm_os_wait_stats \
+         WHERE wait_type IN ('WAITFOR', 'SLEEP_TASK') AND waiting_tasks_count > 0",
+    ));
+    assert!(
+        raw.iter()
+            .any(|row| value(row, "wait_type") == Some("WAITFOR")),
+        "WAITFOR is in the counters: {raw:?}"
+    );
     let rows = rows_of(&run_query(&worker, &diagnostic("Waits")));
 
     assert_eq!(
@@ -2808,56 +2863,134 @@ fn waits_leave_out_the_benign_waits() {
             .all(|row| !matches!(value(row, "wait_type"), Some("SLEEP_TASK" | "WAITFOR"))),
         "{rows:?}"
     );
+    let waited: Vec<f64> = rows
+        .iter()
+        .filter_map(|row| value(row, "wait_ms")?.parse().ok())
+        .collect();
+    assert_eq!(waited.len(), rows.len());
+    assert!(
+        waited.windows(2).all(|pair| pair[0] >= pair[1]),
+        "{waited:?}"
+    );
 }
 
-// Missing indexes has to run with its create_index and start time columns, empty or not: a
-// script ordered by a column that does not exist fails on a server with no recorded misses.
+/// The table the missing-index test queries without an index.
+const MISSING_TABLE: &str = "dbo.mssql_ui_live_missing";
+/// The scratch database of the missing-index test: the server records no misses for system databases.
+const SCRATCH_DATABASE: &str = "mssql_ui_live_missing_db";
+
+// Missing indexes has to compose create_index from the equality column, then the inequality
+// column, then INCLUDE, rank by the improvement measure and give the engine start: a swapped
+// order builds an index the optimizer never asked for, and an empty result proves nothing, so the
+// test seeds a miss.
 #[test]
 #[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
-fn missing_indexes_run_with_their_columns() {
-    let worker = read_only_worker();
-    let events = run_query(&worker, &diagnostic("Missing indexes"));
-    let rows = rows_of(&events);
-
-    if let Some(row) = rows.first() {
-        assert_eq!(
-            column_names(&rows),
-            [
-                "table",
-                "improvement",
-                "seeks",
-                "scans",
-                "impact_pct",
-                "equality_columns",
-                "inequality_columns",
-                "included_columns",
-                "create_index",
-                "engine_started",
-            ]
+fn missing_indexes_compose_the_create_index_from_a_seeded_miss() {
+    let worker = connected_worker();
+    run_query(
+        &worker,
+        &format!(
+            "IF DB_ID('{SCRATCH_DATABASE}') IS NOT NULL DROP DATABASE {SCRATCH_DATABASE}; \
+             CREATE DATABASE {SCRATCH_DATABASE}"
+        ),
+    );
+    run_query(&worker, &format!("USE {SCRATCH_DATABASE}"));
+    run_query(
+        &worker,
+        &format!(
+            "IF OBJECT_ID('{MISSING_TABLE}') IS NOT NULL DROP TABLE {MISSING_TABLE}; \
+             CREATE TABLE {MISSING_TABLE} (id int, eq int, ineq int, payload int); \
+             INSERT {MISSING_TABLE} SELECT TOP (20000) n, n % 100, n % 1000, n \
+             FROM (SELECT ROW_NUMBER() OVER (ORDER BY (SELECT 1)) AS n \
+                   FROM sys.all_objects a CROSS JOIN sys.all_objects b) AS numbers;"
+        ),
+    );
+    let reader = read_only_worker();
+    let script = diagnostic("Missing indexes");
+    let mut mine = None;
+    let mut rows = Vec::new();
+    for _ in 0..DIAGNOSTIC_TRIES {
+        run_query(
+            &worker,
+            &format!(
+                "SELECT payload FROM {MISSING_TABLE} WHERE eq = 97 AND ineq > 990 AND EXISTS (SELECT 1 FROM sys.objects)"
+            ),
         );
-        assert!(
-            value(row, "create_index").is_some_and(|sql| sql.starts_with("CREATE INDEX")),
-            "{row:?}"
-        );
+        rows = rows_of(&run_query(&reader, &script));
+        mine = rows
+            .iter()
+            .find(|row| value(row, "table").is_some_and(|t| t.contains("mssql_ui_live_missing")))
+            .cloned();
+        if mine.is_some() {
+            break;
+        }
+        std::thread::sleep(DIAGNOSTIC_PAUSE);
     }
+    run_query(&worker, "USE master");
+    run_query(&worker, &format!("DROP DATABASE {SCRATCH_DATABASE}"));
+
+    assert_eq!(
+        column_names(&rows),
+        [
+            "table",
+            "improvement",
+            "seeks",
+            "scans",
+            "impact_pct",
+            "equality_columns",
+            "inequality_columns",
+            "included_columns",
+            "create_index",
+            "engine_started",
+        ]
+    );
+    let mine = mine.expect("the seeded miss is listed");
+    assert_eq!(value(&mine, "equality_columns"), Some("[eq]"));
+    assert_eq!(value(&mine, "inequality_columns"), Some("[ineq]"));
+    assert_eq!(value(&mine, "included_columns"), Some("[payload]"));
+    let create = value(&mine, "create_index").expect("a create_index");
+    assert!(
+        create.starts_with("CREATE INDEX [IX_missing_")
+            && create.ends_with("mssql_ui_live_missing] ([eq], [ineq]) INCLUDE ([payload])"),
+        "{create}"
+    );
+    assert!(value(&mine, "engine_started").is_some());
+    let improvements: Vec<f64> = rows
+        .iter()
+        .filter_map(|row| value(row, "improvement")?.parse().ok())
+        .collect();
+    assert_eq!(improvements.len(), rows.len());
+    assert!(
+        improvements.windows(2).all(|pair| pair[0] >= pair[1]),
+        "{improvements:?}"
+    );
+    assert!(improvements.iter().all(|measure| *measure > 0.0));
 }
 
-// Index usage has to flag a never-read index that is written as unused, and keep the primary key
-// out of it: an inner join drops never-used indexes, and a missing key exemption flags the PK.
+// Index usage has to flag a written, never-read index as unused and exempt the primary key and a
+// unique index; it also has to list an index that has no usage-stats row yet, as an untouched
+// heap shows: an inner join drops never-used indexes, and a missing exemption tells the DBA to
+// drop a constraint.
 #[test]
 #[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
-fn index_usage_flags_a_written_never_read_index_but_not_the_primary_key() {
+fn index_usage_flags_a_written_never_read_index_and_exempts_keys_and_unique_indexes() {
     let worker = connected_worker();
     run_query(&worker, "USE tempdb");
     run_query(
         &worker,
         "IF OBJECT_ID('dbo.mssql_ui_live_usage') IS NOT NULL DROP TABLE dbo.mssql_ui_live_usage; \
-         CREATE TABLE dbo.mssql_ui_live_usage (id int PRIMARY KEY, v int); \
+         IF OBJECT_ID('dbo.mssql_ui_live_heap') IS NOT NULL DROP TABLE dbo.mssql_ui_live_heap; \
+         CREATE TABLE dbo.mssql_ui_live_usage (id int PRIMARY KEY, v int, w int); \
          CREATE INDEX ix_unread ON dbo.mssql_ui_live_usage (v); \
-         INSERT dbo.mssql_ui_live_usage VALUES (1, 1);",
+         CREATE UNIQUE INDEX ux_unread ON dbo.mssql_ui_live_usage (w); \
+         CREATE TABLE dbo.mssql_ui_live_heap (id int); \
+         INSERT dbo.mssql_ui_live_usage VALUES (1, 1, 1);",
     );
     let rows = rows_of(&run_query(&worker, &diagnostic("Index usage")));
-    run_query(&worker, "DROP TABLE dbo.mssql_ui_live_usage");
+    run_query(
+        &worker,
+        "DROP TABLE dbo.mssql_ui_live_usage; DROP TABLE dbo.mssql_ui_live_heap",
+    );
 
     assert_eq!(
         column_names(&rows),
@@ -2877,21 +3010,28 @@ fn index_usage_flags_a_written_never_read_index_but_not_the_primary_key() {
             "unused",
         ]
     );
-    let unused_of = |index: &str| {
+    let of = |table: &str, index: &str| {
         rows.iter()
-            .find(|row| {
-                value(row, "table") == Some("mssql_ui_live_usage")
-                    && value(row, "index") == Some(index)
-            })
-            .and_then(|row| value(row, "unused"))
-            .map(str::to_owned)
+            .find(|row| value(row, "table") == Some(table) && value(row, "index") == Some(index))
+            .unwrap_or_else(|| panic!("no row for {table}.{index}"))
     };
-    assert_eq!(unused_of("ix_unread").as_deref(), Some("1"));
     assert_eq!(
-        rows.iter()
-            .filter(|row| value(row, "primary_key") == Some("1"))
-            .filter_map(|row| value(row, "unused"))
-            .find(|unused| *unused == "1"),
-        None
+        value(of("mssql_ui_live_usage", "ix_unread"), "unused"),
+        Some("1")
     );
+    assert_eq!(
+        value(of("mssql_ui_live_usage", "ux_unread"), "unused"),
+        Some("0")
+    );
+    let key = rows
+        .iter()
+        .find(|row| {
+            value(row, "table") == Some("mssql_ui_live_usage")
+                && value(row, "primary_key") == Some("1")
+        })
+        .expect("the primary key");
+    assert_eq!(value(key, "unused"), Some("0"));
+    let heap = of("mssql_ui_live_heap", "HEAP");
+    assert_eq!(value(heap, "unused"), Some("0"));
+    assert_eq!(value(heap, "reads"), Some("0"));
 }

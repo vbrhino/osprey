@@ -210,6 +210,17 @@ mod tests {
         }
     }
 
+    // the compare feature keys on the header of the bundled waits script: dropping its delta-key
+    // line leaves `Compare with previous run` without a key and nothing fails.
+    #[test]
+    fn the_bundled_waits_script_diffs_by_wait_type() {
+        let waits = load(Kind::Mssql, None)
+            .into_iter()
+            .find(|script| script.title == "Waits")
+            .expect("a bundled Waits script");
+        assert_eq!(waits.delta_key.as_deref(), Some("wait_type"));
+    }
+
     // a Redis or Elasticsearch tab must not list the T-SQL scripts: their `--` header is no `#`
     // header, so without the bundled engine they pass as scripts of any engine and go to Redis.
     #[test]
