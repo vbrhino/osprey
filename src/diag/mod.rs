@@ -17,6 +17,31 @@ const BUNDLED: &[(Kind, &str, &str)] = &[
         "blocking",
         include_str!("../../diagnostics/mssql/blocking.sql"),
     ),
+    (
+        Kind::Mssql,
+        "index-usage",
+        include_str!("../../diagnostics/mssql/index-usage.sql"),
+    ),
+    (
+        Kind::Mssql,
+        "locks",
+        include_str!("../../diagnostics/mssql/locks.sql"),
+    ),
+    (
+        Kind::Mssql,
+        "missing-indexes",
+        include_str!("../../diagnostics/mssql/missing-indexes.sql"),
+    ),
+    (
+        Kind::Mssql,
+        "open-transactions",
+        include_str!("../../diagnostics/mssql/open-transactions.sql"),
+    ),
+    (
+        Kind::Mssql,
+        "waits",
+        include_str!("../../diagnostics/mssql/waits.sql"),
+    ),
 ];
 
 /// How the driver writes the SQL Server errors that say the login lacks a permission: 297 (no
@@ -165,6 +190,16 @@ fn user_scripts(dir: &Path, engine: Kind) -> Vec<Diagnostic> {
 mod tests {
     use super::*;
 
+    const BUNDLED_TITLES: [&str; 7] = [
+        "Activity",
+        "Blocking",
+        "Index usage",
+        "Locks",
+        "Missing indexes",
+        "Open transactions",
+        "Waits",
+    ];
+
     // every bundled script has to pass the read-only gate, or a diagnostic on a read-only profile
     // asks for the override and the DBA's one-keystroke view becomes a question.
     #[test]
@@ -179,7 +214,7 @@ mod tests {
     // header, so without the bundled engine they pass as scripts of any engine and go to Redis.
     #[test]
     fn the_bundled_sql_scripts_are_listed_for_sql_server_only() {
-        assert_eq!(load(Kind::Mssql, None).len(), 2);
+        assert_eq!(load(Kind::Mssql, None).len(), 7);
         assert_eq!(load(Kind::Redis, None), []);
         assert_eq!(load(Kind::Elastic, None), []);
     }
@@ -235,16 +270,13 @@ mod tests {
     #[test]
     fn a_user_script_dropped_between_two_loads_is_listed_by_the_second() {
         let scratch = Scratch::new("reload");
-        assert_eq!(
-            titles(load(Kind::Mssql, Some(&scratch.0))),
-            ["Activity", "Blocking"]
-        );
+        assert_eq!(titles(load(Kind::Mssql, Some(&scratch.0))), BUNDLED_TITLES);
 
-        scratch.write("locks.sql", "-- title: Locks\nSELECT 1;\n");
+        scratch.write("mine.sql", "-- title: Mine\nSELECT 1;\n");
         scratch.write("notes.txt", "-- title: Notes\n");
         assert_eq!(
             titles(load(Kind::Mssql, Some(&scratch.0))),
-            ["Activity", "Blocking", "Locks"]
+            [&BUNDLED_TITLES[..], &["Mine"]].concat()
         );
     }
 
@@ -254,10 +286,7 @@ mod tests {
     fn a_user_script_titled_like_a_listed_one_is_left_out() {
         let scratch = Scratch::new("duplicate");
         scratch.write("mine.sql", "-- title: Activity\nSELECT 1;\n");
-        assert_eq!(
-            titles(load(Kind::Mssql, Some(&scratch.0))),
-            ["Activity", "Blocking"]
-        );
+        assert_eq!(titles(load(Kind::Mssql, Some(&scratch.0))), BUNDLED_TITLES);
         assert_ne!(
             load(Kind::Mssql, Some(&scratch.0))[0].text,
             "-- title: Activity\nSELECT 1;\n"
