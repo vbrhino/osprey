@@ -5,10 +5,10 @@ type: build
 complexity: mechanical
 depends_on: []
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -25,8 +25,8 @@ As a user, I want one box to type words in before any chip, so that a plain sear
 
 ## Acceptance criteria
 
-- [ ] with `Some(text)` the bar starts with a text box (hint `Search all fields`, MAGNIFYING_GLASS icon) whose Enter returns `Apply`; with `None` nothing changes
-- [ ] existing filter bar tests pass; a new test types in the box, presses Enter and gets `Apply` with the text set
+- [x] with `Some(text)` the bar starts with a text box (hint `Search all fields`, MAGNIFYING_GLASS icon) whose Enter returns `Apply`; with `None` nothing changes
+- [x] existing filter bar tests pass; a new test types in the box, presses Enter and gets `Apply` with the text set
 
 ## Artifacts
 
@@ -41,3 +41,4 @@ As a user, I want one box to type words in before any chip, so that a plain sear
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-11 21:27 kanban-flow: implement on sonnet
 - 2026-11-11 21:33 kanban-flow: facets accept after 1 round(s) on sonnet; merged; functional review: overseer
+- 2026-11-11 22:31 overseer: functional accept — round S verified at Merge S-10: live SQL 47, Redis 17, ES 7, UAT 10 green; UAT screenshots show chips → DSL → 2 hits and the health popup → 6-done
