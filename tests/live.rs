@@ -2,7 +2,10 @@
 //! with `MSSQL_TEST_HOST=<host> MSSQL_TEST_PORT=<port> MSSQL_TEST_PASSWORD=<pw>` in front of
 //! `cargo test --test live -- --ignored`.
 
-use std::sync::atomic::Ordering;
+use std::io::{ErrorKind, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
@@ -15,6 +18,11 @@ use mssql_ui::model::result::{ColumnMeta, ResultSet};
 /// How long the server may take for one query, and how long it is given to stay silent.
 const QUERY_WITHIN: Duration = Duration::from_secs(30);
 const SILENCE: Duration = Duration::from_millis(500);
+/// How long the 40-second query is given: past tiberius's 30-second default, with room to finish.
+const LONG_QUERY_WITHIN: Duration = Duration::from_secs(60);
+/// A whole TDS packet, header only, of a packet type no server sends: the driver can only fail to
+/// read it. Its length (bytes 2-3) says it is complete, so the driver does not wait for more.
+const BROKEN_HEADER: [u8; 8] = [0xFF, 0x01, 0x00, 0x08, 0x00, 0x00, 0x01, 0x00];
 /// How long a cancel may take to reach a query and its connection to reopen.
 const CANCEL_WITHIN: Duration = Duration::from_secs(2);
 /// How long a test waits before it sets the cancel flag: the worker clears that flag when it starts an
@@ -423,6 +431,47 @@ fn collect_until_rows(worker: &WorkerHandle) -> Vec<Event> {
             return events;
         }
     }
+}
+
+/// A proxy for one connection to the live server; once `corrupt` is set, it sends the client
+/// [`BROKEN_HEADER`] ahead of whatever the server says next. Returns the port it listens on.
+fn corrupting_proxy(corrupt: Arc<AtomicBool>) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = live_server();
+    std::thread::spawn(move || {
+        let (mut to_client, _) = listener.accept().unwrap();
+        let mut from_server = TcpStream::connect((server.host.as_str(), server.port)).unwrap();
+        let mut from_client = to_client.try_clone().unwrap();
+        let mut to_server = from_server.try_clone().unwrap();
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut from_client, &mut to_server);
+            let _ = to_server.shutdown(Shutdown::Both);
+        });
+        from_server
+            .set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        let mut buffer = [0; 8192];
+        loop {
+            if corrupt.swap(false, Ordering::Relaxed)
+                && to_client.write_all(&BROKEN_HEADER).is_err()
+            {
+                return;
+            }
+            match from_server.read(&mut buffer) {
+                Ok(0) => return,
+                Ok(read) => {
+                    if to_client.write_all(&buffer[..read]).is_err() {
+                        return;
+                    }
+                }
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                Err(_) => return,
+            }
+        }
+    });
+    port
 }
 
 /// Makes `login` fresh on the server, with the server's own test password, so no login the server
@@ -1888,4 +1937,61 @@ fn an_unreadable_msdb_makes_the_backups_item_name_the_permission() {
             health.items
         );
     }
+}
+
+// tiberius gives up on a result after 30 s unless told otherwise, and then leaves its connection out
+// of step with the server: a 40-second query has to bring both its sets.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn a_query_longer_than_thirty_seconds_returns_every_set() {
+    let worker = connected_worker();
+
+    send_query(
+        &worker,
+        "SELECT 1 AS one WAITFOR DELAY '00:00:40' SELECT 2 AS two",
+        false,
+    );
+    let events = collect(&worker, LONG_QUERY_WITHIN);
+
+    assert!(
+        matches!(events.last(), Some(Event::QueryDone { .. })),
+        "the long query did not finish: {events:?}"
+    );
+    assert_eq!(chunk_of(&events, 0).cell(0, 0), Some("1"));
+    assert_eq!(chunk_of(&events, 1).cell(0, 0), Some("2"));
+}
+
+// A client that read a broken answer is out of step with the server; kept in its slot, it failed
+// every later query with "left out of sync". The worker has to let it go and tell the UI.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn a_protocol_error_drops_the_connection_and_reports_disconnected() {
+    let corrupt = Arc::new(AtomicBool::new(false));
+    let port = corrupting_proxy(Arc::clone(&corrupt));
+    let worker = connected(ConnConfig {
+        host: "127.0.0.1".to_owned(),
+        port,
+        ..live_server()
+    });
+
+    send_query(&worker, "WAITFOR DELAY '00:00:05'; SELECT 1 AS one", false);
+    std::thread::sleep(STARTED);
+    corrupt.store(true, Ordering::Relaxed);
+    let events = collect(&worker, QUERY_WITHIN);
+
+    assert!(
+        matches!(events.last(), Some(Event::QueryFailed { message, .. })
+            if message.ends_with("the connection was lost")),
+        "the broken answer is not reported as a lost connection: {events:?}"
+    );
+    let event = worker.events.recv_timeout(QUERY_WITHIN).unwrap();
+    assert!(
+        matches!(event, Event::Disconnected),
+        "the UI is not told its connection is gone: {event:?}"
+    );
+    let events = run_query(&worker, "SELECT 1 AS one");
+    assert!(
+        matches!(events.last(), Some(Event::QueryFailed { message, .. }) if message == "not connected"),
+        "the worker kept a client out of step with the server: {events:?}"
+    );
 }
