@@ -1,3 +1,4 @@
+use super::sort::{rows, rows_of, sort_qty, tab_order};
 use super::*;
 
 /// The Elasticsearch profile a test connects: no user, so its password is an API key.
@@ -157,4 +158,214 @@ fn disconnect_and_cancel_reach_the_es_thread() {
         "the Elasticsearch thread is asked to hang up"
     );
     assert!(app.link_index(31).is_none(), "the link is gone");
+}
+
+/// Draws one frame so the index tree asks for its listing, answers it with a single index `name`,
+/// and lets the app take the answer; returns the listing's request id.
+fn answer_listing(app: &mut App, sent: &Receiver<EsCommand>, events: &Sender<Event>, name: &str) {
+    frame(app, &egui::Context::default(), Vec::new());
+    let Some(EsCommand::ListIndices { request_id }) = sent
+        .try_iter()
+        .find(|command| matches!(command, EsCommand::ListIndices { .. }))
+    else {
+        panic!("the index tree asks for the indices");
+    };
+    events
+        .send(Event::EsListed {
+            request_id,
+            index: None,
+            items: vec![Item {
+                name: name.to_owned(),
+                detail: "index".to_owned(),
+            }],
+        })
+        .expect("the listing answer");
+    app.drain_events();
+}
+
+// The tree of an Elasticsearch profile must list its own indices, and a click must open the index
+// as a tab that runs its search on that connection's thread.
+#[test]
+fn the_index_tree_lists_indices_and_a_click_runs_the_search_of_one() {
+    let (mut app, workers) = app_on_es_workers();
+    let (sent, events, _cancel) = open_es(&mut app, &workers, es_profile(31, true));
+    answer_listing(&mut app, &sent, &events, "orders-2026");
+
+    let drawn = texts(|ui| app.show_panels(ui));
+    assert!(
+        drawn.iter().any(|shown| shown.contains("orders-2026")),
+        "the index hangs under its profile: {drawn:?}"
+    );
+
+    app.apply_tree_action(TreeAction::OpenIndex {
+        profile_id: 31,
+        index: "orders-2026".to_owned(),
+    });
+    assert_eq!(app.tabs.active().index.as_deref(), Some("orders-2026"));
+    let (script, allow_write) = sent_es_execute(&sent).expect("the search reached the thread");
+    assert_eq!(
+        script,
+        "GET /orders-2026/_search\n{\"size\": 1000, \"query\": {\"match_all\": {}}}"
+    );
+    assert!(!allow_write);
+}
+
+// A tree command must reach the thread of its own link, not the connection that opened last.
+#[test]
+fn a_tree_command_goes_to_the_thread_of_its_own_profile() {
+    let (mut app, workers) = app_on_es_workers();
+    let (first, _events, _cancel) = open_es(&mut app, &workers, es_profile(31, true));
+    let (second, _events, _cancel) = open_es(&mut app, &workers, es_profile(32, true));
+
+    app.apply_tree_action(TreeAction::Es {
+        profile_id: 31,
+        command: EsCommand::ListIndices { request_id: 9 },
+    });
+
+    assert!(matches!(
+        first.try_recv(),
+        Ok(EsCommand::ListIndices { request_id: 9 })
+    ));
+    assert!(
+        second.try_recv().is_err(),
+        "the other cluster hears nothing"
+    );
+}
+
+// A listing failure must reach the tree of the connection it was asked on and no other: a failed
+// tree asks again, a tree still waiting does not, which tells the two trees apart.
+#[test]
+fn a_listing_failure_reaches_the_tree_of_its_own_connection() {
+    let (mut app, workers) = app_on_es_workers();
+    let (_first, _first_events, _cancel) = open_es(&mut app, &workers, es_profile(31, true));
+    let (_second, second_events, _cancel) = open_es(&mut app, &workers, es_profile(32, true));
+    for id in [31, 32] {
+        let asked = app.link_mut(id).and_then(|link| link.indices.request());
+        assert!(asked.is_some(), "the tree of {id} asks for its indices");
+    }
+
+    second_events
+        .send(Event::EsListFailed {
+            request_id: 0,
+            index: None,
+            message: "boom".to_owned(),
+        })
+        .expect("the failure answer");
+    app.drain_events();
+
+    let again = |app: &mut App, id| app.link_mut(id).and_then(|link| link.indices.request());
+    assert!(again(&mut app, 32).is_some(), "the failed tree asks again");
+    assert!(again(&mut app, 31).is_none(), "the other tree still waits");
+}
+
+// A second click on an index must show the tab it has and search again, not add a tab or do
+// nothing.
+#[test]
+fn a_second_click_on_an_index_reruns_its_tab() {
+    let (mut app, workers) = app_on_es_workers();
+    let (sent, events, _cancel) = open_es(&mut app, &workers, es_profile(31, true));
+    let click = || TreeAction::OpenIndex {
+        profile_id: 31,
+        index: "orders".to_owned(),
+    };
+    app.apply_tree_action(click());
+    assert!(sent_es_execute(&sent).is_some());
+    let query_id = link(&app).session.query_id;
+    events
+        .send(Event::QueryDone {
+            query_id,
+            elapsed: Duration::ZERO,
+            total_rows: 0,
+        })
+        .expect("the done answer");
+    app.drain_events();
+    let tabs = app.tabs.saved().len();
+
+    app.apply_tree_action(click());
+
+    assert_eq!(app.tabs.saved().len(), tabs, "the tab is reused");
+    assert!(sent_es_execute(&sent).is_some(), "the search ran again");
+}
+
+// The hits of an index tab sort on a header click like any free query tab: a tab that bailed
+// out of the local sort would leave the table unordered.
+#[test]
+fn the_hits_of_an_index_tab_sort_on_a_header_click() {
+    let (mut app, workers) = app_on_es_workers();
+    let (_sent, events, _cancel) = open_es(&mut app, &workers, es_profile(31, true));
+    app.apply_tree_action(TreeAction::OpenIndex {
+        profile_id: 31,
+        index: "orders".to_owned(),
+    });
+    rows_of(&mut app, &events, rows());
+    finish_query(&mut app, &events);
+
+    sort_qty(&mut app, &egui::Context::default(), "qty");
+
+    assert_eq!(tab_order(&mut app), Some((1, false, vec![1, 2, 0])));
+}
+
+// An Elasticsearch command sent to a SQL connection must fail the tab with the engine named: a
+// dropped command leaves the tab on Running for good.
+#[test]
+fn an_es_command_sent_to_a_sql_connection_fails_the_tab() {
+    let (mut app, workers) = app_on_workers(
+        Some(Store::open_in_memory().expect("in memory store")),
+        None,
+    );
+    let (sent, _events) = open_connection(
+        &mut app,
+        &workers,
+        profile(Some(7), "", "acerta", Environment::Test, false),
+    );
+    connected_query(&mut app, "SELECT 1");
+    sent.try_iter().for_each(drop);
+
+    app.send_es(7, EsCommand::ListIndices { request_id: 1 });
+
+    assert_eq!(
+        app.tabs.active().status,
+        Status::Failed("Elasticsearch commands is not available on SQL Server".to_owned())
+    );
+    assert!(sent.try_recv().is_err(), "nothing reached the SQL thread");
+}
+
+// A command for an Elasticsearch thread that has stopped must end the query the tab was running,
+// not leave it running for good.
+#[test]
+fn an_es_command_for_a_stopped_thread_fails_the_tab() {
+    let (mut app, workers) = app_on_es_workers();
+    let (sent, _events, _cancel) = open_es(&mut app, &workers, es_profile(31, true));
+    app.run("GET /orders/_search".to_owned());
+    drop(sent);
+
+    app.send_es(31, EsCommand::ListIndices { request_id: 1 });
+
+    assert_eq!(
+        app.tabs.active().status,
+        Status::Failed("the connection thread stopped".to_owned())
+    );
+}
+
+// A new connection starts a new tree: indices of the cluster it replaced would be offered as if
+// they were the new cluster's.
+#[test]
+fn a_new_connection_resets_the_index_tree() {
+    let (mut app, workers) = app_on_es_workers();
+    let (sent, events, _cancel) = open_es(&mut app, &workers, es_profile(31, true));
+    answer_listing(&mut app, &sent, &events, "orders-2026");
+
+    events
+        .send(Event::Connected {
+            server: "Elasticsearch 8.15.0".to_owned(),
+        })
+        .expect("the connected answer");
+    app.drain_events();
+    frame(&mut app, &egui::Context::default(), Vec::new());
+
+    assert!(
+        sent.try_iter()
+            .any(|command| matches!(command, EsCommand::ListIndices { .. })),
+        "the tree asks for its indices again"
+    );
 }

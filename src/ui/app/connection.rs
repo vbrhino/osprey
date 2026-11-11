@@ -8,11 +8,13 @@ use crate::conn::config::ConnConfig;
 use crate::db::catalog::Node;
 use crate::db::protocol::Command;
 use crate::engine::Caps;
+use crate::es::protocol::EsCommand;
 use crate::kv::protocol::KvCommand;
 use crate::store::db::Store;
 use crate::store::profiles::{Environment, Kind, Profile};
 use crate::ui::conn_tree::TreeAction;
 use crate::ui::explorer::Explorer;
+use crate::ui::index_tree::IndexTree;
 use crate::ui::key_tree::KeyTree;
 use crate::ui::link::{Backend, Link, Unsupported};
 use crate::ui::profiles::{FormAction, ProfileForm};
@@ -138,6 +140,7 @@ impl App {
             session: Session::default(),
             explorer: Explorer::new(),
             keys: KeyTree::new(),
+            indices: IndexTree::new(),
             favorites: BTreeMap::new(),
             confirm_writes: BTreeMap::new(),
             catalog: HashMap::new(),
@@ -317,6 +320,24 @@ impl App {
         }
     }
 
+    /// Sends `command` to the Elasticsearch thread of `profile_id`; a thread that has stopped ends
+    /// the query it was running. A connection on another engine fails the tab instead.
+    pub(super) fn send_es(&mut self, profile_id: i64, command: EsCommand) {
+        let Some(link) = self.link(profile_id) else {
+            return;
+        };
+        match &link.backend {
+            Backend::Es(handle) => {
+                if handle.commands.send(command).is_err() {
+                    self.thread_stopped(profile_id);
+                }
+            }
+            Backend::Sql(_) | Backend::Kv(_) => {
+                self.fail_unsupported(profile_id, "Elasticsearch commands");
+            }
+        }
+    }
+
     /// Fails the tab of `profile_id` with `"<what> is not available on <engine>"`, the engine being
     /// the one its connection runs on.
     pub(super) fn fail_unsupported(&mut self, profile_id: i64, what: &str) {
@@ -445,10 +466,17 @@ impl App {
             TreeAction::OpenKey { profile_id, key } => {
                 self.open_key_tab(profile_id, &key);
             }
+            TreeAction::OpenIndex { profile_id, index } => {
+                self.open_index_tab(profile_id, &index);
+            }
             TreeAction::Kv {
                 profile_id,
                 command,
             } => self.send_kv(profile_id, command),
+            TreeAction::Es {
+                profile_id,
+                command,
+            } => self.send_es(profile_id, command),
         }
     }
     /// The form the tree opened for New, Edit or Duplicate; what it saves goes to the store and its

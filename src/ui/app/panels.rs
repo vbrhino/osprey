@@ -113,6 +113,13 @@ impl App {
             .open_table(profile_id, TableQuery::new(database, schema, name));
         self.run_table_query();
     }
+    /// A click on an index: its first documents get a tab of their own, bound to the connection the
+    /// tree hangs under, and the search runs through the same gate as a request the user typed.
+    pub(super) fn open_index_tab(&mut self, profile_id: i64, index: &str) {
+        self.tabs.open_index(profile_id, index);
+        let script = self.tabs.active().editor.text.clone();
+        self.run(script);
+    }
     /// A click on a key: its value gets a tab of its own, bound to the connection the tree hangs
     /// under, running the command that shows a key of the kind the server reported for it.
     pub(super) fn open_key_tab(&mut self, profile_id: i64, key: &str) {

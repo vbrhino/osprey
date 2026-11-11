@@ -18,6 +18,7 @@ use crate::kv::worker::KvHandle;
 use crate::store::favorites::TableRef;
 use crate::store::profiles::Profile;
 use crate::ui::explorer::Explorer;
+use crate::ui::index_tree::IndexTree;
 use crate::ui::key_tree::KeyTree;
 use crate::ui::session::Session;
 
@@ -162,6 +163,8 @@ pub struct Link {
     pub explorer: Explorer,
     /// The key tree of the connected Redis server.
     pub keys: KeyTree,
+    /// The index tree of the connected Elasticsearch server.
+    pub indices: IndexTree,
     /// Starred tables by database, as the store holds them for this server.
     pub favorites: BTreeMap<String, Vec<TableRef>>,
     /// Confirm-before-write per database of the connected server; unset means off.

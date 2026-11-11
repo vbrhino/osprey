@@ -2,10 +2,13 @@
 
 use std::collections::HashMap;
 
+use crate::engine::Kind;
+use crate::es::protocol::EsCommand;
 use crate::kv::protocol::KvCommand;
 use crate::store::profiles::Profile;
 use crate::ui::explorer::ExplorerAction;
 use crate::ui::icons;
+use crate::ui::index_tree::IndexTreeAction;
 use crate::ui::key_tree::KeyTreeAction;
 use crate::ui::link::Link;
 use crate::ui::profiles::{grouped, profile_color};
@@ -78,6 +81,20 @@ pub enum TreeAction {
         profile_id: i64,
         /// The key to show.
         key: String,
+    },
+    /// Show this index of this profile's Elasticsearch connection.
+    OpenIndex {
+        /// The profile whose connection the index belongs to.
+        profile_id: i64,
+        /// The index or alias to show.
+        index: String,
+    },
+    /// What the index tree of this profile's Elasticsearch connection asked its thread to do.
+    Es {
+        /// The profile whose connection the index tree belongs to.
+        profile_id: i64,
+        /// The command its thread should run.
+        command: EsCommand,
     },
     /// What the key tree of this profile's Redis connection asked its thread to do.
     Kv {
@@ -185,6 +202,24 @@ fn show_profile(
         };
         let width = ui.available_width();
         ui.allocate_ui(egui::vec2(width, TREE_HEIGHT), |ui| {
+            if link.kind() == Kind::Elastic {
+                actions.extend(link.indices.request().map(|command| TreeAction::Es {
+                    profile_id: id,
+                    command,
+                }));
+                let asked = link.indices.show(ui);
+                actions.extend(asked.into_iter().map(|action| match action {
+                    IndexTreeAction::Send(command) => TreeAction::Es {
+                        profile_id: id,
+                        command,
+                    },
+                    IndexTreeAction::Open(index) => TreeAction::OpenIndex {
+                        profile_id: id,
+                        index,
+                    },
+                }));
+                return;
+            }
             if !link.kind().caps().catalog {
                 let asked = link.keys.show(ui);
                 actions.extend(asked.into_iter().map(|action| match action {
@@ -332,6 +367,7 @@ mod tests {
     use crate::db::worker::WorkerHandle;
     use crate::store::profiles::{Environment, Kind};
     use crate::ui::explorer::Explorer;
+    use crate::ui::index_tree::IndexTree;
     use crate::ui::key_tree::KeyTree;
     use crate::ui::link::Backend;
     use crate::ui::profiles::environment_color;
@@ -375,6 +411,7 @@ mod tests {
             session: Session::default(),
             explorer: Explorer::new(),
             keys: KeyTree::new(),
+            indices: IndexTree::new(),
             favorites: BTreeMap::new(),
             confirm_writes: BTreeMap::new(),
             catalog: HashMap::new(),
