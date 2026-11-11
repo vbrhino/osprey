@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [R-17, R-18]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -28,10 +28,10 @@ As a user, I want to browse an open Elasticsearch connection in the tree and ope
 
 ## Acceptance criteria
 
-- [ ] an open ES profile shows its `IndexTree` in the connections tree; its `Send(cmd)` goes to that link's ES thread; `EsListed`/`EsListFailed` reach that link's tree; the tree resets on a new connection
-- [ ] `Open(index)` → `tabs.open_index(profile_id, index)` (reuse per profile, title = index, script `GET /<index>/_search` + body `{"size": 1000, "query": {"match_all": {}}`) and runs it
-- [ ] `TreeAction` gains what it needs following the existing `OpenKey` pattern (tested on the action handler)
-- [ ] the table of hits sorts locally on header click like any free query tab
+- [x] an open ES profile shows its `IndexTree` in the connections tree; its `Send(cmd)` goes to that link's ES thread; `EsListed`/`EsListFailed` reach that link's tree; the tree resets on a new connection
+- [x] `Open(index)` → `tabs.open_index(profile_id, index)` (reuse per profile, title = index, script `GET /<index>/_search` + body `{"size": 1000, "query": {"match_all": {}}`) and runs it
+- [x] `TreeAction` gains what it needs following the existing `OpenKey` pattern (tested on the action handler)
+- [x] the table of hits sorts locally on header click like any free query tab
 
 ## Artifacts
 
@@ -46,3 +46,4 @@ As a user, I want to browse an open Elasticsearch connection in the tree and ope
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-11 15:21 kanban-flow: implement on sonnet
 - 2026-11-11 15:26 kanban-flow: facets accept after 2 round(s) on sonnet; merged; functional review: overseer
+- 2026-11-11 15:30 overseer: functional accept — UAT: index click → 1000 hits in 0,05 s → 6-done
