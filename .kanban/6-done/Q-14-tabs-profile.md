@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [Q-04, Q-10]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -26,11 +26,11 @@ As a user, I want every query tab to belong to one connection and to run alongsi
 
 ## Acceptance criteria
 
-- [ ] `add_for(Some(p))` adds an active tab bound to `p`; `saved()`/`new(saved)` round-trip `profile_id`
-- [ ] two profiles can each have a running tab at once; `running(p, q)` finds only the tab of that pair; `finish(p)` ends only that profile's run
-- [ ] `start(p, q)` on a tab bound to another profile is refused (returns false; tested) — signature `pub fn start(&mut self, profile_id: i64, query_id: u64) -> bool`
-- [ ] `open_table(p, ..)` and `open_key(p, key)` reuse only a tab of the same profile (same table on two profiles = two tabs)
-- [ ] `disconnected(p)` ends p's running tab with status Failed("disconnected") and keeps results
+- [x] `add_for(Some(p))` adds an active tab bound to `p`; `saved()`/`new(saved)` round-trip `profile_id`
+- [x] two profiles can each have a running tab at once; `running(p, q)` finds only the tab of that pair; `finish(p)` ends only that profile's run
+- [x] `start(p, q)` on a tab bound to another profile is refused (returns false; tested) — signature `pub fn start(&mut self, profile_id: i64, query_id: u64) -> bool`
+- [x] `open_table(p, ..)` and `open_key(p, key)` reuse only a tab of the same profile (same table on two profiles = two tabs)
+- [x] `disconnected(p)` ends p's running tab with status Failed("disconnected") and keeps results
 
 ## Artifacts
 
@@ -45,3 +45,4 @@ As a user, I want every query tab to belong to one connection and to run alongsi
 - 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-11 01:00 kanban-flow: implement on local
 - 2026-11-11 01:33 kanban-flow: facets accept after 2 round(s) on local; merged; functional review: overseer
+- 2026-11-11 03:42 overseer: functional accept — tabs bound per profile; cross-profile start refused; per-profile reuse → 6-done
