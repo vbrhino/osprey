@@ -46,3 +46,4 @@ As a user of databases with thousands of tables, I want the object tree to stay 
 - 2026-11-11 14:12 kanban-flow: STOPPED for the overseer: implement ended rc=1 (no report)
 - 2026-11-11 overseer: local session never started (rc=1); back to implement (this run on sonnet).
 - 2026-11-11 14:50 kanban-flow: implement on sonnet
+- 2026-11-11 14:59 kanban-flow: facets accept after 2 round(s) on sonnet; merged; functional review: overseer
