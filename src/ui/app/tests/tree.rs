@@ -1,0 +1,324 @@
+use super::*;
+
+// a query asked for on a profile that is not open has to run on that profile: a tab bound to no
+// connection, or to the one that was on screen, puts its rows somewhere else.
+#[test]
+fn a_new_query_opens_a_tab_on_the_profile_it_was_asked_for() {
+    let (mut app, workers) = app_on_test_workers();
+    save_profile(
+        &mut app,
+        &profile(Some(80), "clients", "shop", Environment::Test, false),
+    );
+
+    app.apply_tree_action(TreeAction::NewQuery(80));
+
+    assert_eq!(
+        app.tabs.active().profile_id,
+        Some(80),
+        "the tab on screen belongs to that profile"
+    );
+    let (sent, _events) = workers.last().expect("a worker of its own");
+    assert!(
+        matches!(sent.try_iter().next(), Some(Command::Connect(_))),
+        "the profile is connected before the tab runs anything"
+    );
+    assert_eq!(
+        app.tabs.active().profile_id,
+        Some(80),
+        "connecting leaves the tab that was asked for on screen"
+    );
+}
+
+// a new query on a profile that is already open joins it with a tab of its own: reusing the tab on
+// screen throws away the buffer the user was typing.
+#[test]
+fn a_new_query_on_an_open_profile_adds_a_tab_and_reuses_its_link() {
+    let (mut app, workers) = app_on_test_workers();
+    let (_sent, _events) = connect(
+        &mut app,
+        &workers,
+        profile(Some(81), "", "shop", Environment::Test, false),
+        "shop",
+    );
+    let before = app.tabs.saved().len();
+
+    app.apply_tree_action(TreeAction::NewQuery(81));
+
+    assert_eq!(app.tabs.saved().len(), before + 1, "a tab of its own");
+    assert_eq!(app.links.len(), 1, "and no second connection");
+    assert_eq!(app.tabs.active().profile_id, Some(81));
+}
+
+// a New whose form is not opened, or an Edit that opens the form of another profile, has the user
+// fill in the wrong connection.
+#[test]
+fn new_edit_and_duplicate_open_the_form() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    save_profile(
+        &mut app,
+        &profile(Some(82), "clients", "shop", Environment::Test, false),
+    );
+
+    app.apply_tree_action(TreeAction::New {
+        folder: "clients".to_owned(),
+    });
+    assert!(app.profile_form.is_some(), "New opens the form");
+    app.profile_form = None;
+
+    app.apply_tree_action(TreeAction::Edit(82));
+    assert!(app.profile_form.is_some(), "Edit opens the form");
+    app.profile_form = None;
+
+    app.apply_tree_action(TreeAction::Duplicate(82));
+    assert!(app.profile_form.is_some(), "Duplicate opens the form");
+}
+
+// a Duplicate that keeps the id of the profile it copies writes over that profile instead of
+// saving a second one beside it.
+#[test]
+fn a_duplicate_saves_a_row_of_its_own() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    save_profile(
+        &mut app,
+        &profile(Some(83), "clients", "shop", Environment::Test, false),
+    );
+    app.apply_tree_action(TreeAction::Duplicate(83));
+
+    let ctx = egui::Context::default();
+    for _ in 0..3 {
+        frame_of(|ui| app.show_profile_form(ui.ctx()), &ctx, Vec::new());
+    }
+    let save = text_center(&ctx, |ui| app.show_profile_form(ui.ctx()), "Save");
+    frame_of(|ui| app.show_profile_form(ui.ctx()), &ctx, click_in(save));
+
+    let saved = store(&app).profiles().expect("profiles");
+    let copies = saved
+        .iter()
+        .filter(|profile| profile.name == "shop")
+        .collect::<Vec<_>>();
+    assert_eq!(copies.len(), 2, "{saved:?}");
+    assert_ne!(copies[0].id, copies[1].id, "the copy is a row of its own");
+}
+
+// a Delete that removes on the button press takes a profile, its password and its connection
+// without asking; one that asks and never removes leaves a connection the user closed on the list.
+#[test]
+fn deleting_a_profile_asks_and_then_closes_its_connection() {
+    let (mut app, workers) = app_on_test_workers();
+    let (_sent, _events) = connect(
+        &mut app,
+        &workers,
+        profile(Some(84), "", "shop", Environment::Test, false),
+        "shop",
+    );
+
+    app.apply_tree_action(TreeAction::Delete(84));
+    assert!(app.link(84).is_some(), "the tree only asks");
+    assert!(
+        store(&app)
+            .profiles()
+            .expect("profiles")
+            .iter()
+            .any(|profile| profile.id == Some(84)),
+        "nothing is removed before the answer"
+    );
+
+    let ctx = egui::Context::default();
+    for _ in 0..3 {
+        frame_of(|ui| app.show_delete_question(ui.ctx()), &ctx, Vec::new());
+    }
+    let yes = text_center(&ctx, |ui| app.show_delete_question(ui.ctx()), "Yes");
+    frame_of(|ui| app.show_delete_question(ui.ctx()), &ctx, click_in(yes));
+
+    assert!(app.link(84).is_none(), "the answer closes its connection");
+    assert!(
+        !store(&app)
+            .profiles()
+            .expect("profiles")
+            .iter()
+            .any(|profile| profile.id == Some(84)),
+        "and removes the row"
+    );
+}
+
+// a No that still removes, or one that leaves the question standing, deletes the moment the user
+// changes their mind about the second Yes.
+#[test]
+fn no_in_the_delete_question_removes_nothing() {
+    let (mut app, workers) = app_on_test_workers();
+    let (_sent, _events) = connect(
+        &mut app,
+        &workers,
+        profile(Some(85), "", "shop", Environment::Test, false),
+        "shop",
+    );
+
+    app.apply_tree_action(TreeAction::Delete(85));
+    let ctx = egui::Context::default();
+    for _ in 0..3 {
+        frame_of(|ui| app.show_delete_question(ui.ctx()), &ctx, Vec::new());
+    }
+    let no = text_center(&ctx, |ui| app.show_delete_question(ui.ctx()), "No");
+    frame_of(|ui| app.show_delete_question(ui.ctx()), &ctx, click_in(no));
+
+    assert!(app.link(85).is_some(), "the connection stays open");
+    assert!(
+        store(&app)
+            .profiles()
+            .expect("profiles")
+            .iter()
+            .any(|profile| profile.id == Some(85)),
+        "and the profile stays saved"
+    );
+    assert!(
+        texts(|ui| app.show_delete_question(ui.ctx()))
+            .iter()
+            .all(|shown| shown != "Yes"),
+        "the question is over"
+    );
+}
+
+// Disconnect on a profile in the tree closes that connection and no other: closing the one the
+// user is not looking at drops the query running there.
+#[test]
+fn disconnecting_a_profile_in_the_tree_closes_only_its_link() {
+    let (mut app, workers) = app_on_test_workers();
+    let (sent_shop, _events_shop) = connect(
+        &mut app,
+        &workers,
+        profile(Some(86), "", "shop", Environment::Test, false),
+        "shop",
+    );
+    let (sent_orders, _events_orders) = connect(
+        &mut app,
+        &workers,
+        profile(Some(87), "", "orders", Environment::Test, false),
+        "reporting",
+    );
+
+    app.apply_tree_action(TreeAction::Disconnect(86));
+
+    assert!(app.link(86).is_none(), "the profile is closed");
+    assert!(app.link(87).is_some(), "the other connection stays open");
+    assert!(
+        disconnect_sent(&sent_shop),
+        "its thread is asked to hang up"
+    );
+    assert!(!disconnect_sent(&sent_orders), "and no other thread");
+}
+
+// the object tree hangs under its own profile: a table clicked there gets a tab that runs on that
+// connection, not on the one the tab on screen belongs to.
+#[test]
+fn a_table_opened_in_a_tree_runs_on_the_connection_it_hangs_under() {
+    let (mut app, workers) = app_on_test_workers();
+    let (sent_shop, _events_shop) = connect(
+        &mut app,
+        &workers,
+        profile(Some(88), "", "shop", Environment::Test, false),
+        "shop",
+    );
+    let (_sent_orders, _events_orders) = connect(
+        &mut app,
+        &workers,
+        profile(Some(89), "", "orders", Environment::Test, false),
+        "reporting",
+    );
+    app.tabs.select(0);
+
+    app.apply_tree_action(TreeAction::Explorer {
+        profile_id: 88,
+        action: ExplorerAction::OpenTable {
+            database: "shop".to_owned(),
+            schema: "dbo".to_owned(),
+            name: "orders".to_owned(),
+        },
+    });
+
+    assert_eq!(
+        app.tabs.active().profile_id,
+        Some(88),
+        "the tab belongs to the connection the tree hangs under"
+    );
+    let (sql, _) = sent_execute(&sent_shop);
+    assert!(
+        sql.contains("[shop].[dbo].[orders]"),
+        "and its query runs there: {sql}"
+    );
+}
+
+// the bar's database is a choice of the databases that connection listed: picking one moves that
+// connection, and a list taken from another connection offers databases that server does not have.
+#[test]
+fn the_bar_lists_the_databases_of_its_connection_and_switches_to_the_one_picked() {
+    let (mut app, workers) = app_on_test_workers();
+    let (sent, events) = connect(
+        &mut app,
+        &workers,
+        stored_profile(Environment::Test, false),
+        "master",
+    );
+    let request_id = sent
+        .try_iter()
+        .find_map(|command| match command {
+            Command::Explore {
+                request_id,
+                node: Node::Databases,
+            } => Some(request_id),
+            _ => None,
+        })
+        .expect("the tree asks for the databases");
+    events
+        .send(Event::Explored {
+            request_id,
+            node: Node::Databases,
+            items: vec![item("master"), item("reporting")],
+        })
+        .unwrap();
+    app.drain_events();
+
+    let ctx = egui::Context::default();
+    let current = text_center(&ctx, |ui| app.show_connection(ui), "master");
+    frame_of(|ui| app.show_connection(ui), &ctx, click_in(current));
+    let entry = text_center(&ctx, |ui| app.show_connection(ui), "reporting");
+    frame_of(|ui| app.show_connection(ui), &ctx, click_in(entry));
+
+    assert!(
+        sent.try_iter().any(|command| matches!(
+            &command,
+            Command::UseDatabase(database) if database == "reporting"
+        )),
+        "the picked database goes to that connection"
+    );
+}
+
+// Ctrl+T opens a tab on the connection the tab on screen runs on: a new tab bound to no connection,
+// or to another one, runs its queries somewhere else.
+#[test]
+fn ctrl_t_opens_a_tab_bound_to_the_connection_of_the_tab_it_comes_from() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    connect_to(&mut app, "example.test", "master");
+    let before = app.tabs.saved().len();
+
+    let ctx = egui::Context::default();
+    frame_of(
+        |ui| {
+            app.show_editor(ui);
+        },
+        &ctx,
+        vec![egui::Event::Key {
+            key: egui::Key::T,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL,
+        }],
+    );
+
+    assert_eq!(app.tabs.saved().len(), before + 1, "a tab of its own");
+    assert_eq!(
+        app.tabs.active().profile_id,
+        Some(STORED_PROFILE),
+        "bound to the connection of the tab Ctrl+T came from"
+    );
+}
