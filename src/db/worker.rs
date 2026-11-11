@@ -180,7 +180,7 @@ enum Slot {
     /// No connection: none was opened, the UI closed it, or it could not reopen.
     Closed,
     /// A connection commands run on.
-    Open(Connection),
+    Open(Box<Connection>),
     /// A connection whose socket broke: its settings and last known database, which the next
     /// command that needs the server reopens it with.
     Lost {
@@ -193,7 +193,7 @@ impl Slot {
     /// The open connection, if there is one.
     fn open(&mut self) -> Option<&mut Connection> {
         match self {
-            Slot::Open(connection) => Some(connection),
+            Slot::Open(connection) => Some(connection.as_mut()),
             Slot::Closed | Slot::Lost { .. } => None,
         }
     }
@@ -201,7 +201,7 @@ impl Slot {
     /// The open connection taken out of the slot, which is left closed.
     fn take(&mut self) -> Option<Connection> {
         match std::mem::replace(self, Slot::Closed) {
-            Slot::Open(connection) => Some(connection),
+            Slot::Open(connection) => Some(*connection),
             other => {
                 *self = other;
                 None
@@ -287,7 +287,7 @@ async fn revive(slot: &mut Slot, connect_timeout: Duration, uplink: Uplink<'_>) 
     // `Connected` makes the UI forget the confirm-before-write settings of the database it was in;
     // the context it is told after it reads them back, so it is told even when nothing moved.
     let kept = report_context(&mut reopened, uplink).await;
-    *slot = Slot::Open(reopened);
+    *slot = Slot::Open(Box::new(reopened));
     if kept { Revived::Ready } else { Revived::Gone }
 }
 
@@ -305,7 +305,7 @@ async fn checked(slot: &mut Slot, message: String) -> String {
             format!("{message}; {LOST}")
         }
         _ => {
-            *slot = Slot::Open(connection);
+            *slot = Slot::Open(Box::new(connection));
             message
         }
     }
@@ -369,7 +369,7 @@ async fn handle(
                         context: None,
                     };
                     let kept = report_context(&mut opened, uplink).await;
-                    *slot = Slot::Open(opened);
+                    *slot = Slot::Open(Box::new(opened));
                     kept
                 }
                 Ok(Err(e)) => uplink.send(Event::ConnectFailed {
@@ -449,7 +449,7 @@ async fn handle(
             Some(mut connection) => match use_database(&mut connection, &database).await {
                 Ok(()) => {
                     let kept = report_context(&mut connection, uplink).await;
-                    *slot = Slot::Open(connection);
+                    *slot = Slot::Open(Box::new(connection));
                     kept
                 }
                 Err(error) if loses_connection(&error) => {
@@ -460,7 +460,7 @@ async fn handle(
                     })
                 }
                 Err(error) => {
-                    *slot = Slot::Open(connection);
+                    *slot = Slot::Open(Box::new(connection));
                     uplink.send(Event::UseFailed {
                         database,
                         message: error.to_string(),
@@ -561,7 +561,7 @@ async fn query(
         check_estimated_script(&sql).err()
     };
     if let Some(refused) = refused {
-        *slot = Slot::Open(open);
+        *slot = Slot::Open(Box::new(open));
         return uplink.send(Event::QueryFailed {
             query_id,
             message: refused.to_string(),
@@ -571,7 +571,7 @@ async fn query(
         Ended::Gone => false,
         Ended::Reported => {
             let kept = report_context(&mut open, uplink).await;
-            *slot = Slot::Open(open);
+            *slot = Slot::Open(Box::new(open));
             kept
         }
         Ended::Cancelled => {
@@ -649,7 +649,7 @@ async fn reconnect_after_cancel(
     // The UI already knows the database it was in: only a move is news to it.
     reopened.context = context;
     let kept = report_context(&mut reopened, uplink).await;
-    *slot = Slot::Open(reopened);
+    *slot = Slot::Open(Box::new(reopened));
     kept
 }
 

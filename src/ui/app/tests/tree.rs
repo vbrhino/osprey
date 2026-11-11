@@ -1,5 +1,70 @@
 use super::*;
 
+// a lost connection reopens inside the next run, which says `Connected` ahead of its rows: a UI that
+// ended the running tab on it loses the rows, and one that kept its tree lists what the dropped
+// session had loaded.
+#[test]
+fn a_connection_reopened_inside_a_run_reloads_the_tree_and_keeps_the_run() {
+    let (mut app, workers) = app_on_test_workers();
+    let (sent, events) = connect(
+        &mut app,
+        &workers,
+        stored_profile(Environment::Test, false),
+        "master",
+    );
+    sent.try_iter().for_each(drop);
+    app.run("SELECT 1".to_owned());
+    let query_id = sent
+        .try_iter()
+        .find_map(|command| match command {
+            Command::Execute { query_id, .. } => Some(query_id),
+            _ => None,
+        })
+        .expect("the run goes out");
+
+    for event in [
+        Event::Connected {
+            server: SERVER.to_owned(),
+        },
+        Event::ContextChanged(test_key("master")),
+        Event::ResultStarted {
+            query_id,
+            set_index: 0,
+            columns: columns(1),
+        },
+        Event::Rows {
+            query_id,
+            set_index: 0,
+            rows: chunk(1, 1, "1"),
+        },
+        Event::QueryDone {
+            query_id,
+            elapsed: Duration::ZERO,
+            total_rows: 1,
+        },
+    ] {
+        events.send(event).unwrap();
+    }
+    app.drain_events();
+
+    assert!(
+        sent.try_iter().any(|command| matches!(
+            command,
+            Command::Explore {
+                node: Node::Databases,
+                ..
+            }
+        )),
+        "the tree asks the reopened connection for its databases"
+    );
+    let done = Status::Done {
+        rows: 1,
+        elapsed: Duration::ZERO,
+    };
+    assert_eq!(link(&app).session.status, done);
+    assert_eq!(app.tabs.active().status, done, "the tab keeps its run");
+}
+
 // a query asked for on a profile that is not open has to run on that profile: a tab bound to no
 // connection, or to the one that was on screen, puts its rows somewhere else.
 #[test]
