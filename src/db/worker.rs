@@ -29,6 +29,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const CANCEL_POLL: Duration = Duration::from_millis(50);
 /// What the UI is told about a query it cancelled itself.
 const CANCELLED: &str = "cancelled";
+/// What a failed query adds when its connection did not survive the failure.
+const LOST: &str = "the connection was lost";
 /// Opens the backstop transaction a read-only connection runs its batches in.
 const BEGIN_TRANSACTION: &str = "BEGIN TRANSACTION";
 /// Closes that transaction again, undoing whatever the batches did to it.
@@ -386,6 +388,9 @@ async fn query(
         Ended::Cancelled => {
             reconnect_after_cancel(connection, open, query_id, connect_timeout, uplink).await
         }
+        // `open` and its socket are dropped here: a client out of step with the server would fail
+        // every later query. Closing the session also rolls back the backstop transaction.
+        Ended::Lost => uplink.send(Event::Disconnected),
     }
 }
 
@@ -585,6 +590,9 @@ enum Ended {
     Reported,
     /// The UI cancelled it: the stream and the client are gone, so the connection has to reopen.
     Cancelled,
+    /// Its failure is reported, and the socket broke or the server's answer could not be read: the
+    /// client is out of step with the server and has to go.
+    Lost,
     /// The UI went away; the DB thread ends.
     Gone,
 }
@@ -629,8 +637,10 @@ async fn execute(
     let mut xml = Vec::new();
     let mut failed: Option<String> = None;
     let mut cancelled = false;
+    let mut lost = false;
 
     if guarded && let Err(error) = drain(&mut connection.client, BEGIN_TRANSACTION).await {
+        lost = loses_connection(&error);
         failed = Some(error.to_string());
     }
 
@@ -644,7 +654,10 @@ async fn execute(
     {
         match drain(&mut connection.client, on).await {
             Ok(()) => asked = true,
-            Err(error) => failed = Some(error.to_string()),
+            Err(error) => {
+                lost = loses_connection(&error);
+                failed = Some(error.to_string());
+            }
         }
     }
 
@@ -667,6 +680,11 @@ async fn execute(
                     cancelled = true;
                     break;
                 }
+                Err(QueryError::Driver(error)) if loses_connection(&error) => {
+                    lost = true;
+                    failed = Some(error.to_string());
+                    break;
+                }
                 Err(e) => {
                     failed = Some(e.to_string());
                     break;
@@ -679,12 +697,15 @@ async fn execute(
     // the server answers a batch with a plan instead of running it, so a rollback that came first
     // would never roll back. Also after a batch that failed, and after a script that never ran
     // because its plan request or its transaction failed to open. A cancelled query is not asked to
-    // undo it: its connection, and with it its settings, is already on its way out.
+    // undo it, nor is a query whose connection is lost: its connection, and with it its settings,
+    // is already on its way out.
     if !cancelled
+        && !lost
         && asked
         && let Some((_, off)) = request
         && let Err(error) = drain(&mut connection.client, off).await
     {
+        lost = loses_connection(&error);
         failed = Some(match failed {
             Some(message) => {
                 format!("{message}; the plan request could not be turned off: {error}")
@@ -696,11 +717,14 @@ async fn execute(
     // Also after a batch that failed with the transaction still open, and after a batch that never
     // ran because opening it failed. A rollback that itself failed says the session may still hold
     // an open transaction, so it is told whatever else already went wrong. A cancelled query is not
-    // asked to roll back: its connection is already on its way out.
+    // asked to roll back, nor is a query whose connection is lost: its connection is already on its
+    // way out.
     if !cancelled
+        && !lost
         && guarded
         && let Err(error) = drain(&mut connection.client, ROLLBACK_TRANSACTION).await
     {
+        lost = loses_connection(&error);
         failed = Some(match failed {
             Some(message) => format!("{message}; the rollback failed too: {error}"),
             None => error.to_string(),
@@ -718,6 +742,10 @@ async fn execute(
         return Ended::Gone;
     }
     let ended = match failed {
+        Some(message) if lost => Event::QueryFailed {
+            query_id,
+            message: format!("{message}; {LOST}"),
+        },
         Some(message) => Event::QueryFailed { query_id, message },
         None => Event::QueryDone {
             query_id,
@@ -725,11 +753,24 @@ async fn execute(
             total_rows,
         },
     };
-    if uplink.send(ended) {
-        Ended::Reported
-    } else {
+    if !uplink.send(ended) {
         Ended::Gone
+    } else if lost {
+        Ended::Lost
+    } else {
+        Ended::Reported
     }
+}
+
+/// Whether a driver error leaves the client out of step with the server: the socket broke, or the
+/// server's answer could not be read. A server error, such as a failed statement, leaves it in step.
+fn loses_connection(error: &tiberius::error::Error) -> bool {
+    matches!(
+        error,
+        tiberius::error::Error::Io { .. }
+            | tiberius::error::Error::Protocol(_)
+            | tiberius::error::Error::Tls(_)
+    )
 }
 
 /// Runs a batch whose result the UI never sees, reading its stream to the end so the next query can
@@ -1266,5 +1307,30 @@ mod tests {
             QueryError::from(CapacityError).to_string(),
             "result too large"
         );
+    }
+
+    // A broken socket or an unreadable answer kept as "in step" leaves a dead client in its slot; a
+    // value the driver could not convert counted as lost drops a healthy connection. A server error
+    // cannot be built outside tiberius: the live tests that run on after a failed batch pin it.
+    #[test]
+    fn only_a_broken_socket_or_answer_loses_the_connection() {
+        use tiberius::error::Error;
+        for lost in [
+            Error::Io {
+                kind: std::io::ErrorKind::UnexpectedEof,
+                message: "eof".to_owned(),
+            },
+            Error::Protocol("header: invalid packet type: 255".into()),
+            Error::Tls("handshake".to_owned()),
+        ] {
+            assert!(loses_connection(&lost), "{lost}");
+        }
+        for kept in [
+            Error::Conversion("not an int".into()),
+            Error::Encoding("unknown collation".into()),
+            Error::Utf16,
+        ] {
+            assert!(!loses_connection(&kept), "{kept}");
+        }
     }
 }
