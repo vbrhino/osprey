@@ -41,3 +41,4 @@ As a user who does not write Elasticsearch DSL, I want a search box and filter c
 - 2026-11-11 `1-requirement` — card written from the owner's request of 2026-11-11 evening (dummy-proof Elasticsearch search, server health, easy install).
 - 2026-11-11 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
+- 2026-11-11 21:27 kanban-flow: implement on sonnet
