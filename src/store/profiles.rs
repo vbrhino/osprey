@@ -8,6 +8,9 @@ use rusqlite::{Row, params};
 use crate::conn::config::ConnConfig;
 use crate::store::db::{Store, StoreError};
 
+/// The kind of datasource a profile points at: it lives with the other engines in `crate::engine`.
+pub use crate::engine::Kind;
+
 /// The environment a profile points at; the UI colours its connection bar by it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, PartialOrd, Ord, Hash)]
 pub enum Environment {
@@ -50,35 +53,6 @@ impl Environment {
         Environment::ALL
             .into_iter()
             .find(|environment| environment.label() == label)
-    }
-}
-
-/// The kind of datasource a profile points at.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
-pub enum Kind {
-    /// A SQL Server database.
-    #[default]
-    Mssql,
-    /// A Redis server.
-    Redis,
-}
-
-impl Kind {
-    /// The label the kind is stored and shown under.
-    pub fn label(self) -> &'static str {
-        match self {
-            Kind::Mssql => "mssql",
-            Kind::Redis => "redis",
-        }
-    }
-
-    /// The kind a label names, None when this build does not know it.
-    pub fn parse(label: &str) -> Option<Self> {
-        match label {
-            "mssql" => Some(Kind::Mssql),
-            "redis" => Some(Kind::Redis),
-            _ => None,
-        }
     }
 }
 

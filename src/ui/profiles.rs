@@ -17,12 +17,6 @@ const NEW_CONNECTION: &str = "New connection";
 /// The form of a profile that is already in the store.
 const EDIT_CONNECTION: &str = "Edit connection";
 
-/// The kind a SQL Server profile is shown as.
-const MSSQL: &str = "SQL Server";
-
-/// The kind a Redis profile is shown as.
-const REDIS: &str = "Redis";
-
 /// The button that hands the pill colour back to the environment.
 const DEFAULT_COLOUR: &str = "Default";
 
@@ -123,10 +117,11 @@ impl ProfileForm {
                 ui.label("Kind");
                 let previous = self.profile.kind;
                 egui::ComboBox::from_id_salt("profile-kind")
-                    .selected_text(kind_label(self.profile.kind))
+                    .selected_text(self.profile.kind.display())
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.profile.kind, Kind::Mssql, MSSQL);
-                        ui.selectable_value(&mut self.profile.kind, Kind::Redis, REDIS);
+                        for kind in Kind::ALL {
+                            ui.selectable_value(&mut self.profile.kind, kind, kind.display());
+                        }
                     });
                 if self.profile.kind != previous {
                     self.profile.cfg.port =
@@ -250,29 +245,13 @@ impl ProfileForm {
     }
 }
 
-/// The port a profile of this kind starts on.
-fn default_port(kind: Kind) -> u16 {
-    match kind {
-        Kind::Mssql => 1433,
-        Kind::Redis => 6379,
-    }
-}
-
 /// The port after a switch to `to`: the new kind's default while the port still was the old kind's,
 /// the typed port once the user put a number there themselves.
 fn switched_port(port: u16, from: Kind, to: Kind) -> u16 {
-    if port == default_port(from) {
-        default_port(to)
+    if port == from.default_port() {
+        to.default_port()
     } else {
         port
-    }
-}
-
-/// The kind as the form names it.
-fn kind_label(kind: Kind) -> &'static str {
-    match kind {
-        Kind::Mssql => MSSQL,
-        Kind::Redis => REDIS,
     }
 }
 
@@ -359,6 +338,12 @@ fn validate_redis(cfg: &ConnConfig) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the form names a SQL Server profile: the button its Kind selector is clicked by.
+    const MSSQL: &str = "SQL Server";
+
+    /// What the form names a Redis profile.
+    const REDIS: &str = "Redis";
 
     /// A profile as the form gets it: pointing at a server nobody is on.
     fn profile(folder: &str, name: &str, environment: Environment) -> Profile {
