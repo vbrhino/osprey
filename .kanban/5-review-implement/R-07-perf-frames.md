@@ -45,3 +45,4 @@ As the owner, I want frame times of the heavy widgets measured, so that the UI s
 - 2026-11-11 overseer: tier pinned to sonnet (owner: Claude takes what the local model is not expected to do).
 - 2026-11-11 10:16 kanban-flow: implement on sonnet
 - 2026-11-11 10:32 kanban-flow: STOPPED for the overseer: rework round 3 ended without a report
+- 2026-11-11 overseer: merged by hand (test-coverage finding was out of card scope: overseer added [[example]] test = true for perf_core and perf_frames); build green.

@@ -45,3 +45,4 @@ As a user, I want search hits, aggregations and cat listings as tables, so that 
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-11 10:32 kanban-flow: implement on local
 - 2026-11-11 11:07 kanban-flow: STOPPED for the overseer: merge conflict
+- 2026-11-11 overseer: merged by hand (es/mod.rs conflict, both sides added a pub mod); build green.

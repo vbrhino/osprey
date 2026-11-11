@@ -30,5 +30,13 @@ egui_kittest = { version = "=0.37.0", features = ["eframe", "snapshot", "wgpu"] 
 name = "bench_ingest"
 test = true
 
+[[example]]
+name = "perf_core"
+test = true
+
+[[example]]
+name = "perf_frames"
+test = true
+
 [profile.release]
 debug = 1
