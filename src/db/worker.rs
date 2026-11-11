@@ -37,6 +37,8 @@ const RECONNECT_FAILED: &str = "reconnecting failed";
 const CONNECT_TIMED_OUT: &str = "connect timeout";
 /// What a health poll says while the connection waits to be reopened by the next run.
 const HEALTH_LOST: &str = "the connection was lost";
+/// Asks a connection whose fixed read failed whether it still answers.
+const ALIVE_QUERY: &str = "SELECT 1";
 /// Opens the backstop transaction a read-only connection runs its batches in.
 const BEGIN_TRANSACTION: &str = "BEGIN TRANSACTION";
 /// Closes that transaction again, undoing whatever the batches did to it.
@@ -289,6 +291,26 @@ async fn revive(slot: &mut Slot, connect_timeout: Duration, uplink: Uplink<'_>) 
     if kept { Revived::Ready } else { Revived::Gone }
 }
 
+/// `message`, the failure of a fixed read on the open connection, after a look at whether that
+/// connection survived it. The reads of the catalog and the health report fail as text, which says
+/// nothing of the socket; a client whose socket broke would fail every later command, so one round
+/// trip asks, and a connection that did not answer it is marked lost.
+async fn checked(slot: &mut Slot, message: String) -> String {
+    let Some(mut connection) = slot.take() else {
+        return message;
+    };
+    match drain(&mut connection.client, ALIVE_QUERY).await {
+        Err(error) if loses_connection(&error) => {
+            slot.lose(connection);
+            format!("{message}; {LOST}")
+        }
+        _ => {
+            *slot = Slot::Open(connection);
+            message
+        }
+    }
+}
+
 /// Opens a connection with `config` and `USE`s into `database`; the server's version line comes
 /// with it. A database it cannot open is no failure of the connection: the context query that
 /// follows names the one it landed in.
@@ -413,7 +435,7 @@ async fn handle(
                     Err(message) => Event::ExploreFailed {
                         request_id,
                         node,
-                        message,
+                        message: checked(slot, message).await,
                     },
                 };
                 uplink.send(answer)
@@ -466,7 +488,7 @@ async fn handle(
                         Ok(text) => Event::Definition { request_id, text },
                         Err(message) => Event::DefinitionFailed {
                             request_id,
-                            message,
+                            message: checked(slot, message).await,
                         },
                     };
                 uplink.send(answer)
@@ -481,7 +503,10 @@ async fn handle(
             }),
             Some(connection) => match catalog::catalog(&mut connection.client, &database).await {
                 Ok(objects) => uplink.send(Event::Catalog { database, objects }),
-                Err(message) => uplink.send(Event::UseFailed { database, message }),
+                Err(message) => {
+                    let message = checked(slot, message).await;
+                    uplink.send(Event::UseFailed { database, message })
+                }
             },
         },
         // Fixed reads like the catalog queries: outside the read-only gate, no context query after.
@@ -491,7 +516,7 @@ async fn handle(
             Slot::Open(connection) => {
                 uplink.send(match health::read(&mut connection.client).await {
                     Ok(health) => Event::Health(health),
-                    Err(message) => Event::HealthFailed(message),
+                    Err(message) => Event::HealthFailed(checked(slot, message).await),
                 })
             }
         },
