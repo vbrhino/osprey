@@ -232,6 +232,38 @@ mod tests {
         assert_eq!(titles, ["Shards", "Allocation explain", "Indices", "Nodes"]);
     }
 
+    // the card names what each script shows; an edited path, `h=` column or lost `format=json` would
+    // leave the titles intact and the grid without state, settings, heap or disk.
+    #[test]
+    fn the_elasticsearch_scripts_request_what_the_card_names() {
+        let requests: Vec<Vec<String>> = load(Kind::Elastic, None)
+            .iter()
+            .map(|d| {
+                crate::es::console::parse_console(&d.text)
+                    .expect("a console script")
+                    .into_iter()
+                    .map(|r| r.path)
+                    .collect()
+            })
+            .collect();
+        let [shards, explain, indices, nodes] = &requests[..] else {
+            panic!("four scripts: {requests:?}");
+        };
+        assert!(shards[0].starts_with("/_cat/shards?format=json") && shards[0].contains("state"));
+        assert_eq!(explain, &["/_cluster/allocation/explain"]);
+        assert!(indices[0].starts_with("/_cat/indices?format=json"));
+        for column in ["pri", "rep", "docs.count", "store.size"] {
+            assert!(indices[0].contains(column), "{column}");
+        }
+        for setting in ["number_of_shards", "number_of_replicas", "refresh_interval"] {
+            assert!(indices[1].starts_with("/_all/_settings/") && indices[1].contains(setting));
+        }
+        assert!(nodes[0].starts_with("/_cat/nodes?format=json"));
+        for column in ["heap.percent", "disk.used_percent"] {
+            assert!(nodes[0].contains(column), "{column}");
+        }
+    }
+
     // a user script without a header still needs a name in the palette: an empty title gives a row
     // reading `Diagnostics: ` that nobody can tell apart.
     #[test]

@@ -1063,6 +1063,38 @@ mod tests {
         );
     }
 
+    // The healthy cluster's 400 from allocation explain reaches the grid as one message row and the
+    // query is done; wiring the check after `success_json` would make it a QueryFailed.
+    #[test]
+    fn explain_without_unassigned_shards_ends_the_query_with_a_message() {
+        let (worker, seen) = connected(vec![(
+            400,
+            r#"{"error":{"type":"illegal_argument_exception","reason":"There are no unassigned shards in this cluster."},"status":400}"#,
+        )]);
+        worker
+            .commands
+            .send(EsCommand::Execute {
+                query_id: 6,
+                script: "GET /_cluster/allocation/explain".to_owned(),
+                allow_write: false,
+            })
+            .unwrap();
+        let events = events_until(&worker, ended);
+        assert!(
+            matches!(&events[..], [
+                Event::ResultStarted { set_index: 0, .. },
+                Event::Rows { rows, .. },
+                Event::QueryDone { total_rows: 1, .. },
+            ] if rows.cell(0, 0) == Some("No unassigned shards: nothing to explain.")),
+            "{events:?}"
+        );
+        assert!(
+            seen.recv_timeout(ANSWER_WITHIN)
+                .unwrap()
+                .starts_with("GET /_cluster/allocation/explain ")
+        );
+    }
+
     // An error body that is not Elasticsearch's JSON (a proxy's HTML page) still has to say something:
     // the status and the start of the body, cut on a character boundary.
     #[test]
