@@ -17,6 +17,8 @@ use crate::ai::runner::{AiCommand, AiEvent, AiHandle};
 use crate::ai::tasks::Task;
 use crate::conn::config::{ConnConfig, DbKey};
 use crate::db::catalog::{Item, Node, ObjectKind};
+use crate::kv::protocol::KvCommand;
+use crate::kv::worker::KvHandle;
 use crate::model::result::{ColumnMeta, ResultSet};
 use crate::store::ai::AiProvider;
 use crate::store::profiles::Profile;
@@ -26,6 +28,7 @@ use crate::ui::conn_tree::TreeAction;
 use crate::ui::explorer::{Explorer, ExplorerAction};
 use crate::ui::history::HistoryAction;
 use crate::ui::icons;
+use crate::ui::key_tree::KeyTree;
 use crate::ui::profiles::{environment_color, profile_color};
 use crate::ui::run_gate::ConfirmKind;
 use crate::ui::session::{Session, Status};
@@ -125,6 +128,9 @@ fn seed_password(id: i64, password: &str) {
 /// What a fake worker answers with: the commands it was sent, and the channel to answer on.
 type WorkerEnds = (Receiver<Command>, Sender<Event>);
 
+/// What a fake Redis worker answers with: the commands it was sent, and the channel to answer on.
+type KvEnds = (Receiver<KvCommand>, Sender<Event>);
+
 /// The fake workers an app spawns: it hands a new one to every connection the app opens, so a test
 /// can watch two connections run side by side.
 #[derive(Default)]
@@ -168,12 +174,99 @@ fn app_on_workers(store: Option<Store>, store_error: Option<String>) -> (App, Wo
     let workers = Workers::default();
     let mut app = App::with_worker(
         queued_spawner(&workers),
+        dead_kv_spawner(),
         ai_without_a_thread(),
         store,
         store_error,
     );
     app.keychain = fake_keychain();
     (app, workers)
+}
+
+/// The fake Redis workers an app spawns: it hands a new one to every Redis connection the app opens.
+#[derive(Default)]
+struct KvWorkers(Arc<Mutex<VecDeque<KvEnds>>>);
+
+impl KvWorkers {
+    /// The ends of the connection the app opened last; None when it opened none.
+    fn last(&self) -> Option<KvEnds> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop_front()
+    }
+}
+
+/// A spawner that queues the ends of every Redis thread the app starts.
+fn queued_kv_spawner(workers: &KvWorkers) -> Box<dyn FnMut() -> KvHandle> {
+    let queue = Arc::clone(&workers.0);
+    Box::new(move || {
+        let (commands, sent) = mpsc::channel();
+        let (events, received) = mpsc::channel();
+        queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push_back((sent, events));
+        KvHandle {
+            commands,
+            events: received,
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    })
+}
+
+/// A spawner whose Redis thread is not there: its commands go nowhere. SQL tests never ask for one.
+fn dead_kv_spawner() -> Box<dyn FnMut() -> KvHandle> {
+    Box::new(|| {
+        let (commands, sent) = mpsc::channel();
+        let (events, received) = mpsc::channel();
+        drop((sent, events));
+        KvHandle {
+            commands,
+            events: received,
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    })
+}
+
+/// An app that opens every Redis connection it makes on a fake Redis thread of its own, on a store
+/// of its own.
+fn app_on_kv_workers() -> (App, KvWorkers) {
+    app_on_kv_worker_store(
+        Some(Store::open_in_memory().expect("in memory store")),
+        None,
+    )
+}
+
+/// An app on `store` whose Redis connections each get a fake Redis thread of their own.
+fn app_on_kv_worker_store(store: Option<Store>, store_error: Option<String>) -> (App, KvWorkers) {
+    if let Some(store) = store.as_ref() {
+        seed_stored_profile(store);
+    }
+    let workers = KvWorkers::default();
+    let mut app = App::with_worker(
+        dead_spawner(),
+        queued_kv_spawner(&workers),
+        ai_without_a_thread(),
+        store,
+        store_error,
+    );
+    app.keychain = fake_keychain();
+    (app, workers)
+}
+
+/// A spawner whose DB thread is not there: its commands go nowhere.
+fn dead_spawner() -> Box<dyn FnMut() -> WorkerHandle> {
+    Box::new(|| {
+        let (commands, sent) = mpsc::channel();
+        let (events, received) = mpsc::channel();
+        drop((sent, events));
+        WorkerHandle {
+            commands,
+            events: received,
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    })
 }
 
 /// Saves the profile a test app connects from, so the tree offers it; a store that already holds
@@ -256,6 +349,7 @@ fn new_link(handle: WorkerHandle, profile: Profile) -> Link {
         backend: Backend::Sql(handle),
         session: Session::default(),
         explorer: Explorer::new(),
+        keys: KeyTree::new(),
         favorites: BTreeMap::new(),
         confirm_writes: BTreeMap::new(),
         catalog: HashMap::new(),
@@ -735,6 +829,7 @@ mod export;
 mod gate;
 mod panels;
 mod plan;
+mod redis;
 mod run;
 mod sort;
 mod table_tabs;

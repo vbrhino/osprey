@@ -79,9 +79,10 @@ impl App {
             return false;
         };
         self.link(profile_id).is_some_and(|link| link.is_kv())
-            || self.profiles.iter().any(|profile| {
-                profile.id == Some(profile_id) && profile.kind == Kind::Redis
-            })
+            || self
+                .profiles
+                .iter()
+                .any(|profile| profile.id == Some(profile_id) && profile.kind == Kind::Redis)
     }
 
     /// Brings the `active` mirror up to date with the tab on screen and returns the connection that
@@ -261,10 +262,12 @@ impl App {
     /// which ends the query it was running in its session and in the tab that ran it. A Redis link
     /// takes no SQL command.
     pub(super) fn send_to(&mut self, profile_id: i64, command: Command) {
-        let stopped = self.link_mut(profile_id).is_some_and(|link| match &link.backend {
-            Backend::Sql(handle) => handle.commands.send(command).is_err(),
-            Backend::Kv(_) => false,
-        });
+        let stopped = self
+            .link_mut(profile_id)
+            .is_some_and(|link| match &link.backend {
+                Backend::Sql(handle) => handle.commands.send(command).is_err(),
+                Backend::Kv(_) => false,
+            });
         if stopped {
             self.thread_stopped(profile_id);
         }
@@ -274,10 +277,12 @@ impl App {
     /// stopped, which ends the query it was running in its session and in the tab that ran it. A SQL
     /// link takes no Redis command.
     pub(super) fn send_kv(&mut self, profile_id: i64, command: KvCommand) {
-        let stopped = self.link_mut(profile_id).is_some_and(|link| match &link.backend {
-            Backend::Kv(handle) => handle.commands.send(command).is_err(),
-            Backend::Sql(_) => false,
-        });
+        let stopped = self
+            .link_mut(profile_id)
+            .is_some_and(|link| match &link.backend {
+                Backend::Kv(handle) => handle.commands.send(command).is_err(),
+                Backend::Sql(_) => false,
+            });
         if stopped {
             self.thread_stopped(profile_id);
         }
@@ -399,7 +404,10 @@ impl App {
             TreeAction::OpenKey { profile_id, key } => {
                 self.open_key_tab(profile_id, &key);
             }
-            TreeAction::Kv { profile_id, command } => self.send_kv(profile_id, command),
+            TreeAction::Kv {
+                profile_id,
+                command,
+            } => self.send_kv(profile_id, command),
         }
     }
     /// The form the tree opened for New, Edit or Duplicate; what it saves goes to the store and its

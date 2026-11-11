@@ -328,11 +328,11 @@ mod tests {
     use super::*;
     use crate::conn::config::ConnConfig;
     use crate::db::catalog::Node;
-    use crate::ui::key_tree::KeyTree;
     use crate::db::protocol::Command;
     use crate::db::worker::WorkerHandle;
     use crate::store::profiles::{Environment, Kind};
     use crate::ui::explorer::Explorer;
+    use crate::ui::key_tree::KeyTree;
     use crate::ui::link::Backend;
     use crate::ui::profiles::environment_color;
     use crate::ui::session::Session;

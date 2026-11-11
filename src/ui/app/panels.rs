@@ -16,8 +16,8 @@ use crate::ui::explorer::ExplorerAction;
 use crate::ui::history::HistoryAction;
 use crate::ui::profiles::profile_color;
 
-use super::{byte_at, cached_objects, editor_caret, named};
 use super::run::NO_PLAN_FOR_REDIS;
+use super::{byte_at, cached_objects, editor_caret, named};
 
 /// Queries the history panel asks the store for; the list is scrolled, never searched.
 pub(super) const HISTORY_LIMIT: usize = 500;

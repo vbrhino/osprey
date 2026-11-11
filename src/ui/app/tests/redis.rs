@@ -1,0 +1,320 @@
+use super::*;
+use crate::ui::app::ai::NO_AI_FOR_REDIS;
+use crate::ui::app::run::NO_PLAN_FOR_REDIS;
+
+/// The Redis profile a test connects: `database` is its index, `read_only` as given.
+fn redis_profile(id: i64, read_only: bool, database: &str) -> Profile {
+    Profile {
+        id: Some(id),
+        folder: String::new(),
+        name: "cache".to_owned(),
+        environment: Environment::Test,
+        ai_local_only: false,
+        cfg: ConnConfig {
+            host: "example.test".to_owned(),
+            port: 6379,
+            database: Some(database.to_owned()),
+            user: String::new(),
+            password: String::new(),
+            trust_cert: false,
+            encrypt: false,
+            read_only,
+        },
+        kind: Kind::Redis,
+        color: None,
+    }
+}
+
+/// The database a Redis connection names itself by: the server as the URL names it, the index as
+/// the database.
+fn redis_key(database: &str) -> DbKey {
+    DbKey {
+        server_name: "redis://example.test:6379".to_owned(),
+        database: database.to_owned(),
+    }
+}
+
+/// Opens a Redis connection for `profile` on a fake Redis thread of its own and lets it report its
+/// server and its database; returns that thread's ends, with the `Connect` already spent.
+fn open_redis(app: &mut App, workers: &KvWorkers, profile: Profile) -> KvEnds {
+    let database = profile.cfg.database.clone().unwrap_or_default();
+    save_profile(app, &profile);
+    app.connect(profile);
+    let (sent, events) = workers
+        .last()
+        .expect("the Redis thread of the new connection");
+    sent.try_iter().for_each(drop);
+    events
+        .send(Event::Connected {
+            server: "Redis 7.2".to_owned(),
+        })
+        .expect("the connected answer");
+    events
+        .send(Event::ContextChanged(redis_key(&database)))
+        .expect("the context answer");
+    app.drain_events();
+    (sent, events)
+}
+
+/// The `Execute` the app sent to its Redis thread: its script and whether it may write.
+fn sent_kv_execute(sent: &Receiver<KvCommand>) -> (String, bool) {
+    sent.try_iter()
+        .find_map(|command| match command {
+            KvCommand::Execute {
+                script,
+                allow_write,
+                ..
+            } => Some((script, allow_write)),
+            _ => None,
+        })
+        .expect("the app sent no Redis run")
+}
+
+/// Whether nothing that runs a script waits on the Redis thread; a scan is not a run.
+fn no_kv_run_sent(sent: &Receiver<KvCommand>) -> bool {
+    sent.try_iter()
+        .all(|command| !matches!(command, KvCommand::Execute { .. }))
+}
+
+/// Whether the connections panel draws a line holding `needle`.
+fn tree_says(app: &mut App, needle: &str) -> bool {
+    texts(|ui| app.show_panels(ui))
+        .iter()
+        .any(|shown| shown.contains(needle))
+}
+
+/// What kind of Redis command this is, for a failure message: `KvCommand` prints no `Debug`,
+/// because one would carry a password.
+fn command_kind(command: &KvCommand) -> &'static str {
+    match command {
+        KvCommand::Connect(_) => "Connect",
+        KvCommand::Execute { .. } => "Execute",
+        KvCommand::Scan { .. } => "Scan",
+        KvCommand::Disconnect => "Disconnect",
+        KvCommand::Shutdown => "Shutdown",
+    }
+}
+
+// A Redis profile runs on a Redis thread, not on a DB thread, and its settings reach that thread
+// as a Redis config: a profile connected with the SQL worker would never connect at all.
+#[test]
+fn a_redis_profile_opens_on_a_redis_thread_with_its_settings() {
+    let (mut app, workers) = app_on_kv_workers();
+    let profile = redis_profile(7, true, "3");
+    save_profile(&mut app, &profile);
+    app.connect(profile);
+
+    let (sent, _events) = workers
+        .last()
+        .expect("a Redis thread for the Redis profile");
+    match sent.try_recv().expect("the connect command") {
+        KvCommand::Connect(cfg) => assert_eq!(
+            (cfg.host.as_str(), cfg.port, cfg.db, cfg.read_only),
+            ("example.test", 6379, 3, true),
+            "the profile's Redis settings"
+        ),
+        other => panic!(
+            "a Redis connection starts with Connect, not a {} command",
+            command_kind(&other)
+        ),
+    }
+}
+
+// A database index the server cannot have is refused before a thread is started, and said under
+// the profile row the user clicked: silently leaving the profile closed would look like a server
+// that is merely slow.
+#[test]
+fn a_bad_database_index_is_said_in_the_tree() {
+    let (mut app, workers) = app_on_kv_workers();
+    let profile = redis_profile(7, true, "99");
+    save_profile(&mut app, &profile);
+    app.connect(profile);
+
+    assert!(
+        app.link_index(7).is_none(),
+        "no connection opened for a database the server cannot have"
+    );
+    assert!(
+        workers.last().is_none(),
+        "a profile that cannot connect gets no thread"
+    );
+    assert!(
+        tree_says(&mut app, "database must be a number from 0 to 15"),
+        "the tree says why the profile did not open"
+    );
+}
+
+// A run in a tab bound to a Redis profile goes to that profile's Redis thread and is filed under
+// the database that thread named: sending it to the SQL worker, or filing it under the SQL name of
+// the same server, would run nothing and log nothing the user would find back.
+#[test]
+fn a_redis_run_goes_to_the_redis_thread_and_into_the_log() {
+    let (mut app, workers) = app_on_kv_workers();
+    let (sent, _events) = open_redis(&mut app, &workers, redis_profile(7, true, "0"));
+
+    app.run("GET a".to_owned());
+
+    let (script, allow_write) = sent_kv_execute(&sent);
+    assert_eq!(script, "GET a");
+    assert!(!allow_write, "a plain run never carries the override");
+    let entries = store(&app)
+        .history(&redis_key("0"), "", 10)
+        .expect("the query log");
+    assert!(
+        entries.iter().any(|entry| entry.sql == "GET a"),
+        "the Redis command is logged under the Redis database: {entries:?}"
+    );
+}
+
+// A write refused by the Redis gate opens the override question on a read-only connection, and
+// only an answered override sends the write with `allow_write`: sending it unasked would write
+// over a connection the user set to read-only.
+#[test]
+fn a_redis_write_on_a_read_only_connection_asks_before_the_override() {
+    let (mut app, workers) = app_on_kv_workers();
+    let (sent, _events) = open_redis(&mut app, &workers, redis_profile(7, true, "0"));
+    link_mut(&mut app).override_on = true;
+
+    app.run("SET a 1".to_owned());
+
+    assert!(no_kv_run_sent(&sent), "the question is asked first");
+    let question = app.confirm.as_ref().expect("the override question");
+    assert_eq!(question.dialog.kind(), ConfirmKind::Override);
+    assert_eq!(
+        question.dialog.sql(),
+        "SET a 1",
+        "the question names the script it was asked for"
+    );
+
+    let ctx = egui::Context::default();
+    frame_of(|ui| app.show_confirm(ui), &ctx, Vec::new());
+    let confirm = text_center(&ctx, |ui| app.show_confirm(ui), "Confirm");
+    frame_of(|ui| app.show_confirm(ui), &ctx, press_and_release(confirm));
+    let (script, allow_write) = sent_kv_execute(&sent);
+    assert_eq!(script, "SET a 1");
+    assert!(allow_write, "the answered override lets this one run write");
+}
+
+// Confirm-before-write is a setting of the database and classifies with the Redis gate: a Redis
+// write on a database that asks for confirmation needs asking, and a read on it does not.
+#[test]
+fn a_redis_write_on_a_confirming_database_asks() {
+    let (mut app, workers) = app_on_kv_workers();
+    let (sent, _events) = open_redis(&mut app, &workers, redis_profile(7, false, "0"));
+    store(&app)
+        .set_confirm_writes(&redis_key("0"), true)
+        .expect("confirm writes on");
+    app.load_confirm_writes(7, &redis_key("0"));
+
+    app.run("DEL a".to_owned());
+
+    assert!(no_kv_run_sent(&sent), "the write waits for an answer");
+    assert_eq!(
+        app.confirm
+            .as_ref()
+            .expect("the write question")
+            .dialog
+            .kind(),
+        ConfirmKind::Write
+    );
+}
+
+// The key tree of an open Redis profile lists what its scan returned, and a click on a key opens a
+// tab running the command for the kind the server reported for that key: a key opened with the
+// wrong command shows nothing, and a key whose kind was never filed falls back to TYPE.
+#[test]
+fn the_key_tree_lists_keys_and_a_click_opens_one_with_its_command() {
+    let (mut app, workers) = app_on_kv_workers();
+    let (sent, events) = open_redis(&mut app, &workers, redis_profile(7, true, "0"));
+    let ctx = egui::Context::default();
+    frame(&mut app, &ctx, Vec::new());
+    match sent
+        .try_iter()
+        .find(|command| matches!(command, KvCommand::Scan { .. }))
+    {
+        Some(KvCommand::Scan { request_id, .. }) => events
+            .send(Event::KeysScanned {
+                request_id,
+                prefix: String::new(),
+                keys: vec![Item {
+                    name: "config".to_owned(),
+                    detail: "hash".to_owned(),
+                }],
+                complete: true,
+            })
+            .expect("the scan answer"),
+        other => panic!(
+            "the key tree asks for a scan, not a {}",
+            other.map_or("nothing", |command| command_kind(&command))
+        ),
+    }
+    app.drain_events();
+
+    let drawn = texts(|ui| app.show_panels(ui));
+    assert!(
+        drawn.iter().any(|shown| shown == "config"),
+        "the key hangs under its profile: {drawn:?}"
+    );
+
+    app.apply_tree_action(TreeAction::OpenKey {
+        profile_id: 7,
+        key: "config".to_owned(),
+    });
+    assert_eq!(
+        app.tabs.active().key.as_deref(),
+        Some("config"),
+        "the key got a tab of its own"
+    );
+    let (script, _) = sent_kv_execute(&sent);
+    assert_eq!(
+        script, "HGETALL config",
+        "a hash key is opened with the command that shows a hash"
+    );
+}
+
+// Explain, the AI panel and the quick search work on SQL objects: on a Redis tab they say they do
+// not apply instead of asking a Redis server for a plan or offering table names.
+#[test]
+fn explain_the_ai_and_the_search_are_off_for_a_redis_tab() {
+    let (mut app, workers) = app_on_kv_workers();
+    let (sent, _events) = open_redis(&mut app, &workers, redis_profile(7, true, "0"));
+
+    app.explain("GET a".to_owned(), false);
+    assert!(
+        no_kv_run_sent(&sent),
+        "a Redis connection is sent no plan request"
+    );
+    assert!(
+        status_says(&mut app, NO_PLAN_FOR_REDIS),
+        "the status line says why nothing ran"
+    );
+
+    let drawn = texts(|ui| app.show_ai_panel(ui));
+    assert!(
+        drawn.iter().any(|shown| shown == NO_AI_FOR_REDIS),
+        "the AI panel says it does not work here: {drawn:?}"
+    );
+
+    let ctx = egui::Context::default();
+    let ctrl_p = vec![
+        egui::Event::Key {
+            key: egui::Key::P,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL,
+        },
+        egui::Event::Key {
+            key: egui::Key::P,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL,
+        },
+    ];
+    let drawn = frame_of(|ui| app.show_search(ui), &ctx, ctrl_p);
+    assert!(
+        !drawn.iter().any(|shown| shown == "table, view, procedure…"),
+        "Ctrl+P opens no object search over a Redis tab: {drawn:?}"
+    );
+}
