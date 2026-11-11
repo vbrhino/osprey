@@ -40,7 +40,7 @@ impl App {
     /// Reads the history of the database queries run in back into the panel; without such a
     /// database there is no list to read.
     pub(super) fn reload_history_of_context(&mut self) {
-        let loaded = match self.session.context.as_ref() {
+        let loaded = match self.link.session.context.as_ref() {
             Some(key) => self.read_history(key),
             None => None,
         };
@@ -54,7 +54,7 @@ impl App {
             .map(|store| store.favorite_tables(server_name))
         {
             Some(Ok(favorites)) => {
-                self.favorites = favorites;
+                self.link.favorites = favorites;
                 self.favorites_error = None;
             }
             Some(Err(error)) => {
@@ -100,6 +100,7 @@ impl App {
     /// the one queries run in.
     fn toggle_favorite(&mut self, database: &str, table: &TableRef) {
         let Some(server_name) = self
+            .link
             .session
             .context
             .as_ref()
@@ -112,6 +113,7 @@ impl App {
             database: database.to_owned(),
         };
         let favorite = !self
+            .link
             .favorites
             .get(database)
             .is_some_and(|tables| tables.contains(table));

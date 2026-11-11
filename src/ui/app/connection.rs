@@ -15,7 +15,7 @@ impl App {
     /// Asks the tree for the databases of the server it is on; the tree marks that node loading,
     /// so a connection costs one catalog query however long it stays open.
     pub(super) fn request_databases(&mut self) {
-        if let Some(command) = self.explorer.request(Node::Databases) {
+        if let Some(command) = self.link.explorer.request(Node::Databases) {
             self.send(command);
         }
     }
@@ -39,7 +39,7 @@ impl App {
         let mut cfg = connected.cfg.clone();
         cfg.password = password;
 
-        self.connected = Some(connected);
+        self.link.profile = Some(connected);
         self.send(Command::Connect(cfg));
     }
     /// Writes the profile, then its password when the form typed one, and shows the list again.

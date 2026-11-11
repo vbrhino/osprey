@@ -98,7 +98,8 @@ impl App {
     /// Whether the profile of the open connection only allows AI providers that run on this
     /// machine: the rule behind both what the panel may list and what a request may use.
     fn ai_local_only(&self) -> bool {
-        self.connected
+        self.link
+            .profile
             .as_ref()
             .is_some_and(|profile| profile.ai_local_only)
     }
@@ -107,13 +108,18 @@ impl App {
     /// failed, its first result set, and the objects of the database queries run in that its SQL
     /// names.
     fn ai_context(&mut self, include_rows: bool) -> AiContext {
-        let environment = self.connected.as_ref().map(|profile| profile.environment);
+        let environment = self
+            .link
+            .profile
+            .as_ref()
+            .map(|profile| profile.environment);
         let read_only = self
-            .connected
+            .link
+            .profile
             .as_ref()
             .is_some_and(|profile| profile.cfg.read_only);
-        let catalog = &self.catalog;
-        let context = self.session.context.as_ref();
+        let catalog = &self.link.catalog;
+        let context = self.link.session.context.as_ref();
         let selected = self.editor_selection;
         let tab = self.tabs.active();
         build(&ContextInput {

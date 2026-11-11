@@ -10,9 +10,9 @@ fn a_query_starts_only_when_connected_and_idle() {
 
     app.run("SELECT 1".to_owned());
     assert!(sent.try_recv().is_err(), "not connected: nothing to run on");
-    assert_eq!(app.session.status, Status::Idle);
+    assert_eq!(app.link.session.status, Status::Idle);
 
-    app.session.server = Some("Microsoft SQL Server 2022".to_owned());
+    app.link.session.server = Some("Microsoft SQL Server 2022".to_owned());
     app.tab = ResultsTab::Set(2);
     app.run("SELECT 1".to_owned());
     let command = sent
@@ -23,7 +23,7 @@ fn a_query_starts_only_when_connected_and_idle() {
     };
     assert_eq!(query_id, 1);
     assert_eq!(sql, "SELECT 1");
-    assert!(app.session.is_running());
+    assert!(app.link.session.is_running());
     assert_eq!(
         app.tab,
         ResultsTab::Set(0),
@@ -45,7 +45,7 @@ fn a_command_to_a_stopped_db_thread_fails_the_query() {
     drop(sent);
 
     connected_query(&mut app, "SELECT 1");
-    assert!(matches!(app.session.status, Status::Failed(_)));
+    assert!(matches!(app.link.session.status, Status::Failed(_)));
 }
 
 // a run whose tab belongs to another connection would run this server's query in that other tab
@@ -59,7 +59,7 @@ fn a_run_in_a_tab_of_another_connection_is_refused() {
         rows: 3,
         elapsed: Duration::from_millis(10),
     };
-    app.session.status = last.clone();
+    app.link.session.status = last.clone();
     app.tabs.add_for(Some(5));
     let history = store(&app)
         .history(&test_key("shop"), "", 10)
@@ -68,7 +68,10 @@ fn a_run_in_a_tab_of_another_connection_is_refused() {
     app.run("SELECT id FROM dbo.orders".to_owned());
 
     assert!(sent.try_recv().is_err(), "nothing goes out");
-    assert_eq!(app.session.status, last, "the session keeps its last query");
+    assert_eq!(
+        app.link.session.status, last,
+        "the session keeps its last query"
+    );
     assert_eq!(
         app.tabs.active().status,
         Status::Idle,
@@ -97,13 +100,16 @@ fn a_plan_request_in_a_tab_of_another_connection_is_refused() {
         rows: 1,
         elapsed: Duration::from_millis(2),
     };
-    app.session.status = last.clone();
+    app.link.session.status = last.clone();
     app.tabs.add_for(Some(5));
 
     app.explain("SELECT id FROM dbo.orders".to_owned(), false);
 
     assert!(no_run_sent(&sent), "no plan request goes out");
-    assert_eq!(app.session.status, last, "the session keeps its last query");
+    assert_eq!(
+        app.link.session.status, last,
+        "the session keeps its last query"
+    );
     assert!(
         names(&texts(|ui| app.show_status(ui)), TAB_OF_ANOTHER_CONNECTION),
         "the refusal is on the status line"
@@ -142,7 +148,7 @@ fn one_drain_hands_over_every_queued_event() {
 
     assert_eq!(app.tabs.active().sets[0].row_count(), 3);
     assert_eq!(
-        app.session.status,
+        app.link.session.status,
         Status::Done {
             rows: 3,
             elapsed: Duration::from_millis(1_500)
@@ -292,7 +298,8 @@ fn on_exit_ends_the_db_thread() {
     eframe::App::on_exit(&mut app, None);
 
     let deadline = Instant::now() + Duration::from_secs(5);
-    while app.worker.commands.send(Command::Disconnect).is_ok() {
+    let Backend::Sql(handle) = &app.link.backend;
+    while handle.commands.send(Command::Disconnect).is_ok() {
         if Instant::now() >= deadline {
             panic!("the DB thread still takes commands after on_exit");
         }

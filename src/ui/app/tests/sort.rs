@@ -42,7 +42,7 @@ fn set_with(cells: &[&str]) -> ResultSet {
 
 /// Hands the query the app is running its rows, the way the DB thread does.
 fn rows_of(app: &mut App, events: &Sender<Event>, set: ResultSet) {
-    let query_id = app.session.query_id;
+    let query_id = app.link.session.query_id;
     events
         .send(Event::ResultStarted {
             query_id,

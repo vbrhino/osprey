@@ -79,7 +79,7 @@ impl App {
         };
         let asking = Asking {
             tab: tab.id,
-            query_id: self.session.query_id,
+            query_id: self.link.session.query_id,
             slot,
             col,
             descending,
@@ -136,7 +136,7 @@ impl App {
         let tab = self.tabs.active();
         if tab.id != asking.tab
             || self.tab != asking.slot
-            || self.session.query_id != asking.query_id
+            || self.link.session.query_id != asking.query_id
         {
             return;
         }
