@@ -1,16 +1,8 @@
----
-id: Q-17
-title: App: connections tree as the side panel
-type: build
-complexity: hard
-depends_on: [Q-15, Q-16]
-reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
----
+# Review brief Q-17 — facet: code-guidelines
 
+You review ONE facet of card Q-17. You do not fix anything; you do not commit.
+
+## The card
 ## Story
 
 As a user, I want to switch between connections and databases from one tree, so that I never go through a connections dialog.
@@ -32,15 +24,17 @@ As a user, I want to switch between connections and databases from one tree, so 
 - [ ] the connection bar's database becomes a ComboBox of that link's databases; choosing one sends `UseDatabase` on that link
 - [ ] Ctrl+T opens a new tab bound to the active tab's profile
 
-## Artifacts
 
-- brief (= plan): `.kanban/briefs/Q-17.md`
-- design: `.kanban/architecture.md`
-- reports: `.kanban/reports/Q-17-*.md`
+## What to judge (only this facet)
 
-## Log
+Judge only this card's commits: `git diff build...HEAD`, against `## Standards` above and the brief's
+Standards section. Idiomatic Rust: borrow instead of clone, no needless `String` allocation on hot paths,
+`match` over chains of `if let`, no dead code, no `#[allow(..)]` to silence clippy.
 
-- 2026-11-10 `1-requirement` — card written from the user's third feedback round (table click opens rows, sort, filter, nicer UI with pills, IntelliJ-style connections tree, Redis as a datasource).
-- 2026-11-10 `2-plan` — brief written by the overseer (plan = brief).
-- 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
-- 2026-11-11 04:47 kanban-flow: implement on local
+## How
+- The change is on this branch: `git log --oneline -5`, `git diff main...HEAD`.
+- You may run `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test -q`.
+
+## Report
+Findings as a short list: file:line — problem — why it matters. Only actionable findings; no praise.
+Then one line exactly: `VERDICT: accept` or `VERDICT: rework` (rework only for real defects in this facet, not taste).
