@@ -3,6 +3,7 @@ id: R-03
 title: Test seam: App::with_env
 type: build
 complexity: standard
+tier: sonnet
 depends_on: [R-02]
 reviews:
   architecture: pending
@@ -44,3 +45,4 @@ As a tester, I want to start the real app on a store and keychain of my choosing
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-11 10:06 kanban-flow: implement on local
 - 2026-11-11 10:13 kanban-flow: STOPPED for the overseer: implement ended rc=1 (no report)
+- 2026-11-11 overseer: local session never started (rc=1); on the critical path, pinned to sonnet; back to 4-implement.
