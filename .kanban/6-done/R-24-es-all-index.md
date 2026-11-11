@@ -5,10 +5,10 @@ type: build
 complexity: mechanical
 depends_on: []
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -25,8 +25,8 @@ As a user, I want `GET /_all/_search` and `GET /_all/_mapping` to work on a read
 
 ## Acceptance criteria
 
-- [ ] a leading `_all` segment counts as an index name: `GET /_all/_search`, `POST /_all/_count`, `GET /_all/_mapping` pass; `POST /_all/_bulk`, `POST /_all/_update_by_query` and `DELETE /_all` stay refused (table tests)
-- [ ] `GET /_all` (index info) passes; `POST /_all` refused
+- [x] a leading `_all` segment counts as an index name: `GET /_all/_search`, `POST /_all/_count`, `GET /_all/_mapping` pass; `POST /_all/_bulk`, `POST /_all/_update_by_query` and `DELETE /_all` stay refused (table tests)
+- [x] `GET /_all` (index info) passes; `POST /_all` refused
 
 ## Artifacts
 
@@ -41,3 +41,4 @@ As a user, I want `GET /_all/_search` and `GET /_all/_mapping` to work on a read
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-11 14:14 kanban-flow: implement on local
 - 2026-11-11 14:18 kanban-flow: facets accept after 1 round(s) on sonnet; merged; functional review: overseer
+- 2026-11-11 14:50 overseer: functional accept — _all as index name → 6-done
