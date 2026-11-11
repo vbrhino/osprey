@@ -79,10 +79,7 @@ enum Loaded {
     /// Asked for under this request id, its answer not seen yet.
     Loading(u64),
     /// The keys the scan returned, and whether it walked the whole keyspace to get them.
-    Ready {
-        keys: Vec<Item>,
-        complete: bool,
-    },
+    Ready { keys: Vec<Item>, complete: bool },
     /// The scan failed and the folder shows that; collapsing and expanding it asks again.
     Failed(String),
 }
@@ -151,14 +148,10 @@ impl KeyTree {
                 prefix,
                 keys,
                 complete,
-            } => self.store(
-                prefix,
-                *request_id,
-                || Loaded::Ready {
-                    keys: keys.clone(),
-                    complete: *complete,
-                },
-            ),
+            } => self.store(prefix, *request_id, || Loaded::Ready {
+                keys: keys.clone(),
+                complete: *complete,
+            }),
             Event::ScanFailed {
                 request_id,
                 prefix,
@@ -280,7 +273,11 @@ fn show_node(
     frame: &mut Frame<'_>,
 ) {
     match node {
-        KeyNode::Folder { name, prefix, count } => {
+        KeyNode::Folder {
+            name,
+            prefix,
+            count,
+        } => {
             let response = egui::CollapsingHeader::new(folder_label(ui, &name, count))
                 .id_salt(("keys", &prefix))
                 .show(ui, |ui| show_level(ui, scans, &prefix, frame));
