@@ -43,3 +43,4 @@ As a user, I want to type requests as in Kibana Dev Tools, so that what I know w
 - 2026-11-11 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-11 10:20 kanban-flow: implement on local
+- 2026-11-11 10:30 kanban-flow: facets accept after 1 round(s) on sonnet; merged; functional review: overseer
