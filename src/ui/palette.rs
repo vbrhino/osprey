@@ -1,6 +1,7 @@
 //! Quick search over the objects of the current database: a few letters, then the object.
 
 use crate::db::catalog::{CatalogObject, MatchIn, ObjectKind, SearchHit, quote_ident};
+use crate::ui::complete::kind_name;
 use crate::ui::icons;
 
 /// Objects the palette lists at most.
@@ -20,6 +21,9 @@ const DIAGNOSTICS: &str = "Diagnostics: ";
 
 /// What the empty search box of the everywhere search says.
 const EVERYWHERE_HINT: &str = "text in a name, column or source — Enter searches";
+
+/// Height the list of hits takes before it scrolls.
+const HITS_HEIGHT: f32 = 400.0;
 
 /// Hits the everywhere search lists at most.
 const HIT_LIMIT: usize = 200;
@@ -45,6 +49,8 @@ struct Everywhere {
     searched: Option<String>,
     /// The places found so far, database by database.
     hits: Vec<SearchHit>,
+    /// Whether hits past [`HIT_LIMIT`] were dropped.
+    truncated: bool,
     /// The databases that could not be searched, with the reason.
     failures: Vec<String>,
     /// The database being searched now; `None` when the search is done or cancelled.
@@ -141,6 +147,7 @@ impl Palette {
         if let Some(search) = self.everywhere.as_mut() {
             search.searched = Some(self.query.trim().to_owned());
             search.hits.clear();
+            search.truncated = false;
             search.failures.clear();
             search.searching = Some(first);
             self.selected = 0;
@@ -157,6 +164,10 @@ impl Palette {
     ) {
         if let Some(search) = self.everywhere.as_mut() {
             search.hits.extend(hits);
+            if search.hits.len() > HIT_LIMIT {
+                search.hits.truncate(HIT_LIMIT);
+                search.truncated = true;
+            }
             search.failures.extend(failure);
             search.searching = next;
         }
@@ -192,9 +203,12 @@ impl Palette {
             .resizable(false)
             .default_width(WIDTH)
             .order(egui::Order::Foreground)
-            .show(ctx, |ui| match self.everywhere.is_some() {
-                true => self.draw_everywhere(ui),
-                false => self.draw(ui, catalog),
+            .show(ctx, |ui| {
+                if self.everywhere.is_some() {
+                    self.draw_everywhere(ui)
+                } else {
+                    self.draw(ui, catalog)
+                }
             })
             .and_then(|response| response.inner.flatten());
         if chosen.is_none() && !self.open && was_searching {
@@ -216,7 +230,7 @@ impl Palette {
         let hits = self
             .everywhere
             .as_ref()
-            .map_or(0, |search| search.hits.len().min(HIT_LIMIT));
+            .map_or(0, |search| search.hits.len());
         self.selected = self.selected.min(hits.saturating_sub(1));
         let pressed = self.keys(ui, hits);
 
@@ -239,20 +253,29 @@ impl Palette {
                 }
             });
         }
+        if search.truncated {
+            ui.label(format!(
+                "Showing the first {HIT_LIMIT} hits — narrow the text."
+            ));
+        }
         for failure in &search.failures {
             ui.colored_label(ui.visuals().error_fg_color, failure);
         }
         ui.separator();
 
         let mut clicked = None;
-        for (index, hit) in search.hits.iter().take(HIT_LIMIT).enumerate() {
-            if ui
-                .selectable_label(index == self.selected, hit_label(hit))
-                .clicked()
-            {
-                clicked = Some(index);
-            }
-        }
+        egui::ScrollArea::vertical()
+            .max_height(HITS_HEIGHT)
+            .show(ui, |ui| {
+                for (index, hit) in search.hits.iter().enumerate() {
+                    if ui
+                        .selectable_label(index == self.selected, hit_label(hit))
+                        .clicked()
+                    {
+                        clicked = Some(index);
+                    }
+                }
+            });
         let term = self.query.trim();
         let searched = search.searched.as_deref();
         let open_hit = |index: usize| {
@@ -397,12 +420,7 @@ fn hit_label(hit: &SearchHit) -> String {
         MatchIn::Column => format!("column {}", hit.column),
         MatchIn::Source => "source".to_owned(),
     };
-    let kind = match hit.kind {
-        ObjectKind::Table => "table",
-        ObjectKind::View => "view",
-        ObjectKind::Procedure => "procedure",
-        ObjectKind::Function => "function",
-    };
+    let kind = kind_name(hit.kind);
     format!(
         "{} {}.{}.{}  ·  {kind}  ·  {place}",
         icon(hit.kind),
@@ -859,6 +877,140 @@ mod tests {
                 name: "usp_total".to_owned(),
                 term: "needle".to_owned(),
             })
+        );
+    }
+
+    // Esc while a search runs must say so, or the databases not reached yet are still scanned; Enter
+    // with no text or no hits asks for nothing; and a search keeps the palette open so streaming hits
+    // have somewhere to appear.
+    #[test]
+    fn everywhere_esc_cancels_a_running_search_and_enter_without_input_does_nothing() {
+        let ctx = egui::Context::default();
+        let mut palette = Palette::new();
+        palette.open_everywhere();
+        frame(&ctx, &mut palette, &[], &[]);
+        let enter = [key(egui::Key::Enter, egui::Modifiers::NONE)];
+        assert_eq!(frame(&ctx, &mut palette, &[], &enter).0, None);
+
+        frame(
+            &ctx,
+            &mut palette,
+            &[],
+            &[egui::Event::Text("x".to_owned())],
+        );
+        let (answer, _) = frame(&ctx, &mut palette, &[], &enter);
+        assert!(matches!(answer, Some(PaletteAction::Search { .. })));
+        palette.search_started("shop".to_owned());
+        assert!(
+            drawn(&frame(&ctx, &mut palette, &[], &[]).1)
+                .iter()
+                .any(|row| row == "Searching shop…"),
+            "a search leaves the palette open"
+        );
+        assert_eq!(
+            frame(&ctx, &mut palette, &[], &enter).0,
+            None,
+            "no hits to open"
+        );
+
+        let esc = [key(egui::Key::Escape, egui::Modifiers::NONE)];
+        assert_eq!(
+            frame(&ctx, &mut palette, &[], &esc).0,
+            Some(PaletteAction::CancelSearch)
+        );
+    }
+
+    // The scope box decides what the search covers, a click on a hit opens it like Enter, the column
+    // of a column hit is named, and only the first HIT_LIMIT hits are kept, said so.
+    #[test]
+    fn everywhere_scope_click_labels_and_the_hit_cap() {
+        let hit = |object: &str, matched: MatchIn, column: &str| SearchHit {
+            database: "shop".to_owned(),
+            schema: "dbo".to_owned(),
+            object: object.to_owned(),
+            kind: ObjectKind::Table,
+            matched,
+            column: column.to_owned(),
+        };
+        let ctx = egui::Context::default();
+        let mut palette = Palette::new();
+        palette.open_everywhere();
+        frame(&ctx, &mut palette, &[], &[]);
+        frame(
+            &ctx,
+            &mut palette,
+            &[],
+            &[egui::Event::Text("x".to_owned())],
+        );
+        if let Some(search) = palette.everywhere.as_mut() {
+            search.all_databases = true;
+        }
+        let enter = [key(egui::Key::Enter, egui::Modifiers::NONE)];
+        assert_eq!(
+            frame(&ctx, &mut palette, &[], &enter).0,
+            Some(PaletteAction::Search {
+                term: "x".to_owned(),
+                all_databases: true,
+            })
+        );
+
+        palette.search_started("shop".to_owned());
+        palette.search_answered(
+            vec![
+                hit("orders", MatchIn::Column, "total"),
+                hit("x_log", MatchIn::Name, ""),
+            ],
+            None,
+            None,
+        );
+        let output = shown(&ctx, &mut palette, &[]);
+        let text = drawn(&output);
+        let column = format!(
+            "{} shop.dbo.orders  ·  table  ·  column total",
+            icons::TABLE
+        );
+        assert!(text.contains(&column), "{text:?}");
+        assert!(
+            text.contains(&format!(
+                "{} shop.dbo.x_log  ·  table  ·  name",
+                icons::TABLE
+            )),
+            "{text:?}"
+        );
+        let center = row_center(&output, &column);
+        let click = |pressed| egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        assert_eq!(
+            frame(&ctx, &mut palette, &[], &[click(true), click(false)]).0,
+            Some(PaletteAction::OpenHit {
+                database: "shop".to_owned(),
+                schema: "dbo".to_owned(),
+                name: "orders".to_owned(),
+                term: "x".to_owned(),
+            })
+        );
+
+        palette.open_everywhere();
+        palette.search_started("shop".to_owned());
+        palette.search_answered(
+            (0..HIT_LIMIT + 5)
+                .map(|n| hit(&format!("t{n}"), MatchIn::Name, ""))
+                .collect(),
+            None,
+            None,
+        );
+        let text = drawn(&shown(&ctx, &mut palette, &[]));
+        assert_eq!(
+            palette.everywhere.as_ref().map(|s| s.hits.len()),
+            Some(HIT_LIMIT)
+        );
+        assert!(
+            text.iter().any(|row| row.starts_with("Showing the first")),
+            "{text:?}"
         );
     }
 

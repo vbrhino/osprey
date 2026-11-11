@@ -7,6 +7,9 @@ use super::App;
 use crate::db::catalog::SearchHit;
 use crate::db::protocol::Command;
 
+/// What the palette says when "All databases" is ticked before the tree listed the databases.
+const NOT_LISTED: &str = "databases not listed yet: searching the current database only";
+
 /// A running everywhere search.
 pub(super) struct Run {
     /// Identifies the search; the answer of a cancelled one carries an older id.
@@ -30,14 +33,23 @@ impl App {
             Some(link) if all_databases => link.explorer.databases().into(),
             _ => VecDeque::new(),
         };
-        if pending.is_empty() {
+        let listed = !pending.is_empty();
+        if !listed {
             pending.extend(self.current_database());
         }
         let Some(first) = pending.pop_front() else {
             return;
         };
         self.search_id += 1;
+        self.search_profile = Some(profile_id);
         self.palette.search_started(first.clone());
+        if all_databases && !listed {
+            self.palette.search_answered(
+                Vec::new(),
+                Some(NOT_LISTED.to_owned()),
+                Some(first.clone()),
+            );
+        }
         self.everywhere = Some(Run {
             request_id: self.search_id,
             profile_id,

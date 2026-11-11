@@ -1573,6 +1573,46 @@ fn search_finds_a_string_inside_a_procedure_body() {
     );
     assert_eq!(hits[0].database, LIVE_DATABASE);
 
+    for sql in [
+        "IF OBJECT_ID('dbo.t_search_cols') IS NULL BEGIN CREATE TABLE dbo.t_search_cols (zq_col_marker int not null) END",
+        "IF OBJECT_ID('dbo.v_search') IS NOT NULL BEGIN DROP VIEW dbo.v_search END",
+        "EXEC('CREATE VIEW dbo.v_search AS SELECT 1 AS one /* zq_view_marker */')",
+        "IF OBJECT_ID('dbo.f_search') IS NOT NULL BEGIN DROP FUNCTION dbo.f_search END",
+        "EXEC('CREATE FUNCTION dbo.f_search() RETURNS TABLE AS RETURN (SELECT 1 AS one /* zq_func_marker */)')",
+    ] {
+        let events = run_query(&worker, sql);
+        assert!(
+            matches!(events.last(), Some(Event::QueryDone { .. })),
+            "{sql}: {events:?}"
+        );
+    }
+    let hits = search("zq_col_marker");
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(
+        (
+            hits[0].object.as_str(),
+            hits[0].kind,
+            hits[0].matched,
+            hits[0].column.as_str()
+        ),
+        (
+            "t_search_cols",
+            ObjectKind::Table,
+            MatchIn::Column,
+            "zq_col_marker"
+        )
+    );
+    let hits = search("zq_view_marker");
+    assert_eq!(
+        (hits[0].object.as_str(), hits[0].kind, hits[0].matched),
+        ("v_search", ObjectKind::View, MatchIn::Source)
+    );
+    let hits = search("zq_func_marker");
+    assert_eq!(
+        (hits[0].object.as_str(), hits[0].kind, hits[0].matched),
+        ("f_search", ObjectKind::Function, MatchIn::Source)
+    );
+
     let hits = search("p_search");
     assert!(
         hits.iter()

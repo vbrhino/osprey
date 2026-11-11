@@ -1000,6 +1000,31 @@ mod tests {
         );
     }
 
+    // The cursor moves to the revealed character: left at the start of a loaded buffer, a definition
+    // opened from a search would not show where the text matched.
+    #[test]
+    fn reveal_puts_the_cursor_at_the_character() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new();
+        editor.set_text("SELECT * FROM dbo.orders".to_owned());
+        editor.reveal(14);
+        show(&mut editor, &ctx, &[], []);
+        show(&mut editor, &ctx, &[], []);
+        let (asked, _) = show(
+            &mut editor,
+            &ctx,
+            &[],
+            [key(egui::Key::F12, egui::Modifiers::NONE)],
+        );
+        assert_eq!(
+            asked,
+            Some(EditorAction::GoToDefinition {
+                schema: Some("dbo".to_owned()),
+                name: "orders".to_owned()
+            })
+        );
+    }
+
     // F12 with the cursor on nothing asks for nothing: there is no object to open.
     #[test]
     fn f12_without_an_identifier_asks_for_nothing() {

@@ -224,6 +224,8 @@ pub struct App {
     search_id: u64,
     /// The text the definition being asked for is opened at, from the everywhere search.
     definition_find: Option<String>,
+    /// The connection the last everywhere search ran on: the one its hits are opened on.
+    search_profile: Option<i64>,
     /// The everywhere search that is running, if any.
     everywhere: Option<everywhere::Run>,
     /// Why the last definition was not shown: an object the catalog does not know, or the server
@@ -423,6 +425,7 @@ impl App {
             definition_title: None,
             search_id: 0,
             definition_find: None,
+            search_profile: None,
             everywhere: None,
             definition_error: None,
             tab: ResultsTab::Set(0),
@@ -935,8 +938,10 @@ impl App {
                 egui::Key::F,
             )
         }) {
+            self.cancel_everywhere();
             self.palette.open_everywhere();
         } else if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::P)) {
+            self.cancel_everywhere();
             self.palette.open();
             let titles = self.diagnostic_titles();
             self.palette.set_diagnostics(titles);
@@ -980,9 +985,10 @@ impl App {
                 name,
                 term,
             } => {
-                let Some(profile_id) = self.sync_active_tab() else {
+                let Some(profile_id) = self.search_profile else {
                     return;
                 };
+                self.cancel_everywhere();
                 self.request_definition(profile_id, &database, &schema, &name);
                 self.definition_find = Some(term);
             }

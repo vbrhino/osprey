@@ -371,7 +371,7 @@ impl App {
 }
 
 /// The character index of the first place `term` occurs in `text`, ignoring case.
-fn find_ignoring_case(text: &str, term: &str) -> Option<usize> {
+pub(super) fn find_ignoring_case(text: &str, term: &str) -> Option<usize> {
     let fold = |letter: char| letter.to_lowercase().next().unwrap_or(letter);
     let term: Vec<char> = term.chars().map(fold).collect();
     if term.is_empty() {

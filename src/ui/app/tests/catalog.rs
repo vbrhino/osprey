@@ -1,6 +1,7 @@
 use super::*;
-use crate::db::catalog::ObjectKind;
+use crate::db::catalog::{MatchIn, ObjectKind, SearchHit};
 use crate::ui::icons;
+use crate::ui::palette::PaletteAction;
 
 /// A stored procedure of the catalog, which has no columns.
 fn procedure(schema: &str, name: &str) -> CatalogObject {
@@ -933,4 +934,204 @@ fn the_everywhere_search_asks_database_by_database_and_a_cancel_stops_the_rest()
     events.send(no_hits(id, "b")).unwrap();
     app.drain_events();
     assert!(sent.try_recv().is_err(), "c is not asked after a cancel");
+}
+
+/// A hit of the everywhere search on a procedure of `database`, matched in its source.
+fn source_hit(database: &str, object: &str) -> SearchHit {
+    SearchHit {
+        database: database.to_owned(),
+        schema: "dbo".to_owned(),
+        object: object.to_owned(),
+        kind: ObjectKind::Procedure,
+        matched: MatchIn::Source,
+        column: String::new(),
+    }
+}
+
+/// The row the palette draws for [`source_hit`].
+fn source_row(database: &str, object: &str) -> String {
+    format!(
+        "{} {database}.dbo.{object}  \u{b7}  procedure  \u{b7}  source",
+        icons::PLAY
+    )
+}
+
+/// Lists `names` as the databases of the tree of the connection on screen.
+fn list_databases(app: &mut App, names: &[&str]) {
+    let Some(Command::Explore { request_id, .. }) = link_mut(app).explorer.request(Node::Databases)
+    else {
+        panic!("the tree asks for the databases");
+    };
+    link_mut(app).explorer.apply(&Event::Explored {
+        request_id,
+        node: Node::Databases,
+        items: names
+            .iter()
+            .map(|name| Item {
+                name: (*name).to_owned(),
+                detail: String::new(),
+            })
+            .collect(),
+    });
+}
+
+// Hits of every database reach the palette as each answers (none cleared by the next database), a
+// database that fails is told and the search goes on, the answer of a cancelled search is dropped
+// even once a newer one runs, and the run ends after the last database.
+#[test]
+fn everywhere_hits_stream_in_a_failure_is_told_and_a_stale_answer_is_dropped() {
+    let (mut app, sent, events) = app_on_test_channels();
+    connect_to(&mut app, "example.test", "reporting");
+    list_databases(&mut app, &["a", "b", "c"]);
+    while sent.try_recv().is_ok() {}
+    let ctx = egui::Context::default();
+    frame_of(
+        |ui| app.show_search(ui),
+        &ctx,
+        vec![key(
+            egui::Key::F,
+            egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+        )],
+    );
+
+    app.start_everywhere("needle", true);
+    let (stale, _, _) = sent_search(&sent);
+    app.cancel_everywhere();
+    app.start_everywhere("needle", true);
+    let (id, database, _) = sent_search(&sent);
+    assert_eq!(database, "a");
+    assert_ne!(id, stale);
+
+    events.send(no_hits(stale, "a")).unwrap();
+    app.drain_events();
+    assert!(
+        sent.try_recv().is_err(),
+        "the answer of a cancelled search asks nothing"
+    );
+
+    events
+        .send(Event::SearchHits {
+            request_id: id,
+            database: "a".to_owned(),
+            hits: vec![source_hit("a", "p1")],
+        })
+        .unwrap();
+    events
+        .send(Event::SearchFailed {
+            request_id: id,
+            database: "b".to_owned(),
+            message: "denied".to_owned(),
+        })
+        .unwrap();
+    events
+        .send(Event::SearchHits {
+            request_id: id,
+            database: "c".to_owned(),
+            hits: vec![source_hit("c", "p3")],
+        })
+        .unwrap();
+    app.drain_events();
+    let (_, second, _) = sent_search(&sent);
+    let (_, third, _) = sent_search(&sent);
+    assert_eq!((second.as_str(), third.as_str()), ("b", "c"));
+    assert!(
+        sent.try_recv().is_err(),
+        "nothing is asked after the last database"
+    );
+
+    let drawn = frame_of(|ui| app.show_search(ui), &ctx, Vec::new());
+    assert!(names(&drawn, &source_row("a", "p1")), "{drawn:?}");
+    assert!(names(&drawn, &source_row("c", "p3")), "{drawn:?}");
+    assert!(drawn.iter().any(|row| row == "b: denied"), "{drawn:?}");
+    assert!(
+        !drawn.iter().any(|row| row.starts_with("Searching")),
+        "{drawn:?}"
+    );
+}
+
+// Without "All databases" only the database the tab runs in is searched, and ticking it before the
+// tree listed anything says so instead of searching one database in silence.
+#[test]
+fn everywhere_scope_is_the_current_database_unless_all_are_listed() {
+    let (mut app, sent, _events) = app_on_test_channels();
+    connect_to(&mut app, "example.test", "reporting");
+    list_databases(&mut app, &["a", "b"]);
+    while sent.try_recv().is_ok() {}
+
+    app.start_everywhere("x", false);
+    let (_, database, _) = sent_search(&sent);
+    assert_eq!(database, "reporting");
+
+    app.cancel_everywhere();
+    let (mut app, sent, _events) = app_on_test_channels();
+    connect_to(&mut app, "example.test", "reporting");
+    let ctx = egui::Context::default();
+    frame_of(
+        |ui| app.show_search(ui),
+        &ctx,
+        vec![key(
+            egui::Key::F,
+            egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+        )],
+    );
+    app.start_everywhere("x", true);
+    let (_, database, _) = sent_search(&sent);
+    assert_eq!(database, "reporting");
+    let drawn = frame_of(|ui| app.show_search(ui), &ctx, Vec::new());
+    assert!(
+        drawn
+            .iter()
+            .any(|row| row.starts_with("databases not listed")),
+        "{drawn:?}"
+    );
+}
+
+// Opening a hit asks for the definition on the connection the search ran on, in the hit's database,
+// even when the search was cancelled by that very choice; the source then opens at the first match.
+#[test]
+fn opening_a_hit_asks_for_its_definition_and_stops_the_search() {
+    let (mut app, sent, events) = app_on_test_channels();
+    connect_to(&mut app, "example.test", "reporting");
+    list_databases(&mut app, &["a", "b"]);
+    while sent.try_recv().is_ok() {}
+    app.start_everywhere("NEEDLE", true);
+    let _ = sent_search(&sent);
+
+    app.apply_palette_action(PaletteAction::OpenHit {
+        database: "a".to_owned(),
+        schema: "dbo".to_owned(),
+        name: "p1".to_owned(),
+        term: "NEEDLE".to_owned(),
+    });
+    let (request_id, database, schema, object) = sent_definition(&sent);
+    assert_eq!(
+        (database.as_str(), schema.as_str(), object.as_str()),
+        ("a", "dbo", "p1")
+    );
+    assert!(app.everywhere.is_none(), "choosing a hit ends the search");
+    assert_eq!(app.definition_find.as_deref(), Some("NEEDLE"));
+
+    events
+        .send(Event::Definition {
+            request_id,
+            text: "SELECT 'a needle'".to_owned(),
+        })
+        .unwrap();
+    app.drain_events();
+    assert_eq!(app.definition_find, None);
+    assert_eq!(app.tabs.active().editor.text, "SELECT 'a needle'");
+}
+
+// The match is found whatever its case, at its first occurrence, counted in characters; an absent
+// or empty term has no place, so the cursor stays where a plain definition leaves it.
+#[test]
+fn the_match_is_the_first_occurrence_ignoring_case() {
+    use crate::ui::app::panels::find_ignoring_case;
+
+    assert_eq!(
+        find_ignoring_case("é SELECT Needle needle", "NEEDLE"),
+        Some(9)
+    );
+    assert_eq!(find_ignoring_case("SELECT 1", "needle"), None);
+    assert_eq!(find_ignoring_case("SELECT 1", ""), None);
 }
