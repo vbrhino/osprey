@@ -3,6 +3,7 @@ id: R-08
 title: UAT: harness and first business scenarios
 type: build
 complexity: hard
+tier: opus
 depends_on: [R-02, R-03, R-05, R-06]
 reviews:
   architecture: pending
@@ -44,3 +45,4 @@ As the owner, I want business scenarios that drive the real app like a user does
 - 2026-11-11 `1-requirement` — card written from the user's fourth request (Elasticsearch engine, modularity review, performance suite, UAT suite).
 - 2026-11-11 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
+- 2026-11-11 overseer: tier pinned to opus (owner: Claude takes what the local model is not expected to do).
