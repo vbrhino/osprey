@@ -504,14 +504,14 @@ mod tests {
             .map(|(_, rect)| rect.center())
             .expect("the row is drawn");
         let mut hovered = Vec::new();
-        for step in 0..4 {
+        for step in 1..9 {
             let output = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
                         egui::vec2(400.0, 400.0),
                     )),
-                    time: Some(f64::from(step)),
+                    time: Some(f64::from(step) * 0.5),
                     focused: true,
                     events: vec![egui::Event::PointerMoved(name)],
                     ..Default::default()
