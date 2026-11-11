@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [Q-24]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -25,10 +25,10 @@ As a user, I want to sort the rows of any query by clicking a header, without th
 
 ## Acceptance criteria
 
-- [ ] `Sort(col)` on a free query tab cycles asc → desc → off on that tab's `order`; the permutation comes from `model::sort::sort_order` on a short-lived thread with a clone of the set, delivered over a channel like exports (tested with a fake: the result lands on the tab that asked, a stale result for another set or tab is dropped)
-- [ ] while the tab's query runs, `Sort` is ignored
-- [ ] the grid, the cell viewer, row copy and export of that set use the permutation (tested for the cell viewer and export)
-- [ ] running the tab again clears its order
+- [x] `Sort(col)` on a free query tab cycles asc → desc → off on that tab's `order`; the permutation comes from `model::sort::sort_order` on a short-lived thread with a clone of the set, delivered over a channel like exports (tested with a fake: the result lands on the tab that asked, a stale result for another set or tab is dropped)
+- [x] while the tab's query runs, `Sort` is ignored
+- [x] the grid, the cell viewer, row copy and export of that set use the permutation (tested for the cell viewer and export)
+- [x] running the tab again clears its order
 
 ## Artifacts
 
@@ -43,3 +43,4 @@ As a user, I want to sort the rows of any query by clicking a header, without th
 - 2026-11-10 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-11 02:04 kanban-flow: implement on local
 - 2026-11-11 02:34 kanban-flow: facets accept after 2 round(s) on local; merged; functional review: overseer
+- 2026-11-11 03:42 overseer: functional accept — threaded local sort, stale answers dropped, order through viewer/copy/export → 6-done
