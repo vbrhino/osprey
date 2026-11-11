@@ -39,3 +39,4 @@ As a user of a protected profile, I want its rows never sent to a cloud AI provi
 - 2026-11-11 `1-requirement` — from the Fable fresh-eyes review of 2026-11-11.
 - 2026-11-11 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
+- 2026-11-11 22:28 kanban-flow: implement on sonnet
