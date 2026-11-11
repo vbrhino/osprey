@@ -44,3 +44,4 @@ As a user, I want a command my connection cannot run to fail visibly, so that a 
 - 2026-11-11 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-11 overseer: tier pinned to sonnet (owner: Claude takes what the local model is not expected to do).
+- 2026-11-11 14:50 kanban-flow: implement on sonnet
