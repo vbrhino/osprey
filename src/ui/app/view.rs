@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use egui::RichText;
 
 use crate::db::protocol::Command;
+use crate::engine::Kind;
 use crate::store::profiles::{Environment, Profile};
 use crate::ui::conn_tree;
 use crate::ui::filter_bar::{FilterBarAction, show_filter_bar};
@@ -77,6 +78,9 @@ pub(super) const OVERRIDE: &str = "Allow writes for next run";
 
 /// Button that asks the DB thread to stop the query it is running.
 pub(super) const CANCEL: &str = "Cancel";
+
+/// The label of the button that starts the memory analysis of a Redis connection.
+pub(super) const ANALYSE: &str = "Analyse";
 
 /// Tab of the results area that shows the execution plans of the query.
 pub(super) const PLAN_TAB: &str = "Plan";
@@ -224,6 +228,8 @@ impl App {
         let pill = (!link.health_poll.failed)
             .then_some(link.health.as_ref())
             .flatten();
+        let redis = link.kind() == Kind::Redis;
+        let mut analyse = false;
         let mut disconnect = false;
         let mut toggle_writes = false;
         let mut settings = false;
@@ -261,6 +267,7 @@ impl App {
                         }
                         settings = theme::icon_button(ui, SETTINGS, SETTINGS_NAME).clicked();
                         disconnect = ui.button("Disconnect").clicked();
+                        analyse = redis && ui.button(ANALYSE).clicked();
                         ui.label(RichText::new(server).weak());
                     });
                 });
@@ -286,6 +293,9 @@ impl App {
         }
         if settings {
             self.settings_open = true;
+        }
+        if analyse {
+            self.analyse();
         }
         if disconnect {
             self.disconnect();
