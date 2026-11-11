@@ -4,6 +4,7 @@ pub mod ai_panel;
 pub mod app;
 pub mod cell_view;
 pub mod complete;
+pub mod conn_tree;
 pub mod connect;
 pub mod editor;
 pub mod explorer;
