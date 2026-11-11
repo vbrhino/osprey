@@ -1,5 +1,5 @@
-//! The key tree of an open Redis connection: its keys grouped into folders on ':', every folder
-//! loaded with a SCAN of its own when it is opened.
+//! The key tree of an open Redis connection: its keys grouped into folders on ':', a folder listed
+//! from a complete scan above it when there is one and scanned with a SCAN of its own otherwise.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -134,9 +134,12 @@ impl KeyTree {
         })
     }
 
-    /// Forgets every scan and every pending request: the tree starts over with a new connection.
+    /// Forgets every scan, every pending request and the narrowed prefix: the tree starts over with
+    /// a new connection.
     pub fn reset(&mut self) {
         self.scans.clear();
+        self.root.clear();
+        self.filter.clear();
     }
 
     /// Stores the answer of a `KeysScanned` or `ScanFailed` this tree awaits; false, and nothing
@@ -173,9 +176,7 @@ impl KeyTree {
         if box_response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
             let prefix = self.filter.clone();
             self.root.clone_from(&prefix);
-            if let Some(command) = self.request(&prefix) {
-                actions.push(KeyTreeAction::Send(command));
-            }
+            actions.extend(self.request(&prefix).map(KeyTreeAction::Send));
         }
 
         // The tree is drawn over an immutable view of what is known, so a folder can open a folder
@@ -189,9 +190,7 @@ impl KeyTree {
             .auto_shrink([false, false])
             .show(ui, |ui| show_level(ui, &self.scans, &self.root, &mut frame));
         for prefix in wanted {
-            if let Some(command) = self.request(&prefix) {
-                actions.push(KeyTreeAction::Send(command));
-            }
+            actions.extend(self.request(&prefix).map(KeyTreeAction::Send));
         }
         actions
     }
@@ -347,14 +346,6 @@ mod tests {
         (request_id, prefix)
     }
 
-    /// The keys stored for `prefix`, once its scan has come back.
-    fn scanned(tree: &KeyTree, prefix: &str) -> Option<Vec<Item>> {
-        match tree.scans.get(prefix) {
-            Some(Loaded::Ready { keys, .. }) => Some(keys.clone()),
-            _ => None,
-        }
-    }
-
     /// What one frame of the tree did: the actions it set off, and the text it painted where.
     struct Drawn {
         actions: Vec<KeyTreeAction>,
@@ -436,14 +427,15 @@ mod tests {
         Drawn { actions, painted }
     }
 
-    /// Answers every scan `drawn` asked for with `keys`, walked to the end of the keyspace.
-    fn answer(tree: &mut KeyTree, drawn: &Drawn, keys: &[Item]) {
+    /// Answers every scan `drawn` asked for with `keys`; `complete` says whether the scan walked
+    /// the whole keyspace to get them.
+    fn answer(tree: &mut KeyTree, drawn: &Drawn, keys: &[Item], complete: bool) {
         for (request_id, prefix) in drawn.scans() {
             let event = Event::KeysScanned {
                 request_id,
                 prefix,
                 keys: keys.to_vec(),
-                complete: true,
+                complete,
             };
             tree.apply(&event);
         }
@@ -490,21 +482,31 @@ mod tests {
     /// The tree with its root scanned and answered with `keys`, as the frame that lists them.
     fn root_scanned(tree: &mut KeyTree, ctx: &egui::Context, keys: &[Item]) -> Drawn {
         let drawn = frame(tree, ctx, Vec::new());
-        answer(tree, &drawn, keys);
+        answer(tree, &drawn, keys, true);
         frame(tree, ctx, Vec::new())
     }
 
+    /// Clicks the box as it is drawn in `listed`, types `text` and presses Enter: the frame that
+    /// asks for its scan.
+    fn narrow(tree: &mut KeyTree, ctx: &egui::Context, listed: &Drawn, text: &str) -> Drawn {
+        frame(tree, ctx, click_at(listed.center(NARROW)));
+        let mut events = typed(text);
+        events.push(press(egui::Key::Enter));
+        frame(tree, ctx, events)
+    }
+
     // a part of a key before a ':' is a branch, not a leaf: listing it as a key hides every key
-    // under it, and a folder that counts wrong tells the user the wrong number of keys.
+    // under it; a folder that counts wrong lies about its keys, and children in the order they
+    // came back from the scan make the tree shuffle and a key hunt a search.
     #[test]
     fn children_groups_on_the_colon_with_folders_first() {
         let keys = [
-            key("user:2:cart", "hash"),
+            key("user:9", "string"),
+            key("user:3:a", "string"),
+            key("order:9", "string"),
             key("user:1", "string"),
             key("user:2:prefs", "hash"),
-            key("user:3:a", "string"),
-            key("user:9", "string"),
-            key("order:9", "string"),
+            key("user:2:cart", "hash"),
         ];
         assert_eq!(
             children(&keys, "user:"),
@@ -533,6 +535,47 @@ mod tests {
         );
     }
 
+    // the root of the tree lists with an empty prefix, and a key that ends in ':' is a key of its
+    // own: dropping either hides keys the user can still open.
+    #[test]
+    fn children_at_the_root_lists_every_branch_and_a_bare_prefix_is_a_key() {
+        let keys = [
+            key("user:", "string"),
+            key("user:1", "string"),
+            key("order:9", "string"),
+        ];
+        assert_eq!(
+            children(&keys, ""),
+            vec![
+                KeyNode::Folder {
+                    name: "order".to_owned(),
+                    prefix: "order:".to_owned(),
+                    count: 1,
+                },
+                KeyNode::Folder {
+                    name: "user".to_owned(),
+                    prefix: "user:".to_owned(),
+                    count: 2,
+                },
+            ]
+        );
+        assert_eq!(
+            children(&keys, "user:"),
+            vec![
+                KeyNode::Key {
+                    name: String::new(),
+                    key: "user:".to_owned(),
+                    kind: "string".to_owned(),
+                },
+                KeyNode::Key {
+                    name: "1".to_owned(),
+                    key: "user:1".to_owned(),
+                    kind: "string".to_owned(),
+                },
+            ]
+        );
+    }
+
     // asking again for a prefix that is on its way or already scanned queues a scan per frame and
     // makes the tree flicker as the answers arrive.
     #[test]
@@ -555,14 +598,14 @@ mod tests {
             complete: true,
         };
         assert!(tree.apply(&answer));
-        assert_eq!(
-            scanned(&tree, "user:"),
-            Some(vec![key("user:1", "string")]),
-            "the answer's own keys are stored"
-        );
         assert!(
             tree.request("user:").is_none(),
             "scanned: nothing to ask for"
+        );
+        assert!(
+            !tree.apply(&answer),
+            "the same answer twice comes from a thread that missed the first; storing it again \
+             would put that prefix back on its way"
         );
     }
 
@@ -590,19 +633,20 @@ mod tests {
         assert!(!tree.apply(&other_prefix));
 
         assert!(!tree.apply(&Event::Disconnected), "not an answer at all");
-        assert_eq!(
-            scanned(&tree, "user:"),
-            None,
-            "a refused answer stores nothing"
+        assert!(
+            tree.request("order:").is_some(),
+            "an answer meant for another prefix is not stored under that one"
         );
-        assert_eq!(scanned(&tree, "order:"), None);
 
         let failure = Event::ScanFailed {
             request_id,
             prefix: "user:".to_owned(),
             message: "READONLY You can't read against a replica.".to_owned(),
         };
-        assert!(tree.apply(&failure));
+        assert!(
+            tree.apply(&failure),
+            "a refused answer stores nothing: what this tree awaits still lands"
+        );
         let (retry, _) = scan(tree.request("user:"));
         assert_ne!(retry, request_id, "a failed prefix is asked for again");
     }
@@ -634,14 +678,7 @@ mod tests {
         let ctx = ctx_without_animation();
         let mut tree = KeyTree::new();
         let drawn = frame(&mut tree, &ctx, Vec::new());
-        for (request_id, prefix) in drawn.scans() {
-            tree.apply(&Event::KeysScanned {
-                request_id,
-                prefix,
-                keys: vec![key("user:1", "string")],
-                complete: false,
-            });
-        }
+        answer(&mut tree, &drawn, &[key("user:1", "string")], false);
 
         let drawn = frame(&mut tree, &ctx, Vec::new());
         assert!(drawn.texts().contains(&INCOMPLETE), "{:?}", drawn.texts());
@@ -651,6 +688,63 @@ mod tests {
             drawn.asked(),
             ["user:"],
             "a folder not covered by a complete scan scans its own prefix"
+        );
+    }
+
+    // the closest complete scan of a prefix holds its freshest keys: listing a narrowed prefix
+    // from a wider scan above it shows keys deleted since and misses the ones its own scan found.
+    #[test]
+    fn a_prefix_lists_from_the_closest_complete_scan() {
+        let ctx = ctx_without_animation();
+        let mut tree = KeyTree::new();
+        let drawn = frame(&mut tree, &ctx, Vec::new());
+        answer(
+            &mut tree,
+            &drawn,
+            &[key("user:1", "string"), key("user:2:cart", "hash")],
+            true,
+        );
+
+        let drawn = narrow(&mut tree, &ctx, &drawn, "user:");
+        assert_eq!(drawn.asked(), ["user:"]);
+        answer(
+            &mut tree,
+            &drawn,
+            &[key("user:2:cart", "hash"), key("user:2:prefs", "hash")],
+            true,
+        );
+
+        let drawn = frame(&mut tree, &ctx, Vec::new());
+        assert!(drawn.texts().contains(&"2 2"), "{:?}", drawn.texts());
+        assert!(
+            !drawn.texts().contains(&"2 1"),
+            "the wider scan is not the source: {:?}",
+            drawn.texts()
+        );
+    }
+
+    // a scan that stopped before the keyspace was walked holds no complete list: listing a prefix
+    // from it, although a complete scan covers that prefix, hides keys the tree already has.
+    #[test]
+    fn an_incomplete_scan_lists_no_children() {
+        let ctx = ctx_without_animation();
+        let mut tree = KeyTree::new();
+        let drawn = frame(&mut tree, &ctx, Vec::new());
+        answer(&mut tree, &drawn, &[key("user:1", "string")], true);
+
+        let drawn = narrow(&mut tree, &ctx, &drawn, "user:");
+        answer(&mut tree, &drawn, &[key("user:2:cart", "hash")], false);
+
+        let drawn = frame(&mut tree, &ctx, Vec::new());
+        assert!(
+            drawn.texts().contains(&"string"),
+            "the complete scan still lists user:1: {:?}",
+            drawn.texts()
+        );
+        assert!(
+            !drawn.texts().contains(&"2 1"),
+            "the incomplete scan of the same prefix lists nothing: {:?}",
+            drawn.texts()
         );
     }
 
@@ -687,5 +781,71 @@ mod tests {
         events.push(press(egui::Key::Enter));
         let drawn = frame(&mut tree, &ctx, events);
         assert_eq!(drawn.asked(), ["user:"]);
+
+        answer(
+            &mut tree,
+            &drawn,
+            &[key("user:1", "string"), key("user:2:cart", "hash")],
+            true,
+        );
+        let drawn = frame(&mut tree, &ctx, Vec::new());
+        assert!(drawn.texts().contains(&"2 1"), "{:?}", drawn.texts());
+        assert!(
+            !drawn.texts().contains(&"user 2"),
+            "the tree lists the narrowed prefix, not the root it started on: {:?}",
+            drawn.texts()
+        );
+    }
+
+    // a new connection must not inherit the old one's scans or its narrowed prefix: keeping them
+    // shows the old server's keys and never asks the new one for its root.
+    #[test]
+    fn reset_forgets_every_scan_and_the_narrowed_prefix() {
+        let ctx = ctx_without_animation();
+        let mut tree = KeyTree::new();
+        let drawn = frame(&mut tree, &ctx, Vec::new());
+        answer(&mut tree, &drawn, &[key("user:1", "string")], true);
+        let drawn = narrow(&mut tree, &ctx, &drawn, "user:");
+        assert_eq!(drawn.asked(), ["user:"]);
+
+        tree.reset();
+        let drawn = frame(&mut tree, &ctx, Vec::new());
+        assert_eq!(drawn.asked(), [""], "the root is scanned again");
+        assert!(
+            drawn.texts().contains(&NARROW),
+            "the box is empty again: {:?}",
+            drawn.texts()
+        );
+    }
+
+    // a folder whose scan failed has to say so, and clicking it has to ask again: without the
+    // retry one dropped reply leaves that branch dead for the rest of the session.
+    #[test]
+    fn a_failed_folder_says_so_and_asks_again_when_clicked() {
+        let ctx = ctx_without_animation();
+        let mut tree = KeyTree::new();
+        let drawn = frame(&mut tree, &ctx, Vec::new());
+        answer(&mut tree, &drawn, &[key("user:1", "string")], false);
+
+        let listed = frame(&mut tree, &ctx, Vec::new());
+        let drawn = frame(&mut tree, &ctx, click_at(listed.center("user 1")));
+        let asked = drawn.scans();
+        assert_eq!(asked.len(), 1, "the folder scans its own prefix");
+        let (request_id, prefix) = asked[0].clone();
+        let message = "READONLY You can't read against a replica.";
+        assert!(tree.apply(&Event::ScanFailed {
+            request_id,
+            prefix,
+            message: message.to_owned(),
+        }));
+
+        let drawn = frame(&mut tree, &ctx, Vec::new());
+        assert!(drawn.texts().contains(&message), "{:?}", drawn.texts());
+
+        let drawn = frame(&mut tree, &ctx, click_at(drawn.center("user 1")));
+        let asked = drawn.scans();
+        assert_eq!(asked.len(), 1, "clicking the failed folder asks again");
+        assert_eq!(asked[0].1, "user:");
+        assert_ne!(asked[0].0, request_id, "under a new request id");
     }
 }
