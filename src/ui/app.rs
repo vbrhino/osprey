@@ -201,6 +201,9 @@ pub struct App {
     side: Side,
     /// The quick object search of Ctrl+P.
     palette: Palette,
+    /// Where the user's diagnostic scripts live: `<data dir>/diagnostics`; None reads only the
+    /// bundled ones.
+    diagnostics_dir: Option<std::path::PathBuf>,
     /// Char index in the buffer where a name from the search or an inserted AI block goes: the
     /// editor's cursor, as egui holds it for the buffer.
     insert_at: usize,
@@ -283,7 +286,7 @@ impl App {
         let kv_ctx = ctx.clone();
         let es_ctx = ctx.clone();
         let ai_ctx = ctx.clone();
-        Self::with_worker(
+        let mut app = Self::with_worker(
             Box::new(move || {
                 worker::spawn({
                     let ctx = worker_ctx.clone();
@@ -306,7 +309,9 @@ impl App {
             store,
             store_error,
             keychain,
-        )
+        );
+        app.diagnostics_dir = crate::diag::user_dir();
+        app
     }
 
     /// The app around the `ai` thread, on `store` and the reason it is not the file, spawning every
@@ -367,6 +372,7 @@ impl App {
             settings_open: false,
             side: Side::default(),
             palette: Palette::new(),
+            diagnostics_dir: None,
             insert_at: 0,
             editor_selection: None,
             definition_id: 0,
@@ -437,6 +443,7 @@ impl App {
         if self.link_index(profile_id).is_none() {
             return;
         }
+        let event = self.explain_failure(profile_id, event);
         // A connection that names itself is only ready to run once its session has taken that
         // answer, which happens below: the DB thread sends `Connected` and `ContextChanged` in one
         // go, so the run waiting for this connection is asked for after the session moved.
@@ -829,6 +836,8 @@ impl App {
         let ctx = ui.ctx();
         if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::P)) {
             self.palette.open();
+            let titles = self.diagnostic_titles();
+            self.palette.set_diagnostics(titles);
         }
         let chosen = self
             .palette
@@ -859,6 +868,7 @@ impl App {
                 }
             }
             PaletteAction::InsertName(name) => self.insert_at_cursor(&name),
+            PaletteAction::Diagnostic(title) => self.open_diagnostic(&title),
         }
     }
 }
@@ -1071,6 +1081,7 @@ impl eframe::App for App {
 
 mod ai;
 mod connection;
+mod diag;
 mod export;
 mod health;
 mod panels;

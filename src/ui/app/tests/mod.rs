@@ -904,6 +904,7 @@ mod accessibility;
 mod ai;
 mod catalog;
 mod connection;
+mod diag;
 mod env;
 mod es;
 mod export;

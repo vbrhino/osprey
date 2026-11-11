@@ -15,11 +15,17 @@ const WIDTH: f32 = 420.0;
 /// What the empty search box says.
 const HINT: &str = "table, view, procedure…";
 
-/// The Ctrl+P palette: a search box and the objects of the catalog matching it.
+/// What a diagnostic row says before its title.
+const DIAGNOSTICS: &str = "Diagnostics: ";
+
+/// The Ctrl+P palette: a search box, the objects of the catalog matching it, then the diagnostic
+/// scripts matching it.
 pub struct Palette {
     open: bool,
     query: String,
     selected: usize,
+    /// The diagnostic rows, `Diagnostics: <title>`.
+    diagnostics: Vec<String>,
 }
 
 /// What choosing an object in the palette asks the app to do.
@@ -41,6 +47,15 @@ pub enum PaletteAction {
     },
     /// `[schema].[object]`, for the editor at the cursor.
     InsertName(String),
+    /// Open and run the diagnostic script with this title.
+    Diagnostic(String),
+}
+
+/// One row of the palette: a catalog object or a diagnostic row, `Diagnostics: <title>`.
+#[derive(Clone, Copy)]
+enum Row<'a> {
+    Object(&'a CatalogObject),
+    Diagnostic(&'a str),
 }
 
 impl Palette {
@@ -50,7 +65,17 @@ impl Palette {
             open: false,
             query: String::new(),
             selected: 0,
+            diagnostics: Vec::new(),
         }
+    }
+
+    /// The titles of the diagnostic scripts the palette lists as `Diagnostics: <title>`, after the
+    /// objects.
+    pub fn set_diagnostics(&mut self, titles: Vec<String>) {
+        self.diagnostics = titles
+            .into_iter()
+            .map(|title| format!("{DIAGNOSTICS}{title}"))
+            .collect();
     }
 
     /// Shows the palette on the next frame, as a fresh search.
@@ -90,7 +115,17 @@ impl Palette {
     /// The window's content: the keys of this frame, then the search box and the rows matching
     /// the query.
     fn draw(&mut self, ui: &mut egui::Ui, catalog: &[CatalogObject]) -> Option<PaletteAction> {
-        let results = rank(&self.query, catalog, LIMIT);
+        // taken out for the frame, so its rows can borrow it while the keys and the box change self.
+        let diagnostics = std::mem::take(&mut self.diagnostics);
+        let results: Vec<Row<'_>> = rank(&self.query, catalog, LIMIT)
+            .into_iter()
+            .map(Row::Object)
+            .chain(
+                matching_diagnostics(&self.query, &diagnostics)
+                    .into_iter()
+                    .map(Row::Diagnostic),
+            )
+            .collect();
         self.selected = self.selected.min(results.len().saturating_sub(1));
         let pressed = self.keys(ui, results.len());
 
@@ -102,22 +137,29 @@ impl Palette {
         .request_focus();
         ui.separator();
 
-        let mut chosen: Option<(egui::Modifiers, &CatalogObject)> = None;
-        for (index, object) in results.iter().copied().enumerate() {
+        let mut chosen: Option<(egui::Modifiers, Row<'_>)> = None;
+        for (index, row) in results.iter().copied().enumerate() {
             if ui
-                .selectable_label(index == self.selected, row_label(object))
+                .selectable_label(index == self.selected, row_label(row))
                 .clicked()
             {
-                chosen = Some((egui::Modifiers::NONE, object));
+                chosen = Some((egui::Modifiers::NONE, row));
             }
         }
         if let Some(modifiers) = pressed {
             chosen = results
                 .get(self.selected)
                 .copied()
-                .map(|object| (modifiers, object));
+                .map(|row| (modifiers, row));
         }
-        chosen.map(|(modifiers, object)| action(modifiers, object))
+        let chosen = chosen.map(|(modifiers, row)| match row {
+            Row::Object(object) => action(modifiers, object),
+            Row::Diagnostic(label) => {
+                PaletteAction::Diagnostic(label[DIAGNOSTICS.len()..].to_owned())
+            }
+        });
+        self.diagnostics = diagnostics;
+        chosen
     }
 
     /// The keys answered this frame: the modifiers Enter came with, when it was pressed. Up and
@@ -202,6 +244,17 @@ fn classify(name: &str, query: &str, words: &[&str]) -> Option<Match> {
     }
 }
 
+/// The diagnostic rows, `Diagnostics: <title>`, matching `query`, in the order they came.
+fn matching_diagnostics<'a>(query: &str, labels: &'a [String]) -> Vec<&'a str> {
+    let query = query.trim();
+    let words: Vec<&str> = query.split_whitespace().collect();
+    labels
+        .iter()
+        .map(String::as_str)
+        .filter(|label| classify(label, query, &words).is_some())
+        .collect()
+}
+
 /// Every query word starts a part of `name`, in the order the words come.
 fn word_start(name: &str, words: &[&str]) -> bool {
     let mut parts = parts(name);
@@ -262,9 +315,13 @@ fn lower(text: &str) -> impl Iterator<Item = char> {
     text.chars().flat_map(char::to_lowercase)
 }
 
-/// The text of a result row: the icon of its kind, then `schema.name`.
-fn row_label(object: &CatalogObject) -> String {
-    format!("{} {}.{}", icon(object.kind), object.schema, object.name)
+/// The text of a result row: the icon of its kind, then `schema.name`; a diagnostic is
+/// `Diagnostics: <title>`.
+fn row_label(row: Row<'_>) -> String {
+    match row {
+        Row::Object(object) => format!("{} {}.{}", icon(object.kind), object.schema, object.name),
+        Row::Diagnostic(label) => format!("{} {label}", icons::HARD_DRIVES),
+    }
 }
 
 /// The glyph that names an object's kind in a result row.
