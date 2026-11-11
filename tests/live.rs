@@ -19,6 +19,11 @@ use mssql_ui::model::result::{ColumnMeta, ResultSet};
 /// How long the server may take for one query, and how long it is given to stay silent.
 const QUERY_WITHIN: Duration = Duration::from_secs(30);
 const SILENCE: Duration = Duration::from_millis(500);
+/// How a command that lost its connection ends its message; it reopens on the next command, never
+/// inside this one.
+const LOST: &str = "the connection was lost, reconnecting on the next run";
+/// What a health poll says while the connection waits to be reopened by the next run.
+const HEALTH_LOST: &str = "the connection was lost";
 /// How long the 40-second query is given: past tiberius's 30-second default, with room to finish.
 const LONG_QUERY_WITHIN: Duration = Duration::from_secs(60);
 /// A whole TDS packet, header only, of a packet type no server sends: the driver can only fail to
@@ -519,7 +524,7 @@ fn break_and_expect_lost(worker: &WorkerHandle, trigger: &AtomicBool) -> String 
         panic!("the broken query did not fail: {events:?}");
     };
     assert!(
-        message.ends_with("the connection was lost, reconnecting on the next run"),
+        message.ends_with(LOST),
         "the failure is not reported as a lost connection: {message}"
     );
     assert_silent(worker, "the lost query");
@@ -2207,7 +2212,7 @@ fn a_dropped_connection_reopens_on_the_next_run_in_the_database_it_was_in() {
     proxy.kill();
     let failed = run_query(&worker, "SELECT 1 AS one");
     assert!(
-        matches!(failed.last(), Some(Event::QueryFailed { message, .. }) if message.contains("reconnecting")),
+        matches!(failed.last(), Some(Event::QueryFailed { message, .. }) if message.ends_with(LOST)),
         "the run on the dropped connection does not say it reconnects: {failed:?}"
     );
     assert_silent(&worker, "the lost run");
@@ -2240,7 +2245,7 @@ fn a_dropped_connection_found_by_the_explorer_reopens_on_the_next_command() {
     proxy.kill();
     let failed = explore(&worker, 1, &Node::Databases);
     assert!(
-        matches!(&failed, Event::ExploreFailed { message, .. } if message.contains("reconnecting")),
+        matches!(&failed, Event::ExploreFailed { message, .. } if message.ends_with(LOST)),
         "the explorer does not find the connection lost: {failed:?}"
     );
     assert_silent(&worker, "the failed listing");
@@ -2251,5 +2256,90 @@ fn a_dropped_connection_found_by_the_explorer_reopens_on_the_next_command() {
         matches!(events.first(), Some(Event::Connected { .. }))
             && matches!(events.last(), Some(Event::QueryDone { .. })),
         "the run after the network came back did not reopen the connection: {events:?}"
+    );
+}
+
+/// Sends one `Health` and returns the message of the `HealthFailed` that answers it.
+fn health_failure(worker: &WorkerHandle) -> String {
+    worker.commands.send(Command::Health).unwrap();
+    match worker.events.recv_timeout(QUERY_WITHIN).unwrap() {
+        Event::HealthFailed(message) => message,
+        other => panic!("the health poll answered {other:?}"),
+    }
+}
+
+// An idle user's connection is found dead by the health poll first: a poll that left the dead
+// client in its slot failed every later run, and one that reopened kept reconnecting, or closed the
+// link, while the network was still down.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn a_health_poll_marks_a_dropped_connection_lost_without_reopening_it() {
+    let mut proxy = KillableProxy::start();
+    let worker = through(&proxy);
+
+    proxy.kill();
+    let found = health_failure(&worker);
+    assert!(
+        found.ends_with(LOST),
+        "the poll does not find the connection lost: {found}"
+    );
+    assert_eq!(health_failure(&worker), HEALTH_LOST);
+    assert_silent(&worker, "the polls");
+
+    proxy.revive();
+    let events = run_query(&worker, "SELECT 1 AS one");
+    assert!(
+        matches!(events.first(), Some(Event::Connected { .. }))
+            && matches!(events.last(), Some(Event::QueryDone { .. })),
+        "the run after the network came back did not reopen the connection: {events:?}"
+    );
+}
+
+// A USE fails on its own path, not through the query: falling back to the open slot there kept the
+// dead client, and every later run failed on it.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn a_database_switch_on_a_dropped_connection_marks_it_lost() {
+    let mut proxy = KillableProxy::start();
+    let worker = through(&proxy);
+
+    proxy.kill();
+    let failed = use_database(&worker, "tempdb");
+    assert!(
+        matches!(&failed, Event::UseFailed { message, .. } if message.ends_with(LOST)),
+        "the switch does not find the connection lost: {failed:?}"
+    );
+    assert_silent(&worker, "the failed switch");
+
+    proxy.revive();
+    let events = run_query(&worker, "SELECT 1 AS one");
+    assert!(
+        matches!(events.first(), Some(Event::Connected { .. }))
+            && matches!(events.last(), Some(Event::QueryDone { .. })),
+        "the run after the network came back did not reopen the connection: {events:?}"
+    );
+}
+
+// A link the user closed has to stay closed: a lost slot kept across Disconnect reconnected it on
+// the next command behind the user's back.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn disconnecting_a_lost_connection_does_not_reopen_it() {
+    let mut proxy = KillableProxy::start();
+    let worker = through(&proxy);
+
+    proxy.kill();
+    run_query(&worker, "SELECT 1 AS one");
+    worker.commands.send(Command::Disconnect).unwrap();
+    assert!(matches!(
+        worker.events.recv_timeout(QUERY_WITHIN).unwrap(),
+        Event::Disconnected
+    ));
+
+    proxy.revive();
+    let events = run_query(&worker, "SELECT 1 AS one");
+    assert!(
+        matches!(events.as_slice(), [Event::QueryFailed { message, .. }] if message == "not connected"),
+        "the closed link reopened: {events:?}"
     );
 }

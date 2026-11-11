@@ -24,6 +24,11 @@ const QUERY_WITHIN: Duration = Duration::from_secs(10);
 /// How long the worker may stay silent after a query ended, which is how long its context event is
 /// given to arrive.
 const SILENCE: Duration = Duration::from_millis(300);
+/// How a command that lost its connection ends its message; it reopens on the next command, never
+/// inside this one.
+const LOST: &str = "the connection was lost, reconnecting on the next run";
+/// What a health poll says while the connection waits to be reopened by the next run.
+const HEALTH_LOST: &str = "the connection was lost";
 /// The port Redis listens on by default: these tests write, so they never run against it.
 const DEFAULT_PORT: u16 = 6379;
 /// Keys one `MSET` or `UNLINK` line moves.
@@ -935,7 +940,7 @@ fn a_dropped_connection_reopens_on_the_next_run_in_the_database_it_was_in() {
     proxy.kill();
     let lost = failure(&run(&worker, "PING", false));
     assert!(
-        lost.contains("reconnecting"),
+        lost.ends_with(LOST),
         "the run on the dropped connection does not say it reconnects: {lost}"
     );
     assert_silent(&worker, "the lost run");
