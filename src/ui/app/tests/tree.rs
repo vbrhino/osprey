@@ -49,10 +49,19 @@ fn a_new_query_on_an_open_profile_adds_a_tab_and_reuses_its_link() {
     assert_eq!(app.tabs.active().profile_id, Some(81));
 }
 
-// a New whose form is not opened, or an Edit that opens the form of another profile, has the user
-// fill in the wrong connection.
+/// The text the profile form draws, after its frames have settled.
+fn form_shown(app: &mut App) -> Vec<String> {
+    let ctx = egui::Context::default();
+    for _ in 0..3 {
+        frame_of(|ui| app.show_profile_form(ui.ctx()), &ctx, Vec::new());
+    }
+    texts(|ui| app.show_profile_form(ui.ctx()))
+}
+
+// an Edit that opens the form of another profile, a New that drops the folder its button was
+// clicked in, or a Duplicate that copies nothing, has the user retype a connection the tree holds.
 #[test]
-fn new_edit_and_duplicate_open_the_form() {
+fn the_form_holds_the_profile_the_tree_opened_it_for() {
     let (mut app, _sent, _events) = app_on_test_channels();
     save_profile(
         &mut app,
@@ -62,15 +71,42 @@ fn new_edit_and_duplicate_open_the_form() {
     app.apply_tree_action(TreeAction::New {
         folder: "clients".to_owned(),
     });
-    assert!(app.profile_form.is_some(), "New opens the form");
-    app.profile_form = None;
+    let shown = form_shown(&mut app);
+    assert!(
+        names(&shown, "clients"),
+        "the folder the button was clicked in: {shown:?}"
+    );
+    assert!(
+        names(&shown, "New connection"),
+        "a profile that is not saved yet: {shown:?}"
+    );
+    assert!(
+        !names(&shown, "shop"),
+        "a New starts without the name of another profile: {shown:?}"
+    );
 
     app.apply_tree_action(TreeAction::Edit(82));
-    assert!(app.profile_form.is_some(), "Edit opens the form");
-    app.profile_form = None;
+    let shown = form_shown(&mut app);
+    assert!(
+        names(&shown, "shop"),
+        "the profile that is edited: {shown:?}"
+    );
+    assert!(names(&shown, "clients"), "in its folder: {shown:?}");
+    assert!(
+        names(&shown, "Edit connection"),
+        "the row that is already saved: {shown:?}"
+    );
 
     app.apply_tree_action(TreeAction::Duplicate(82));
-    assert!(app.profile_form.is_some(), "Duplicate opens the form");
+    let shown = form_shown(&mut app);
+    assert!(
+        names(&shown, "shop"),
+        "the copy carries the fields of its original: {shown:?}"
+    );
+    assert!(
+        names(&shown, "New connection"),
+        "and is saved as a row of its own: {shown:?}"
+    );
 }
 
 // a Duplicate that keeps the id of the profile it copies writes over that profile instead of
@@ -321,4 +357,206 @@ fn ctrl_t_opens_a_tab_bound_to_the_connection_of_the_tab_it_comes_from() {
         Some(STORED_PROFILE),
         "bound to the connection of the tab Ctrl+T came from"
     );
+}
+
+// expanding a node of a second connection asks that server: with a tab of the first on screen, an
+// ask answered by the first channel lists the wrong server's objects under the second's node.
+#[test]
+fn expanding_a_node_asks_the_connection_its_tree_hangs_under() {
+    let (mut app, workers) = app_on_test_workers();
+    let (sent_shop, _events_shop) = connect(
+        &mut app,
+        &workers,
+        profile(Some(90), "", "shop", Environment::Test, false),
+        "shop",
+    );
+    let (sent_orders, _events_orders) = connect(
+        &mut app,
+        &workers,
+        profile(Some(91), "", "orders", Environment::Test, false),
+        "reporting",
+    );
+    app.tabs.select(0);
+
+    app.apply_tree_action(TreeAction::Explorer {
+        profile_id: 91,
+        action: ExplorerAction::Send(Command::Explore {
+            request_id: 7,
+            node: Node::Schemas {
+                database: "reporting".to_owned(),
+            },
+        }),
+    });
+
+    let asked = |sent: &Receiver<Command>| {
+        sent.try_iter().any(|command| {
+            matches!(
+                command,
+                Command::Explore {
+                    request_id: 7,
+                    node: Node::Schemas { .. }
+                }
+            )
+        })
+    };
+    assert!(asked(&sent_orders), "the ask goes to its own connection");
+    assert!(
+        !asked(&sent_shop),
+        "and not to the connection the tab on screen runs on"
+    );
+}
+
+// "Select top 1000" under one connection, with a tab of another on screen: SQL typed into the tab
+// that is on screen runs on the server its table does not hang under.
+#[test]
+fn a_select_from_a_tree_is_typed_into_a_tab_of_that_connection() {
+    let (mut app, workers) = app_on_test_workers();
+    connect(
+        &mut app,
+        &workers,
+        profile(Some(92), "", "shop", Environment::Test, false),
+        "shop",
+    );
+    connect(
+        &mut app,
+        &workers,
+        profile(Some(93), "", "orders", Environment::Test, false),
+        "reporting",
+    );
+    let sql = "SELECT TOP (1000) * FROM [shop].[dbo].[orders]";
+
+    app.apply_tree_action(TreeAction::Explorer {
+        profile_id: 92,
+        action: ExplorerAction::InsertSql(sql.to_owned()),
+    });
+
+    assert_eq!(
+        app.tabs.active().profile_id,
+        Some(92),
+        "a tab of the connection the table hangs under"
+    );
+    assert_eq!(app.tabs.active().editor.text, sql);
+}
+
+// a definition asked for under one connection answers in a tab of that connection: a tab bound to
+// the one on screen runs the source it shows somewhere else.
+#[test]
+fn a_definition_answer_opens_a_tab_of_the_connection_it_was_asked_for() {
+    let (mut app, workers) = app_on_test_workers();
+    let (sent_shop, events_shop) = connect(
+        &mut app,
+        &workers,
+        profile(Some(94), "", "shop", Environment::Test, false),
+        "shop",
+    );
+    let (_sent_orders, _events_orders) = connect(
+        &mut app,
+        &workers,
+        profile(Some(95), "", "orders", Environment::Test, false),
+        "reporting",
+    );
+
+    app.apply_tree_action(TreeAction::Explorer {
+        profile_id: 94,
+        action: ExplorerAction::ScriptDefinition {
+            database: "shop".to_owned(),
+            schema: "dbo".to_owned(),
+            name: "orders".to_owned(),
+        },
+    });
+    let request_id = sent_shop
+        .try_iter()
+        .find_map(|command| match command {
+            Command::Definition { request_id, .. } => Some(request_id),
+            _ => None,
+        })
+        .expect("the tree asks for the source");
+    events_shop
+        .send(Event::Definition {
+            request_id,
+            text: "CREATE VIEW [dbo].[orders] AS SELECT 1".to_owned(),
+        })
+        .unwrap();
+    app.drain_events();
+
+    assert_eq!(
+        app.tabs.active().profile_id,
+        Some(94),
+        "the source lands on the connection it was asked for"
+    );
+    assert_eq!(
+        app.tabs.active().editor.text,
+        "CREATE VIEW [dbo].[orders] AS SELECT 1"
+    );
+}
+
+// a database list kept under the wrong connection offers its bar databases that server does not
+// have, and leaves the databases it does have out of the choice.
+#[test]
+fn the_bar_offers_the_databases_of_its_own_connection() {
+    let (mut app, workers) = app_on_test_workers();
+    let (sent_shop, events_shop) = connect(
+        &mut app,
+        &workers,
+        profile(Some(96), "", "shop", Environment::Test, false),
+        "shop",
+    );
+    let (sent_erp, events_erp) = connect(
+        &mut app,
+        &workers,
+        profile(Some(97), "", "erp", Environment::Test, false),
+        "orders",
+    );
+    let asked_databases = |sent: &Receiver<Command>| {
+        sent.try_iter().find_map(|command| match command {
+            Command::Explore {
+                request_id,
+                node: Node::Databases,
+            } => Some(request_id),
+            _ => None,
+        })
+    };
+    let answers = |events: &Sender<Event>, request_id: u64, names: [&str; 2]| {
+        events
+            .send(Event::Explored {
+                request_id,
+                node: Node::Databases,
+                items: names.map(item).to_vec(),
+            })
+            .unwrap();
+    };
+    let shop = asked_databases(&sent_shop).expect("the tree asks for the databases");
+    let erp = asked_databases(&sent_erp).expect("and so does the second connection");
+    answers(&events_shop, shop, ["shop", "archive"]);
+    answers(&events_erp, erp, ["orders", "ledger"]);
+    app.drain_events();
+
+    let ctx = egui::Context::default();
+    let current = text_center(&ctx, |ui| app.show_connection(ui), "orders");
+    frame_of(|ui| app.show_connection(ui), &ctx, click_in(current));
+    let offered = frame_of(|ui| app.show_connection(ui), &ctx, Vec::new());
+
+    assert!(
+        names(&offered, "ledger"),
+        "the bar on screen offers the databases of its own connection: {offered:?}"
+    );
+    assert!(
+        !names(&offered, "archive"),
+        "and not those the other connection listed: {offered:?}"
+    );
+}
+
+// a delete the store refuses leaves the connection open: closing it while its row stays makes a
+// profile the tree still lists look disconnected.
+#[test]
+fn a_delete_the_store_refuses_leaves_the_connection_open() {
+    let (mut app, _sent, _events) = app_on_channels(None, Some(NOT_SAVED.to_owned()));
+
+    app.delete(STORED_PROFILE);
+
+    assert!(
+        app.link(STORED_PROFILE).is_some(),
+        "the row is still there, so its connection stays"
+    );
+    assert!(status_says(&mut app, NOT_SAVED), "and the reason is shown");
 }

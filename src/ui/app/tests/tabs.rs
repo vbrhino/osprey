@@ -1334,11 +1334,20 @@ fn a_result_too_large_fails_the_query_in_its_tab() {
     assert!(names(&drawn, "result too large"), "{drawn:?}");
 }
 
-// the dot is the strip's only cue for which connection a tab runs on: a colour that does not come
-// from the profile that tab is bound to points the user at another server.
+// the dot is the strip's only cue for which connection a tab runs on: a colour taken from the
+// connection on screen, or from the environment alone, points the user at another server.
 #[test]
 fn a_tab_in_the_strip_carries_the_colour_of_its_profile() {
-    let (mut app, _sent, _events) = app_on_test_channels();
+    let (mut app, workers) = app_on_test_workers();
+    let mut picked = profile(Some(98), "", "shop", Environment::Test, false);
+    picked.color = Some([0x12, 0x34, 0x56]);
+    connect(&mut app, &workers, picked, "shop");
+    connect(
+        &mut app,
+        &workers,
+        stored_profile(Environment::Test, false),
+        "reporting",
+    );
 
     let dots: Vec<egui::Color32> = shapes(|ui| {
         app.show_editor(ui);
@@ -1350,5 +1359,12 @@ fn a_tab_in_the_strip_carries_the_colour_of_its_profile() {
     })
     .collect();
 
-    assert_eq!(dots, [environment_color(Environment::Test)], "{dots:?}");
+    assert_eq!(
+        dots,
+        [
+            egui::Color32::from_rgb(0x12, 0x34, 0x56),
+            environment_color(Environment::Test)
+        ],
+        "every tab carries the colour of the profile it is bound to"
+    );
 }
