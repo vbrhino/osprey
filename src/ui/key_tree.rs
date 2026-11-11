@@ -58,7 +58,7 @@ pub fn children(keys: &[Item], prefix: &str) -> Vec<KeyNode> {
             count,
         })
         .collect();
-    nodes.extend(leaves.into_values().map(|(name, item)| KeyNode::Key {
+    nodes.extend(leaves.into_iter().map(|(name, item)| KeyNode::Key {
         name: name.to_owned(),
         key: item.name.clone(),
         kind: item.detail.clone(),
@@ -239,7 +239,9 @@ fn show_level(
                 ui.weak(INCOMPLETE);
             }
         }
-        Some(Loaded::Loading(_)) => ui.weak(LOADING),
+        Some(Loaded::Loading(_)) => {
+            ui.weak(LOADING);
+        }
         Some(Loaded::Failed(message)) => {
             let color = ui.visuals().error_fg_color;
             ui.colored_label(color, message);
@@ -253,16 +255,16 @@ fn show_level(
 
 /// What the tree can list `prefix` with: a complete scan of a prefix `prefix` starts with, whose
 /// keys hold every key under `prefix`; else what a scan of `prefix` itself brought back.
-fn source(scans: &HashMap<String, Loaded>, prefix: &str) -> Option<&Loaded> {
+fn source<'a>(scans: &'a HashMap<String, Loaded>, prefix: &str) -> Option<&'a Loaded> {
     covering(scans, prefix).or_else(|| scans.get(prefix))
 }
 
 /// The closest complete scan whose prefix `prefix` starts with, so expanding it costs no scan.
-fn covering(scans: &HashMap<String, Loaded>, prefix: &str) -> Option<&Loaded> {
+fn covering<'a>(scans: &'a HashMap<String, Loaded>, prefix: &str) -> Option<&'a Loaded> {
     scans
         .iter()
         .filter(|(scanned, loaded)| {
-            scanned.is_prefix_of(prefix)
+            prefix.starts_with(scanned.as_str())
                 && matches!(loaded, Loaded::Ready { complete: true, .. })
         })
         .max_by_key(|(scanned, _)| scanned.len())
