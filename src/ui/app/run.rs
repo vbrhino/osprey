@@ -312,10 +312,10 @@ impl App {
         // An actual plan runs its script and went through the gate like a run, so it spends the
         // write override like a run; an estimated plan runs nothing and leaves the tick for the run
         // it was ticked for.
-        if actual {
-            if let Some(link) = self.link_mut(profile_id) {
-                link.override_on = false;
-            }
+        if actual
+            && let Some(link) = self.link_mut(profile_id)
+        {
+            link.override_on = false;
         }
         self.run_error = None;
         let Some(query_id) = self.start_query_in_tab(profile_id) else {

@@ -226,31 +226,6 @@ fn new_link(handle: WorkerHandle, profile: Profile) -> Link {
     }
 }
 
-/// Opens a connection for `profile` on a fake worker of the test's own making, with a tab showing
-/// it, its server line reported and its queries running in `database` (none when empty); returns
-/// the ends of that worker.
-fn open_link(app: &mut App, profile: Profile, database: &str) -> WorkerEnds {
-    let (commands, sent) = mpsc::channel();
-    let (events, received) = mpsc::channel();
-    let profile_id = profile.id.unwrap_or(NO_PROFILE);
-    app.links.push(new_link(
-        WorkerHandle {
-            commands,
-            events: received,
-            cancel: Arc::new(AtomicBool::new(false)),
-        },
-        profile,
-    ));
-    app.tabs.active().profile_id = Some(profile_id);
-    app.active = Some(profile_id);
-    let link = app.link_mut(profile_id).expect("the link just opened");
-    link.session.server = Some(SERVER.to_owned());
-    if !database.is_empty() {
-        link.session.context = Some(test_key(database));
-    }
-    (sent, events)
-}
-
 /// The connection the tab on screen runs its queries on: what a single-connection test works on.
 fn link(app: &App) -> &Link {
     app.active_link().expect("the connection of the tab on screen")

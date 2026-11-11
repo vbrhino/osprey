@@ -246,10 +246,10 @@ impl App {
             return;
         }
         ui.horizontal(|ui| {
-            if read_only {
-                if let Some(link) = self.active_link_mut() {
-                    ui.checkbox(&mut link.override_on, OVERRIDE);
-                }
+            if read_only
+                && let Some(link) = self.active_link_mut()
+            {
+                ui.checkbox(&mut link.override_on, OVERRIDE);
             }
             if running && (ui.button(CANCEL).clicked() || escape_pressed(ui)) {
                 self.request_cancel();

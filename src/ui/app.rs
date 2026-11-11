@@ -451,10 +451,10 @@ impl App {
                         .as_ref()
                         .is_some_and(|pending| pending.database == *database)
                 });
-                if was_pending == Some(true) {
-                    if let Some(link) = self.link_mut(profile_id) {
-                        link.catalog_pending = None;
-                    }
+                if was_pending == Some(true)
+                    && let Some(link) = self.link_mut(profile_id)
+                {
+                    link.catalog_pending = None;
                 }
                 self.use_error = Some(format!("cannot use {database}: {message}"));
             }
