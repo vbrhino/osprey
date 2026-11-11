@@ -1,15 +1,18 @@
 //! The connections the app holds open: which link a tab runs on, what opening and closing one
-//! costs, and what the connection manager asks the store and the keychain for.
+//! costs, and what the connections tree asks the store and the keychain for.
 
 use std::collections::{BTreeMap, HashMap};
 
 use super::App;
+use crate::conn::config::ConnConfig;
 use crate::db::catalog::Node;
 use crate::db::protocol::Command;
 use crate::store::db::Store;
-use crate::store::profiles::Profile;
+use crate::store::profiles::{Environment, Kind, Profile};
+use crate::ui::conn_tree::TreeAction;
 use crate::ui::explorer::Explorer;
 use crate::ui::link::{Backend, Link};
+use crate::ui::profiles::{FormAction, ProfileForm};
 use crate::ui::session::{Session, Status};
 
 use super::{NO_PROFILE, link_id};
@@ -18,6 +21,19 @@ use super::{NO_PROFILE, link_id};
 /// its profiles from 1 again, and the keychain account of id 1 belongs to the store on disk.
 pub(super) const PASSWORD_NOT_TOUCHED: &str =
     "the password is not touched: the store is not the file on disk";
+
+/// The port a new profile starts on, before the user says what it points at; the same the profile
+/// form pre-fills for a SQL Server connection.
+const DEFAULT_PORT: u16 = 1433;
+
+/// Names the modal that asks about removing a profile, so its state survives across frames.
+const DELETE_MODAL: &str = "profile-delete";
+
+/// Button that confirms the delete the tree asked for.
+const YES: &str = "Yes";
+
+/// Button that leaves the profile where it is.
+const NO: &str = "No";
 
 impl App {
     /// The place of the link of `profile_id` in the app's open connections, None when that profile
@@ -96,9 +112,39 @@ impl App {
         profile_id
     }
 
+    /// Opens the connection `profile` describes on a worker of its own, taking its password from
+    /// its keychain entry and keeping none of it; false when a keychain that cannot be read stops
+    /// it. The connection of a profile that is already open is left as it is.
+    fn open_connection(&mut self, profile: Profile) -> bool {
+        let profile_id = profile.id.unwrap_or(NO_PROFILE);
+        let password = match profile.id {
+            Some(id) => match (self.keychain.password)(id) {
+                Ok(password) => password.unwrap_or_default(),
+                Err(error) => {
+                    self.profile_error = Some(error.to_string());
+                    return false;
+                }
+            },
+            // A profile that was never saved has no id, so no keychain entry to read.
+            None => String::new(),
+        };
+        self.profile_error = None;
+        if self.link(profile_id).is_some() {
+            return true;
+        }
+
+        let mut cfg = profile.cfg.clone();
+        cfg.password = password;
+        let mut connected = profile;
+        connected.cfg.password.clear();
+        self.open_link(connected);
+        self.send_to(profile_id, Command::Connect(cfg));
+        true
+    }
+
     /// Shows a tab of `profile_id`: the tab on screen when it belongs to that connection or to none
     /// yet, a new tab bound to it when the tab on screen runs on another connection.
-    fn focus_link(&mut self, profile_id: i64) {
+    pub(super) fn focus_link(&mut self, profile_id: i64) {
         match self.tabs.active().profile_id {
             None => self.tabs.active().profile_id = Some(profile_id),
             Some(owner) if owner == profile_id => {}
@@ -115,6 +161,7 @@ impl App {
         if let Some(index) = self.link_index(profile_id) {
             self.links.remove(index);
         }
+        self.databases.remove(&profile_id);
         self.tabs.disconnected(profile_id);
         self.drop_question_of(profile_id);
         // What the window says about this connection describes a server the user is no longer on.
@@ -137,7 +184,14 @@ impl App {
         let Some(profile_id) = self.sync_active_tab() else {
             return;
         };
+        self.disconnect_link(profile_id);
+    }
+
+    /// Closes the connection of `profile_id`: its thread is asked to hang up and the link goes with
+    /// it, so the bar and the tree stop naming a server the user left.
+    pub(super) fn disconnect_link(&mut self, profile_id: i64) {
         self.send_to(profile_id, Command::Disconnect);
+        self.close_link(profile_id);
     }
 
     /// Asks the connection of `profile_id` for the databases of its server; the tree marks that node
@@ -155,40 +209,10 @@ impl App {
     /// comes from its keychain entry, it gets a DB thread of its own, and a tab follows it. An open
     /// connection of another profile stays open.
     pub(super) fn connect(&mut self, profile: Profile) {
-        let password = match profile.id {
-            Some(id) => match (self.keychain.password)(id) {
-                Ok(password) => password.unwrap_or_default(),
-                Err(error) => {
-                    self.profiles.set_error(Some(error.to_string()));
-                    return;
-                }
-            },
-            // A profile that was never saved has no id, so no keychain entry to read.
-            None => String::new(),
-        };
-        self.profiles.set_error(None);
-
         let profile_id = profile.id.unwrap_or(NO_PROFILE);
-        if self.link(profile_id).is_some() {
+        if self.open_connection(profile) {
             self.focus_link(profile_id);
-            return;
         }
-
-        let mut cfg = profile.cfg.clone();
-        cfg.password = password;
-        let mut connected = profile;
-        connected.cfg.password.clear();
-        self.open_link(connected);
-        self.focus_link(profile_id);
-        self.send_to(profile_id, Command::Connect(cfg));
-    }
-
-    /// Sends `command` to the connection of the tab on screen.
-    pub(super) fn send(&mut self, command: Command) {
-        let Some(profile_id) = self.sync_active_tab() else {
-            return;
-        };
-        self.send_to(profile_id, command);
     }
 
     /// Sends `command` to the DB thread of `profile_id`; a closed channel means that thread stopped,
@@ -211,16 +235,16 @@ impl App {
         self.finish_tab(profile_id, query_id, Status::Failed(message.to_owned()));
     }
 
-    /// Writes the profile, then its password when the form typed one, and shows the list again.
+    /// Writes the profile, then its password when the form typed one, and shows the tree again.
     pub(super) fn save(&mut self, profile: Profile, password: Option<String>) {
         let Some(store) = self.store.as_ref() else {
-            self.profiles.set_error(self.store_error.clone());
+            self.profile_error = self.store_error.clone();
             return;
         };
         let id = match store.save_profile(&profile) {
             Ok(id) => id,
             Err(error) => {
-                self.profiles.set_error(Some(error.to_string()));
+                self.profile_error = Some(error.to_string());
                 return;
             }
         };
@@ -233,19 +257,21 @@ impl App {
         };
         self.reload_profiles();
         if let Some(message) = keychain {
-            self.profiles.set_error(Some(message));
+            self.profile_error = Some(message);
         }
     }
-    /// Removes the profile and its keychain entry, and shows the list again.
+    /// Removes the profile, its keychain entry and the connection it has open, and shows the tree
+    /// again.
     pub(super) fn delete(&mut self, id: i64) {
         let Some(store) = self.store.as_ref() else {
-            self.profiles.set_error(self.store_error.clone());
+            self.profile_error = self.store_error.clone();
             return;
         };
         if let Err(error) = store.delete_profile(id) {
-            self.profiles.set_error(Some(error.to_string()));
+            self.profile_error = Some(error.to_string());
             return;
         }
+        self.close_link(id);
         let keychain = if self.store_error.is_none() {
             (self.keychain.delete_password)(id)
                 .err()
@@ -255,15 +281,138 @@ impl App {
         };
         self.reload_profiles();
         if let Some(message) = keychain {
-            self.profiles.set_error(Some(message));
+            self.profile_error = Some(message);
         }
     }
-    /// Reads the saved profiles back into the manager; a store that cannot be read says so there.
+    /// Reads the saved profiles back into the tree; a store that cannot be read says so in the
+    /// status line.
     pub(super) fn reload_profiles(&mut self) {
         match self.store.as_ref().map(Store::profiles) {
-            Some(Ok(profiles)) => self.profiles.set_profiles(profiles),
-            Some(Err(error)) => self.profiles.set_error(Some(error.to_string())),
+            Some(Ok(profiles)) => self.profiles = profiles,
+            Some(Err(error)) => self.profile_error = Some(error.to_string()),
             None => {}
         }
+    }
+    /// The saved profile of `id`, as the tree lists it.
+    fn saved_profile(&self, id: i64) -> Option<&Profile> {
+        self.profiles.iter().find(|profile| profile.id == Some(id))
+    }
+    /// Carries out what the connections tree asked for: its connections, its tabs, and the profiles
+    /// it edits. What it asks for a profile is answered for that profile, whichever tab is on
+    /// screen.
+    pub(super) fn apply_tree_action(&mut self, action: TreeAction) {
+        match action {
+            TreeAction::Connect(id) => {
+                if let Some(profile) = self.saved_profile(id).cloned() {
+                    self.connect(profile);
+                }
+            }
+            TreeAction::Disconnect(id) => self.disconnect_link(id),
+            TreeAction::NewQuery(id) => {
+                if self.link(id).is_none()
+                    && let Some(profile) = self.saved_profile(id).cloned()
+                {
+                    self.open_connection(profile);
+                }
+                self.tabs.add_for(Some(id));
+            }
+            TreeAction::New { folder } => {
+                self.profile_form = Some(ProfileForm::new(new_profile(folder)));
+            }
+            TreeAction::Edit(id) => {
+                if let Some(profile) = self.saved_profile(id).cloned() {
+                    self.profile_form = Some(ProfileForm::new(profile));
+                }
+            }
+            TreeAction::Duplicate(id) => {
+                if let Some(mut copy) = self.saved_profile(id).cloned() {
+                    copy.id = None;
+                    self.profile_form = Some(ProfileForm::new(copy));
+                }
+            }
+            TreeAction::Delete(id) => self.deleting = Some(id),
+            TreeAction::Explorer { profile_id, action } => {
+                self.apply_explorer_action(profile_id, action);
+            }
+            TreeAction::OpenKey { profile_id, key } => {
+                self.tabs.open_key(profile_id, &key);
+            }
+        }
+    }
+    /// The form the tree opened for New, Edit or Duplicate; what it saves goes to the store and its
+    /// password to the keychain.
+    pub(super) fn show_profile_form(&mut self, ctx: &egui::Context) {
+        let Some(form) = self.profile_form.as_mut() else {
+            return;
+        };
+        match form.show(ctx) {
+            Some(FormAction::Save { profile, password }) => {
+                self.profile_form = None;
+                self.save(profile, password);
+            }
+            Some(FormAction::Cancel) => self.profile_form = None,
+            None => {}
+        }
+    }
+    /// The question before a profile is removed: its name and two answers. Removing it takes its
+    /// keychain entry and the connection it has open with it.
+    pub(super) fn show_delete_question(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.deleting else {
+            return;
+        };
+        let Some(name) = self
+            .profiles
+            .iter()
+            .find(|profile| profile.id == Some(id))
+            .map(|profile| profile.name.clone())
+        else {
+            self.deleting = None;
+            return;
+        };
+        let asked = egui::Modal::new(egui::Id::unique(DELETE_MODAL)).show(ctx, |ui| {
+            ui.heading(format!("Delete {name}?"));
+            ui.horizontal(|ui| {
+                if ui.button(YES).clicked() {
+                    Some(true)
+                } else if ui.button(NO).clicked() {
+                    Some(false)
+                } else {
+                    None
+                }
+            })
+            .inner
+        });
+        match asked.inner {
+            Some(true) => {
+                self.deleting = None;
+                self.delete(id);
+            }
+            Some(false) => self.deleting = None,
+            None if asked.should_close() => self.deleting = None,
+            None => {}
+        }
+    }
+}
+
+/// A profile as the tree's New leaves it: nothing filled in, the safe settings on, in `folder`.
+fn new_profile(folder: String) -> Profile {
+    Profile {
+        id: None,
+        folder,
+        name: String::new(),
+        environment: Environment::Local,
+        ai_local_only: false,
+        cfg: ConnConfig {
+            host: String::new(),
+            port: DEFAULT_PORT,
+            database: None,
+            user: String::new(),
+            password: String::new(),
+            trust_cert: true,
+            encrypt: true,
+            read_only: true,
+        },
+        kind: Kind::Mssql,
+        color: None,
     }
 }

@@ -121,11 +121,14 @@ fn rows_of(app: &mut App, events: &Sender<Event>, set: ResultSet) {
 /// did afterwards.
 fn table_tab(app: &mut App, sent: &Receiver<Command>, events: &Sender<Event>) {
     connect_to(app, "example.test", "shop");
-    app.apply_explorer_action(ExplorerAction::OpenTable {
-        database: "reporting".to_owned(),
-        schema: "dbo".to_owned(),
-        name: "Invoice".to_owned(),
-    });
+    app.apply_explorer_action(
+        APP_PROFILE,
+        ExplorerAction::OpenTable {
+            database: "reporting".to_owned(),
+            schema: "dbo".to_owned(),
+            name: "Invoice".to_owned(),
+        },
+    );
     sent_execute(sent);
     rows_of(app, events, rows());
     finish_query(app, events);
@@ -147,11 +150,14 @@ fn a_clicked_table_name_opens_its_own_tab_and_runs_its_query() {
     let (mut app, sent, _events) = app_on_test_channels();
     connect_to(&mut app, "example.test", "shop");
 
-    app.apply_explorer_action(ExplorerAction::OpenTable {
-        database: "reporting".to_owned(),
-        schema: "dbo".to_owned(),
-        name: "Invoice".to_owned(),
-    });
+    app.apply_explorer_action(
+        APP_PROFILE,
+        ExplorerAction::OpenTable {
+            database: "reporting".to_owned(),
+            schema: "dbo".to_owned(),
+            name: "Invoice".to_owned(),
+        },
+    );
 
     assert_eq!(
         executes(&sent),

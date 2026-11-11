@@ -657,10 +657,13 @@ fn the_tree_writes_confirm_writes_for_the_database_it_names() {
     let (mut app, _sent, _events) = app_on_test_channels();
     connect_to(&mut app, "example.test", "master");
 
-    app.apply_explorer_action(ExplorerAction::SetConfirmWrites {
-        database: "reporting".to_owned(),
-        on: true,
-    });
+    app.apply_explorer_action(
+        APP_PROFILE,
+        ExplorerAction::SetConfirmWrites {
+            database: "reporting".to_owned(),
+            on: true,
+        },
+    );
 
     assert_eq!(
         store(&app).confirm_writes(&test_key("reporting")).unwrap(),
@@ -682,10 +685,13 @@ fn the_tree_writes_confirm_writes_for_the_database_it_names() {
         "the menu of that database opens checked, so the next click turns it off"
     );
 
-    app.apply_explorer_action(ExplorerAction::SetConfirmWrites {
-        database: "reporting".to_owned(),
-        on: false,
-    });
+    app.apply_explorer_action(
+        APP_PROFILE,
+        ExplorerAction::SetConfirmWrites {
+            database: "reporting".to_owned(),
+            on: false,
+        },
+    );
     assert_eq!(
         store(&app).confirm_writes(&test_key("reporting")).unwrap(),
         Some(false),
@@ -696,10 +702,13 @@ fn the_tree_writes_confirm_writes_for_the_database_it_names() {
         Some(&false)
     );
 
-    app.apply_explorer_action(ExplorerAction::SetConfirmWrites {
-        database: "master".to_owned(),
-        on: true,
-    });
+    app.apply_explorer_action(
+        APP_PROFILE,
+        ExplorerAction::SetConfirmWrites {
+            database: "master".to_owned(),
+            on: true,
+        },
+    );
     assert!(
         app.confirm_writes_on(APP_PROFILE),
         "the tree toggling the database queries run in moves the bar"
@@ -753,11 +762,14 @@ fn a_tree_script_definition_asks_for_that_database_and_object() {
     let (mut app, sent, _events) = app_on_test_channels();
     connect_to(&mut app, "example.test", "master");
 
-    app.apply_explorer_action(ExplorerAction::ScriptDefinition {
-        database: "reporting".to_owned(),
-        schema: "sales".to_owned(),
-        name: "Orders".to_owned(),
-    });
+    app.apply_explorer_action(
+        APP_PROFILE,
+        ExplorerAction::ScriptDefinition {
+            database: "reporting".to_owned(),
+            schema: "sales".to_owned(),
+            name: "Orders".to_owned(),
+        },
+    );
 
     let (_, database, schema, object) = sent_definition(&sent);
     assert_eq!(

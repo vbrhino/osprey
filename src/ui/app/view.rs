@@ -1,8 +1,12 @@
 //! What a frame draws: the bars, the panels, the dialog, the result sets and the status line.
 
+use std::collections::HashMap;
+
 use egui::RichText;
 
+use crate::db::protocol::Command;
 use crate::store::profiles::{Environment, Profile};
+use crate::ui::conn_tree;
 use crate::ui::filter_bar::{FilterBarAction, show_filter_bar};
 use crate::ui::grid::{GridAction, GridView, column_widths, show_grid};
 use crate::ui::icons;
@@ -27,8 +31,8 @@ const MIN_SAMPLED_WIDTH: f32 = 40.0;
 /// The widest width `column_widths` accepts for a sampled column.
 const MAX_SAMPLED_WIDTH: f32 = 400.0;
 
-/// Width of the object tree's panel before the user drags it.
-pub(super) const EXPLORER_WIDTH: f32 = 260.0;
+/// Width of the connections panel before the user drags it.
+pub(super) const CONNECTIONS_WIDTH: f32 = 260.0;
 
 /// Width of the side panel before the user drags it.
 pub(super) const SIDE_WIDTH: f32 = 320.0;
@@ -179,6 +183,11 @@ impl App {
             .map(|context| context.database.clone());
         let profile_id = link_id(link);
         let writes_confirmed = self.confirm_writes_on(profile_id);
+        let databases: &[String] = self
+            .databases
+            .get(&profile_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let read_only = profile.cfg.read_only;
         let production = profile.environment == Environment::Production;
         let name = profile_label(profile);
@@ -187,6 +196,7 @@ impl App {
         let mut disconnect = false;
         let mut toggle_writes = false;
         let mut settings = false;
+        let mut switched: Option<String> = None;
 
         let bar = egui::Frame::new()
             .fill(ui.visuals().panel_fill)
@@ -198,8 +208,8 @@ impl App {
                     if read_only {
                         read_only_chip(ui, color);
                     }
-                    if let Some(database) = database.as_deref() {
-                        ui.label(database);
+                    if let Some(current) = database.as_deref() {
+                        switched = database_picker(ui, current, databases);
                         if ui
                             .selectable_label(
                                 writes_confirmed,
@@ -230,6 +240,9 @@ impl App {
             );
         }
 
+        if let Some(database) = switched {
+            self.send_to(profile_id, Command::UseDatabase(database));
+        }
         if toggle_writes {
             self.toggle_confirm_writes();
         }
@@ -319,58 +332,42 @@ impl App {
             index += 1;
         }
     }
-    /// The saved connections, and the attempt one of them asks for; the only way in while no
-    /// connection is open.
-    pub(super) fn show_connections(&mut self, ui: &mut egui::Ui) {
-        let mut action = None;
-        egui::Window::new("Connections")
-            .collapsible(false)
-            .show(ui.ctx(), |ui| action = self.profiles.show(ui));
-        if let Some(action) = action {
-            self.apply_action(action);
-        }
-    }
-    /// The tree on the left and the side panel on the right: both belong to the connection of the
-    /// tab on screen, and what either one asked for is carried out before the next panel is laid
-    /// out.
+    /// The connections tree on the left and the side panel on the right: the tree holds every saved
+    /// connection and the object tree of the ones that are open, the panel the query log and the AI
+    /// of the connection the tab on screen runs on. What the tree asked for is carried out before the
+    /// next panel is laid out.
     pub(super) fn show_panels(&mut self, ui: &mut egui::Ui) {
+        self.sync_active_tab();
         self.sync_shown_link();
-        let Some(profile_id) = self.sync_active_tab() else {
-            return;
-        };
-        if !self
-            .link(profile_id)
-            .is_some_and(|link| link.session.server.is_some())
-        {
-            return;
-        }
-
-        let current_db = self
-            .link(profile_id)
-            .and_then(|link| link.session.context.as_ref())
-            .map(|context| context.database.clone());
-        let actions = egui::Panel::left("explorer")
+        // The tree draws the object trees of its open links, so it holds them mutably; the database
+        // each one runs in comes to it as a list read beforehand.
+        let current: HashMap<i64, String> = self
+            .links
+            .iter()
+            .filter_map(|link| {
+                link.session
+                    .context
+                    .as_ref()
+                    .map(|context| (link_id(link), context.database.clone()))
+            })
+            .collect();
+        let actions = egui::Panel::left("connections")
             .resizable(true)
-            .default_size(EXPLORER_WIDTH)
+            .default_size(CONNECTIONS_WIDTH)
             .show(ui, |ui| {
-                let mut links = std::mem::take(&mut self.links);
-                let actions = links
-                    .iter_mut()
-                    .find(|link| link_id(link) == profile_id)
-                    .map_or(Vec::new(), |link| {
-                        link.explorer.show(
-                            ui,
-                            current_db.as_deref(),
-                            &link.favorites,
-                            &link.confirm_writes,
-                        )
-                    });
-                self.links = links;
-                actions
+                let Self {
+                    links,
+                    profiles,
+                    tree_filter,
+                    ..
+                } = self;
+                conn_tree::show_tree(ui, profiles, links, tree_filter, |profile_id| {
+                    current.get(&profile_id).cloned()
+                })
             })
             .inner;
         for action in actions {
-            self.apply_explorer_action(action);
+            self.apply_tree_action(action);
         }
 
         egui::Panel::right("side")
@@ -645,6 +642,7 @@ impl App {
         for error in self
             .store_error
             .iter()
+            .chain(self.profile_error.iter())
             .chain(self.history_error.iter())
             .chain(self.favorites_error.iter())
             .chain(self.use_error.iter())
@@ -679,6 +677,25 @@ impl App {
             None => {}
         }
     }
+}
+
+/// The database a connection runs its queries in, as a choice of every database it has listed:
+/// what the user picks is the database the next query of that connection runs in.
+fn database_picker(ui: &mut egui::Ui, current: &str, databases: &[String]) -> Option<String> {
+    let mut chosen = None;
+    egui::ComboBox::from_id_salt("connection-database")
+        .selected_text(current)
+        .show_ui(ui, |ui| {
+            for database in databases {
+                if database == current {
+                    continue;
+                }
+                if ui.selectable_label(false, database).clicked() {
+                    chosen = Some(database.clone());
+                }
+            }
+        });
+    chosen
 }
 
 /// The bar's badge that this connection cannot write: the lock and the words in a chip outlined

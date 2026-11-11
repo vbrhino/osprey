@@ -9,7 +9,7 @@ use super::ai::{AI_THREAD_STOPPED, LOCAL_ONLY, PROVIDER_GONE};
 use super::connection::PASSWORD_NOT_TOUCHED;
 use super::panels::HISTORY_LIMIT;
 use super::view::{
-    AI_TAB, CANCEL, CANCELLING, EXPLORER_WIDTH, HISTORY_TAB, OVERRIDE, PLAN_TAB, READ_ONLY,
+    AI_TAB, CANCEL, CANCELLING, CONNECTIONS_WIDTH, HISTORY_TAB, OVERRIDE, PLAN_TAB, READ_ONLY,
     SETTINGS, SIDE_WIDTH, status_text,
 };
 use super::*;
@@ -22,10 +22,11 @@ use crate::store::ai::AiProvider;
 use crate::store::profiles::Profile;
 use crate::store::profiles::{Environment, Kind};
 use crate::ui::ai_panel::AiAction;
+use crate::ui::conn_tree::TreeAction;
 use crate::ui::explorer::{Explorer, ExplorerAction};
 use crate::ui::history::HistoryAction;
 use crate::ui::icons;
-use crate::ui::profiles::{ProfileAction, environment_color, profile_color};
+use crate::ui::profiles::{environment_color, profile_color};
 use crate::ui::run_gate::ConfirmKind;
 use crate::ui::session::{Session, Status};
 use crate::ui::settings::SettingsAction;
@@ -158,8 +159,12 @@ fn queued_spawner(workers: &Workers) -> Box<dyn FnMut() -> WorkerHandle> {
 }
 
 /// An app that spawns every connection it opens on a fake worker of its own, on `store` and the
-/// reason it is not the file; it has no connection open yet.
+/// reason it is not the file; it has no connection open yet. The profile a test app connects from
+/// is saved first, because the tree only offers connections the store holds.
 fn app_on_workers(store: Option<Store>, store_error: Option<String>) -> (App, Workers) {
+    if let Some(store) = store.as_ref() {
+        seed_stored_profile(store);
+    }
     let workers = Workers::default();
     let mut app = App::with_worker(
         queued_spawner(&workers),
@@ -169,6 +174,21 @@ fn app_on_workers(store: Option<Store>, store_error: Option<String>) -> (App, Wo
     );
     app.keychain = fake_keychain();
     (app, workers)
+}
+
+/// Saves the profile a test app connects from, so the tree offers it; a store that already holds
+/// that id keeps the profile it saved there itself.
+fn seed_stored_profile(store: &Store) {
+    let held = store.profiles().is_ok_and(|profiles| {
+        profiles
+            .iter()
+            .any(|profile| profile.id == Some(STORED_PROFILE))
+    });
+    if !held {
+        store
+            .save_profile(&stored_profile(Environment::Test, false))
+            .expect("the profile of the test app");
+    }
 }
 
 /// An app with one open connection on a fake worker: the stored profile of `STORED_PROFILE`, asked
@@ -185,9 +205,18 @@ fn app_on_channels(
     (app, sent, events)
 }
 
+/// Saves `profile` in the app's store and reads the list back, so the tree offers it.
+fn save_profile(app: &mut App, profile: &Profile) {
+    if let Some(store) = app.store.as_ref() {
+        store.save_profile(profile).expect("the profile is saved");
+    }
+    app.reload_profiles();
+}
+
 /// Opens `profile` through the app on a fake worker of its own and lets that worker report its
 /// server; returns the ends of that worker, with the `Connect` the app sent already spent.
 fn open_connection(app: &mut App, workers: &Workers, profile: Profile) -> WorkerEnds {
+    save_profile(app, &profile);
     app.connect(profile);
     let (sent, events) = workers.last().expect("the worker of the new connection");
     sent.try_iter().for_each(drop);
@@ -203,6 +232,7 @@ fn open_connection(app: &mut App, workers: &Workers, profile: Profile) -> Worker
 /// Opens a second connection for `profile` through the app, on a fake worker of its own, and lets
 /// that worker report it is on `example.test` in `database`; returns the ends of that worker.
 fn connect(app: &mut App, workers: &Workers, profile: Profile, database: &str) -> WorkerEnds {
+    save_profile(app, &profile);
     app.connect(profile);
     let (sent, events) = workers.last().expect("the worker of the new connection");
     events
@@ -583,6 +613,13 @@ fn test_key(database: &str) -> DbKey {
     }
 }
 
+/// Whether the connections tree shows `text`.
+fn shows(app: &mut App, text: &str) -> bool {
+    texts(|ui| app.show_panels(ui))
+        .iter()
+        .any(|shown| shown == text)
+}
+
 /// Whether the status line says something starting with `text`.
 fn status_says(app: &mut App, text: &str) -> bool {
     texts(|ui| app.show_status(ui))
@@ -622,9 +659,10 @@ fn connect_as(app: &mut App, environment: Environment, read_only: bool, database
     connect_to(app, "example.test", database);
 }
 
-/// A stored profile as the app holds an open connection from it: id `STORED_PROFILE`, no password.
+/// A stored profile as the app holds an open connection from it: id `STORED_PROFILE`, no
+/// password, named so it never stands for a profile a test saves itself.
 fn stored_profile(environment: Environment, read_only: bool) -> Profile {
-    profile(Some(STORED_PROFILE), "", "acerta", environment, read_only)
+    profile(Some(STORED_PROFILE), "", "seed", environment, read_only)
 }
 
 /// Ends the query the session is running, the way the DB thread does, and lets the app take it.
@@ -690,13 +728,6 @@ fn rects(pane: impl FnMut(&mut egui::Ui)) -> Vec<egui::epaint::RectShape> {
         .collect()
 }
 
-/// Whether `pane` shows `text`.
-fn shows(app: &mut App, text: &str) -> bool {
-    texts(|ui| app.show_connections(ui))
-        .iter()
-        .any(|shown| shown == text)
-}
-
 mod ai;
 mod catalog;
 mod connection;
@@ -708,3 +739,4 @@ mod run;
 mod sort;
 mod table_tabs;
 mod tabs;
+mod tree;

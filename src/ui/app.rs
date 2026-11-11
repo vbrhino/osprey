@@ -16,6 +16,7 @@ use crate::model::result::{CapacityError, ColumnMeta, ResultSet};
 use crate::store::ai::AiProvider;
 use crate::store::db::{Store, StoreError};
 use crate::store::favorites::TableRef;
+use crate::store::profiles::Profile;
 use crate::store::secrets::{self, SecretError};
 use crate::store::tabs::SavedTab;
 use crate::ui::ai_panel::AiPanel;
@@ -25,7 +26,7 @@ use crate::ui::grid::Selection;
 use crate::ui::history::HistoryPanel;
 use crate::ui::link::{Backend, Link};
 use crate::ui::palette::{Palette, PaletteAction};
-use crate::ui::profiles::ProfileManager;
+use crate::ui::profiles::ProfileForm;
 use crate::ui::run_gate::ConfirmDialog;
 use crate::ui::session::Status;
 use crate::ui::settings::Settings;
@@ -139,8 +140,18 @@ pub struct App {
     /// Why the last run or plan request was refused.
     run_error: Option<String>,
     keychain: Keychain,
-    /// The saved connections, listed while no connection is open.
-    profiles: ProfileManager,
+    /// The saved connections, as the store holds them: what the tree on the left lists.
+    profiles: Vec<Profile>,
+    /// Why a profile could not be read, saved, deleted or connected.
+    profile_error: Option<String>,
+    /// The profile the tree is having the user fill in: New, Edit or Duplicate.
+    profile_form: Option<ProfileForm>,
+    /// The profile whose delete the app is asking about.
+    deleting: Option<i64>,
+    /// The filter box of the connections tree, kept by the app so it survives the frames.
+    tree_filter: String,
+    /// The databases each open connection listed, for the selector in its bar.
+    databases: HashMap<i64, Vec<String>>,
     /// The query log of the connection the tab on screen belongs to.
     history: HistoryPanel,
     /// The request the gate wants asked about, while its dialog is open.
@@ -270,7 +281,12 @@ impl App {
             store_error,
             history_error: None,
             keychain: Keychain::default(),
-            profiles: ProfileManager::new(Vec::new()),
+            profiles: Vec::new(),
+            profile_error: None,
+            profile_form: None,
+            deleting: None,
+            tree_filter: String::new(),
+            databases: HashMap::new(),
             history: HistoryPanel::new(),
             favorites_error: None,
             use_error: None,
@@ -363,6 +379,10 @@ impl App {
                     .link_mut(profile_id)
                     .is_some_and(|link| link.explorer.apply(&event))
                 {
+                    self.databases.insert(
+                        profile_id,
+                        items.iter().map(|item| item.name.clone()).collect(),
+                    );
                     self.show_confirm_writes_of(profile_id, items);
                     return;
                 }
@@ -387,7 +407,7 @@ impl App {
             }
             Event::Definition { request_id, text } => {
                 if request_id == self.definition_id {
-                    self.show_definition(text);
+                    self.show_definition(profile_id, text);
                 }
                 return;
             }
@@ -425,12 +445,12 @@ impl App {
                 return;
             }
             Event::ConnectFailed { ref message } => {
-                self.profiles.set_error(Some(message.clone()));
+                self.profile_error = Some(message.clone());
                 self.close_link(profile_id);
                 return;
             }
             Event::Connected { .. } => {
-                self.profiles.set_error(None);
+                self.profile_error = None;
                 if self.is_active(profile_id) {
                     self.use_error = None;
                     self.settings_error = None;
@@ -440,10 +460,11 @@ impl App {
                 if let Some(link) = self.link_mut(profile_id) {
                     link.explorer.reset();
                 }
+                self.databases.remove(&profile_id);
                 self.request_databases(profile_id);
             }
             Event::Disconnected => {
-                self.profiles.set_error(None);
+                self.profile_error = None;
                 self.close_link(profile_id);
                 return;
             }
@@ -703,8 +724,11 @@ impl App {
                 self.run(sql);
             }
             PaletteAction::Definition { schema, name } => {
+                let Some(profile_id) = self.sync_active_tab() else {
+                    return;
+                };
                 if let Some(database) = self.current_database() {
-                    self.request_definition(&database, &schema, &name);
+                    self.request_definition(profile_id, &database, &schema, &name);
                 }
             }
             PaletteAction::InsertName(name) => self.insert_at_cursor(&name),
@@ -902,9 +926,8 @@ impl eframe::App for App {
         }
         self.show_confirm(ui);
         self.show_settings(ui);
-        if self.links.is_empty() {
-            self.show_connections(ui);
-        }
+        self.show_profile_form(ui.ctx());
+        self.show_delete_question(ui.ctx());
     }
 
     /// Ends every open connection's DB thread, so a window that closes leaves no thread behind.

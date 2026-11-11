@@ -1,4 +1,4 @@
-//! The connection manager: profiles by folder, their edit form, save and delete.
+//! The profile form, the folders profiles are grouped in, and their colours.
 
 use crate::conn::config::ConnConfig;
 use crate::store::profiles::{Environment, Kind, Profile};
@@ -31,35 +31,6 @@ const FORM: &str = "profile-form";
 
 /// The highest database index a Redis server numbers its databases up to.
 const LAST_DATABASE_INDEX: u8 = 15;
-
-/// What the connection manager asks the app to do.
-#[derive(Clone, PartialEq)]
-pub enum ProfileAction {
-    /// Open a connection with this profile; its password comes from the keychain.
-    Connect(Profile),
-    /// Write this profile, and its password only when the form typed a new one.
-    Save {
-        profile: Profile,
-        password: Option<String>,
-    },
-    /// Remove this profile and the keychain entry of its id.
-    Delete(i64),
-}
-
-/// Hand-written: a derived one would print the password the form typed.
-impl std::fmt::Debug for ProfileAction {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Connect(profile) => f.debug_tuple("Connect").field(profile).finish(),
-            Self::Save { profile, password } => f
-                .debug_struct("Save")
-                .field("profile", profile)
-                .field("password", &password.as_ref().map_or("kept", |_| "***"))
-                .finish(),
-            Self::Delete(id) => f.debug_tuple("Delete").field(id).finish(),
-        }
-    }
-}
 
 /// What the profile form answered.
 #[derive(Clone, PartialEq)]
@@ -305,189 +276,6 @@ fn kind_label(kind: Kind) -> &'static str {
     }
 }
 
-/// The saved profiles by folder, and the form that edits one of them.
-pub struct ProfileManager {
-    profiles: Vec<Profile>,
-    selected: Option<i64>,
-    form: Option<ProfileForm>,
-    error: Option<String>,
-    /// The profile whose delete is being asked about.
-    confirm_delete: Option<i64>,
-}
-
-impl ProfileManager {
-    /// The manager over the profiles already in the store.
-    pub fn new(profiles: Vec<Profile>) -> Self {
-        Self {
-            profiles,
-            selected: None,
-            form: None,
-            error: None,
-            confirm_delete: None,
-        }
-    }
-
-    /// Replace the list, as the app does after a save or a delete wrote to the store.
-    pub fn set_profiles(&mut self, profiles: Vec<Profile>) {
-        self.profiles = profiles;
-    }
-
-    /// Show why the last action failed (keychain, connect), `None` to clear that message.
-    pub fn set_error(&mut self, error: Option<String>) {
-        self.error = error;
-    }
-
-    /// Show the list and, while a profile is being edited, its form; `Some(action)` for what was asked.
-    pub fn show(&mut self, ui: &mut egui::Ui) -> Option<ProfileAction> {
-        let from_list = self.show_list(ui);
-        let answered = self.form.as_mut().and_then(|form| form.show(ui.ctx()));
-        let from_form = match answered {
-            Some(FormAction::Save { profile, password }) => {
-                self.form = None;
-                Some(ProfileAction::Save { profile, password })
-            }
-            Some(FormAction::Cancel) => {
-                self.form = None;
-                None
-            }
-            None => None,
-        };
-        from_list.or(from_form)
-    }
-
-    /// The grouped list and the buttons under it; the form is a modal of its own.
-    fn show_list(&mut self, ui: &mut egui::Ui) -> Option<ProfileAction> {
-        let mut connect: Option<Profile> = None;
-
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                let selected = &mut self.selected;
-                for (folder, profiles) in grouped(&self.profiles) {
-                    egui::CollapsingHeader::new(folder)
-                        .default_open(true)
-                        .show(ui, |ui| {
-                            for profile in profiles {
-                                let row = ui
-                                    .horizontal(|ui| {
-                                        let name = ui.selectable_label(
-                                            *selected == profile.id,
-                                            &profile.name,
-                                        );
-                                        ui.colored_label(
-                                            profile_color(profile),
-                                            profile.environment.label(),
-                                        );
-                                        if profile.cfg.read_only {
-                                            ui.weak("RO");
-                                        }
-                                        name
-                                    })
-                                    .inner;
-
-                                if row.clicked() {
-                                    *selected = profile.id;
-                                }
-                                if row.double_clicked() {
-                                    connect = Some(profile.clone());
-                                }
-                            }
-                        });
-                }
-            });
-
-        ui.separator();
-        let selected = self.selected;
-        let selected_exists = self.selected_profile().is_some();
-        let form_open = self.form.is_some();
-
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(!form_open, egui::Button::new("New"))
-                .clicked()
-            {
-                self.form = Some(ProfileForm::new(new_profile()));
-            }
-            if ui
-                .add_enabled(selected_exists && !form_open, egui::Button::new("Edit"))
-                .clicked()
-            {
-                self.open_form();
-            }
-            if ui
-                .add_enabled(selected_exists && !form_open, egui::Button::new("Delete"))
-                .clicked()
-            {
-                self.confirm_delete = selected;
-            }
-            if ui
-                .add_enabled(selected_exists, egui::Button::new("Connect"))
-                .clicked()
-            {
-                connect = self.selected_profile().cloned();
-            }
-        });
-
-        let asked = self.show_delete_question(ui);
-
-        if let Some(error) = &self.error {
-            let color = ui.visuals().error_fg_color;
-            ui.colored_label(color, error);
-        }
-
-        asked.or(connect.map(ProfileAction::Connect))
-    }
-
-    /// The delete question under the buttons, and the delete a `Yes` confirms.
-    fn show_delete_question(&mut self, ui: &mut egui::Ui) -> Option<ProfileAction> {
-        let asked = self.confirm_delete?;
-        let Some(name) = self
-            .profiles
-            .iter()
-            .find(|profile| profile.id == Some(asked))
-            .map(|profile| profile.name.clone())
-        else {
-            self.confirm_delete = None;
-            return None;
-        };
-
-        let mut answer: Option<Option<i64>> = None;
-        ui.horizontal(|ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                ui.label("Delete");
-                ui.label(&name);
-                ui.label("?");
-            });
-            if ui.button("Yes").clicked() {
-                answer = Some(Some(asked));
-            }
-            if ui.button("No").clicked() {
-                answer = Some(None);
-            }
-        });
-
-        let answer = answer?;
-        self.confirm_delete = None;
-        answer.map(ProfileAction::Delete)
-    }
-
-    /// The selected profile, `None` when nothing is selected or it left the list.
-    fn selected_profile(&self) -> Option<&Profile> {
-        let selected = self.selected?;
-        self.profiles
-            .iter()
-            .find(|profile| profile.id == Some(selected))
-    }
-
-    /// Open the form on the selected profile.
-    fn open_form(&mut self) {
-        if let Some(profile) = self.selected_profile().cloned() {
-            self.form = Some(ProfileForm::new(profile));
-        }
-    }
-}
-
 /// Profiles by folder (sorted), each folder's profiles by environment, then name.
 pub fn grouped(profiles: &[Profile]) -> Vec<(&str, Vec<&Profile>)> {
     let mut sorted: Vec<&Profile> = profiles.iter().collect();
@@ -535,29 +323,6 @@ fn environment_rgb(env: Environment) -> [u8; 3] {
     }
 }
 
-/// A profile as the `New` form starts it: nothing filled in, the safe settings on.
-fn new_profile() -> Profile {
-    Profile {
-        id: None,
-        folder: String::new(),
-        name: String::new(),
-        environment: Environment::Local,
-        ai_local_only: false,
-        cfg: ConnConfig {
-            host: String::new(),
-            port: default_port(Kind::Mssql),
-            database: None,
-            user: String::new(),
-            password: String::new(),
-            trust_cert: true,
-            encrypt: true,
-            read_only: true,
-        },
-        kind: Kind::Mssql,
-        color: None,
-    }
-}
-
 /// The first thing that stops this profile from being saved, `Ok` when nothing does.
 fn validate(profile: &Profile) -> Result<(), String> {
     if profile.name.trim().is_empty() {
@@ -595,6 +360,7 @@ fn validate_redis(cfg: &ConnConfig) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// A profile as the form gets it: pointing at a server nobody is on.
     fn profile(folder: &str, name: &str, environment: Environment) -> Profile {
         Profile {
             id: Some(1),
@@ -625,12 +391,32 @@ mod tests {
         }
     }
 
-    /// One frame of the manager: the action it asks for and the shapes it drew.
+    /// A saved Redis profile, on the port Redis listens on.
+    fn cache(id: i64) -> Profile {
+        Profile {
+            kind: Kind::Redis,
+            cfg: ConnConfig {
+                port: 6379,
+                ..saved(id, "cache").cfg
+            },
+            ..saved(id, "cache")
+        }
+    }
+
+    /// The form of `profile`, in a context, drawn long enough for its widgets to answer a click.
+    fn open(profile: Profile) -> (ProfileForm, egui::Context) {
+        let ctx = egui::Context::default();
+        let mut form = ProfileForm::new(profile);
+        settle(&mut form, &ctx);
+        (form, ctx)
+    }
+
+    /// One frame of the form in `ctx`: the action it answered with and the shapes it drew.
     fn frame(
-        manager: &mut ProfileManager,
+        form: &mut ProfileForm,
         ctx: &egui::Context,
         events: impl IntoIterator<Item = egui::Event>,
-    ) -> (Option<ProfileAction>, Vec<egui::epaint::ClippedShape>) {
+    ) -> (Option<FormAction>, Vec<egui::epaint::ClippedShape>) {
         let input = egui::RawInput {
             events: events.into_iter().collect(),
             predicted_dt: 0.1,
@@ -641,9 +427,16 @@ mod tests {
             ..Default::default()
         };
         let mut action = None;
-        let mut output = ctx.run_ui(input, |ui| action = manager.show(ui));
+        let mut output = ctx.run_ui(input, |ui| action = form.show(ui.ctx()));
         output.textures_delta.clear();
         (action, output.shapes)
+    }
+
+    /// Frames without a press, enough for a modal that just opened to draw at full strength.
+    fn settle(form: &mut ProfileForm, ctx: &egui::Context) {
+        for _ in 0..3 {
+            frame(form, ctx, []);
+        }
     }
 
     /// Press and release at `pos`: one click on whatever is drawn there.
@@ -665,7 +458,7 @@ mod tests {
         ]
     }
 
-    /// The middle of the button, or row, whose text is `label`.
+    /// The middle of the button, or field, whose text is `label`.
     fn center(shapes: &[egui::epaint::ClippedShape], label: &str) -> egui::Pos2 {
         shapes
             .iter()
@@ -678,28 +471,10 @@ mod tests {
             .expect("label is drawn")
     }
 
-    /// Press the button, or select the row, whose text is `label`.
-    fn press(
-        manager: &mut ProfileManager,
-        ctx: &egui::Context,
-        label: &str,
-    ) -> Option<ProfileAction> {
-        let (_, shapes) = frame(manager, ctx, []);
-        frame(manager, ctx, click(center(&shapes, label))).0
-    }
-
-    /// Select `name` and open its form, then let the modal fade in: its first frames are translucent.
-    fn editing(manager: &mut ProfileManager, ctx: &egui::Context, name: &str) {
-        press(manager, ctx, name);
-        press(manager, ctx, "Edit");
-        settle(manager, ctx);
-    }
-
-    /// Frames without a press, enough for a window that just opened to draw at full strength.
-    fn settle(manager: &mut ProfileManager, ctx: &egui::Context) {
-        for _ in 0..3 {
-            frame(manager, ctx, []);
-        }
+    /// Press the button whose text is `label`: what the form answered with.
+    fn press(form: &mut ProfileForm, ctx: &egui::Context, label: &str) -> Option<FormAction> {
+        let (_, shapes) = frame(form, ctx, []);
+        frame(form, ctx, click(center(&shapes, label))).0
     }
 
     /// Every text drawn in this frame.
@@ -721,21 +496,16 @@ mod tests {
         })
     }
 
-    /// The form of the profile being edited.
-    fn form(manager: &ProfileManager) -> &ProfileForm {
-        manager.form.as_ref().expect("the form is open")
-    }
-
     /// Click the empty field hinted `hint` and type `text` into it: the database field of a SQL
     /// Server form is hinted "the login's default", of a Redis one "0".
-    fn type_in(manager: &mut ProfileManager, ctx: &egui::Context, hint: &str, text: &str) {
-        let (_, shapes) = frame(manager, ctx, []);
-        frame(manager, ctx, click(center(&shapes, hint)));
+    fn type_in(form: &mut ProfileForm, ctx: &egui::Context, hint: &str, text: &str) {
+        let (_, shapes) = frame(form, ctx, []);
+        frame(form, ctx, click(center(&shapes, hint)));
         let typed: Vec<egui::Event> = text
             .chars()
             .map(|letter| egui::Event::Text(letter.to_string()))
             .collect();
-        frame(manager, ctx, typed);
+        frame(form, ctx, typed);
     }
 
     /// The Escape key: the way a modal is told to leave the profile alone.
@@ -750,11 +520,11 @@ mod tests {
     }
 
     /// Open the Kind selector, whose button reads `from`, and pick the entry `to`.
-    fn pick_kind(manager: &mut ProfileManager, ctx: &egui::Context, from: &str, to: &str) {
-        let (_, shapes) = frame(manager, ctx, []);
-        frame(manager, ctx, click(center(&shapes, from)));
-        let (_, shapes) = frame(manager, ctx, []);
-        frame(manager, ctx, click(center(&shapes, to)));
+    fn pick_kind(form: &mut ProfileForm, ctx: &egui::Context, from: &str, to: &str) {
+        let (_, shapes) = frame(form, ctx, []);
+        frame(form, ctx, click(center(&shapes, from)));
+        let (_, shapes) = frame(form, ctx, []);
+        frame(form, ctx, click(center(&shapes, to)));
     }
 
     /// The middle of the first text that starts with `start`.
@@ -782,21 +552,21 @@ mod tests {
     }
 
     /// Press at `pos`, pull `dx` pixels to the right over the frames, let go: a DragValue drag.
-    fn drag(manager: &mut ProfileManager, ctx: &egui::Context, pos: egui::Pos2, dx: f32) {
+    fn drag(form: &mut ProfileForm, ctx: &egui::Context, pos: egui::Pos2, dx: f32) {
         let press = egui::Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,
             pressed: true,
             modifiers: egui::Modifiers::NONE,
         };
-        frame(manager, ctx, [egui::Event::PointerMoved(pos), press]);
+        frame(form, ctx, [egui::Event::PointerMoved(pos), press]);
         for step in 1..=4 {
             let pulled = pos + egui::vec2(dx * step as f32 / 4.0, 0.0);
-            frame(manager, ctx, [egui::Event::PointerMoved(pulled)]);
+            frame(form, ctx, [egui::Event::PointerMoved(pulled)]);
         }
         let pulled = pos + egui::vec2(dx, 0.0);
         frame(
-            manager,
+            form,
             ctx,
             [egui::Event::PointerButton {
                 pos: pulled,
@@ -885,15 +655,10 @@ mod tests {
     // a derived Debug would print the typed password into a log, a panic or an assert_eq! failure.
     #[test]
     fn a_debug_of_a_save_never_prints_the_password() {
-        let stored = profile("", "acerta", Environment::Acceptance);
         let debug = format!(
-            "{:?} {:?}",
-            ProfileAction::Save {
-                profile: stored.clone(),
-                password: Some("secret".into()),
-            },
+            "{:?}",
             FormAction::Save {
-                profile: stored,
+                profile: profile("", "acerta", Environment::Acceptance),
                 password: Some("secret".into()),
             }
         );
@@ -901,77 +666,32 @@ mod tests {
         assert!(debug.contains("***"), "{debug}");
     }
 
-    // an action leaking every frame, e.g. a click guard dropped, reconnects or resaves continuously.
+    // an action leaking every frame, e.g. a click guard dropped, saves the profile over and over.
     #[test]
-    fn a_frame_without_a_press_asks_for_nothing() {
-        let ctx = egui::Context::default();
-        let mut manager = ProfileManager::new(vec![profile("", "acerta", Environment::Acceptance)]);
-        assert_eq!(frame(&mut manager, &ctx, []).0, None);
-
-        press(&mut manager, &ctx, "acerta");
-        press(&mut manager, &ctx, "Edit");
-        assert_eq!(frame(&mut manager, &ctx, []).0, None);
-    }
-
-    // read_only defaulting to off, or the defaults coming from ConnConfig::default(), opens a live
-    // server writable; an AI flag on from the start sends a half-filled profile's schema to a model
-    // nobody asked for.
-    #[test]
-    fn new_starts_read_only_on_the_local_port() {
-        let ctx = egui::Context::default();
-        let mut manager = ProfileManager::new(Vec::new());
-
-        assert_eq!(press(&mut manager, &ctx, "New"), None);
-        assert_eq!(
-            form(&manager).profile,
-            Profile {
-                id: None,
-                folder: String::new(),
-                name: String::new(),
-                environment: Environment::Local,
-                ai_local_only: false,
-                cfg: ConnConfig {
-                    host: String::new(),
-                    port: 1433,
-                    database: None,
-                    user: String::new(),
-                    password: String::new(),
-                    trust_cert: true,
-                    encrypt: true,
-                    read_only: true,
-                },
-                kind: Kind::Mssql,
-                color: None,
-            }
-        );
-        assert!(form(&manager).password.is_empty());
+    fn a_frame_without_a_press_answers_nothing() {
+        let (mut form, ctx) = open(profile("", "acerta", Environment::Acceptance));
+        for _ in 0..3 {
+            assert_eq!(frame(&mut form, &ctx, []).0, None);
+        }
     }
 
     // a Save that carries Some("") for an untouched password field overwrites the keychain entry with nothing.
     #[test]
     fn an_edit_keeps_the_stored_password_and_a_typed_one_replaces_it() {
-        let ctx = egui::Context::default();
         let stored = profile("clients", "acerta", Environment::Acceptance);
-        let mut manager = ProfileManager::new(vec![stored.clone()]);
-
-        editing(&mut manager, &ctx, "acerta");
-        assert_eq!(form(&manager).password, "");
+        let (mut form, ctx) = open(stored.clone());
+        assert_eq!(form.password, "");
         assert_eq!(
-            press(&mut manager, &ctx, "Save"),
-            Some(ProfileAction::Save {
-                profile: stored,
+            press(&mut form, &ctx, "Save"),
+            Some(FormAction::Save {
+                profile: stored.clone(),
                 password: None,
             })
         );
-        assert!(
-            manager.form.is_none(),
-            "the form closes with its password field"
-        );
 
-        editing(&mut manager, &ctx, "acerta");
-        manager.form.as_mut().expect("Edit opens the form").password = "secret".into();
-        let action = press(&mut manager, &ctx, "Save");
-        let Some(ProfileAction::Save { password, .. }) = action else {
+        let (mut form, ctx) = open(stored);
+        form.password = "secret".into();
+        let Some(FormAction::Save { password, .. }) = press(&mut form, &ctx, "Save") else {
             panic!("Save asks for a save");
         };
         assert_eq!(password.as_deref(), Some("secret"));
@@ -981,22 +701,19 @@ mod tests {
     // sensitive profile's schema to a cloud model whatever the user ticked.
     #[test]
     fn the_form_toggles_the_local_only_flag_into_the_saved_profile() {
-        let ctx = egui::Context::default();
         let stored = profile("clients", "acerta", Environment::Acceptance);
-        let mut manager = ProfileManager::new(vec![stored.clone()]);
-
-        editing(&mut manager, &ctx, "acerta");
-        let (_, shapes) = frame(&mut manager, &ctx, []);
+        let (mut form, ctx) = open(stored.clone());
+        let (_, shapes) = frame(&mut form, &ctx, []);
         let flag = center(&shapes, "AI: local providers only");
         assert_eq!(
-            frame(&mut manager, &ctx, click(flag)).0,
+            frame(&mut form, &ctx, click(flag)).0,
             None,
             "ticking the box saves nothing by itself"
         );
-        assert!(form(&manager).profile.ai_local_only);
+        assert!(form.profile.ai_local_only);
         assert_eq!(
-            press(&mut manager, &ctx, "Save"),
-            Some(ProfileAction::Save {
+            press(&mut form, &ctx, "Save"),
+            Some(FormAction::Save {
                 profile: Profile {
                     ai_local_only: true,
                     ..stored
@@ -1009,14 +726,10 @@ mod tests {
     // is_empty() without trim lets a profile named only with spaces into the store.
     #[test]
     fn a_blank_name_is_not_saved() {
-        let ctx = egui::Context::default();
-        let mut manager = ProfileManager::new(vec![profile("", "   ", Environment::Dev)]);
-        manager.selected = Some(1);
-
-        press(&mut manager, &ctx, "Edit");
-        assert_eq!(press(&mut manager, &ctx, "Save"), None);
+        let (mut form, ctx) = open(profile("", "   ", Environment::Dev));
+        assert_eq!(press(&mut form, &ctx, "Save"), None);
         assert_eq!(
-            form(&manager).error.as_deref(),
+            form.error.as_deref(),
             Some("Enter a name for this connection.")
         );
     }
@@ -1024,184 +737,73 @@ mod tests {
     // dropping the connect::validate call saves a profile that cannot connect.
     #[test]
     fn a_named_profile_without_a_host_is_not_saved() {
-        let ctx = egui::Context::default();
         let mut unusable = profile("", "acerta", Environment::Dev);
         unusable.cfg.host = String::new();
-        let mut manager = ProfileManager::new(vec![unusable]);
-        manager.selected = Some(1);
-
-        press(&mut manager, &ctx, "Edit");
-        assert_eq!(press(&mut manager, &ctx, "Save"), None);
-        assert_eq!(
-            form(&manager).error.as_deref(),
-            Some("Enter a host name or address.")
-        );
-    }
-
-    // Connect must take the selected profile: the first in the list opens another server.
-    #[test]
-    fn connect_asks_for_the_selected_profile() {
-        let ctx = egui::Context::default();
-        let first = saved(1, "alpha");
-        let second = saved(2, "beta");
-        let mut manager = ProfileManager::new(vec![first, second.clone()]);
-
-        assert_eq!(
-            press(&mut manager, &ctx, "Connect"),
-            None,
-            "nothing selected"
-        );
-        press(&mut manager, &ctx, "beta");
-        assert_eq!(
-            press(&mut manager, &ctx, "Connect"),
-            Some(ProfileAction::Connect(second))
-        );
-    }
-
-    // the row is the one-click way in: a dropped double_clicked branch leaves it dead.
-    #[test]
-    fn a_double_click_on_a_row_connects_it() {
-        let ctx = egui::Context::default();
-        let stored = saved(1, "acerta");
-        let mut manager = ProfileManager::new(vec![stored.clone()]);
-
-        let (_, shapes) = frame(&mut manager, &ctx, []);
-        let row = center(&shapes, "acerta");
-        assert_eq!(
-            frame(&mut manager, &ctx, click(row)).0,
-            None,
-            "the first click only selects"
-        );
-        assert_eq!(
-            frame(&mut manager, &ctx, click(row)).0,
-            Some(ProfileAction::Connect(stored))
-        );
-    }
-
-    // a Delete that acts on the button press removes a profile, and its keychain entry, without asking.
-    #[test]
-    fn delete_asks_before_it_removes_the_profile() {
-        let ctx = egui::Context::default();
-        let mut manager = ProfileManager::new(vec![profile("", "acerta", Environment::Acceptance)]);
-
-        press(&mut manager, &ctx, "acerta");
-        assert_eq!(
-            press(&mut manager, &ctx, "Delete"),
-            None,
-            "the button only asks"
-        );
-        assert_eq!(manager.confirm_delete, Some(1));
-        assert_eq!(
-            press(&mut manager, &ctx, "Yes"),
-            Some(ProfileAction::Delete(1))
-        );
-        assert_eq!(manager.confirm_delete, None, "the question is answered");
-    }
-
-    // a No that still returns Delete, or that leaves the question standing, deletes on the next Yes.
-    #[test]
-    fn no_in_the_confirmation_removes_nothing() {
-        let ctx = egui::Context::default();
-        let mut manager = ProfileManager::new(vec![profile("", "acerta", Environment::Acceptance)]);
-
-        press(&mut manager, &ctx, "acerta");
-        press(&mut manager, &ctx, "Delete");
-        assert_eq!(press(&mut manager, &ctx, "No"), None);
-        assert_eq!(manager.confirm_delete, None);
-    }
-
-    // a form drawn as a plain window lets a click behind it pick another profile while its fields are open.
-    #[test]
-    fn the_form_covers_the_list_it_came_from() {
-        let ctx = egui::Context::default();
-        let mut manager = ProfileManager::new(vec![saved(1, "acerta"), saved(2, "beta")]);
-        editing(&mut manager, &ctx, "acerta");
-
-        let (_, shapes) = frame(&mut manager, &ctx, []);
-        frame(&mut manager, &ctx, click(center(&shapes, "beta")));
-        assert_eq!(manager.selected, Some(1), "the list takes no click");
+        let (mut form, ctx) = open(unusable);
+        assert_eq!(press(&mut form, &ctx, "Save"), None);
+        assert_eq!(form.error.as_deref(), Some("Enter a host name or address."));
     }
 
     // a kind switch that always rewrites the port throws away a typed one; one that never does
     // leaves a Redis profile knocking on the SQL Server port.
     #[test]
     fn the_kind_selector_moves_a_default_port_and_keeps_a_typed_one() {
-        let ctx = egui::Context::default();
-        let mut manager = ProfileManager::new(Vec::new());
-        press(&mut manager, &ctx, "New");
-        settle(&mut manager, &ctx);
+        let (mut form, ctx) = open(profile("", "acerta", Environment::Dev));
 
-        pick_kind(&mut manager, &ctx, MSSQL, REDIS);
-        assert_eq!(form(&manager).profile.kind, Kind::Redis);
-        assert_eq!(form(&manager).profile.cfg.port, 6379);
+        pick_kind(&mut form, &ctx, MSSQL, REDIS);
+        assert_eq!(form.profile.kind, Kind::Redis);
+        assert_eq!(form.profile.cfg.port, 6379);
 
-        pick_kind(&mut manager, &ctx, REDIS, MSSQL);
-        assert_eq!(form(&manager).profile.cfg.port, 1433);
+        pick_kind(&mut form, &ctx, REDIS, MSSQL);
+        assert_eq!(form.profile.cfg.port, 1433);
 
-        manager
-            .form
-            .as_mut()
-            .expect("the form stays open")
-            .profile
-            .cfg
-            .port = 14_330;
-        pick_kind(&mut manager, &ctx, MSSQL, REDIS);
-        assert_eq!(form(&manager).profile.cfg.port, 14_330);
+        form.profile.cfg.port = 14_330;
+        pick_kind(&mut form, &ctx, MSSQL, REDIS);
+        assert_eq!(form.profile.cfg.port, 14_330);
     }
 
     // the switch belongs to the form, saved profile included: a saved Redis profile that turns into
     // a SQL Server one on 6379 connects to nothing.
     #[test]
     fn a_saved_profile_switches_its_default_port_with_its_kind() {
-        let ctx = egui::Context::default();
-        let mut cache = saved(1, "cache");
-        cache.kind = Kind::Redis;
-        cache.cfg.port = 6379;
-        let mut manager = ProfileManager::new(vec![cache]);
-        editing(&mut manager, &ctx, "cache");
-
-        pick_kind(&mut manager, &ctx, REDIS, MSSQL);
-        assert_eq!(form(&manager).profile.cfg.port, 1433);
+        let (mut form, ctx) = open(cache(1));
+        pick_kind(&mut form, &ctx, REDIS, MSSQL);
+        assert_eq!(form.profile.cfg.port, 1433);
     }
 
-    // a Cancel that leaves the form open, or one that answers with a Save, keeps a half-edited
-    // profile on screen; the same for the Escape and the click outside the modal.
+    // a Cancel that answers with a Save, or one that leaves the form open so its fields keep
+    // leaking, keeps a half-edited profile on screen; the Escape key closes it the same way.
     #[test]
     fn cancel_and_escape_close_the_form_without_saving() {
-        let ctx = egui::Context::default();
-        let mut manager = ProfileManager::new(vec![saved(1, "acerta")]);
-        editing(&mut manager, &ctx, "acerta");
-        manager
-            .form
-            .as_mut()
-            .expect("the form is open")
-            .profile
-            .name = "renamed".into();
-        assert_eq!(press(&mut manager, &ctx, "Cancel"), None);
-        assert!(manager.form.is_none(), "Cancel closes the form");
+        let (mut form, ctx) = open(saved(1, "acerta"));
+        form.profile.name = "renamed".into();
+        assert_eq!(press(&mut form, &ctx, "Cancel"), Some(FormAction::Cancel));
+        assert_eq!(
+            frame(&mut form, &ctx, []).0,
+            None,
+            "Cancel leaves nothing behind"
+        );
 
-        editing(&mut manager, &ctx, "acerta");
-        manager
-            .form
-            .as_mut()
-            .expect("the form is open")
-            .profile
-            .name = "renamed".into();
-        assert_eq!(frame(&mut manager, &ctx, escape()).0, None);
-        assert!(manager.form.is_none(), "Escape closes the form");
+        let (mut form, ctx) = open(saved(1, "acerta"));
+        form.profile.name = "renamed".into();
+        assert_eq!(
+            frame(&mut form, &ctx, escape()).0,
+            Some(FormAction::Cancel),
+            "Escape answers the way Cancel does"
+        );
+        assert_eq!(
+            frame(&mut form, &ctx, []).0,
+            None,
+            "Escape leaves nothing behind"
+        );
     }
 
     // Redis labels left as "Database" and "User" send the user after a name Redis numbers, and after
     // a login its default ACL user does not have.
     #[test]
     fn a_redis_form_names_the_index_and_the_acl_user() {
-        let ctx = egui::Context::default();
-        let mut cache = saved(1, "cache");
-        cache.kind = Kind::Redis;
-        let mut manager = ProfileManager::new(vec![cache]);
-        editing(&mut manager, &ctx, "cache");
-
-        let (_, shapes) = frame(&mut manager, &ctx, []);
+        let (mut form, ctx) = open(cache(1));
+        let (_, shapes) = frame(&mut form, &ctx, []);
         let drawn = texts(&shapes);
         for label in [
             "Database index",
@@ -1212,9 +814,8 @@ mod tests {
             assert!(drawn.contains(&label), "{label} is missing");
         }
 
-        let mut manager = ProfileManager::new(vec![saved(2, "acerta")]);
-        editing(&mut manager, &ctx, "acerta");
-        let (_, shapes) = frame(&mut manager, &ctx, []);
+        let (mut form, ctx) = open(saved(2, "acerta"));
+        let (_, shapes) = frame(&mut form, &ctx, []);
         let drawn = texts(&shapes);
         assert!(drawn.contains(&"Database"), "a SQL Server database");
         assert!(drawn.contains(&"User"), "a SQL Server login");
@@ -1223,39 +824,30 @@ mod tests {
     // a Default that only repaints the swatch keeps a colour the user handed back to the environment.
     #[test]
     fn the_default_button_hands_the_colour_back_to_the_environment() {
-        let ctx = egui::Context::default();
-        let mut cache = saved(1, "cache");
-        cache.color = Some([0x12, 0x34, 0x56]);
-        let mut manager = ProfileManager::new(vec![cache]);
-        editing(&mut manager, &ctx, "cache");
-
-        assert_eq!(press(&mut manager, &ctx, DEFAULT_COLOUR), None);
-        assert_eq!(form(&manager).profile.color, None);
+        let mut picked = cache(1);
+        picked.color = Some([0x12, 0x34, 0x56]);
+        let (mut form, ctx) = open(picked);
+        assert_eq!(press(&mut form, &ctx, DEFAULT_COLOUR), None);
+        assert_eq!(form.profile.color, None);
     }
 
     // a preview painted in the environment colour whatever was picked hides the colour the profile
     // will be drawn in, and one painted from an empty swatch shows grey.
     #[test]
     fn the_preview_pill_carries_the_colour_of_the_profile() {
-        let ctx = egui::Context::default();
         let mut picked = saved(1, "cache");
-        picked.environment = Environment::Test;
         picked.color = Some([0x12, 0x34, 0x56]);
-        let mut manager = ProfileManager::new(vec![picked]);
-        editing(&mut manager, &ctx, "cache");
-        let (_, shapes) = frame(&mut manager, &ctx, []);
+        let (mut form, ctx) = open(picked);
+        let (_, shapes) = frame(&mut form, &ctx, []);
         assert!(
             framed_in(&shapes, egui::Color32::from_rgb(0x12, 0x34, 0x56)),
             "the picked colour"
         );
 
-        let mut plain = saved(2, "acerta");
-        plain.environment = Environment::Test;
-        let mut manager = ProfileManager::new(vec![plain]);
-        editing(&mut manager, &ctx, "acerta");
-        let (_, shapes) = frame(&mut manager, &ctx, []);
+        let (mut form, ctx) = open(saved(2, "acerta"));
+        let (_, shapes) = frame(&mut form, &ctx, []);
         assert!(
-            framed_in(&shapes, environment_color(Environment::Test)),
+            framed_in(&shapes, environment_color(Environment::Acceptance)),
             "the environment colour"
         );
     }
@@ -1263,20 +855,12 @@ mod tests {
     // a Save that rebuilds the profile field by field drops the colour the picker set.
     #[test]
     fn a_picked_colour_is_saved_with_the_profile() {
-        let ctx = egui::Context::default();
         let stored = saved(1, "acerta");
-        let mut manager = ProfileManager::new(vec![stored.clone()]);
-        editing(&mut manager, &ctx, "acerta");
-        manager
-            .form
-            .as_mut()
-            .expect("Edit opens the form")
-            .profile
-            .color = Some([0x12, 0x34, 0x56]);
-
+        let (mut form, ctx) = open(stored.clone());
+        form.profile.color = Some([0x12, 0x34, 0x56]);
         assert_eq!(
-            press(&mut manager, &ctx, "Save"),
-            Some(ProfileAction::Save {
+            press(&mut form, &ctx, "Save"),
+            Some(FormAction::Save {
                 profile: Profile {
                     color: Some([0x12, 0x34, 0x56]),
                     ..stored
@@ -1289,16 +873,13 @@ mod tests {
     // a field rebuilt from the profile every frame throws away what the user typed into it.
     #[test]
     fn what_is_typed_into_the_database_field_is_saved() {
-        let ctx = egui::Context::default();
         let stored = saved(1, "acerta");
-        let mut manager = ProfileManager::new(vec![stored]);
-        editing(&mut manager, &ctx, "acerta");
-
-        type_in(&mut manager, &ctx, "the login's default", "sales");
-        let (_, shapes) = frame(&mut manager, &ctx, []);
+        let (mut form, ctx) = open(stored);
+        type_in(&mut form, &ctx, "the login's default", "sales");
+        let (_, shapes) = frame(&mut form, &ctx, []);
         assert!(texts(&shapes).contains(&"sales"), "the field keeps it");
 
-        let Some(ProfileAction::Save { profile, .. }) = press(&mut manager, &ctx, "Save") else {
+        let Some(FormAction::Save { profile, .. }) = press(&mut form, &ctx, "Save") else {
             panic!("the typed database saves");
         };
         assert_eq!(profile.cfg.database.as_deref(), Some("sales"));
@@ -1307,48 +888,32 @@ mod tests {
     // a Redis profile without an address is a connection that cannot be tried.
     #[test]
     fn a_redis_profile_needs_an_address() {
-        let ctx = egui::Context::default();
-        let mut cache = saved(1, "cache");
-        cache.kind = Kind::Redis;
-        cache.cfg.port = 6379;
-        cache.cfg.host = String::new();
-        let mut manager = ProfileManager::new(vec![cache]);
-        editing(&mut manager, &ctx, "cache");
-
-        assert_eq!(press(&mut manager, &ctx, "Save"), None);
-        assert_eq!(
-            form(&manager).error.as_deref(),
-            Some("Enter a host name or address.")
-        );
+        let mut unusable = cache(1);
+        unusable.cfg.host = String::new();
+        let (mut form, ctx) = open(unusable);
+        assert_eq!(press(&mut form, &ctx, "Save"), None);
+        assert_eq!(form.error.as_deref(), Some("Enter a host name or address."));
     }
 
     // a Redis index the server does not have opens database 0, or fails on the first command; an
     // index saved with the spaces around it reaches the server as text nobody can parse.
     #[test]
     fn a_redis_database_is_an_index_the_server_has() {
-        let ctx = egui::Context::default();
-        let mut cache = saved(1, "cache");
-        cache.kind = Kind::Redis;
-        cache.cfg.port = 6379;
-
         for database in ["16", "-1", "cache"] {
-            let mut manager = ProfileManager::new(vec![cache.clone()]);
-            editing(&mut manager, &ctx, "cache");
-            type_in(&mut manager, &ctx, "0", database);
-            assert_eq!(press(&mut manager, &ctx, "Save"), None, "{database}");
+            let (mut form, ctx) = open(cache(1));
+            type_in(&mut form, &ctx, "0", database);
+            assert_eq!(press(&mut form, &ctx, "Save"), None, "{database}");
             assert_eq!(
-                form(&manager).error.as_deref(),
+                form.error.as_deref(),
                 Some("Enter a database index between 0 and 15."),
                 "{database}"
             );
         }
 
         for (typed, index) in [("15", Some("15")), (" 7 ", Some("7")), ("  ", None)] {
-            let mut manager = ProfileManager::new(vec![cache.clone()]);
-            editing(&mut manager, &ctx, "cache");
-            type_in(&mut manager, &ctx, "0", typed);
-            let Some(ProfileAction::Save { profile, .. }) = press(&mut manager, &ctx, "Save")
-            else {
+            let (mut form, ctx) = open(cache(1));
+            type_in(&mut form, &ctx, "0", typed);
+            let Some(FormAction::Save { profile, .. }) = press(&mut form, &ctx, "Save") else {
                 panic!("{typed:?} saves");
             };
             assert_eq!(profile.cfg.database.as_deref(), index, "{typed:?}");
@@ -1359,16 +924,10 @@ mod tests {
     // server without ACLs has.
     #[test]
     fn a_redis_profile_saves_without_a_user() {
-        let ctx = egui::Context::default();
-        let mut cache = saved(1, "cache");
-        cache.kind = Kind::Redis;
-        cache.cfg.port = 6379;
-        cache.cfg.user = String::new();
-        let mut manager = ProfileManager::new(vec![cache]);
-        editing(&mut manager, &ctx, "cache");
-
-        let action = press(&mut manager, &ctx, "Save");
-        let Some(ProfileAction::Save { profile, password }) = action else {
+        let mut anonymous = cache(1);
+        anonymous.cfg.user = String::new();
+        let (mut form, ctx) = open(anonymous);
+        let Some(FormAction::Save { profile, password }) = press(&mut form, &ctx, "Save") else {
             panic!("a Redis profile without a user saves");
         };
         assert_eq!(profile.cfg.user, "");
@@ -1378,21 +937,16 @@ mod tests {
     // a picker whose change is never read leaves the pill, and the saved profile, on the old colour.
     #[test]
     fn the_colour_picker_writes_its_colour_into_the_profile() {
-        let ctx = egui::Context::default();
-        let mut manager = ProfileManager::new(vec![saved(1, "acerta")]);
-        editing(&mut manager, &ctx, "acerta");
-        assert_eq!(form(&manager).profile.color, None, "an untouched swatch");
+        let (mut form, ctx) = open(saved(1, "acerta"));
+        assert_eq!(form.profile.color, None, "an untouched swatch");
 
-        let (_, shapes) = frame(&mut manager, &ctx, []);
+        let (_, shapes) = frame(&mut form, &ctx, []);
         let swatch = swatch(&shapes, environment_color(Environment::Acceptance));
-        frame(&mut manager, &ctx, click(swatch));
-        let (_, shapes) = frame(&mut manager, &ctx, []);
+        frame(&mut form, &ctx, click(swatch));
+        let (_, shapes) = frame(&mut form, &ctx, []);
         let red = center_from(&shapes, "R ");
-        drag(&mut manager, &ctx, red, 40.0);
+        drag(&mut form, &ctx, red, 40.0);
 
-        assert!(
-            form(&manager).profile.color.is_some(),
-            "the picker wrote a colour"
-        );
+        assert!(form.profile.color.is_some(), "the picker wrote a colour");
     }
 }

@@ -465,9 +465,12 @@ fn a_stopped_database_thread_ends_the_query_in_flight() {
     app.drain_events();
     drop(sent);
 
-    app.send(Command::LoadCatalog {
-        database: "reporting".to_owned(),
-    });
+    app.send_to(
+        APP_PROFILE,
+        Command::LoadCatalog {
+            database: "reporting".to_owned(),
+        },
+    );
 
     assert!(
         app.tabs.running(APP_PROFILE, query_id).is_none(),
@@ -713,7 +716,7 @@ fn a_definition_answer_opens_a_new_tab_titled_after_the_object() {
     connect_to(&mut app, "example.test", "reporting");
     app.tabs.active().editor.set_text("SELECT 1".to_owned());
 
-    app.request_definition("reporting", "dbo", "orders");
+    app.request_definition(APP_PROFILE, "reporting", "dbo", "orders");
     let request_id = sent_definition(&sent);
     events
         .send(Event::Definition {
@@ -1329,4 +1332,39 @@ fn a_result_too_large_fails_the_query_in_its_tab() {
     assert_eq!(app.tabs.active().sets[0].row_count(), 1);
     let drawn = texts(|ui| app.show_status(ui));
     assert!(names(&drawn, "result too large"), "{drawn:?}");
+}
+
+// the dot is the strip's only cue for which connection a tab runs on: a colour taken from the
+// connection on screen, or from the environment alone, points the user at another server.
+#[test]
+fn a_tab_in_the_strip_carries_the_colour_of_its_profile() {
+    let (mut app, workers) = app_on_test_workers();
+    let mut picked = profile(Some(98), "", "shop", Environment::Test, false);
+    picked.color = Some([0x12, 0x34, 0x56]);
+    connect(&mut app, &workers, picked, "shop");
+    connect(
+        &mut app,
+        &workers,
+        stored_profile(Environment::Test, false),
+        "reporting",
+    );
+
+    let dots: Vec<egui::Color32> = shapes(|ui| {
+        app.show_editor(ui);
+    })
+    .iter()
+    .filter_map(|clipped| match &clipped.shape {
+        egui::Shape::Circle(dot) => Some(dot.fill),
+        _ => None,
+    })
+    .collect();
+
+    assert_eq!(
+        dots,
+        [
+            egui::Color32::from_rgb(0x12, 0x34, 0x56),
+            environment_color(Environment::Test)
+        ],
+        "every tab carries the colour of the profile it is bound to"
+    );
 }

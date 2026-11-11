@@ -56,8 +56,8 @@ fn a_new_connection_starts_the_tree_over_and_a_disconnect_empties_it() {
     events.send(Event::Disconnected).unwrap();
     app.drain_events();
     assert!(
-        texts(|ui| app.show_panels(ui)).is_empty(),
-        "without a connection there is no tree to draw"
+        !names(&texts(|ui| app.show_panels(ui)), "reporting"),
+        "without a connection its databases are gone"
     );
 
     let (sent, _) = open_connection(&mut app, &workers, stored_profile(Environment::Test, false));
@@ -147,10 +147,20 @@ fn a_tree_answer_belongs_to_the_connection_that_sent_it() {
         .unwrap();
     app.drain_events();
 
+    // the filter leaves one branch on screen: both connections hang under the same tree, so a
+    // database of the other one is only noticed when this branch is the one drawn.
+    app.tree_filter = "shop".to_owned();
+    let drawn = texts(|ui| app.show_panels(ui));
+    assert!(
+        names(&drawn, "reporting"),
+        "the answer of its own connection fills that tree: {drawn:?}"
+    );
+
+    app.tree_filter = "orders".to_owned();
     let drawn = texts(|ui| app.show_panels(ui));
     assert!(
         !names(&drawn, "reporting"),
-        "the answer of the other connection is not taken into this tree"
+        "the answer of the other connection is not taken into this tree: {drawn:?}"
     );
     assert!(
         names(&drawn, "loading…"),
@@ -166,10 +176,9 @@ fn a_tree_answer_belongs_to_the_connection_that_sent_it() {
         .unwrap();
     app.drain_events();
     let drawn = texts(|ui| app.show_panels(ui));
-    assert!(names(&drawn, "current"), "{drawn:?}");
     assert!(
-        !names(&drawn, "reporting"),
-        "the databases of the other server stay on their own connection"
+        names(&drawn, "current"),
+        "the answer this connection waited on arrives: {drawn:?}"
     );
 }
 
@@ -424,10 +433,13 @@ fn starring_a_table_writes_it_under_the_connected_server_and_shows_it_again() {
         name: "Invoice".to_owned(),
     };
 
-    app.apply_explorer_action(ExplorerAction::ToggleFavorite {
-        database: "reporting".to_owned(),
-        table: table.clone(),
-    });
+    app.apply_explorer_action(
+        APP_PROFILE,
+        ExplorerAction::ToggleFavorite {
+            database: "reporting".to_owned(),
+            table: table.clone(),
+        },
+    );
 
     let starred = store(&app).favorite_tables("example.test").unwrap();
     assert_eq!(
@@ -441,10 +453,13 @@ fn starring_a_table_writes_it_under_the_connected_server_and_shows_it_again() {
         "the tree draws from what the store now holds"
     );
 
-    app.apply_explorer_action(ExplorerAction::ToggleFavorite {
-        database: "reporting".to_owned(),
-        table,
-    });
+    app.apply_explorer_action(
+        APP_PROFILE,
+        ExplorerAction::ToggleFavorite {
+            database: "reporting".to_owned(),
+            table,
+        },
+    );
     assert!(
         link_mut(&mut app).favorites.is_empty(),
         "the second toggle removes the star"
@@ -535,24 +550,24 @@ fn a_failed_database_switch_shows_in_the_status_line_in_red() {
     );
 }
 
-// the tree and the log frame the editor instead of eating it: their widths are what the card
-// asks for, and neither is drawn while no connection has anything to show.
+// the tree and the log frame the editor instead of eating it: their widths are what the card asks
+// for, and both are drawn while no connection is open, because the tree is where one is opened.
 #[test]
-fn the_panels_belong_to_the_connection_and_take_their_widths() {
+fn the_panels_always_frame_the_editor_and_take_their_widths() {
     let (mut app, _sent, _events) = app_on_test_channels();
     let drawn = texts(|ui| app.show_panels(ui));
     assert!(
-        !names(&drawn, "filter objects") && !names(&drawn, "filter queries"),
-        "no connection: no tree and no log"
+        names(&drawn, "filter connections"),
+        "no connection open: the tree is still there: {drawn:?}"
     );
+    assert!(names(&drawn, "filter queries"), "{drawn:?}");
 
     connect_to(&mut app, "example.test", "master");
     let drawn = texts(|ui| app.show_panels(ui));
     assert!(names(&drawn, "filter objects"), "{drawn:?}");
-    assert!(names(&drawn, "filter queries"), "{drawn:?}");
     let middle = middle_width(|ui| app.show_panels(ui));
     assert!(
-        (middle - (1200.0 - EXPLORER_WIDTH - SIDE_WIDTH)).abs() <= 2.0,
+        (middle - (1200.0 - CONNECTIONS_WIDTH - SIDE_WIDTH)).abs() <= 2.0,
         "the two panels leave {middle} px of the 1200 px window to the editor"
     );
 }
@@ -677,13 +692,16 @@ fn a_panel_that_cannot_write_the_store_says_so_in_the_status_line() {
         .unwrap();
     connect_to(&mut app, "example.test", "master");
 
-    app.apply_explorer_action(ExplorerAction::ToggleFavorite {
-        database: "reporting".to_owned(),
-        table: TableRef {
-            schema: "dbo".to_owned(),
-            name: "Invoice".to_owned(),
+    app.apply_explorer_action(
+        APP_PROFILE,
+        ExplorerAction::ToggleFavorite {
+            database: "reporting".to_owned(),
+            table: TableRef {
+                schema: "dbo".to_owned(),
+                name: "Invoice".to_owned(),
+            },
         },
-    });
+    );
     assert!(
         texts(|ui| app.show_status(ui))
             .iter()
@@ -771,13 +789,16 @@ fn a_star_without_a_context_writes_nothing() {
     let (mut app, _sent, _events) = app_on_test_channels();
     link_mut(&mut app).session.server = Some("Microsoft SQL Server 2022".to_owned());
 
-    app.apply_explorer_action(ExplorerAction::ToggleFavorite {
-        database: "reporting".to_owned(),
-        table: TableRef {
-            schema: "dbo".to_owned(),
-            name: "Invoice".to_owned(),
+    app.apply_explorer_action(
+        APP_PROFILE,
+        ExplorerAction::ToggleFavorite {
+            database: "reporting".to_owned(),
+            table: TableRef {
+                schema: "dbo".to_owned(),
+                name: "Invoice".to_owned(),
+            },
         },
-    });
+    );
 
     let rows: i64 = store(&app)
         .conn()
@@ -794,12 +815,15 @@ fn a_tree_command_goes_to_the_worker() {
     let (mut app, sent, _events) = app_on_test_channels();
     connect_to(&mut app, "example.test", "master");
 
-    app.apply_explorer_action(ExplorerAction::Send(Command::Explore {
-        request_id: 7,
-        node: Node::Schemas {
-            database: "reporting".to_owned(),
-        },
-    }));
+    app.apply_explorer_action(
+        APP_PROFILE,
+        ExplorerAction::Send(Command::Explore {
+            request_id: 7,
+            node: Node::Schemas {
+                database: "reporting".to_owned(),
+            },
+        }),
+    );
 
     let Command::Explore { request_id, node } =
         sent.try_recv().expect("the tree's command goes out")
@@ -821,9 +845,12 @@ fn a_tree_command_goes_to_the_worker() {
 fn a_tree_select_lands_in_the_editor() {
     let (mut app, _sent, _events) = app_on_test_channels();
 
-    app.apply_explorer_action(ExplorerAction::InsertSql(
-        "SELECT TOP (1000) * FROM [reporting].[dbo].[Invoice];".to_owned(),
-    ));
+    app.apply_explorer_action(
+        APP_PROFILE,
+        ExplorerAction::InsertSql(
+            "SELECT TOP (1000) * FROM [reporting].[dbo].[Invoice];".to_owned(),
+        ),
+    );
 
     assert_eq!(
         app.tabs.active().editor.text,
