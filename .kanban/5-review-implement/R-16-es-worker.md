@@ -48,3 +48,4 @@ As a user, I want to connect to Elasticsearch and run console requests, so that 
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-11 overseer: tier pinned to opus (owner: Claude takes what the local model is not expected to do).
 - 2026-11-11 15:05 kanban-flow: implement on opus
+- 2026-11-11 15:14 kanban-flow: facets accept after 2 round(s) on opus; merged; functional review: overseer
