@@ -26,7 +26,7 @@ use crate::ui::editor::EditorAction;
 use crate::ui::explorer::select_top_sql;
 use crate::ui::grid::Selection;
 use crate::ui::history::HistoryPanel;
-use crate::ui::link::Link;
+use crate::ui::link::{Link, SessionSet};
 use crate::ui::palette::{Palette, PaletteAction};
 use crate::ui::password_prompt::PasswordPrompt;
 use crate::ui::profiles::ProfileForm;
@@ -535,6 +535,7 @@ impl App {
                 }
                 self.retire_run_state(profile_id);
                 if let Some(link) = self.link_mut(profile_id) {
+                    link.session_set = SessionSet::default();
                     link.explorer.reset();
                     link.keys.reset();
                     link.indices.reset();
@@ -605,6 +606,12 @@ impl App {
                 query_id,
                 ref message,
             } => {
+                // A cancel drops the socket and opens a fresh server session: its options are gone.
+                if let Some(link) = self.link_mut(profile_id)
+                    && link.cancelling
+                {
+                    link.session_set = SessionSet::default();
+                }
                 self.finish_tab(profile_id, query_id, Status::Failed(message.clone()));
             }
             // A scan answer belongs to the key tree of its own connection; the kinds a scan

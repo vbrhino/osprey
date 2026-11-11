@@ -293,4 +293,33 @@ mod tests {
         set.apply("SET SHOWPLAN_XML OFF");
         assert_eq!(set.chip(), None);
     }
+
+    // SHOWPLAN_TEXT and _ALL bend a read like _XML does; a chip blind to them lets the editor look dead.
+    #[test]
+    fn every_showplan_flavour_shows() {
+        for option in ["SHOWPLAN_TEXT", "SHOWPLAN_ALL"] {
+            let mut set = SessionSet::default();
+            set.apply(&format!("SET {option} ON"));
+            assert_eq!(set.chip().as_deref(), Some(option));
+        }
+    }
+
+    // A SET in a comment or string, or in a script the lexer refuses, did not run: the chip must not
+    // claim it.
+    #[test]
+    fn a_set_that_did_not_run_leaves_the_chip_alone() {
+        let mut set = SessionSet::default();
+        set.apply("-- SET ROWCOUNT 2\nSELECT 'SET ROWCOUNT 3'");
+        set.apply("SET ROWCOUNT 4 SELECT 'open");
+        assert_eq!(set.chip(), None);
+    }
+
+    // `SET ROWCOUNT 0` among other statements of one script still lifts the limit.
+    #[test]
+    fn a_rowcount_reset_inside_a_longer_script_clears_the_chip() {
+        let mut set = SessionSet::default();
+        set.apply("SET ROWCOUNT 5");
+        set.apply("SELECT 1;\nSET ROWCOUNT 0;\nSELECT 2");
+        assert_eq!(set.chip(), None);
+    }
 }
