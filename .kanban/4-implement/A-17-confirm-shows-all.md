@@ -40,3 +40,4 @@ As a user confirming a write, I want to see every write in the script, so that I
 - 2026-11-11 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-12 11:14 kanban-flow: implement on sonnet
+- 2026-11-12 implement r3 — statement count dropped from the dialog: T-SQL needs no `;` between statements and the read-only gate has no statement splitter to reuse, so any count would understate what runs; dialog shows lines and batches.
