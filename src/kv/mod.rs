@@ -2,6 +2,7 @@
 
 pub mod command;
 pub mod health;
+pub mod memory;
 pub mod protocol;
 pub mod readonly;
 pub mod reply;

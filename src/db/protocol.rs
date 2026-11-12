@@ -3,9 +3,10 @@
 use std::time::{Duration, Instant};
 
 use crate::conn::config::{ConnConfig, DbKey};
-use crate::db::catalog::{CatalogObject, Item, Node};
+use crate::db::catalog::{CatalogObject, Item, Node, SchemaObject, SearchHit, TableDetails};
 use crate::engine::health::Health;
 use crate::model::result::{ColumnMeta, ResultSet};
+use crate::sql::script_as::ScriptSubject;
 
 /// A request for the DB thread. Not `Debug`: a derived `Debug` would print the password of `ConnConfig`.
 pub enum Command {
@@ -49,8 +50,49 @@ pub enum Command {
         /// The object itself.
         object: String,
     },
+    /// Ask for the columns, indexes, keys, triggers and size of one table, answered under
+    /// `request_id`.
+    TableDetails {
+        /// Identifies this request so the UI can match its answer to the tab that asked.
+        request_id: u64,
+        /// The database the table lives in, named the way the server names it.
+        database: String,
+        /// The schema of the table.
+        schema: String,
+        /// The table itself.
+        table: String,
+    },
+    /// Ask for what a script of one object is generated from, answered under `request_id`.
+    ScriptSubject {
+        /// Identifies this request so the UI can match its answer to the script it asked for.
+        request_id: u64,
+        /// The database the object lives in, named the way the server names it.
+        database: String,
+        /// The schema of the object.
+        schema: String,
+        /// The object itself.
+        object: String,
+    },
+    /// Ask for every place a term occurs in the names, columns and definitions of one database,
+    /// answered under `request_id`.
+    Search {
+        /// Identifies this search so the UI can ignore the answers of a cancelled one.
+        request_id: u64,
+        /// The database to search, named the way the server names it.
+        database: String,
+        /// The text to look for, matched anywhere and without regard to case.
+        term: String,
+    },
     /// Ask for every object and column of a database, for completion and quick search.
     LoadCatalog {
+        /// The database to read, named the way the server names it.
+        database: String,
+    },
+    /// Ask for every object of a database with the text schema compare sets side by side, answered
+    /// under `request_id`.
+    ReadSchema {
+        /// Identifies this request so the UI can match its answer to the side that asked.
+        request_id: u64,
         /// The database to read, named the way the server names it.
         database: String,
     },
@@ -160,6 +202,66 @@ pub enum Event {
     DefinitionFailed {
         /// Request this answers.
         request_id: u64,
+        /// Message to show the user.
+        message: String,
+    },
+    /// The details of one table.
+    TableDetails {
+        /// Request this answers.
+        request_id: u64,
+        /// What the server knows of the table.
+        details: Box<TableDetails>,
+    },
+    /// Asking for the details of one table failed.
+    TableDetailsFailed {
+        /// Request this answers.
+        request_id: u64,
+        /// Message to show the user.
+        message: String,
+    },
+    /// What a script of one object is generated from.
+    ScriptSubject {
+        /// Request this answers.
+        request_id: u64,
+        /// The columns and keys of the object, or its parameters.
+        subject: Box<ScriptSubject>,
+    },
+    /// Asking for what a script is generated from failed.
+    ScriptSubjectFailed {
+        /// Request this answers.
+        request_id: u64,
+        /// Message to show the user.
+        message: String,
+    },
+    /// Every object of one database, for schema compare.
+    Schema {
+        /// Request this answers.
+        request_id: u64,
+        /// The objects, ordered by schema and name.
+        objects: Vec<SchemaObject>,
+    },
+    /// Reading the objects of one database for schema compare failed.
+    SchemaFailed {
+        /// Request this answers.
+        request_id: u64,
+        /// Message to show the user.
+        message: String,
+    },
+    /// Where a term occurs in one database.
+    SearchHits {
+        /// Request this answers.
+        request_id: u64,
+        /// The database that was searched.
+        database: String,
+        /// The places the term was found, by schema and object.
+        hits: Vec<SearchHit>,
+    },
+    /// Searching one database failed.
+    SearchFailed {
+        /// Request this answers.
+        request_id: u64,
+        /// The database that could not be searched.
+        database: String,
         /// Message to show the user.
         message: String,
     },

@@ -6,6 +6,10 @@ use std::sync::atomic::Ordering;
 use crate::conn::config::DbKey;
 use crate::db::catalog::Item;
 use crate::db::protocol::Command;
+use crate::engine::Kind;
+use crate::es::profile::with_profile;
+use crate::kv::memory::DEFAULT_SAMPLE;
+use crate::kv::protocol::KvCommand;
 use crate::sql::table_query::Filter;
 use crate::store::profiles::{Environment, Profile};
 use crate::ui::run_gate::{ConfirmDialog, ConfirmKind, Gate, decide};
@@ -33,6 +37,9 @@ pub(super) const TAB_GONE: &str = "the tab that asked for that run is closed";
 /// What the status line says about a plan asked for on a Redis connection: a Redis server has no
 /// execution plan to show.
 pub(super) const NO_PLAN_FOR_REDIS: &str = "a Redis connection has no execution plan";
+
+/// The text the tab of a memory analysis shows as the query it ran.
+const ANALYSE_SCRIPT: &str = "-- memory analysis of a sample of keys";
 
 impl App {
     /// The run state a connection leaves behind when it opens again: its open question, the
@@ -336,9 +343,14 @@ impl App {
         }
         self.clear_results();
         self.query_sql = Some(sql.clone());
+        let sent = if self.profile_search && self.kind(profile_id) == Kind::Elastic {
+            with_profile(&sql)
+        } else {
+            sql
+        };
         let stopped = self
             .link(profile_id)
-            .is_some_and(|link| !link.backend.execute(query_id, sql, allow_write));
+            .is_some_and(|link| !link.backend.execute(query_id, sent, allow_write));
         if stopped {
             self.thread_stopped(profile_id);
         }
@@ -367,6 +379,32 @@ impl App {
             },
         );
     }
+    /// Starts the memory analysis of the Redis connection of the tab on screen: the sampled keys
+    /// come back as result sets of that tab, and Cancel stops the scan. Another engine, a busy
+    /// connection or an open question sends nothing.
+    pub(super) fn analyse(&mut self) {
+        let Some(profile_id) = self.sync_active_tab() else {
+            return;
+        };
+        if self.kind(profile_id) != Kind::Redis
+            || self.blocked(profile_id)
+            || self.refused_while_running(profile_id)
+        {
+            return;
+        }
+        let Some(query_id) = self.start_query_in_tab(profile_id) else {
+            return;
+        };
+        self.clear_results();
+        self.query_sql = Some(ANALYSE_SCRIPT.to_owned());
+        self.send_kv(
+            profile_id,
+            KvCommand::Analyse {
+                query_id,
+                sample: DEFAULT_SAMPLE,
+            },
+        );
+    }
     /// Retires what the results area showed of the query before: the next one starts at its first
     /// tab, with its own widths and its own cell open. The tab keeps what it pinned.
     fn clear_results(&mut self) {
@@ -375,12 +413,13 @@ impl App {
         self.cell.clear();
         self.copy_error = None;
         self.plan_error = None;
+        self.plan_compare = None;
     }
     /// Writes the SQL the table tab on screen stands for into its editor and runs it. The query is
     /// a SELECT, so it goes through the same gate as typed SQL; a filter whose value the query will
     /// not take says so in the status line and sends nothing.
     pub(super) fn run_table_query(&mut self) {
-        let Some(table) = self.tabs.active().table.clone() else {
+        let Some(table) = self.tabs.active().table().cloned() else {
             return;
         };
         match table.sql() {
@@ -395,18 +434,17 @@ impl App {
     /// again, because sorting the rows the server already trimmed would lie about the rest. A tab
     /// with no table has no query to order and sends nothing.
     pub(super) fn sort_table_tab(&mut self, column: &str) {
-        let Some(mut table) = self.tabs.active().table.clone() else {
+        let Some(table) = self.tabs.active().table_mut() else {
             return;
         };
         table.cycle_order(column);
-        self.tabs.active().table = Some(table);
         self.run_table_query();
     }
     /// `Filter on column` in a header's menu: a chip for that column with its type's default
     /// operator, its value box taking the keyboard next frame. Nothing runs: an empty value filters
     /// on nothing.
     pub(super) fn add_column_filter(&mut self, column: &str, type_name: &str) {
-        let Some(table) = self.tabs.active().table.as_mut() else {
+        let Some(table) = self.tabs.active().table_mut() else {
             return;
         };
         table.filters.push(Filter::new(column, type_name));
@@ -421,7 +459,7 @@ impl App {
         value: Option<&str>,
         exclude: bool,
     ) {
-        let Some(table) = self.tabs.active().table.as_mut() else {
+        let Some(table) = self.tabs.active().table_mut() else {
             return;
         };
         table

@@ -48,6 +48,8 @@ const DISK_BAD_FREE: f64 = 10.0;
 const LOG_WARN_USED: f64 = 80.0;
 /// A log fuller than this percentage needs attention now.
 const LOG_BAD_USED: f64 = 95.0;
+/// Hours a database may go without a full backup: 7 days.
+const FULL_BACKUP_MAX_HOURS: u64 = 7 * 24;
 /// Hours a `FULL` database may go without a log backup.
 const LOG_BACKUP_MAX_HOURS: u64 = 24;
 
@@ -138,7 +140,15 @@ pub fn assess(raw: &SqlHealthRaw) -> Health {
             let full = backups
                 .full_hours_ago
                 .map_or_else(|| "never".to_owned(), ago);
-            items.push(item("Last full backup", full, Level::Ok));
+            let full_level = if backups
+                .full_hours_ago
+                .is_none_or(|hours| hours > FULL_BACKUP_MAX_HOURS)
+            {
+                Level::Warn
+            } else {
+                Level::Ok
+            };
+            items.push(item("Last full backup", full, full_level));
             let model = raw.recovery.as_ref().ok().map(|r| r.model.as_str());
             items.push(log_backup_item(backups.log_hours_ago, model));
         }
@@ -563,6 +573,24 @@ mod tests {
                 .map(|item| item.value.as_str()),
             Some("3 d ago")
         );
+    }
+
+    // A database without a full backup, or with one older than 7 days, looked healthy: the item
+    // must warn, and a recent one must not.
+    #[test]
+    fn a_missing_or_week_old_full_backup_is_warn() {
+        let level = |full_hours_ago| {
+            let mut raw = healthy();
+            raw.backups = Ok(Backups {
+                full_hours_ago,
+                log_hours_ago: Some(1),
+            });
+            level_of(&assess(&raw), "Last full backup")
+        };
+        assert_eq!(level(None), Level::Warn);
+        assert_eq!(level(Some(7 * 24 + 1)), Level::Warn);
+        assert_eq!(level(Some(7 * 24)), Level::Ok);
+        assert_eq!(level(Some(5)), Level::Ok);
     }
 
     // The uptime and an empty volume are shown to the user: a wrong unit step reads as the wrong

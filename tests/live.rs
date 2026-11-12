@@ -11,12 +11,14 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use mssql_ui::conn::config::ConnConfig;
-use mssql_ui::db::catalog::{CatalogObject, Item, Node, ObjectKind};
+use mssql_ui::db::catalog::{CatalogObject, Item, MatchIn, Node, ObjectKind, TableDetails};
 use mssql_ui::db::protocol::{Command, Event};
 use mssql_ui::db::worker::{WorkerHandle, spawn};
 use mssql_ui::diag;
 use mssql_ui::engine::Kind;
 use mssql_ui::model::result::{ColumnMeta, ResultSet};
+use mssql_ui::sql::script_as::{ScriptAs, ScriptSubject, script};
+use mssql_ui::sql::table_query::{Filter, TableQuery};
 
 /// How long the server may take for one query, and how long it is given to stay silent.
 const QUERY_WITHIN: Duration = Duration::from_secs(30);
@@ -38,6 +40,8 @@ const CANCEL_WITHIN: Duration = Duration::from_secs(2);
 const STARTED: Duration = Duration::from_millis(250);
 /// The login the failed-reconnect test disconnects from the server while its query runs.
 const CANCEL_DISCONNECT_LOGIN: &str = "mssql_ui_live_cancel_disconnect";
+/// The login without `VIEW DATABASE STATE` that reads the details of a table.
+const DETAILS_LOGIN: &str = "mssql_ui_live_details";
 /// The login the reconnect test shuts out of the database its query ran in.
 const CANCEL_CONTEXT_LOGIN: &str = "mssql_ui_live_cancel_context";
 /// The chunk size the worker batches at, `CHUNK_ROWS` in `db::worker`.
@@ -193,6 +197,43 @@ fn definition(
         })
         .unwrap();
     worker.events.recv_timeout(QUERY_WITHIN).unwrap()
+}
+
+/// Sends one `TableDetails` and returns what answers it, checked to answer the request it was asked
+/// under: the tab files an answer under the request id it waits for.
+fn table_details(
+    worker: &WorkerHandle,
+    request_id: u64,
+    database: &str,
+    schema: &str,
+    table: &str,
+) -> Result<TableDetails, String> {
+    worker
+        .commands
+        .send(Command::TableDetails {
+            request_id,
+            database: database.to_owned(),
+            schema: schema.to_owned(),
+            table: table.to_owned(),
+        })
+        .unwrap();
+    match worker.events.recv_timeout(QUERY_WITHIN).unwrap() {
+        Event::TableDetails {
+            request_id: id,
+            details,
+        } => {
+            assert_eq!(id, request_id, "answered under another request id");
+            Ok(*details)
+        }
+        Event::TableDetailsFailed {
+            request_id: id,
+            message,
+        } => {
+            assert_eq!(id, request_id, "failed under another request id");
+            Err(message)
+        }
+        other => panic!("expected TableDetails, got {other:?}"),
+    }
 }
 
 /// The source a `Definition` carries, checked to answer the request it was asked under: the pane
@@ -1481,6 +1522,111 @@ fn catalog_and_definition_are_whole_under_session_rowcount_and_textsize() {
     );
 }
 
+// A string inside a procedure body finds the procedure, a column name finds its table, and each
+// hit names its database and says where it matched: LIKE on the name alone misses the body.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn search_finds_a_string_inside_a_procedure_body() {
+    let worker = connected_worker();
+    create_live_database(&worker);
+    for sql in [
+        "IF OBJECT_ID('dbo.p_search') IS NOT NULL BEGIN DROP PROCEDURE dbo.p_search END",
+        "EXEC('CREATE PROCEDURE dbo.p_search AS SELECT ''zebra_marker_q'' AS x')",
+    ] {
+        let events = run_query(&worker, sql);
+        assert!(
+            matches!(events.last(), Some(Event::QueryDone { .. })),
+            "{sql}: {events:?}"
+        );
+    }
+
+    let search = |term: &str| {
+        worker
+            .commands
+            .send(Command::Search {
+                request_id: 9,
+                database: LIVE_DATABASE.to_owned(),
+                term: term.to_owned(),
+            })
+            .unwrap();
+        match worker.events.recv_timeout(QUERY_WITHIN).unwrap() {
+            Event::SearchHits {
+                request_id: 9,
+                database,
+                hits,
+            } => {
+                assert_eq!(database, LIVE_DATABASE);
+                hits
+            }
+            other => panic!("the search was not answered with hits: {other:?}"),
+        }
+    };
+
+    let hits = search("ZEBRA_marker_q");
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(
+        (
+            hits[0].schema.as_str(),
+            hits[0].object.as_str(),
+            hits[0].kind,
+            hits[0].matched
+        ),
+        ("dbo", "p_search", ObjectKind::Procedure, MatchIn::Source)
+    );
+    assert_eq!(hits[0].database, LIVE_DATABASE);
+
+    for sql in [
+        "IF OBJECT_ID('dbo.t_search_cols') IS NULL BEGIN CREATE TABLE dbo.t_search_cols (zq_col_marker int not null) END",
+        "IF OBJECT_ID('dbo.v_search') IS NOT NULL BEGIN DROP VIEW dbo.v_search END",
+        "EXEC('CREATE VIEW dbo.v_search AS SELECT 1 AS one /* zq_view_marker */')",
+        "IF OBJECT_ID('dbo.f_search') IS NOT NULL BEGIN DROP FUNCTION dbo.f_search END",
+        "EXEC('CREATE FUNCTION dbo.f_search() RETURNS TABLE AS RETURN (SELECT 1 AS one /* zq_func_marker */)')",
+    ] {
+        let events = run_query(&worker, sql);
+        assert!(
+            matches!(events.last(), Some(Event::QueryDone { .. })),
+            "{sql}: {events:?}"
+        );
+    }
+    let hits = search("zq_col_marker");
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(
+        (
+            hits[0].object.as_str(),
+            hits[0].kind,
+            hits[0].matched,
+            hits[0].column.as_str()
+        ),
+        (
+            "t_search_cols",
+            ObjectKind::Table,
+            MatchIn::Column,
+            "zq_col_marker"
+        )
+    );
+    let hits = search("zq_view_marker");
+    assert_eq!(
+        (hits[0].object.as_str(), hits[0].kind, hits[0].matched),
+        ("v_search", ObjectKind::View, MatchIn::Source)
+    );
+    let hits = search("zq_func_marker");
+    assert_eq!(
+        (hits[0].object.as_str(), hits[0].kind, hits[0].matched),
+        ("f_search", ObjectKind::Function, MatchIn::Source)
+    );
+
+    let hits = search("p_search");
+    assert!(
+        hits.iter()
+            .any(|hit| hit.object == "p_search" && hit.matched == MatchIn::Name),
+        "{hits:?}"
+    );
+    assert!(
+        search("p%search").is_empty(),
+        "a % in the term is no wildcard"
+    );
+}
+
 // Health follows the main connection's database: a reader that stayed in the first database would
 // report the figures of the wrong one, and a session ROWCOUNT would cut them.
 #[test]
@@ -1825,6 +1971,35 @@ fn an_actual_plan_streams_its_rows_and_adds_one_plan() {
         ["started(0)", "rows(0)", "done"],
         "the session was still reporting statistics, so this run came with a plan"
     );
+}
+
+// Comparing a varchar column with an nvarchar literal converts the column: the actual plan carries
+// a `PlanAffectingConvert` on the operator, and the parser hands it on for the plan view's badge.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn an_actual_plan_with_an_implicit_conversion_carries_the_warning() {
+    let worker = connected_worker();
+
+    let events = run_plan(
+        &worker,
+        "CREATE TABLE #converted (id int NOT NULL, v varchar(20) NOT NULL); \
+         CREATE INDEX ix_converted_v ON #converted (v); \
+         SELECT id FROM #converted WHERE v = N'x'",
+        true,
+    );
+
+    let warned = plan_xml(&events)
+        .into_iter()
+        .flat_map(|xml| mssql_ui::model::plan::parse_showplan(xml).unwrap())
+        .flat_map(|plan| plan.roots)
+        .any(|root| has_warning(&root, "PlanAffectingConvert"));
+    assert!(warned, "no PlanAffectingConvert in {events:?}");
+}
+
+/// Whether `node` or an operator below it carries the warning `name`.
+fn has_warning(node: &mssql_ui::model::plan::PlanNode, name: &str) -> bool {
+    node.warnings.iter().any(|warning| warning == name)
+        || node.children.iter().any(|child| has_warning(child, name))
 }
 
 // A plan set is no set in the grid's numbering and no statement loses its plan: with two statements
@@ -3034,4 +3209,426 @@ fn index_usage_flags_a_written_never_read_index_and_exempts_keys_and_unique_inde
     let heap = of("mssql_ui_live_heap", "HEAP");
     assert_eq!(value(heap, "unused"), Some("0"));
     assert_eq!(value(heap, "reads"), Some("0"));
+}
+
+// The details of the demo table are read from the server, not guessed: its identity column, its
+// index, the key it has and the key a table has on it, and a row count that is there.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD, and examples/seed_fixtures"]
+fn the_details_of_demo_shop_orders_come_from_the_catalog() {
+    let worker = connected_worker();
+
+    let details = table_details(&worker, 4, "demo_shop", "sales", "orders").unwrap();
+
+    let columns: Vec<_> = details.columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(columns, ["id", "customer_id", "ordered_at", "status"]);
+    assert!(details.columns[0].identity && !details.columns[1].identity);
+    assert!(
+        details
+            .indexes
+            .iter()
+            .any(|index| index.name == "ix_orders_customer" && index.keys == ["customer_id"]),
+        "indexes: {:?}",
+        details.indexes
+    );
+    assert_eq!(details.references.len(), 1);
+    assert_eq!(details.references[0].table, "sales.customers");
+    assert_eq!(
+        details.references[0].pairs,
+        [("customer_id".to_owned(), "id".to_owned())]
+    );
+    assert!(
+        details
+            .referenced_by
+            .iter()
+            .any(|key| key.table == "sales.order_lines"),
+        "referenced by: {:?}",
+        details.referenced_by
+    );
+    assert!(details.size.rows.is_some_and(|rows| rows > 0));
+    assert!(details.size.data_mb.is_some(), "sa may view database state");
+}
+
+// A composite key shown as one pair, or an included column shown as a key, misdescribes the table;
+// a login without VIEW DATABASE STATE gets a row count and no sizes instead of an error.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn a_composite_key_keeps_every_pair_and_a_login_without_database_state_still_gets_a_row_count() {
+    let worker = connected_worker();
+    create_live_database(&worker);
+    scratch_login(&worker, DETAILS_LOGIN);
+    for sql in [
+        "IF OBJECT_ID('dbo.d_child') IS NOT NULL BEGIN DROP TABLE dbo.d_child END",
+        "IF OBJECT_ID('dbo.d_parent') IS NOT NULL BEGIN DROP TABLE dbo.d_parent END",
+        "CREATE TABLE dbo.d_parent (a int not null, b int not null, PRIMARY KEY (a, b))",
+        "CREATE TABLE dbo.d_child (x int not null, y int not null, z int null, \
+         FOREIGN KEY (x, y) REFERENCES dbo.d_parent (a, b))",
+        "CREATE INDEX ix_d_child ON dbo.d_child (x) INCLUDE (z)",
+        "INSERT dbo.d_parent VALUES (1, 1), (2, 2)",
+        &format!("IF USER_ID('{DETAILS_LOGIN}') IS NOT NULL BEGIN DROP USER [{DETAILS_LOGIN}] END"),
+        &format!("CREATE USER [{DETAILS_LOGIN}] FOR LOGIN [{DETAILS_LOGIN}]"),
+        &format!("GRANT SELECT ON dbo.d_parent TO [{DETAILS_LOGIN}]"),
+    ] {
+        let events = run_query(&worker, sql);
+        assert!(
+            matches!(events.last(), Some(Event::QueryDone { .. })),
+            "could not prepare {sql}: {events:?}"
+        );
+    }
+
+    let details = table_details(&worker, 1, LIVE_DATABASE, "dbo", "d_child").unwrap();
+    assert_eq!(details.references.len(), 1, "{:?}", details.references);
+    assert_eq!(
+        details.references[0].pairs,
+        [
+            ("x".to_owned(), "a".to_owned()),
+            ("y".to_owned(), "b".to_owned())
+        ]
+    );
+    let index = details
+        .indexes
+        .iter()
+        .find(|index| index.name == "ix_d_child")
+        .unwrap();
+    assert_eq!(
+        (index.keys.as_slice(), index.includes.as_slice()),
+        (["x".to_owned()].as_slice(), ["z".to_owned()].as_slice())
+    );
+    let parent = table_details(&worker, 2, LIVE_DATABASE, "dbo", "d_parent").unwrap();
+    assert_eq!(parent.size.rows, Some(2));
+    assert_eq!(parent.referenced_by[0].pairs.len(), 2);
+
+    let mut config = live_server();
+    config.user = DETAILS_LOGIN.to_owned();
+    let limited = connected(config);
+    let limited_details = table_details(&limited, 3, LIVE_DATABASE, "dbo", "d_parent").unwrap();
+    assert_eq!(limited_details.size.rows, Some(2));
+    assert_eq!(limited_details.size.data_mb, None);
+    assert_eq!(limited_details.size.index_mb, None);
+    drop(limited);
+    run_query(&worker, &format!("DROP USER [{DETAILS_LOGIN}]"));
+    drop_scratch_login(&worker, DETAILS_LOGIN);
+}
+
+// Following a key across schemas: the details name the schema of the table at the other end, and
+// the query built from them finds exactly the row both columns of the composite key point at.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn a_composite_key_across_schemas_leads_to_the_one_row_it_points_at() {
+    let worker = connected_worker();
+    create_live_database(&worker);
+    for sql in [
+        "IF OBJECT_ID('fk_b.nav_child') IS NOT NULL BEGIN DROP TABLE fk_b.nav_child END",
+        "IF OBJECT_ID('fk_a.nav_parent') IS NOT NULL BEGIN DROP TABLE fk_a.nav_parent END",
+        "IF SCHEMA_ID('fk_a') IS NULL BEGIN EXEC('CREATE SCHEMA fk_a') END",
+        "IF SCHEMA_ID('fk_b') IS NULL BEGIN EXEC('CREATE SCHEMA fk_b') END",
+        "CREATE TABLE fk_a.nav_parent (a int not null, b int not null, label nvarchar(20) not null, \
+         PRIMARY KEY (a, b))",
+        "CREATE TABLE fk_b.nav_child (x int not null, y int not null, \
+         FOREIGN KEY (x, y) REFERENCES fk_a.nav_parent (a, b))",
+        "INSERT fk_a.nav_parent VALUES (1, 1, N'one-one'), (1, 2, N'one-two'), (2, 1, N'two-one')",
+        "INSERT fk_b.nav_child VALUES (1, 2), (1, 2), (2, 1)",
+    ] {
+        let events = run_query(&worker, sql);
+        assert!(
+            matches!(events.last(), Some(Event::QueryDone { .. })),
+            "could not prepare {sql}: {events:?}"
+        );
+    }
+
+    let child = table_details(&worker, 1, LIVE_DATABASE, "fk_b", "nav_child").unwrap();
+    let key = &child.references[0];
+    assert_eq!(key.table, "fk_a.nav_parent");
+    assert_eq!(
+        key.pairs,
+        [
+            ("x".to_owned(), "a".to_owned()),
+            ("y".to_owned(), "b".to_owned())
+        ]
+    );
+    let (schema, table) = key.table.split_once('.').unwrap();
+    let mut query = TableQuery::new(LIVE_DATABASE, schema, table);
+    for ((_, there), value) in key.pairs.iter().zip(["1", "2"]) {
+        query
+            .filters
+            .push(Filter::on_value(there, "int", Some(value), false));
+    }
+    let events = run_query(&worker, &query.sql().unwrap());
+    let rows = chunk_of(&events, 0);
+    assert_eq!(
+        rows.row_count(),
+        1,
+        "both columns of the key narrow the rows"
+    );
+    assert_eq!(rows.cell(0, 2), Some("one-two"));
+
+    let parent = table_details(&worker, 2, LIVE_DATABASE, "fk_a", "nav_parent").unwrap();
+    let back = &parent.referenced_by[0];
+    assert_eq!(back.table, "fk_b.nav_child");
+    assert_eq!(
+        back.pairs,
+        [
+            ("a".to_owned(), "x".to_owned()),
+            ("b".to_owned(), "y".to_owned())
+        ]
+    );
+    let (schema, table) = back.table.split_once('.').unwrap();
+    let mut reverse = TableQuery::new(LIVE_DATABASE, schema, table);
+    for ((_, there), value) in back.pairs.iter().zip(["1", "2"]) {
+        reverse
+            .filters
+            .push(Filter::on_value(there, "int", Some(value), false));
+    }
+    let events = run_query(&worker, &reverse.sql().unwrap());
+    assert_eq!(
+        chunk_of(&events, 0).row_count(),
+        2,
+        "two child rows point at the parent (1, 2)"
+    );
+    run_query(&worker, "DROP TABLE fk_b.nav_child");
+    run_query(&worker, "DROP TABLE fk_a.nav_parent");
+}
+
+/// The databases the script test builds a table in and recreates it in.
+const SCRIPT_SOURCE: &str = "mssql_ui_live_script_src";
+const SCRIPT_COPY: &str = "mssql_ui_live_script_copy";
+
+/// The script `kind` of `[schema].[name]` in `database`, generated from what the server declares.
+fn script_of(
+    worker: &WorkerHandle,
+    request_id: u64,
+    kind: ScriptAs,
+    database: &str,
+    name: &str,
+) -> String {
+    let subject = script_subject(worker, request_id, database, name);
+    script(kind, database, &subject).unwrap()
+}
+
+/// What a script of `[dbo].[name]` in `database` is generated from.
+fn script_subject(
+    worker: &WorkerHandle,
+    request_id: u64,
+    database: &str,
+    name: &str,
+) -> ScriptSubject {
+    worker
+        .commands
+        .send(Command::ScriptSubject {
+            request_id,
+            database: database.to_owned(),
+            schema: "dbo".to_owned(),
+            object: name.to_owned(),
+        })
+        .unwrap();
+    match worker.events.recv_timeout(QUERY_WITHIN).unwrap() {
+        Event::ScriptSubject {
+            request_id: id,
+            subject,
+        } => {
+            assert_eq!(id, request_id, "answered under another request id");
+            *subject
+        }
+        other => panic!("expected ScriptSubject, got {other:?}"),
+    }
+}
+
+// A CREATE script that loses the key, a default, a foreign key or the identity is not a recreation
+// of the table; running the generated script on an empty database must give back the same table.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn create_script_recreates_a_table_on_an_empty_database() {
+    let worker = connected_worker();
+    for database in [SCRIPT_SOURCE, SCRIPT_COPY] {
+        for sql in [
+            format!(
+                "IF DB_ID('{database}') IS NOT NULL BEGIN \
+                 ALTER DATABASE {database} SET SINGLE_USER WITH ROLLBACK IMMEDIATE; \
+                 DROP DATABASE {database} END"
+            ),
+            format!("CREATE DATABASE {database}"),
+        ] {
+            let events = run_query(&worker, &sql);
+            assert!(
+                matches!(events.last(), Some(Event::QueryDone { .. })),
+                "{sql}: {events:?}"
+            );
+        }
+    }
+    use_database(&worker, SCRIPT_SOURCE);
+    for sql in [
+        "CREATE TABLE dbo.script_customer (\
+           id int IDENTITY(5,2) NOT NULL, \
+           name nvarchar(40) NOT NULL CONSTRAINT DF_script_customer_name DEFAULT (N'anon'), \
+           CONSTRAINT PK_script_customer PRIMARY KEY CLUSTERED (id))",
+        "CREATE TABLE dbo.script_order (\
+           id int IDENTITY(1,1) NOT NULL, \
+           customer_id int NULL, \
+           qty int NOT NULL, \
+           price decimal(18,2) NOT NULL, \
+           fixed nchar(10) NULL, wide varchar(max) NULL, raw varbinary(16) NULL, tm time(3) NULL, \
+           total AS (qty * price) PERSISTED, \
+           created datetime2(3) NOT NULL CONSTRAINT DF_script_order_created DEFAULT (sysutcdatetime()), \
+           CONSTRAINT PK_script_order PRIMARY KEY NONCLUSTERED (id), \
+           CONSTRAINT FK_script_order_customer FOREIGN KEY (customer_id) \
+             REFERENCES dbo.script_customer (id) ON DELETE SET NULL)",
+        "CREATE TABLE dbo.script_pair (a int NOT NULL, b int NOT NULL, \
+           CONSTRAINT PK_script_pair PRIMARY KEY (a, b))",
+        "CREATE TABLE dbo.script_pair_child (a int NOT NULL, b int NOT NULL, \
+           CONSTRAINT FK_script_pair_child FOREIGN KEY (a, b) REFERENCES dbo.script_pair (a, b) \
+           ON UPDATE CASCADE)",
+        "EXEC('CREATE PROCEDURE dbo.script_place @customer_id int, @note nvarchar(max) = NULL, \
+           @order_id int OUTPUT AS SELECT 1')",
+    ] {
+        let events = run_query(&worker, sql);
+        assert!(
+            matches!(events.last(), Some(Event::QueryDone { .. })),
+            "{sql}: {events:?}"
+        );
+    }
+
+    let customer = script_of(
+        &worker,
+        1,
+        ScriptAs::Create,
+        SCRIPT_SOURCE,
+        "script_customer",
+    );
+    let order = script_of(&worker, 2, ScriptAs::Create, SCRIPT_SOURCE, "script_order");
+    let pair = script_of(&worker, 7, ScriptAs::Create, SCRIPT_SOURCE, "script_pair");
+    let child = script_of(
+        &worker,
+        8,
+        ScriptAs::Create,
+        SCRIPT_SOURCE,
+        "script_pair_child",
+    );
+    use_database(&worker, SCRIPT_COPY);
+    for sql in [&customer, &order, &pair, &child] {
+        let events = run_query(&worker, sql);
+        assert!(
+            matches!(events.last(), Some(Event::QueryDone { .. })),
+            "{sql}: {events:?}"
+        );
+    }
+    for (id, name) in [
+        (3, "script_customer"),
+        (4, "script_order"),
+        (9, "script_pair"),
+        (10, "script_pair_child"),
+    ] {
+        assert_eq!(
+            script_subject(&worker, id, SCRIPT_COPY, name),
+            script_subject(&worker, id + 10, SCRIPT_SOURCE, name),
+            "{name} came back different"
+        );
+    }
+
+    // The round trip alone would pass if both sides lost the same thing.
+    let ScriptSubject::Table {
+        columns,
+        primary_key,
+        ..
+    } = script_subject(&worker, 20, SCRIPT_SOURCE, "script_customer")
+    else {
+        panic!("a table");
+    };
+    assert_eq!(columns[0].identity, Some(("5".to_owned(), "2".to_owned())));
+    assert_eq!(
+        columns[1].default,
+        Some(("DF_script_customer_name".to_owned(), "(N'anon')".to_owned()))
+    );
+    assert_eq!(
+        primary_key.map(|key| key.kind),
+        Some("CLUSTERED".to_owned())
+    );
+    let ScriptSubject::Table {
+        columns,
+        foreign_keys,
+        ..
+    } = script_subject(&worker, 21, SCRIPT_SOURCE, "script_order")
+    else {
+        panic!("a table");
+    };
+    let types: Vec<&str> = columns[4..8].iter().map(|c| c.type_name.as_str()).collect();
+    assert_eq!(
+        types,
+        ["nchar(10)", "varchar(max)", "varbinary(16)", "time(3)"]
+    );
+    assert_eq!(foreign_keys[0].on_delete, "SET_NULL");
+
+    let insert = script_of(&worker, 5, ScriptAs::Insert, SCRIPT_SOURCE, "script_order");
+    assert!(
+        insert.contains("([customer_id], [qty], [price], [fixed]"),
+        "{insert}"
+    );
+    assert!(
+        !insert.contains("[id]") && !insert.contains("[total]"),
+        "{insert}"
+    );
+    assert!(
+        !insert.contains("<id,") && !insert.contains("<total,"),
+        "{insert}"
+    );
+    let exec = script_of(&worker, 6, ScriptAs::Exec, SCRIPT_SOURCE, "script_place");
+    for part in [
+        "@customer_id = NULL, -- int",
+        "@note = NULL, -- nvarchar(max)",
+        "@order_id = NULL OUTPUT; -- int, output",
+    ] {
+        assert!(exec.contains(part), "{part}: {exec}");
+    }
+
+    use_database(&worker, "master");
+    for database in [SCRIPT_SOURCE, SCRIPT_COPY] {
+        run_query(&worker, &format!("DROP DATABASE {database}"));
+    }
+}
+
+// Schema compare reads the source of a view and the column lines of a table in one query: a
+// STRING_AGG over 8 000 bytes fails unless cast to max, and a table must carry its column types.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn schema_read_returns_view_source_and_table_columns() {
+    let worker = connected_worker();
+    create_live_database(&worker);
+    create_live_view(&worker);
+    let wide: Vec<String> = (0..300)
+        .map(|n| format!("c_{n:03}_with_a_long_name_to_pass_8000_bytes int null"))
+        .collect();
+    for sql in [
+        "IF OBJECT_ID('dbo.wide') IS NOT NULL BEGIN DROP TABLE dbo.wide END".to_owned(),
+        format!("CREATE TABLE dbo.wide ({})", wide.join(", ")),
+    ] {
+        let events = run_query(&worker, &sql);
+        assert!(
+            matches!(events.last(), Some(Event::QueryDone { .. })),
+            "dbo.wide could not be prepared: {events:?}"
+        );
+    }
+
+    worker
+        .commands
+        .send(Command::ReadSchema {
+            request_id: 9,
+            database: LIVE_DATABASE.to_owned(),
+        })
+        .unwrap();
+    let event = worker.events.recv_timeout(QUERY_WITHIN).unwrap();
+
+    let Event::Schema {
+        request_id,
+        objects,
+    } = event
+    else {
+        panic!("the schema was not read: {event:?}");
+    };
+    assert_eq!(request_id, 9);
+    let find = |name: &str| objects.iter().find(|object| object.name == name).unwrap();
+    assert!(find("v").text.contains("FROM dbo.t"));
+    assert_eq!(
+        find("t").text,
+        "[id] INT NOT NULL\n[name] NVARCHAR(50) NULL"
+    );
+    assert_eq!(find("wide").text.lines().count(), 300);
 }

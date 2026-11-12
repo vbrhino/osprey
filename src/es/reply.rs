@@ -5,17 +5,46 @@ use std::fmt::Write as _;
 use serde_json::{Map, Value};
 
 use crate::es::console::EsRequest;
+use crate::es::profile::{asks_profile, profile_set};
 use crate::model::result::{ColumnMeta, ResultSet};
 
 /// The JSON response to `req` as result sets: hits, one set per aggregation, `_cat` arrays,
 /// SQL / ES|QL columnar answers, else `path`,`value` leaves.
-pub fn shape(_req: &EsRequest, body: &Value) -> Vec<ResultSet> {
+pub fn shape(req: &EsRequest, body: &Value) -> Vec<ResultSet> {
+    let mut sets = shape_body(body);
+    if asks_profile(req) {
+        sets.push(profile_set(body));
+    }
+    sets
+}
+
+/// The sets of a JSON response, whatever asked for it.
+fn shape_body(body: &Value) -> Vec<ResultSet> {
     match body {
         Value::Object(fields) => object_sets(body, fields),
         Value::Array(items) if items.iter().any(Value::is_object) => vec![object_rows(items)],
         Value::Null => Vec::new(),
         other => vec![leaf_set(other)],
     }
+}
+
+/// The one-row `message` set that stands for the 400 `GET /_cluster/allocation/explain` answers when
+/// no shard is unassigned: that is a healthy cluster, not a failed request. None for any other answer.
+pub(crate) fn no_unassigned_shards(path: &str, status: u16, body: &str) -> Option<ResultSet> {
+    let route = path.split('?').next().unwrap_or_default();
+    if status != 400
+        || route.trim_end_matches('/') != "/_cluster/allocation/explain"
+        || !(body.contains("no unassigned shards")
+            || body.contains("unable to find any unassigned shards"))
+    {
+        return None;
+    }
+    let mut set = ResultSet::new(vec![meta("message", "keyword")]);
+    let _ = set.push_cell(|out| {
+        out.push_str("No unassigned shards: nothing to explain.");
+        true
+    });
+    Some(set)
 }
 
 /// Sets of a JSON object response: its hits, one per aggregation, a columnar answer, else its leaves.
@@ -574,5 +603,59 @@ mod tests {
         assert_eq!(names(&sets[0]), [("a", "long"), ("o", "keyword")]);
         assert_eq!(sets[0].cell(0, 1), Some(r#"{"k":[1]}"#));
         assert_eq!(sets[0].cell(1, 0), None);
+    }
+
+    // A search that asked for its profile gets the profile set after its hits; one that did not gets no
+    // extra set, so ordinary searches look as before.
+    #[test]
+    fn a_profiled_search_adds_the_profile_set_after_the_hits() {
+        let req = |body: Option<&str>| EsRequest {
+            method: Method::Post,
+            path: "/orders/_search".to_owned(),
+            body: body.map(str::to_owned),
+        };
+        let body = json!({
+            "hits": {"hits": [{"_id": "1"}]},
+            "profile": {"shards": [{"id": "s0", "searches": [{"query": [{
+                "type": "BooleanQuery", "description": "a b", "time_in_nanos": 2_000,
+                "children": [
+                    {"type": "TermQuery", "description": "a", "time_in_nanos": 1_000},
+                    {"type": "TermQuery", "description": "b", "time_in_nanos": 1_000}
+                ]
+            }]}]}]}
+        });
+        let sets = shape(&req(Some("{\"profile\":true}")), &body);
+        assert_eq!(sets.len(), 2);
+        assert_eq!(sets[0].columns()[1].name, "_id");
+        assert_eq!(sets[1].columns()[3].name, "time_ms");
+        assert_eq!(sets[1].row_count(), 3);
+        assert_eq!(shape(&req(Some("{}")), &body).len(), 1);
+    }
+
+    /// The 400 body a live Elasticsearch 9.5 sends when nothing is unassigned.
+    const NO_UNASSIGNED: &str = r#"{"error":{"root_cause":[{"type":"illegal_argument_exception","reason":"There are no unassigned shards in this cluster. Specify an assigned shard in the request body to explain its allocation."}],"type":"illegal_argument_exception","reason":"There are no unassigned shards in this cluster. Specify an assigned shard in the request body to explain its allocation."},"status":400}"#;
+
+    // the 400 for "no unassigned shards" is the answer a healthy cluster gives; as an error it
+    // would read as a failed diagnostic. Query string and trailing slash still name the route; any
+    // other 400, status or route stays an error.
+    #[test]
+    fn explain_without_unassigned_shards_is_one_message_row() {
+        for path in [
+            "/_cluster/allocation/explain",
+            "/_cluster/allocation/explain/",
+            "/_cluster/allocation/explain?include_disk_info=true",
+        ] {
+            let set = no_unassigned_shards(path, 400, NO_UNASSIGNED).expect(path);
+            assert_eq!(set.row_count(), 1);
+            assert_eq!(set.columns()[0].name, "message");
+            assert_eq!(
+                set.cell(0, 0),
+                Some("No unassigned shards: nothing to explain.")
+            );
+        }
+        let other = r#"{"error":{"type":"parse_exception","reason":"bad body"},"status":400}"#;
+        assert!(no_unassigned_shards("/_cluster/allocation/explain", 400, other).is_none());
+        assert!(no_unassigned_shards("/_search", 400, NO_UNASSIGNED).is_none());
+        assert!(no_unassigned_shards("/_cluster/allocation/explain", 200, NO_UNASSIGNED).is_none());
     }
 }

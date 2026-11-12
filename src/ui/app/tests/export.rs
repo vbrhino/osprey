@@ -3,7 +3,8 @@ use std::path::PathBuf;
 
 use super::super::export::{CLOSE, COPY, COPY_MAX_ROWS, Dialog, EXPORT, Export, export_name};
 use super::*;
-use crate::model::export::Format;
+use crate::model::copy_as::CopyAs;
+use crate::model::export::{ExportOptions, Format};
 use crate::ui::icons;
 
 thread_local! {
@@ -325,6 +326,38 @@ fn an_export_writes_the_set_on_its_thread_and_names_the_file_in_the_status_line(
     assert_eq!(written, SAMPLE_CSV, "the file holds the whole set");
 }
 
+// the menu's options must reach the file: an options struct the export thread never sees leaves
+// the checkboxes decorative. BOM, NULL token and formula guard all land in one written file.
+#[test]
+fn the_export_options_reach_the_written_file() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    let mut set = ResultSet::new(columns(2));
+    for value in [Some("=1+1"), None] {
+        set.push_cell(|text| match value {
+            Some(value) => {
+                text.push_str(value);
+                true
+            }
+            None => false,
+        })
+        .unwrap();
+    }
+    app.tabs.active().sets = vec![set];
+    app.export_options = ExportOptions {
+        null_token: "NULL".to_owned(),
+        bom: true,
+        formula_guard: true,
+        typed: false,
+    };
+    let path = temp_file("A-19-options.csv");
+
+    app.write_export(&egui::Context::default(), Format::Csv, path.clone());
+    await_export(&mut app, |export| matches!(export, Export::Done { .. }));
+    let written = std::fs::read(&path).unwrap_or_default();
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(written, b"\xEF\xBB\xBFc0,c1\r\n'=1+1,NULL\r\n");
+}
+
 // an export of the set the user is looking at, while the query returned several, has to take the
 // rows of that set and not the first ones.
 #[test]
@@ -504,4 +537,50 @@ fn a_new_query_forgets_the_cells_and_the_copy_failure() {
     connected_query(&mut app, "SELECT * FROM orders");
     assert!(app.cell.is_empty(), "a new query starts without cells");
     assert_eq!(app.copy_error, None, "and without a copy failure");
+}
+
+/// The text Copy as `kind` of column `col` puts on the clipboard for set 0.
+fn copy_as_of(app: &mut App, kind: CopyAs, col: usize) -> String {
+    let ctx = egui::Context::default();
+    copied(ctx.run_ui(window_input(Vec::new()), |ui| {
+        app.copy_set_as(ui.ctx(), kind, col);
+    }))
+}
+
+// the Copy as menu reading the wrong column, or ignoring the clicked one, pastes values of another
+// column; a stale error would keep saying the copy failed.
+#[test]
+fn copy_as_in_list_reads_the_clicked_column() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    app.tabs.active().sets = vec![sample_set()];
+    app.copy_error = Some("the set is not on the clipboard".to_owned());
+    assert_eq!(
+        copy_as_of(&mut app, CopyAs::InList, 1),
+        "IN (N'two', N'four')"
+    );
+    assert_eq!(app.copy_error, None);
+}
+
+// above the guard a huge set would be built on the UI thread: Copy as must refuse like Copy does.
+#[test]
+fn copy_as_above_the_guard_copies_nothing_and_says_why() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    app.tabs.active().sets = vec![chunk(1, COPY_MAX_ROWS + 1, "x")];
+    assert_eq!(copy_as_of(&mut app, CopyAs::Insert, 0), "");
+    let drawn = texts(|ui| app.show_status(ui));
+    assert!(
+        drawn
+            .iter()
+            .any(|text| text.contains("export the set instead")),
+        "{drawn:?}"
+    );
+}
+
+// an INSERT copied from the grid names the table of the query, like the Copy menu does.
+#[test]
+fn copy_as_insert_names_the_table_of_the_query() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    app.tabs.active().sets = vec![sample_set()];
+    app.query_sql = Some("SELECT * FROM orders".to_owned());
+    assert!(copy_as_of(&mut app, CopyAs::Insert, 0).starts_with("INSERT INTO orders ("));
 }

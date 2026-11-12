@@ -266,6 +266,27 @@ fn failure_of(cmd: &Command, message: String) -> Option<Event> {
             request_id: *request_id,
             message,
         }),
+        Command::TableDetails { request_id, .. } => Some(Event::TableDetailsFailed {
+            request_id: *request_id,
+            message,
+        }),
+        Command::ScriptSubject { request_id, .. } => Some(Event::ScriptSubjectFailed {
+            request_id: *request_id,
+            message,
+        }),
+        Command::Search {
+            request_id,
+            database,
+            ..
+        } => Some(Event::SearchFailed {
+            request_id: *request_id,
+            database: database.clone(),
+            message,
+        }),
+        Command::ReadSchema { request_id, .. } => Some(Event::SchemaFailed {
+            request_id: *request_id,
+            message,
+        }),
         Command::UseDatabase(database) | Command::LoadCatalog { database } => {
             Some(Event::UseFailed {
                 database: database.clone(),
@@ -545,6 +566,122 @@ async fn handle(
                     },
                 };
                 uplink.send(answer)
+            }
+        },
+        Command::TableDetails {
+            request_id,
+            database,
+            schema,
+            table,
+        } => match slot.open() {
+            None => uplink.send(Event::TableDetailsFailed {
+                request_id,
+                message: "not connected".to_owned(),
+            }),
+            Some(connection) => {
+                let read = match reader(connection).await {
+                    Ok(client) => catalog::table_details(client, &database, &schema, &table).await,
+                    Err(message) => Err(message),
+                };
+                forget_failed_reader(connection, &read);
+                let answer = match read {
+                    Ok(details) => Event::TableDetails {
+                        request_id,
+                        details: Box::new(details),
+                    },
+                    Err(message) => Event::TableDetailsFailed {
+                        request_id,
+                        message: checked(slot, message).await,
+                    },
+                };
+                uplink.send(answer)
+            }
+        },
+        Command::ScriptSubject {
+            request_id,
+            database,
+            schema,
+            object,
+        } => match slot.open() {
+            None => uplink.send(Event::ScriptSubjectFailed {
+                request_id,
+                message: "not connected".to_owned(),
+            }),
+            Some(connection) => {
+                let read = match reader(connection).await {
+                    Ok(client) => {
+                        catalog::script_subject(client, &database, &schema, &object).await
+                    }
+                    Err(message) => Err(message),
+                };
+                forget_failed_reader(connection, &read);
+                let answer = match read {
+                    Ok(subject) => Event::ScriptSubject {
+                        request_id,
+                        subject: Box::new(subject),
+                    },
+                    Err(message) => Event::ScriptSubjectFailed {
+                        request_id,
+                        message: checked(slot, message).await,
+                    },
+                };
+                uplink.send(answer)
+            }
+        },
+        Command::Search {
+            request_id,
+            database,
+            term,
+        } => match slot.open() {
+            None => uplink.send(Event::SearchFailed {
+                request_id,
+                database,
+                message: "not connected".to_owned(),
+            }),
+            Some(connection) => {
+                let read = match reader(connection).await {
+                    Ok(client) => catalog::search(client, &database, &term).await,
+                    Err(message) => Err(message),
+                };
+                forget_failed_reader(connection, &read);
+                uplink.send(match read {
+                    Ok(hits) => Event::SearchHits {
+                        request_id,
+                        database,
+                        hits,
+                    },
+                    Err(message) => Event::SearchFailed {
+                        request_id,
+                        database,
+                        message: checked(slot, message).await,
+                    },
+                })
+            }
+        },
+        Command::ReadSchema {
+            request_id,
+            database,
+        } => match slot.open() {
+            None => uplink.send(Event::SchemaFailed {
+                request_id,
+                message: "not connected".to_owned(),
+            }),
+            Some(connection) => {
+                let read = match reader(connection).await {
+                    Ok(client) => catalog::schema(client, &database).await,
+                    Err(message) => Err(message),
+                };
+                forget_failed_reader(connection, &read);
+                uplink.send(match read {
+                    Ok(objects) => Event::Schema {
+                        request_id,
+                        objects,
+                    },
+                    Err(message) => Event::SchemaFailed {
+                        request_id,
+                        message: checked(slot, message).await,
+                    },
+                })
             }
         },
         // A catalog that could not be read has no event of its own to fail with; `UseFailed` is what

@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::db::catalog::{Item, Node, ObjectKind, quote_ident};
 use crate::db::protocol::{Command, Event};
+use crate::sql::script_as::ScriptAs;
 use crate::store::favorites::TableRef;
 use crate::ui::icons;
 use egui::collapsing_header::CollapsingState;
@@ -30,6 +31,18 @@ const UNSTAR: &str = "Remove favorite";
 
 /// Context menu entry that asks for the source of an object.
 const SCRIPT_DEFINITION: &str = "Script definition";
+
+/// Context menu entry that holds the script templates of an object.
+const SCRIPT_AS: &str = "Script as";
+
+/// The scripts a table or view offers.
+const TABLE_SCRIPTS: [ScriptAs; 5] = [
+    ScriptAs::Create,
+    ScriptAs::Select,
+    ScriptAs::Insert,
+    ScriptAs::Update,
+    ScriptAs::Delete,
+];
 
 /// Context menu entry that turns confirm-before-write of a database on or off.
 const CONFIRM_WRITES: &str = "Confirm writes";
@@ -64,6 +77,17 @@ pub enum ExplorerAction {
         schema: String,
         /// The object whose source to show.
         name: String,
+    },
+    /// Ask for a template of an object, to open in a new tab.
+    ScriptAs {
+        /// Database the object lives in, as the tree names it.
+        database: String,
+        /// Schema the object lives in.
+        schema: String,
+        /// The object to script.
+        name: String,
+        /// Which script to generate.
+        kind: ScriptAs,
     },
     /// Confirm writes to `database` before they run, or stop confirming them.
     SetConfirmWrites {
@@ -130,6 +154,14 @@ impl Explorer {
         self.loaded
             .insert(node.clone(), Loaded::Loading(request_id));
         Some(Command::Explore { request_id, node })
+    }
+
+    /// The databases the tree has listed, in the order the server gave them.
+    pub fn databases(&self) -> Vec<String> {
+        match self.loaded.get(&Node::Databases) {
+            Some(Loaded::Ready(items)) => items.iter().map(|item| item.name.clone()).collect(),
+            _ => Vec::new(),
+        }
     }
 
     /// Forgets every node and every pending request: the tree starts over with a new connection.
@@ -439,6 +471,9 @@ impl Explorer {
                             .push(script_definition(database, schema, name));
                         ui.close();
                     }
+                    if kind == ObjectKind::Procedure {
+                        script_as_menu(ui, database, schema, name, &[ScriptAs::Exec], frame);
+                    }
                 });
             }
         }
@@ -638,6 +673,31 @@ fn object_menu(
             .push(script_definition(database, schema, name));
         ui.close();
     }
+    script_as_menu(ui, database, schema, name, &TABLE_SCRIPTS, frame);
+}
+
+/// The `Script as` submenu of `schema`.`name`, one entry per script in `kinds`.
+fn script_as_menu(
+    ui: &mut egui::Ui,
+    database: &str,
+    schema: &str,
+    name: &str,
+    kinds: &[ScriptAs],
+    frame: &mut Frame<'_>,
+) {
+    ui.menu_button(SCRIPT_AS, |ui| {
+        for &kind in kinds {
+            if ui.button(kind.label()).clicked() {
+                frame.actions.push(ExplorerAction::ScriptAs {
+                    database: database.to_owned(),
+                    schema: schema.to_owned(),
+                    name: name.to_owned(),
+                    kind,
+                });
+                ui.close();
+            }
+        }
+    });
 }
 
 /// What the tree asks for a click on the name of `schema`.`name` in `database`.

@@ -42,3 +42,9 @@ As a developer or DBA, I want the usual SQL Server health queries bundled, so th
 - 2026-11-11 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-11 23:27 kanban-flow: implement on sonnet
+- 2026-11-11 23:36 kanban-flow: STOPPED for the overseer: merge conflict
+- 2026-11-12 overseer: back to implement after the night run stopped (weekly usage limit at ~01:00 made workers end without a report).
+- 2026-11-12 09:01 kanban-flow: implement on sonnet
+- 2026-11-12 09:03 kanban-flow: STOPPED for the overseer: merge conflict
+- 2026-11-12 overseer: merge conflict with build; steered: merge build and keep both sides.
+- 2026-11-12 09:58 kanban-flow: implement on sonnet

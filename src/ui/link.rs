@@ -19,10 +19,8 @@ use crate::kv::worker::KvHandle;
 use crate::sql::lex::{TokenKind, tokenize};
 use crate::store::favorites::TableRef;
 use crate::store::profiles::Profile;
-use crate::ui::explorer::Explorer;
-use crate::ui::index_tree::IndexTree;
-use crate::ui::key_tree::KeyTree;
 use crate::ui::session::Session;
+use crate::ui::tree::Tree;
 
 /// The thread an open connection runs on.
 pub enum Backend {
@@ -181,12 +179,8 @@ pub struct Link {
     pub backend: Backend,
     /// State of the connection and the query it last started.
     pub session: Session,
-    /// The object tree of the connected server.
-    pub explorer: Explorer,
-    /// The key tree of the connected Redis server.
-    pub keys: KeyTree,
-    /// The index tree of the connected Elasticsearch server.
-    pub indices: IndexTree,
+    /// The tree of the connected server, of the kind its engine browses in.
+    pub tree: Tree,
     /// Starred tables by database, as the store holds them for this server.
     pub favorites: BTreeMap<String, Vec<TableRef>>,
     /// Confirm-before-write per database of the connected server; unset means off.

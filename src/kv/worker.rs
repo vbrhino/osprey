@@ -2,6 +2,7 @@
 //! script, shaping every reply into a result set, stopping a query the UI cancels, and scanning the
 //! keys of the key tree.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
@@ -12,11 +13,13 @@ use redis::{ConnectionLike, ErrorKind, RedisError, Value};
 use crate::conn::config::DbKey;
 use crate::db::catalog::Item;
 use crate::db::protocol::Event;
-use crate::kv::command::parse_line;
+use crate::kv::command::{is_comment, parse_line};
 use crate::kv::health;
+use crate::kv::memory::{self, KeyUsage};
 use crate::kv::protocol::{KvCommand, KvConfig};
 use crate::kv::readonly::check_read_only;
 use crate::kv::reply::shape;
+use crate::model::result::ResultSet;
 
 /// How long one connect attempt may take before the UI is told it failed.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -38,6 +41,10 @@ const UNVERSIONED: &str = "Redis";
 const SCAN_LIMIT: usize = 10_000;
 /// How many keys one `SCAN` round is asked to look at.
 const SCAN_COUNT: usize = 1_000;
+/// Keys one analysis pipeline asks `TYPE`, `MEMORY USAGE` and `TTL` of.
+const ANALYSE_CHUNK: usize = 100;
+/// The pause between two analysis pipelines, so a busy server is not flooded.
+const ANALYSE_PAUSE: Duration = Duration::from_millis(2);
 
 /// The channels to the Redis thread; dropping `commands` ends it, dropping `events` at its next event.
 pub struct KvHandle {
@@ -191,7 +198,10 @@ enum Revived {
 /// the server: it may not reopen a connection the user is not using, nor close it while the network
 /// is still down.
 fn reopens(cmd: &KvCommand) -> bool {
-    matches!(cmd, KvCommand::Execute { .. } | KvCommand::Scan { .. })
+    matches!(
+        cmd,
+        KvCommand::Execute { .. } | KvCommand::Scan { .. } | KvCommand::Analyse { .. }
+    )
 }
 
 /// The event `cmd` fails with, carrying `message`; `None` for a command that does not reopen a lost
@@ -199,6 +209,10 @@ fn reopens(cmd: &KvCommand) -> bool {
 fn failure_of(cmd: &KvCommand, message: String) -> Option<Event> {
     match cmd {
         KvCommand::Execute { query_id, .. } => Some(Event::QueryFailed {
+            query_id: *query_id,
+            message,
+        }),
+        KvCommand::Analyse { query_id, .. } => Some(Event::QueryFailed {
             query_id: *query_id,
             message,
         }),
@@ -340,6 +354,26 @@ fn handle(cmd: KvCommand, slot: &mut Slot, uplink: Uplink<'_>) -> bool {
                 }
             })
         }
+        KvCommand::Analyse { query_id, sample } => {
+            uplink.cancel.store(false, Ordering::Relaxed);
+            let started = Instant::now();
+            let sets = match slot.open() {
+                None => Err(Failure::kept(NOT_CONNECTED.to_owned())),
+                Some(open) => analyse(open, sample, uplink),
+            };
+            match sets {
+                Ok(sets) => report_sets(query_id, sets, started, uplink),
+                Err(failure) => {
+                    if failure.lost {
+                        slot.lose();
+                    }
+                    uplink.send(Event::QueryFailed {
+                        query_id,
+                        message: failure.message,
+                    })
+                }
+            }
+        }
         // A fixed read of `INFO` that does not pass the read-only gate, like a catalog query.
         KvCommand::Health => {
             let answer = match slot {
@@ -434,6 +468,9 @@ fn execute(
         if uplink.cancel.load(Ordering::Relaxed) {
             failed = Some(CANCELLED.to_owned());
             break;
+        }
+        if is_comment(line) {
+            continue;
         }
         let args = match parse_line(line) {
             Ok(args) if args.is_empty() => continue,
@@ -580,6 +617,107 @@ fn scan(
             .collect(),
         complete,
     ))
+}
+
+/// Samples up to `sample` keys in `SCAN` order, asks the server what each weighs, and aggregates.
+/// Only `SCAN`, `DBSIZE`, `TYPE`, `MEMORY USAGE` and `TTL` go out, never `KEYS`; the cancel flag is
+/// read before every round and every pipeline.
+fn analyse(
+    open: &mut Connection,
+    sample: usize,
+    uplink: Uplink<'_>,
+) -> Result<Vec<ResultSet>, Failure> {
+    let cancelled = || uplink.cancel.load(Ordering::Relaxed);
+    let mut seen = HashSet::new();
+    let mut keys: Vec<String> = Vec::new();
+    let mut cursor = 0;
+    loop {
+        if cancelled() {
+            return Err(Failure::kept(CANCELLED.to_owned()));
+        }
+        let (next, found): (u64, Vec<String>) = redis::cmd("SCAN")
+            .arg(cursor)
+            .arg("COUNT")
+            .arg(SCAN_COUNT)
+            .query(&mut open.con)
+            .map_err(|error| Failure::of(&open.con, &error))?;
+        keys.extend(found.into_iter().filter(|key| seen.insert(key.clone())));
+        cursor = next;
+        if cursor == 0 || keys.len() >= sample {
+            break;
+        }
+    }
+    keys.truncate(sample);
+
+    let keyspace: u64 = redis::cmd("DBSIZE")
+        .query(&mut open.con)
+        .map_err(|error| Failure::of(&open.con, &error))?;
+    let mut usages = Vec::with_capacity(keys.len());
+    for chunk in keys.chunks(ANALYSE_CHUNK) {
+        if cancelled() {
+            return Err(Failure::kept(CANCELLED.to_owned()));
+        }
+        let mut pipeline = redis::pipe();
+        for key in chunk {
+            pipeline.cmd("TYPE").arg(key);
+            pipeline.cmd("MEMORY").arg("USAGE").arg(key);
+            pipeline.cmd("TTL").arg(key);
+        }
+        let replies: Vec<Value> = pipeline
+            .query(&mut open.con)
+            .map_err(|error| Failure::of(&open.con, &error))?;
+        for (key, reply) in chunk.iter().zip(replies.chunks(3)) {
+            if let Some(usage) = usage_of(key, reply) {
+                usages.push(usage);
+            }
+        }
+        std::thread::sleep(ANALYSE_PAUSE);
+    }
+    Ok(memory::report(&usages, keyspace))
+}
+
+/// One key's `TYPE`, `MEMORY USAGE` and `TTL` replies; `None` for a key that expired meanwhile.
+fn usage_of(key: &str, replies: &[Value]) -> Option<KeyUsage> {
+    let [kind, bytes, ttl] = replies else {
+        return None;
+    };
+    let kind: String = redis::from_redis_value_ref(kind).ok()?;
+    let bytes: u64 = redis::from_redis_value_ref(bytes).ok()?;
+    let ttl: i64 = redis::from_redis_value_ref(ttl).ok()?;
+    if kind == "none" || ttl == -2 {
+        return None;
+    }
+    Some(KeyUsage {
+        key: key.to_owned(),
+        kind,
+        bytes,
+        ttl: u64::try_from(ttl).ok(),
+    })
+}
+
+/// Sends the result sets of one analysis and its end; false when the UI dropped its receiver.
+fn report_sets(query_id: u64, sets: Vec<ResultSet>, started: Instant, uplink: Uplink<'_>) -> bool {
+    let mut total_rows = 0;
+    for (set_index, set) in sets.into_iter().enumerate() {
+        total_rows += set.row_count() as u64;
+        let columns = set.columns().to_vec();
+        if !uplink.send(Event::ResultStarted {
+            query_id,
+            set_index,
+            columns,
+        }) || !uplink.send(Event::Rows {
+            query_id,
+            set_index,
+            rows: set,
+        }) {
+            return false;
+        }
+    }
+    uplink.send(Event::QueryDone {
+        query_id,
+        elapsed: started.elapsed(),
+        total_rows,
+    })
 }
 
 /// The glob characters of a `MATCH` pattern behind a backslash, so a folder of the key tree is
@@ -765,6 +903,31 @@ mod tests {
         assert!(matches!(events[1], Event::ScanFailed { request_id: 2, .. }));
         assert!(matches!(events[2], Event::Disconnected));
         assert_eq!(notified.load(Ordering::Relaxed), 3);
+    }
+
+    // A key that expired between SCAN and the pipeline answers nil or "none"; weighing it as 0 bytes
+    // would rank a ghost, and a TTL of -1 read as a number would empty the no-TTL table.
+    #[test]
+    fn usage_of_drops_vanished_keys_and_maps_no_expiry_to_none() {
+        let reply = |kind: &str, bytes: Option<i64>, ttl: i64| {
+            [
+                Value::SimpleString(kind.to_owned()),
+                bytes.map_or(Value::Nil, Value::Int),
+                Value::Int(ttl),
+            ]
+        };
+        let kept = usage_of("a", &reply("hash", Some(64), -1)).unwrap();
+        assert_eq!(
+            (kept.kind.as_str(), kept.bytes, kept.ttl),
+            ("hash", 64, None)
+        );
+        assert_eq!(
+            usage_of("a", &reply("string", Some(8), 30)).unwrap().ttl,
+            Some(30)
+        );
+        assert_eq!(usage_of("a", &reply("none", None, -2)), None);
+        assert_eq!(usage_of("a", &reply("string", None, 30)), None);
+        assert_eq!(usage_of("a", &reply("string", Some(8), -2)), None);
     }
 
     // Shutdown has to leave the loop, or the thread and its connection outlive the window.

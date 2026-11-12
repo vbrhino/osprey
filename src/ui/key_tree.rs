@@ -168,6 +168,19 @@ impl KeyTree {
         })
     }
 
+    /// The type the server reported for `key` in a scan, None when no scan listed it.
+    pub fn kind_of(&self, key: &str) -> Option<&str> {
+        self.scans
+            .values()
+            .filter_map(|loaded| match loaded {
+                Loaded::Ready { keys, .. } => Some(keys),
+                _ => None,
+            })
+            .flatten()
+            .find(|item| item.name == key)
+            .map(|item| item.detail.as_str())
+    }
+
     /// Forgets every scan, every pending request and the narrowed prefix: the tree starts over with
     /// a new connection.
     pub fn reset(&mut self) {
@@ -754,6 +767,26 @@ mod tests {
             "the same answer twice comes from a thread that missed the first; storing it again \
              would put that prefix back on its way"
         );
+    }
+
+    // The kind of a key comes from the scan that listed it and goes with `reset`: a reopened
+    // connection would otherwise answer a key with the kind of the server it replaced.
+    #[test]
+    fn a_key_has_the_kind_its_scan_reported_until_reset() {
+        let mut tree = KeyTree::new();
+        let (request_id, _) = scan(tree.request(""));
+        assert_eq!(tree.kind_of("config"), None, "nothing scanned yet");
+        tree.apply(&Event::KeysScanned {
+            request_id,
+            prefix: String::new(),
+            keys: vec![key("config", "hash")],
+            complete: true,
+        });
+        assert_eq!(tree.kind_of("config"), Some("hash"));
+
+        tree.reset();
+
+        assert_eq!(tree.kind_of("config"), None);
     }
 
     // an answer under an id the tree does not await for that prefix comes from a dropped request,

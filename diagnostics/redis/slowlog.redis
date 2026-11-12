@@ -1,0 +1,4 @@
+# title: Slow log
+# engine: redis
+SLOWLOG GET 128
+CONFIG GET slowlog-log-slower-than

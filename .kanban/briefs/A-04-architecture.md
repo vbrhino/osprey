@@ -33,6 +33,24 @@ abstractions, traits, generics nobody needs) is a finding as much as a gap.
 - The change is on this branch: `git log --oneline -5`, `git diff main...HEAD`.
 - You may run `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test -q`.
 
+## This is a re-review (convergence rule)
+Your previous findings are below. Judge ONLY whether they are fixed, and whether the fix introduced a new defect.
+Do not raise new findings about code that did not change since then. Unfixed or newly broken = rework; otherwise accept.
+
+# A-04 review — architecture (r1)
+
+Checked: `git diff build...HEAD` (src/ui/app/ai.rs, src/ui/app/tests/ai.rs); fmt, clippy -D warnings, tests all pass.
+
+- Scope: only the two files of the card change; no Cargo.toml / mod.rs / lib.rs touched. No new traits, generics or abstractions.
+- Rule moved from `active_link().profile` to the stored profile of `tab.profile_id` (`self.profiles`); unknown or absent profile → local-only (`is_none_or`). One source of truth for both listing (`ai_panel`) and refusal (`ask_ai`).
+- Threading: no change; refusal still happens before context read / command send, on the UI thread.
+- `ai_local_only` now takes `&mut self` only because `Tabs::active()` is `&mut`; callers hoist it to a local to satisfy the borrow. Acceptable, not a defect.
+- Both acceptance tests present and exercise the real `ai_frame` / `apply_ai_action` path.
+
+No actionable findings.
+
+VERDICT: accept
+
 ## Report
 Findings as a short list: file:line — problem — why it matters. Only actionable findings; no praise.
 Then one line exactly: `VERDICT: accept` or `VERDICT: rework` (rework only for real defects in this facet, not taste).

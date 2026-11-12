@@ -13,13 +13,14 @@ use crate::kv::protocol::KvCommand;
 use crate::store::db::Store;
 use crate::store::profiles::{Environment, Kind, Profile};
 use crate::ui::conn_tree::TreeAction;
-use crate::ui::explorer::Explorer;
-use crate::ui::index_tree::IndexTree;
-use crate::ui::key_tree::KeyTree;
+use crate::ui::index_tree::IndexTreeAction;
+use crate::ui::key_tree::KeyTreeAction;
 use crate::ui::link::{Backend, HealthPoll, Link, Unsupported};
 use crate::ui::password_prompt::{PasswordPrompt, PromptAction};
 use crate::ui::profiles::{FormAction, ProfileForm};
 use crate::ui::session::{Session, Status};
+use crate::ui::tree::Tree;
+use crate::ui::tree::TreeAsk;
 
 use super::{NO_PROFILE, link_id};
 
@@ -135,7 +136,8 @@ impl App {
     /// Opens a connection for `profile` on a thread of its own: every connection runs one command
     /// at a time, and two connections run side by side. Each profile gets a thread of its engine.
     fn open_link(&mut self, profile: Profile) -> i64 {
-        let backend = match profile.kind {
+        let kind = profile.kind;
+        let backend = match kind {
             Kind::Mssql => Backend::Sql((self.spawn_worker)()),
             Kind::Redis => Backend::Kv((self.spawn_kv)()),
             Kind::Elastic => Backend::Es((self.spawn_es)()),
@@ -145,9 +147,7 @@ impl App {
             profile,
             backend,
             session: Session::default(),
-            explorer: Explorer::new(),
-            keys: KeyTree::new(),
-            indices: IndexTree::new(),
+            tree: Tree::new(kind),
             favorites: BTreeMap::new(),
             confirm_writes: BTreeMap::new(),
             catalog: HashMap::new(),
@@ -233,8 +233,6 @@ impl App {
         if let Some(index) = self.link_index(profile_id) {
             self.links.remove(index);
         }
-        self.databases.remove(&profile_id);
-        self.key_kinds.remove(&profile_id);
         self.tabs.disconnected(profile_id);
         self.drop_question_of(profile_id);
         // What the window says about this connection describes a server the user is no longer on.
@@ -279,7 +277,8 @@ impl App {
         }
         let command = self
             .link_mut(profile_id)
-            .and_then(|link| link.explorer.request(Node::Databases));
+            .and_then(|link| link.tree.explorer_mut())
+            .and_then(|explorer| explorer.request(Node::Databases));
         if let Some(command) = command {
             self.send_to(profile_id, command);
         }
@@ -504,23 +503,17 @@ impl App {
                 }
             }
             TreeAction::Delete(id) => self.deleting = Some(id),
-            TreeAction::Explorer { profile_id, action } => {
-                self.apply_explorer_action(profile_id, action);
-            }
-            TreeAction::OpenKey { profile_id, key } => {
-                self.open_key_tab(profile_id, &key);
-            }
-            TreeAction::OpenIndex { profile_id, index } => {
-                self.open_index_tab(profile_id, &index);
-            }
-            TreeAction::Kv {
-                profile_id,
-                command,
-            } => self.send_kv(profile_id, command),
-            TreeAction::Es {
-                profile_id,
-                command,
-            } => self.send_es(profile_id, command),
+            TreeAction::Tree { profile_id, ask } => match ask {
+                TreeAsk::Objects(action) => self.apply_explorer_action(profile_id, action),
+                TreeAsk::Keys(KeyTreeAction::Send(command)) => self.send_kv(profile_id, command),
+                TreeAsk::Keys(KeyTreeAction::Open(key)) => self.open_key_tab(profile_id, &key),
+                TreeAsk::Indices(IndexTreeAction::Send(command)) => {
+                    self.send_es(profile_id, command);
+                }
+                TreeAsk::Indices(IndexTreeAction::Open(index)) => {
+                    self.open_index_tab(profile_id, &index);
+                }
+            },
         }
     }
     /// The form the tree opened for New, Edit or Duplicate; what it saves goes to the store and its

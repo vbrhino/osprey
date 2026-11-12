@@ -8,6 +8,46 @@ use crate::engine::Kind;
 /// The scripts compiled into the app: engine, file name and text.
 const BUNDLED: &[(Kind, &str, &str)] = &[
     (
+        Kind::Redis,
+        "slowlog",
+        include_str!("../../diagnostics/redis/slowlog.redis"),
+    ),
+    (
+        Kind::Redis,
+        "clients",
+        include_str!("../../diagnostics/redis/clients.redis"),
+    ),
+    (
+        Kind::Redis,
+        "commandstats",
+        include_str!("../../diagnostics/redis/commandstats.redis"),
+    ),
+    (
+        Kind::Redis,
+        "config",
+        include_str!("../../diagnostics/redis/config.redis"),
+    ),
+    (
+        Kind::Elastic,
+        "shards",
+        include_str!("../../diagnostics/elasticsearch/shards.es"),
+    ),
+    (
+        Kind::Elastic,
+        "allocation-explain",
+        include_str!("../../diagnostics/elasticsearch/allocation-explain.es"),
+    ),
+    (
+        Kind::Elastic,
+        "indices",
+        include_str!("../../diagnostics/elasticsearch/indices.es"),
+    ),
+    (
+        Kind::Elastic,
+        "nodes",
+        include_str!("../../diagnostics/elasticsearch/nodes.es"),
+    ),
+    (
         Kind::Mssql,
         "activity",
         include_str!("../../diagnostics/mssql/activity.sql"),
@@ -221,13 +261,53 @@ mod tests {
         assert_eq!(waits.delta_key.as_deref(), Some("wait_type"));
     }
 
-    // a Redis or Elasticsearch tab must not list the T-SQL scripts: their `--` header is no `#`
-    // header, so without the bundled engine they pass as scripts of any engine and go to Redis.
+    // a Redis or Elasticsearch tab must not list the T-SQL scripts (nor the reverse): their `--`
+    // header is no `#` header, so without the bundled engine they pass as scripts of any engine.
     #[test]
-    fn the_bundled_sql_scripts_are_listed_for_sql_server_only() {
+    fn the_bundled_scripts_are_listed_for_their_own_engine_only() {
         assert_eq!(load(Kind::Mssql, None).len(), 7);
-        assert_eq!(load(Kind::Redis, None), []);
-        assert_eq!(load(Kind::Elastic, None), []);
+        let redis = load(Kind::Redis, None);
+        let titles: Vec<&str> = redis.iter().map(|d| d.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            ["Slow log", "Clients", "Command stats", "Configuration"]
+        );
+        assert_eq!(redis[2].delta_key.as_deref(), Some("command"));
+        let elastic = load(Kind::Elastic, None);
+        let titles: Vec<&str> = elastic.iter().map(|d| d.title.as_str()).collect();
+        assert_eq!(titles, ["Shards", "Allocation explain", "Indices", "Nodes"]);
+    }
+
+    // the card names what each script shows; an edited path, `h=` column or lost `format=json` would
+    // leave the titles intact and the grid without state, settings, heap or disk.
+    #[test]
+    fn the_elasticsearch_scripts_request_what_the_card_names() {
+        let requests: Vec<Vec<String>> = load(Kind::Elastic, None)
+            .iter()
+            .map(|d| {
+                crate::es::console::parse_console(&d.text)
+                    .expect("a console script")
+                    .into_iter()
+                    .map(|r| r.path)
+                    .collect()
+            })
+            .collect();
+        let [shards, explain, indices, nodes] = &requests[..] else {
+            panic!("four scripts: {requests:?}");
+        };
+        assert!(shards[0].starts_with("/_cat/shards?format=json") && shards[0].contains("state"));
+        assert_eq!(explain, &["/_cluster/allocation/explain"]);
+        assert!(indices[0].starts_with("/_cat/indices?format=json"));
+        for column in ["pri", "rep", "docs.count", "store.size"] {
+            assert!(indices[0].contains(column), "{column}");
+        }
+        for setting in ["number_of_shards", "number_of_replicas", "refresh_interval"] {
+            assert!(indices[1].starts_with("/_all/_settings/") && indices[1].contains(setting));
+        }
+        assert!(nodes[0].starts_with("/_cat/nodes?format=json"));
+        for column in ["heap.percent", "disk.used_percent"] {
+            assert!(nodes[0].contains(column), "{column}");
+        }
     }
 
     // a user script without a header still needs a name in the palette: an empty title gives a row

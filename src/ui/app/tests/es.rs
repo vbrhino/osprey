@@ -201,13 +201,13 @@ fn the_index_tree_lists_indices_and_a_click_runs_the_search_of_one() {
         "the index hangs under its profile: {drawn:?}"
     );
 
-    app.apply_tree_action(TreeAction::OpenIndex {
+    app.apply_tree_action(TreeAction::Tree {
         profile_id: 31,
-        index: "orders-2026".to_owned(),
+        ask: TreeAsk::Indices(IndexTreeAction::Open("orders-2026".to_owned())),
     });
     assert_eq!(
-        app.tabs.active().index,
-        Some(crate::es::index_query::IndexQuery::new("orders-2026"))
+        app.tabs.active().index(),
+        Some(&crate::es::index_query::IndexQuery::new("orders-2026"))
     );
     let (script, allow_write) = sent_es_execute(&sent).expect("the search reached the thread");
     assert_eq!(
@@ -224,9 +224,11 @@ fn a_tree_command_goes_to_the_thread_of_its_own_profile() {
     let (first, _events, _cancel) = open_es(&mut app, &workers, es_profile(31, true));
     let (second, _events, _cancel) = open_es(&mut app, &workers, es_profile(32, true));
 
-    app.apply_tree_action(TreeAction::Es {
+    app.apply_tree_action(TreeAction::Tree {
         profile_id: 31,
-        command: EsCommand::ListIndices { request_id: 9 },
+        ask: TreeAsk::Indices(IndexTreeAction::Send(EsCommand::ListIndices {
+            request_id: 9,
+        })),
     });
 
     assert!(matches!(
@@ -247,7 +249,11 @@ fn a_listing_failure_reaches_the_tree_of_its_own_connection() {
     let (_first, _first_events, _cancel) = open_es(&mut app, &workers, es_profile(31, true));
     let (_second, second_events, _cancel) = open_es(&mut app, &workers, es_profile(32, true));
     for id in [31, 32] {
-        let asked = app.link_mut(id).and_then(|link| link.indices.request());
+        let asked = app.link_mut(id).and_then(|link| {
+            link.tree
+                .indices_mut()
+                .and_then(|indices| indices.request())
+        });
         assert!(asked.is_some(), "the tree of {id} asks for its indices");
     }
 
@@ -260,7 +266,13 @@ fn a_listing_failure_reaches_the_tree_of_its_own_connection() {
         .expect("the failure answer");
     app.drain_events();
 
-    let again = |app: &mut App, id| app.link_mut(id).and_then(|link| link.indices.request());
+    let again = |app: &mut App, id| {
+        app.link_mut(id).and_then(|link| {
+            link.tree
+                .indices_mut()
+                .and_then(|indices| indices.request())
+        })
+    };
     assert!(again(&mut app, 32).is_some(), "the failed tree asks again");
     assert!(again(&mut app, 31).is_none(), "the other tree still waits");
 }
@@ -271,9 +283,9 @@ fn a_listing_failure_reaches_the_tree_of_its_own_connection() {
 fn a_second_click_on_an_index_reruns_its_tab() {
     let (mut app, workers) = app_on_es_workers();
     let (sent, events, _cancel) = open_es(&mut app, &workers, es_profile(31, true));
-    let click = || TreeAction::OpenIndex {
+    let click = || TreeAction::Tree {
         profile_id: 31,
-        index: "orders".to_owned(),
+        ask: TreeAsk::Indices(IndexTreeAction::Open("orders".to_owned())),
     };
     app.apply_tree_action(click());
     assert!(sent_es_execute(&sent).is_some());
@@ -365,7 +377,6 @@ fn a_new_connection_resets_the_index_tree() {
 fn the_es_bar_names_the_default_index_without_a_database_picker() {
     let (mut app, workers) = app_on_es_workers();
     open_es(&mut app, &workers, es_profile(31, false));
-    app.databases.insert(31, vec!["other".to_owned()]);
 
     let ctx = egui::Context::default();
     let output = ctx.run_ui(window_input(Vec::new()), |ui| app.show_connection(ui));
@@ -385,4 +396,53 @@ fn the_es_bar_names_the_default_index_without_a_database_picker() {
         !drawn.iter().any(|shown| shown == "other"),
         "no picker opens: {drawn:?}"
     );
+}
+
+// The Profile toggle changes what is sent, never what the user typed: the editor text and the log keep the
+// request as written, and only an Elasticsearch connection offers the toggle.
+#[test]
+fn the_profile_toggle_profiles_the_sent_search_and_leaves_the_editor_text() {
+    let (mut app, workers) = app_on_es_workers();
+    let (sent, _events, _cancel) = open_es(&mut app, &workers, es_profile(31, true));
+    app.tabs.active().editor.text = "GET /orders/_search".to_owned();
+    let drawn = texts(|ui| app.show_editor_bar(ui));
+    assert!(drawn.iter().any(|shown| shown == "Profile"), "{drawn:?}");
+
+    app.profile_search = true;
+    app.run("GET /orders/_search".to_owned());
+
+    let (script, _) = sent_es_execute(&sent).expect("the search reached the thread");
+    let requests = crate::es::console::parse_console(&script).expect("a console script");
+    assert_eq!(requests[0].body.as_deref(), Some("{\"profile\":true}"));
+    assert_eq!(app.tabs.active().editor.text, "GET /orders/_search");
+    let entries = store(&app)
+        .history(&es_key(), "", 10)
+        .expect("the query log");
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry.sql == "GET /orders/_search")
+    );
+}
+
+// The toggle is per run, not per script text: off, the search goes out as typed; on, a connection that
+// is not Elasticsearch must not get its SQL rewritten and shows no Profile checkbox.
+#[test]
+fn the_profile_toggle_is_off_by_default_and_only_for_elasticsearch() {
+    let (mut app, workers) = app_on_es_workers();
+    let (sent, _events, _cancel) = open_es(&mut app, &workers, es_profile(31, true));
+    app.run("GET /orders/_search".to_owned());
+    let (script, _) = sent_es_execute(&sent).expect("the search reached the thread");
+    assert_eq!(script, "GET /orders/_search");
+
+    let (mut sql_app, sql_sent, _events) = app_on_test_channels();
+    link_mut(&mut sql_app).session.server = Some("Microsoft SQL Server 2022".to_owned());
+    sql_app.profile_search = true;
+    let drawn = texts(|ui| sql_app.show_editor_bar(ui));
+    assert!(!drawn.iter().any(|shown| shown == "Profile"), "{drawn:?}");
+    sql_app.run("SELECT 1".to_owned());
+    let Ok(Command::Execute { sql, .. }) = sql_sent.try_recv() else {
+        panic!("the SQL run goes out");
+    };
+    assert_eq!(sql, "SELECT 1");
 }

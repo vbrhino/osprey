@@ -3,7 +3,7 @@ id: A-13
 title: Messages: PRINT, rows affected, every error
 type: build
 complexity: standard
-depends_on: [A-11]
+depends_on: [A-11, T-13]
 reviews:
   architecture: pending
   code-guidelines: pending
@@ -42,3 +42,5 @@ As a developer, I want PRINT output and row counts, so that I see what a script 
 - 2026-11-11 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-11 23:23 kanban-flow: implement on sonnet
+- 2026-11-11 23:28 kanban-flow: STOPPED for the overseer: implement ended rc=4 (blocked)
+- 2026-11-12 overseer: block accepted (tiberius drops info/done/extra errors); depends on T-13 (vendored patch); back to implement.

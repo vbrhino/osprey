@@ -556,3 +556,130 @@ fn the_ai_thread_is_shut_down_on_exit() {
         "the AI thread was not asked to stop"
     );
 }
+
+/// A plan of `SELECT … WHERE email = 'jan@example.test'` with one scan.
+fn scan_plan() -> crate::model::plan::Plan {
+    crate::model::plan::Plan {
+        statement: "SELECT id FROM dbo.orders WHERE email = 'jan@example.test'".to_owned(),
+        total_cost: 1.0,
+        roots: vec![crate::model::plan::PlanNode {
+            physical_op: "Table Scan".to_owned(),
+            logical_op: "Table Scan".to_owned(),
+            object: Some("[dbo].[orders]".to_owned()),
+            estimated_rows: 5.0,
+            actual_rows: None,
+            subtree_cost: 1.0,
+            own_cost: 1.0,
+            warnings: Vec::new(),
+            children: Vec::new(),
+        }],
+        missing_indexes: Vec::new(),
+        properties: Default::default(),
+    }
+}
+
+// the plan button is one more door to a provider: on a local-only profile it must pick a command
+// that runs here even when the default one leaves the machine.
+#[test]
+fn explaining_a_plan_on_a_local_only_profile_goes_to_the_local_provider() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    let (ai_sent, _ai_events) = hold_ai(&mut app);
+    connect_local_only(&mut app);
+    let mut cloud = provider("cloud", "claude", false);
+    cloud.is_default = true;
+    seed_providers(&mut app, &[cloud, provider("here", "qwen", true)]);
+
+    app.explain_plan_with_ai(&scan_plan());
+    app.send_plan_prompt();
+
+    match ai_sent.try_recv() {
+        Ok(AiCommand::Run { provider, .. }) => assert!(provider.local, "{}", provider.name),
+        _ => panic!("the plan went nowhere"),
+    }
+}
+
+// with only remote providers a local-only profile has nobody to ask: nothing is prepared, sent, or
+// said to a provider.
+#[test]
+fn explaining_a_plan_on_a_local_only_profile_without_a_local_provider_sends_nothing() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    let (ai_sent, _ai_events) = hold_ai(&mut app);
+    connect_local_only(&mut app);
+    seed_providers(&mut app, &[provider("cloud", "claude", false)]);
+
+    app.explain_plan_with_ai(&scan_plan());
+    app.send_plan_prompt();
+
+    assert!(app.plan_prompt.is_none());
+    assert!(ai_sent.try_recv().is_err(), "a remote provider was called");
+    assert!(names(&texts(|ui| app.show_status(ui)), LOCAL_ONLY));
+}
+
+// a prompt waits in a window the profile can change under: Send checks the rule again, or a prompt
+// prepared before the profile went local-only still reaches the remote provider.
+#[test]
+fn a_waiting_plan_prompt_is_checked_again_when_it_is_sent() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    let (ai_sent, _ai_events) = hold_ai(&mut app);
+    connect_as(&mut app, Environment::Test, false, "reporting");
+    seed_providers(&mut app, &[provider("cloud", "claude", false)]);
+    app.explain_plan_with_ai(&scan_plan());
+    assert!(app.plan_prompt.is_some());
+
+    link_mut(&mut app).profile.ai_local_only = true;
+    app.send_plan_prompt();
+
+    assert!(ai_sent.try_recv().is_err(), "a remote provider was called");
+}
+
+// the user reads the prompt before it leaves: preparing sends nothing, the window shows the text,
+// and Send ships exactly that text, without the editor's SQL or the plan's literals.
+#[test]
+fn the_plan_prompt_is_shown_before_it_is_sent_and_sent_as_shown() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    let (ai_sent, _ai_events) = hold_ai(&mut app);
+    connect_as(&mut app, Environment::Test, false, "reporting");
+    app.tabs
+        .active()
+        .editor
+        .set_text("SELECT hidden_in_editor".to_owned());
+    seed_providers(&mut app, &[provider("here", "qwen", true)]);
+
+    app.explain_plan_with_ai(&scan_plan());
+
+    assert!(ai_sent.try_recv().is_err(), "sent before the user agreed");
+    let drawn = texts(|ui| app.show_plan_prompt(ui.ctx()));
+    assert!(
+        drawn.iter().any(|shown| shown.contains("Table Scan")),
+        "{drawn:?}"
+    );
+    let shown = app
+        .plan_prompt
+        .as_ref()
+        .expect("a prompt waits")
+        .text
+        .clone();
+    app.send_plan_prompt();
+    let (_, prompt) = sent_request(&ai_sent);
+    assert_eq!(prompt, shown);
+    assert!(!prompt.contains("hidden_in_editor"), "{prompt}");
+    assert!(!prompt.contains("jan@example.test"), "{prompt}");
+}
+
+// the button is the only way to the plan prompt: a button that is not drawn or not wired leaves the
+// feature unreachable.
+#[test]
+fn the_button_under_a_plan_opens_its_prompt() {
+    use super::super::plan_ai::EXPLAIN_WITH_AI;
+    let (mut app, _sent, _events) = app_on_test_channels();
+    connect_as(&mut app, Environment::Test, false, "reporting");
+    seed_providers(&mut app, &[provider("here", "qwen", true)]);
+    app.tabs.active().plans.push(scan_plan());
+    app.tab = ResultsTab::Plan;
+    let ctx = egui::Context::default();
+
+    let at = text_center(&ctx, |ui| app.show_results(ui), EXPLAIN_WITH_AI);
+    frame_of(|ui| app.show_results(ui), &ctx, click_in(at));
+
+    assert!(app.plan_prompt.is_some(), "the click prepared no prompt");
+}
