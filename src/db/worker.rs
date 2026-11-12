@@ -17,6 +17,7 @@ use crate::conn::config::{ConnConfig, DbKey};
 use crate::db::catalog::{self, quote_ident};
 use crate::db::health;
 use crate::db::protocol::{Batcher, Command, Event};
+use crate::engine::{Handle, Uplink};
 use crate::model::cell::write_cell;
 use crate::model::result::{CapacityError, ColumnMeta};
 use crate::sql::batch::split_batches;
@@ -63,15 +64,8 @@ const CHUNK_ROWS: usize = 2_000;
 /// How long a chunk of fewer than [`CHUNK_ROWS`] rows may wait for more of them.
 const CHUNK_AGE: Duration = Duration::from_millis(50);
 
-/// The channels to the DB thread; dropping `commands` ends it, dropping `events` at its next event.
-pub struct WorkerHandle {
-    /// Send requests to the DB thread here.
-    pub commands: Sender<Command>,
-    /// Read what happened on the DB thread from here.
-    pub events: Receiver<Event>,
-    /// Set by the UI to ask the DB thread to cancel the query it is running.
-    pub cancel: Arc<AtomicBool>,
-}
+/// The channels to the engine thread; see [`Handle`].
+pub type WorkerHandle = Handle<Command>;
 
 /// Starts the DB thread. `notify` is called after every event sent (UI passes ctx.request_repaint).
 pub fn spawn(notify: impl Fn() + Send + 'static) -> WorkerHandle {
@@ -88,7 +82,7 @@ fn spawn_with_connect_timeout(
     let cancel = Arc::new(AtomicBool::new(false));
     let handle_cancel = Arc::clone(&cancel);
     std::thread::spawn(move || run(cmd_rx, evt_tx, cancel, notify, connect_timeout));
-    WorkerHandle {
+    Handle {
         commands,
         events,
         cancel: handle_cancel,
@@ -143,25 +137,6 @@ fn run(
         if !runtime.block_on(handle(cmd, &mut slot, uplink, connect_timeout)) {
             break;
         }
-    }
-}
-
-/// The way back to the UI, and the flag it raises to stop the query the DB thread is running.
-#[derive(Clone, Copy)]
-struct Uplink<'a> {
-    events: &'a Sender<Event>,
-    notify: &'a dyn Fn(),
-    cancel: &'a AtomicBool,
-}
-
-impl Uplink<'_> {
-    /// Sends one event, then wakes the UI; false when the UI dropped its receiver.
-    fn send(&self, event: Event) -> bool {
-        if self.events.send(event).is_err() {
-            return false;
-        }
-        (self.notify)();
-        true
     }
 }
 

@@ -13,6 +13,7 @@ use redis::{ConnectionLike, ErrorKind, RedisError, Value};
 use crate::conn::config::DbKey;
 use crate::engine::event::Event;
 use crate::engine::event::Item;
+use crate::engine::{Handle, Uplink};
 use crate::kv::command::{is_comment, parse_line};
 use crate::kv::health;
 use crate::kv::memory::{self, KeyUsage};
@@ -46,15 +47,8 @@ const ANALYSE_CHUNK: usize = 100;
 /// The pause between two analysis pipelines, so a busy server is not flooded.
 const ANALYSE_PAUSE: Duration = Duration::from_millis(2);
 
-/// The channels to the Redis thread; dropping `commands` ends it, dropping `events` at its next event.
-pub struct KvHandle {
-    /// Send requests to the Redis thread here.
-    pub commands: Sender<KvCommand>,
-    /// Read what happened on the Redis thread from here.
-    pub events: Receiver<Event>,
-    /// Set by the UI to ask the Redis thread to cancel the query it is running.
-    pub cancel: Arc<AtomicBool>,
-}
+/// The channels to the engine thread; see [`Handle`].
+pub type KvHandle = Handle<KvCommand>;
 
 /// Starts the Redis thread. `notify` is called after every event sent (UI passes ctx.request_repaint).
 pub fn spawn(notify: impl Fn() + Send + 'static) -> KvHandle {
@@ -63,7 +57,7 @@ pub fn spawn(notify: impl Fn() + Send + 'static) -> KvHandle {
     let cancel = Arc::new(AtomicBool::new(false));
     let handle_cancel = Arc::clone(&cancel);
     std::thread::spawn(move || run(cmd_rx, evt_tx, cancel, notify));
-    KvHandle {
+    Handle {
         commands,
         events,
         cancel: handle_cancel,
@@ -87,25 +81,6 @@ fn run(
         if !handle(cmd, &mut slot, uplink) {
             break;
         }
-    }
-}
-
-/// The way back to the UI, and the flag it raises to stop the query the Redis thread is running.
-#[derive(Clone, Copy)]
-struct Uplink<'a> {
-    events: &'a Sender<Event>,
-    notify: &'a dyn Fn(),
-    cancel: &'a AtomicBool,
-}
-
-impl Uplink<'_> {
-    /// Sends one event, then wakes the UI; false when the UI dropped its receiver.
-    fn send(&self, event: Event) -> bool {
-        if self.events.send(event).is_err() {
-            return false;
-        }
-        (self.notify)();
-        true
     }
 }
 
