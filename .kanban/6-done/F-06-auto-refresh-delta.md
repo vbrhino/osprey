@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [F-03]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -26,9 +26,9 @@ As a DBA watching activity or waits, I want a tab to refresh itself and show wha
 
 ## Acceptance criteria
 
-- [ ] minimum 10 s; a hidden tab sends nothing; a failed run stops the loop and shows the error (tested with a fake clock)
-- [ ] a read-only profile refreshes only gate-approved scripts
-- [ ] waits with two snapshots 30 s apart give non-negative deltas (tested on data, live check optional)
+- [x] minimum 10 s; a hidden tab sends nothing; a failed run stops the loop and shows the error (tested with a fake clock)
+- [x] a read-only profile refreshes only gate-approved scripts
+- [x] waits with two snapshots 30 s apart give non-negative deltas (tested on data, live check optional)
 
 ## Artifacts
 
@@ -43,3 +43,4 @@ As a DBA watching activity or waits, I want a tab to refresh itself and show wha
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-12 10:16 kanban-flow: implement on sonnet
 - 2026-11-12 10:25 kanban-flow: STOPPED for the overseer: verify red after merge
+- 2026-11-12 11:13 overseer: functional accept — verified 2026-11-12 on build 9ff393a: 1414 unit, live SQL 86 / Redis 30 / ES 13, UAT 13 green; perf suites within budget (editor_type_50k → U-05) → 6-done
