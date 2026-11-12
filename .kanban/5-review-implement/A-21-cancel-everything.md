@@ -40,3 +40,4 @@ As a user, I want Cancel to stop anything that waits on the server, so that a ha
 - 2026-11-11 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-12 11:14 kanban-flow: implement on sonnet
+- 2026-11-12 11:27 kanban-flow: facets accept after 3 round(s) on opus; merged; functional review: overseer
