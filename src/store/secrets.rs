@@ -235,6 +235,70 @@ mod tests {
         assert!(vault.0.borrow().is_empty());
     }
 
+    /// A keychain that refuses deletes under one service.
+    struct DeleteDenied {
+        vault: MemoryVault,
+        service: &'static str,
+    }
+
+    impl Vault for DeleteDenied {
+        fn get(&self, service: &str, account: &str) -> keyring::Result<String> {
+            self.vault.get(service, account)
+        }
+        fn set(&self, service: &str, account: &str, password: &str) -> keyring::Result<()> {
+            self.vault.set(service, account, password)
+        }
+        fn delete(&self, service: &str, account: &str) -> keyring::Result<()> {
+            if service == self.service {
+                return Err(keyring::Error::NoStorageAccess(Box::new(io::Error::other(
+                    "locked",
+                ))));
+            }
+            self.vault.delete(service, account)
+        }
+    }
+
+    // Stopping at the first failed delete would leave a deleted profile's password under the old service.
+    #[test]
+    fn a_failed_current_delete_still_removes_the_legacy_entry_and_reports_the_failure() {
+        let vault = DeleteDenied {
+            vault: MemoryVault::default(),
+            service: SERVICE,
+        };
+        vault.set(SERVICE, "profile-7", "secret").expect("seed");
+        vault
+            .set(LEGACY_SERVICE, "profile-7", "old")
+            .expect("seed legacy");
+
+        assert!(remove(&vault, "profile-7").is_err());
+        assert!(matches!(
+            vault.get(LEGACY_SERVICE, "profile-7"),
+            Err(keyring::Error::NoEntry)
+        ));
+    }
+
+    // Failing the read because the old copy could not be cleaned up would lock the user out of a
+    // password that is already safe under the current service.
+    #[test]
+    fn a_failed_legacy_delete_after_the_move_still_returns_the_password() {
+        let vault = DeleteDenied {
+            vault: MemoryVault::default(),
+            service: LEGACY_SERVICE,
+        };
+        vault
+            .set(LEGACY_SERVICE, "profile-7", "secret")
+            .expect("seed");
+
+        assert_eq!(
+            read(&vault, "profile-7").expect("read").as_deref(),
+            Some("secret")
+        );
+        assert_eq!(
+            vault.get(SERVICE, "profile-7").as_deref().ok(),
+            Some("secret")
+        );
+    }
+
     // A read of a locked or denied keychain that reads as "no password saved" makes the app ask the
     // user for a password they already have; a failed delete that reads as success leaves the
     // password behind after the user removed the profile.
