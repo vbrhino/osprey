@@ -20,9 +20,9 @@ top_plans AS (
         p.plan_id AS plan_id,
         u.executions AS executions,
         CAST(u.total_cpu_us / 1000.0 AS decimal(18, 2)) AS total_cpu_ms,
-        CAST(u.total_cpu_us / 1000.0 / u.executions AS decimal(18, 2)) AS avg_cpu_ms,
-        CAST(u.total_duration_us / 1000.0 / u.executions AS decimal(18, 2)) AS avg_duration_ms,
-        CAST(u.total_reads / u.executions AS decimal(18, 2)) AS avg_reads,
+        CAST(u.total_cpu_us / 1000.0 / NULLIF(u.executions, 0) AS decimal(18, 2)) AS avg_cpu_ms,
+        CAST(u.total_duration_us / 1000.0 / NULLIF(u.executions, 0) AS decimal(18, 2)) AS avg_duration_ms,
+        CAST(u.total_reads / NULLIF(u.executions, 0) AS decimal(18, 2)) AS avg_reads,
         p.is_forced_plan AS forced,
         qt.query_sql_text AS statement
     FROM usage AS u

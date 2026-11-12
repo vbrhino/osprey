@@ -24,17 +24,17 @@ regressed AS (
         w.query_id AS query_id,
         w.recent_executions AS recent_executions,
         w.history_executions AS history_executions,
-        CAST(w.recent_duration_us / 1000.0 / w.recent_executions AS decimal(18, 2)) AS recent_avg_ms,
-        CAST(w.history_duration_us / 1000.0 / w.history_executions AS decimal(18, 2)) AS history_avg_ms,
-        CAST(w.recent_duration_us * 1.0 / w.recent_executions
-            / (w.history_duration_us / w.history_executions) AS decimal(18, 2)) AS ratio,
+        CAST(w.recent_duration_us / 1000.0 / NULLIF(w.recent_executions, 0) AS decimal(18, 2)) AS recent_avg_ms,
+        CAST(w.history_duration_us / 1000.0 / NULLIF(w.history_executions, 0) AS decimal(18, 2)) AS history_avg_ms,
+        CAST(w.recent_duration_us * 1.0 / NULLIF(w.recent_executions, 0)
+            / NULLIF(w.history_duration_us / NULLIF(w.history_executions, 0), 0) AS decimal(18, 2)) AS ratio,
         qt.query_sql_text AS statement
     FROM windows AS w
     JOIN sys.query_store_query AS q ON q.query_id = w.query_id
     JOIN sys.query_store_query_text AS qt ON qt.query_text_id = q.query_text_id
     WHERE w.recent_executions > 0 AND w.history_executions > 0 AND w.history_duration_us > 0
-        AND w.recent_duration_us * 1.0 / w.recent_executions
-            > 1.5 * (w.history_duration_us / w.history_executions)
+        AND w.recent_duration_us * 1.0 / NULLIF(w.recent_executions, 0)
+            > 1.5 * (w.history_duration_us / NULLIF(w.history_executions, 0))
     ORDER BY ratio DESC
 )
 SELECT 'ok' AS [status], query_id AS [query_id], recent_executions AS [recent_executions],

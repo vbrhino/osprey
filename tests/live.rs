@@ -3633,9 +3633,18 @@ fn schema_read_returns_view_source_and_table_columns() {
     assert_eq!(find("wide").text.lines().count(), 300);
 }
 
+/// The names of the columns of the first result set of `events`.
+fn column_list(events: &[Event]) -> Vec<String> {
+    columns_of(events, 0)
+        .iter()
+        .map(|column| column.name.clone())
+        .collect()
+}
+
 // The second batch of scripts has to run through the read-only gate and name the columns the card
-// lists: a T-SQL typo or a view that differs per version fails only on a live server, and the
-// Agent and Query Store views may hold no rows there, so the columns come from the result header.
+// lists: a T-SQL typo or a dropped column fails only on a live server. The Agent and Query Store
+// views may hold no rows there, so the columns come from the result header; every script is
+// judged, so one typo does not hide the other six.
 #[test]
 #[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
 fn the_second_batch_of_diagnostics_runs_read_only_and_names_its_columns() {
@@ -3646,15 +3655,29 @@ fn the_second_batch_of_diagnostics_runs_read_only_and_names_its_columns() {
             &[
                 "query_hash",
                 "executions",
+                "total_cpu_ms",
                 "avg_cpu_ms",
+                "avg_elapsed_ms",
+                "total_reads",
                 "avg_reads",
                 "creation_time",
+                "last_execution_time",
+                "database",
                 "statement",
             ],
         ),
         (
             "Top queries by reads",
-            &["query_hash", "avg_reads", "creation_time", "statement"],
+            &[
+                "query_hash",
+                "executions",
+                "total_cpu_ms",
+                "avg_cpu_ms",
+                "total_reads",
+                "avg_reads",
+                "creation_time",
+                "statement",
+            ],
         ),
         (
             "Database properties",
@@ -3665,25 +3688,41 @@ fn the_second_batch_of_diagnostics_runs_read_only_and_names_its_columns() {
                 "collation",
                 "rcsi",
                 "query_store",
+                "files",
                 "files_growth",
                 "last_full_backup",
                 "full_age_hours",
                 "last_diff_backup",
+                "diff_age_hours",
                 "last_log_backup",
+                "log_age_hours",
             ],
         ),
         (
             "Query Store top consumers",
-            &["status", "query_id", "avg_cpu_ms", "statement"],
+            &[
+                "status",
+                "query_id",
+                "plan_id",
+                "executions",
+                "avg_cpu_ms",
+                "avg_duration_ms",
+                "avg_reads",
+                "forced",
+                "statement",
+            ],
         ),
         (
             "Query Store regressed queries",
             &[
                 "status",
                 "query_id",
+                "recent_executions",
+                "history_executions",
                 "recent_avg_ms",
                 "history_avg_ms",
                 "ratio",
+                "statement",
             ],
         ),
         (
@@ -3692,6 +3731,7 @@ fn the_second_batch_of_diagnostics_runs_read_only_and_names_its_columns() {
                 "job",
                 "enabled",
                 "last_outcome",
+                "last_run",
                 "last_duration_s",
                 "next_run",
                 "running_now",
@@ -3699,22 +3739,92 @@ fn the_second_batch_of_diagnostics_runs_read_only_and_names_its_columns() {
         ),
         (
             "Deadlocks",
-            &["time", "victim_process", "victim_login", "deadlock_xml"],
+            &[
+                "time",
+                "victim_process",
+                "victim_login",
+                "victim_statement",
+                "deadlock_xml",
+            ],
         ),
     ];
+    let mut failures = Vec::new();
     for (title, expected) in cases {
         let events = run_query(&worker, &diagnostic(title));
-        assert!(
-            matches!(events.last(), Some(Event::QueryDone { .. })),
-            "{title}: {events:?}"
-        );
-        let names: Vec<&str> = columns_of(&events, 0)
-            .iter()
-            .map(|column| column.name.as_str())
-            .collect();
-        for column in expected {
-            assert!(names.contains(column), "{title} lacks {column}: {names:?}");
+        if !matches!(events.last(), Some(Event::QueryDone { .. })) {
+            failures.push(format!("{title}: {events:?}"));
+            continue;
         }
+        let names = column_list(&events);
+        for column in expected {
+            if !names.iter().any(|name| name == column) {
+                failures.push(format!("{title} lacks {column}: {names:?}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+// A database that was never backed up has to show `n/a` in every backup column: a NULL or empty
+// cell reads as a missing value rather than "no backup".
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn a_database_without_backups_shows_n_a_in_the_backup_columns() {
+    let worker = read_only_worker();
+    let rows = rows_of(&run_query(&worker, &diagnostic("Database properties")));
+    let tempdb = rows
+        .iter()
+        .find(|row| value(row, "database") == Some("tempdb"))
+        .expect("a row for tempdb");
+    for column in [
+        "last_full_backup",
+        "full_age_hours",
+        "last_diff_backup",
+        "diff_age_hours",
+        "last_log_backup",
+        "log_age_hours",
+    ] {
+        assert_eq!(value(tempdb, column), Some("n/a"), "{column}");
+    }
+}
+
+// Each top-queries script has to rank by its own measure and give one row per query_hash: a copied
+// ORDER BY or a missing group shows the same statement twice or ranks reads by CPU. The test runs
+// distinct statements first so the plan cache holds something to rank.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn top_queries_rank_by_their_own_measure_with_one_row_per_query_hash() {
+    let worker = read_only_worker();
+    for n in 0..5 {
+        run_query(
+            &worker,
+            &format!(
+                "SELECT COUNT(*) AS c{n} FROM sys.all_objects AS a CROSS JOIN sys.all_columns AS b"
+            ),
+        );
+    }
+    for (title, measure) in [
+        ("Top queries by CPU", "total_cpu_ms"),
+        ("Top queries by reads", "total_reads"),
+    ] {
+        let rows = rows_of(&run_query(&worker, &diagnostic(title)));
+        assert!(!rows.is_empty(), "{title}: the plan cache is empty");
+        let measured: Vec<f64> = rows
+            .iter()
+            .filter_map(|row| value(row, measure)?.parse().ok())
+            .collect();
+        assert_eq!(measured.len(), rows.len(), "{title}");
+        assert!(
+            measured.windows(2).all(|pair| pair[0] >= pair[1]),
+            "{title}: {measured:?}"
+        );
+        let mut hashes: Vec<&str> = rows
+            .iter()
+            .filter_map(|row| value(row, "query_hash"))
+            .collect();
+        hashes.sort_unstable();
+        hashes.dedup();
+        assert_eq!(hashes.len(), rows.len(), "{title}: a hash is listed twice");
     }
 }
 
@@ -3729,7 +3839,11 @@ fn query_store_scripts_say_so_in_one_row_when_query_store_is_off() {
         "SELECT name FROM sys.databases WHERE is_query_store_on = 0 AND name = 'master'",
     ));
     assert_eq!(off.len(), 1, "Query Store is on in master");
-    run_query(&worker, "USE master");
+    let used = run_query(&worker, "USE master");
+    assert!(
+        matches!(used.last(), Some(Event::QueryDone { .. })),
+        "{used:?}"
+    );
     for title in ["Query Store top consumers", "Query Store regressed queries"] {
         let rows = rows_of(&run_query(&worker, &diagnostic(title)));
         assert_eq!(rows.len(), 1, "{title}: {rows:?}");
@@ -3737,6 +3851,87 @@ fn query_store_scripts_say_so_in_one_row_when_query_store_is_off() {
             value(&rows[0], "status"),
             Some("Query Store is off in master"),
             "{title}"
+        );
+    }
+}
+
+/// The scratch database of the Query Store test.
+const QUERY_STORE_DATABASE: &str = "mssql_ui_live_qs";
+
+// With Query Store on, the scripts must not claim it is off and the top script has to list what ran:
+// an inverted `actual_state > 0` says "off" on every database that records. The statements run
+// here are flushed to the store first, or the view holds nothing yet.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn query_store_scripts_list_what_ran_when_query_store_is_on() {
+    let worker = connected_worker();
+    run_query(
+        &worker,
+        &format!(
+            "IF DB_ID('{QUERY_STORE_DATABASE}') IS NOT NULL BEGIN \
+             ALTER DATABASE [{QUERY_STORE_DATABASE}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; \
+             DROP DATABASE [{QUERY_STORE_DATABASE}] END; \
+             CREATE DATABASE [{QUERY_STORE_DATABASE}]"
+        ),
+    );
+    run_query(
+        &worker,
+        &format!(
+            "ALTER DATABASE [{QUERY_STORE_DATABASE}] SET QUERY_STORE = ON \
+             (OPERATION_MODE = READ_WRITE, QUERY_CAPTURE_MODE = ALL, DATA_FLUSH_INTERVAL_SECONDS = 60)"
+        ),
+    );
+    run_query(&worker, &format!("USE [{QUERY_STORE_DATABASE}]"));
+    run_query(
+        &worker,
+        "CREATE TABLE dbo.t (id int); INSERT dbo.t VALUES (1)",
+    );
+    for _ in 0..3 {
+        run_query(&worker, "SELECT id AS qs_marker FROM dbo.t");
+    }
+    run_query(&worker, "EXEC sp_query_store_flush_db");
+    let top = rows_of(&run_query(
+        &worker,
+        &diagnostic("Query Store top consumers"),
+    ));
+    let regressed = rows_of(&run_query(
+        &worker,
+        &diagnostic("Query Store regressed queries"),
+    ));
+    run_query(&worker, "USE master");
+    run_query(
+        &worker,
+        &format!(
+            "ALTER DATABASE [{QUERY_STORE_DATABASE}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; \
+             DROP DATABASE [{QUERY_STORE_DATABASE}]"
+        ),
+    );
+
+    assert!(
+        top.iter().any(|row| value(row, "status") == Some("ok")
+            && value(row, "statement").is_some_and(|text| text.contains("qs_marker"))),
+        "{top:?}"
+    );
+    assert!(
+        regressed
+            .iter()
+            .all(|row| value(row, "status") == Some("ok")),
+        "{regressed:?}"
+    );
+}
+
+// Every row of Deadlocks has to carry a deadlock report: the script reads the whole system_health
+// file, and a lost `xml_deadlock_report` filter lists every other event as a deadlock. The server
+// may hold none, so the check is on the rows there are.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn every_row_of_deadlocks_carries_a_deadlock_report() {
+    let worker = read_only_worker();
+    let rows = rows_of(&run_query(&worker, &diagnostic("Deadlocks")));
+    for row in &rows {
+        assert!(
+            value(row, "deadlock_xml").is_some_and(|xml| xml.contains("<deadlock")),
+            "{row:?}"
         );
     }
 }
