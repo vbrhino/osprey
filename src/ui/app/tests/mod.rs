@@ -28,16 +28,15 @@ use crate::store::profiles::Profile;
 use crate::store::profiles::{Environment, Kind};
 use crate::ui::ai_panel::AiAction;
 use crate::ui::conn_tree::TreeAction;
-use crate::ui::explorer::{Explorer, ExplorerAction};
+use crate::ui::explorer::ExplorerAction;
 use crate::ui::history::HistoryAction;
 use crate::ui::icons;
-use crate::ui::index_tree::IndexTree;
-use crate::ui::key_tree::KeyTree;
 use crate::ui::link::{Backend, HealthPoll};
 use crate::ui::profiles::{environment_color, profile_color};
 use crate::ui::run_gate::ConfirmKind;
 use crate::ui::session::{Session, Status};
 use crate::ui::settings::SettingsAction;
+use crate::ui::tree::Tree;
 
 /// How wide a character is taken to be while sampling; the grid only has to agree with itself.
 const CHAR_WIDTH: f32 = 8.0;
@@ -422,9 +421,7 @@ fn new_link(handle: WorkerHandle, profile: Profile) -> Link {
         profile,
         backend: Backend::Sql(handle),
         session: Session::default(),
-        explorer: Explorer::new(),
-        keys: KeyTree::new(),
-        indices: IndexTree::new(),
+        tree: Tree::new(Kind::Mssql),
         favorites: BTreeMap::new(),
         confirm_writes: BTreeMap::new(),
         catalog: HashMap::new(),

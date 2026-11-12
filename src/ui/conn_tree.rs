@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 
-use crate::engine::Kind;
 use crate::es::protocol::EsCommand;
 use crate::kv::protocol::KvCommand;
 use crate::store::profiles::Profile;
@@ -13,6 +12,7 @@ use crate::ui::key_tree::KeyTreeAction;
 use crate::ui::link::Link;
 use crate::ui::profiles::{grouped, profile_color};
 use crate::ui::theme;
+use crate::ui::tree::Tree;
 use egui::collapsing_header::CollapsingState;
 
 /// Hint of the box that narrows the panel down to the profiles it names.
@@ -203,49 +203,52 @@ fn show_profile(
         };
         let width = ui.available_width();
         ui.allocate_ui(egui::vec2(width, TREE_HEIGHT), |ui| {
-            if link.kind() == Kind::Elastic {
-                actions.extend(link.indices.request().map(|command| TreeAction::Es {
-                    profile_id: id,
-                    command,
-                }));
-                let asked = link.indices.show(ui);
-                actions.extend(asked.into_iter().map(|action| match action {
-                    IndexTreeAction::Send(command) => TreeAction::Es {
-                        profile_id: id,
-                        command,
-                    },
-                    IndexTreeAction::Open(index) => TreeAction::OpenIndex {
-                        profile_id: id,
-                        index,
-                    },
-                }));
-                return;
-            }
-            if !link.kind().caps().catalog {
-                let asked = link.keys.show(ui);
-                actions.extend(asked.into_iter().map(|action| match action {
-                    KeyTreeAction::Send(command) => TreeAction::Kv {
-                        profile_id: id,
-                        command,
-                    },
-                    KeyTreeAction::Open(key) => TreeAction::OpenKey {
-                        profile_id: id,
-                        key,
-                    },
-                }));
-                return;
-            }
             let Link {
-                explorer,
+                tree,
                 favorites,
                 confirm_writes,
                 ..
             } = link;
-            let asked = explorer.show(ui, current_db(id).as_deref(), favorites, confirm_writes);
-            actions.extend(asked.into_iter().map(|action| TreeAction::Explorer {
-                profile_id: id,
-                action,
-            }));
+            match tree {
+                Tree::Indices(indices) => {
+                    actions.extend(indices.request().map(|command| TreeAction::Es {
+                        profile_id: id,
+                        command,
+                    }));
+                    let asked = indices.show(ui);
+                    actions.extend(asked.into_iter().map(|action| match action {
+                        IndexTreeAction::Send(command) => TreeAction::Es {
+                            profile_id: id,
+                            command,
+                        },
+                        IndexTreeAction::Open(index) => TreeAction::OpenIndex {
+                            profile_id: id,
+                            index,
+                        },
+                    }));
+                }
+                Tree::Keys(keys) => {
+                    let asked = keys.show(ui);
+                    actions.extend(asked.into_iter().map(|action| match action {
+                        KeyTreeAction::Send(command) => TreeAction::Kv {
+                            profile_id: id,
+                            command,
+                        },
+                        KeyTreeAction::Open(key) => TreeAction::OpenKey {
+                            profile_id: id,
+                            key,
+                        },
+                    }));
+                }
+                Tree::Objects(explorer) => {
+                    let asked =
+                        explorer.show(ui, current_db(id).as_deref(), favorites, confirm_writes);
+                    actions.extend(asked.into_iter().map(|action| TreeAction::Explorer {
+                        profile_id: id,
+                        action,
+                    }));
+                }
+            }
         });
     });
 
@@ -367,9 +370,6 @@ mod tests {
     use crate::db::protocol::Command;
     use crate::db::worker::WorkerHandle;
     use crate::store::profiles::{Environment, Kind};
-    use crate::ui::explorer::Explorer;
-    use crate::ui::index_tree::IndexTree;
-    use crate::ui::key_tree::KeyTree;
     use crate::ui::link::Backend;
     use crate::ui::link::HealthPoll;
     use crate::ui::profiles::environment_color;
@@ -411,9 +411,7 @@ mod tests {
                 cancel: Arc::new(AtomicBool::new(false)),
             }),
             session: Session::default(),
-            explorer: Explorer::new(),
-            keys: KeyTree::new(),
-            indices: IndexTree::new(),
+            tree: Tree::new(Kind::Mssql),
             favorites: BTreeMap::new(),
             confirm_writes: BTreeMap::new(),
             catalog: HashMap::new(),

@@ -13,13 +13,11 @@ use crate::kv::protocol::KvCommand;
 use crate::store::db::Store;
 use crate::store::profiles::{Environment, Kind, Profile};
 use crate::ui::conn_tree::TreeAction;
-use crate::ui::explorer::Explorer;
-use crate::ui::index_tree::IndexTree;
-use crate::ui::key_tree::KeyTree;
 use crate::ui::link::{Backend, HealthPoll, Link, Unsupported};
 use crate::ui::password_prompt::{PasswordPrompt, PromptAction};
 use crate::ui::profiles::{FormAction, ProfileForm};
 use crate::ui::session::{Session, Status};
+use crate::ui::tree::Tree;
 
 use super::{NO_PROFILE, link_id};
 
@@ -135,7 +133,8 @@ impl App {
     /// Opens a connection for `profile` on a thread of its own: every connection runs one command
     /// at a time, and two connections run side by side. Each profile gets a thread of its engine.
     fn open_link(&mut self, profile: Profile) -> i64 {
-        let backend = match profile.kind {
+        let kind = profile.kind;
+        let backend = match kind {
             Kind::Mssql => Backend::Sql((self.spawn_worker)()),
             Kind::Redis => Backend::Kv((self.spawn_kv)()),
             Kind::Elastic => Backend::Es((self.spawn_es)()),
@@ -145,9 +144,7 @@ impl App {
             profile,
             backend,
             session: Session::default(),
-            explorer: Explorer::new(),
-            keys: KeyTree::new(),
-            indices: IndexTree::new(),
+            tree: Tree::new(kind),
             favorites: BTreeMap::new(),
             confirm_writes: BTreeMap::new(),
             catalog: HashMap::new(),
@@ -279,7 +276,8 @@ impl App {
         }
         let command = self
             .link_mut(profile_id)
-            .and_then(|link| link.explorer.request(Node::Databases));
+            .and_then(|link| link.tree.explorer_mut())
+            .and_then(|explorer| explorer.request(Node::Databases));
         if let Some(command) = command {
             self.send_to(profile_id, command);
         }

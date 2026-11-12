@@ -78,8 +78,9 @@ impl App {
     pub(super) fn ask_index_fields(&mut self, profile_id: i64, index: &str) {
         let key = (profile_id, index.to_owned());
         let in_tree = self
-            .link(profile_id)
-            .is_some_and(|link| link.indices.fields(index).is_some());
+            .link_mut(profile_id)
+            .and_then(|link| link.tree.indices_mut())
+            .is_some_and(|indices| indices.fields(index).is_some());
         if in_tree
             || self.index_fields.types.contains_key(&key)
             || self.index_fields.asked.contains_key(&key)
@@ -107,8 +108,9 @@ impl App {
         };
         let index = query.index.clone();
         if let Some(fields) = self
-            .link(profile_id)
-            .and_then(|link| link.indices.fields(&index))
+            .link_mut(profile_id)
+            .and_then(|link| link.tree.indices_mut())
+            .and_then(|indices| indices.fields(&index))
         {
             return fields
                 .iter()
