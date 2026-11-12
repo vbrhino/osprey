@@ -1014,4 +1014,31 @@ mod tests {
                 .any(|text| text == "New")
         );
     }
+
+    // Rows still being typed must not reach the store, or a save mid-edit keeps an empty snippet that
+    // later expands to nothing; the window also has to hand back what it was given.
+    #[test]
+    fn editing_the_snippets_emits_only_complete_rows() {
+        let ctx = egui::Context::default();
+        let mut open = true;
+        let mut settings = Settings::new(Vec::new());
+        let snippet = |abbreviation: &str, template: &str| Snippet {
+            engine: Kind::Mssql,
+            abbreviation: abbreviation.to_owned(),
+            template: template.to_owned(),
+        };
+        settings.set_snippets(vec![
+            snippet("one", "SELECT 1"),
+            snippet("two", "SELECT 2"),
+            snippet("", "SELECT 3"),
+            snippet("four", ""),
+        ]);
+        assert_eq!(settings.snippets().len(), 4);
+
+        press(&mut settings, &ctx, &mut open, "Snippets");
+        assert_eq!(
+            press(&mut settings, &ctx, &mut open, "Delete"),
+            Some(SettingsAction::Snippets(vec![snippet("two", "SELECT 2")]))
+        );
+    }
 }

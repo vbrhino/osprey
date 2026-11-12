@@ -267,4 +267,36 @@ mod tests {
         drop(reopened);
         std::fs::remove_dir_all(&dir).expect("clean up");
     }
+
+    // A corrupt value, or one bad entry, must not stop the editors from loading the good snippets.
+    #[test]
+    fn unreadable_snippet_text_and_bad_entries_are_dropped_not_fatal() {
+        let store = Store::open_in_memory().expect("in memory");
+        let put = |value: &str| {
+            store
+                .conn()
+                .execute(
+                    "INSERT INTO app_settings (name, value) VALUES ('snippets', ?) \
+                     ON CONFLICT (name) DO UPDATE SET value = excluded.value",
+                    [value],
+                )
+                .expect("put");
+        };
+
+        put("not json");
+        assert_eq!(store.snippets().expect("garbage"), []);
+        put("{\"engine\": \"mssql\"}");
+        assert_eq!(store.snippets().expect("not a list"), []);
+        put(r#"[{"engine":"oracle","abbreviation":"a","template":"b"},
+                {"engine":"mssql","abbreviation":"a"},
+                {"engine":"redis","abbreviation":"ok","template":"PING"}]"#);
+        assert_eq!(
+            store.snippets().expect("mixed"),
+            [Snippet {
+                engine: Kind::Redis,
+                abbreviation: "ok".to_owned(),
+                template: "PING".to_owned(),
+            }]
+        );
+    }
 }

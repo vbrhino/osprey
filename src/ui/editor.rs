@@ -1690,25 +1690,6 @@ mod tests {
         assert_eq!(editor.text, "DELETE FROM \nWHERE ");
     }
 
-    // A word in a string or a comment is data: expanding it rewrites what the user typed as text.
-    #[test]
-    fn tab_does_not_expand_inside_a_string_or_comment() {
-        for text in [
-            "SELECT 'sel",
-            "SELECT \"sel",
-            "-- sel",
-            "/* sel",
-            "SELECT [sel",
-        ] {
-            let ctx = egui::Context::default();
-            let mut editor = Editor::new();
-            type_and_dismiss(&mut editor, &ctx, text);
-
-            show(&mut editor, &ctx, &[], tab());
-            assert!(!editor.text.contains("FROM"), "{text}: {}", editor.text);
-        }
-    }
-
     // Quotes that closed again, and a comment that ended with its line, must not keep the editor
     // from expanding the next word.
     #[test]
@@ -1757,15 +1738,135 @@ mod tests {
         assert_eq!(editor.text, "SELECT TOP 1 ");
     }
 
-    // A snippet of one engine in the editor of another expands SQL into a Redis script.
-    #[test]
-    fn a_snippet_expands_only_in_an_editor_of_its_engine() {
+    /// Types `text`, closes the popup, presses Tab, and returns the buffer.
+    fn type_then_tab(kind: Kind, user: Vec<Snippet>, text: &str) -> String {
         let ctx = egui::Context::default();
         let mut editor = Editor::new();
-        editor.set_engine(Kind::Redis);
-        type_and_dismiss(&mut editor, &ctx, "sel");
-
+        editor.set_engine(kind);
+        editor.set_snippets(Arc::new(user));
+        type_and_dismiss(&mut editor, &ctx, text);
         show(&mut editor, &ctx, &[], tab());
-        assert!(!editor.text.contains("FROM"), "{}", editor.text);
+        editor.text
+    }
+
+    // Snippets that only the Tab knows about are invisible: they must head the popup, before the
+    // catalog's own candidates, with the exact abbreviation first.
+    #[test]
+    fn snippets_head_the_popup_with_the_exact_abbreviation_first() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new();
+        let top = top_left(&mut editor, &ctx);
+        let shapes = focus_and_type(&mut editor, &ctx, &catalog(), top, "sel");
+
+        let y = |label: &str| rect_of(&shapes, label).map(|rect| rect.top());
+        let (sel, selt) = (y("sel"), y("selt"));
+        assert!(sel.is_some() && selt.is_some(), "{:?}", drawn(&shapes));
+        assert!(sel < selt, "the exact match comes first");
+        let keyword = y("SELECT").expect("the keyword candidate is drawn");
+        assert!(
+            selt.is_some_and(|selt| selt < keyword),
+            "snippets before keywords"
+        );
+        assert!(drew(&shapes, "snippet"));
+    }
+
+    // `$0` is visited last whatever its place in the text, stops go in number order, and a `$` with
+    // no digit is text; a missed stop sends the cursor to the wrong place.
+    #[test]
+    fn tab_visits_the_stops_in_number_order_with_zero_last() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new();
+        editor.set_snippets(Arc::new(vec![Snippet {
+            engine: Kind::Mssql,
+            abbreviation: "ord".to_owned(),
+            template: "$2a$1b$0 $x".to_owned(),
+        }]));
+        type_and_dismiss(&mut editor, &ctx, "ord");
+
+        let mut visited = Vec::new();
+        for _ in 0..3 {
+            show(&mut editor, &ctx, &[], tab());
+            settle(&mut editor, &ctx, &[]);
+            visited.push(editor.selection.clone());
+        }
+        assert_eq!(editor.text, "ab $x");
+        assert_eq!(visited, [Some(1..1), Some(0..0), Some(2..2)]);
+    }
+
+    // A template without stops leaves the cursor at its start, where the next word is typed backwards.
+    #[test]
+    fn a_template_without_stops_leaves_the_cursor_behind_it() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new();
+        editor.set_snippets(Arc::new(vec![Snippet {
+            engine: Kind::Mssql,
+            abbreviation: "done".to_owned(),
+            template: "COMMIT;".to_owned(),
+        }]));
+        type_and_dismiss(&mut editor, &ctx, "done");
+        show(&mut editor, &ctx, &[], tab());
+        settle(&mut editor, &ctx, &[]);
+        assert_eq!(editor.selection, Some(7..7));
+    }
+
+    // Stops of a buffer that was replaced point into text that is gone.
+    #[test]
+    fn loading_a_new_buffer_forgets_the_pending_stops() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new();
+        type_and_dismiss(&mut editor, &ctx, "sel");
+        show(&mut editor, &ctx, &[], tab());
+        settle(&mut editor, &ctx, &[]);
+
+        editor.set_text("SELECT 1".to_owned());
+        show(&mut editor, &ctx, &[], tab());
+        assert!(editor.stops.is_empty());
+        assert!(editor.text.starts_with("SELECT 1"), "{}", editor.text);
+    }
+
+    // Every string, comment and name form that hides a word leaves the buffer as typed, including the
+    // doubled closing quote that does not end it; a word after a dot is a column, not an abbreviation.
+    #[test]
+    fn tab_leaves_hidden_and_qualified_words_alone() {
+        for text in [
+            "SELECT 'sel",
+            "SELECT 'it''s sel",
+            "SELECT \"sel",
+            "SELECT \"a\"\"sel",
+            "-- sel",
+            "/* sel",
+            "SELECT [sel",
+            "SELECT [a]]sel",
+            "t.sel",
+        ] {
+            let result = type_then_tab(Kind::Mssql, Vec::new(), text);
+            assert!(
+                result == text || result == format!("{text}\t"),
+                "{text}: {result}"
+            );
+        }
+    }
+
+    // The engine list is per engine: a user snippet of another engine must not expand, and the
+    // built-ins of the other engines must expand in their own editor.
+    #[test]
+    fn snippets_belong_to_their_engine() {
+        let redis_snippet = Snippet {
+            engine: Kind::Redis,
+            abbreviation: "rx".to_owned(),
+            template: "PING".to_owned(),
+        };
+        let result = type_then_tab(Kind::Mssql, vec![redis_snippet.clone()], "rx");
+        assert!(!result.contains("PING"), "{result}");
+        assert_eq!(
+            type_then_tab(Kind::Redis, vec![redis_snippet], "rx"),
+            "PING"
+        );
+
+        assert_eq!(
+            type_then_tab(Kind::Redis, Vec::new(), "scan"),
+            "SCAN 0 MATCH  COUNT 100"
+        );
+        assert!(type_then_tab(Kind::Elastic, Vec::new(), "search").starts_with("GET //_search"),);
     }
 }
