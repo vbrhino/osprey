@@ -3818,13 +3818,67 @@ fn top_queries_rank_by_their_own_measure_with_one_row_per_query_hash() {
             measured.windows(2).all(|pair| pair[0] >= pair[1]),
             "{title}: {measured:?}"
         );
-        let mut hashes: Vec<&str> = rows
-            .iter()
-            .filter_map(|row| value(row, "query_hash"))
-            .collect();
+        let mut hashes: Vec<Option<&str>> =
+            rows.iter().map(|row| value(row, "query_hash")).collect();
         hashes.sort_unstable();
         hashes.dedup();
         assert_eq!(hashes.len(), rows.len(), "{title}: a hash is listed twice");
+    }
+}
+
+/// The statement the top-queries statement-text test looks for.
+const TOP_QUERY_STATEMENT: &str = "SELECT 'tq_statement_marker' AS m, COUNT(*) AS c FROM sys.all_objects AS a CROSS JOIN sys.all_columns AS b";
+
+// The statement text has to be cut from the batch the offsets belong to: offsets of one plan applied
+// to another plan's batch of the same query_hash show a garbled or foreign statement. The same
+// statement runs alone, behind a lead-in and before a trailer, so its plans have different batches
+// and offsets. Plans of earlier runs are freed first: which batch a wrong pairing picks depends on
+// the cached sql_handles, and these three leave the lead-in batch, the one with the largest offsets,
+// without the largest handle.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn top_queries_show_the_statement_of_their_query_hash() {
+    let freed = run_query(
+        &connected_worker(),
+        "DECLARE @free nvarchar(max) = (SELECT STRING_AGG(CONVERT(nvarchar(max), \
+         'DBCC FREEPROCCACHE(' + CONVERT(varchar(130), p.plan_handle, 1) + ') WITH NO_INFOMSGS;'), ' ') \
+         FROM (SELECT DISTINCT s.plan_handle FROM sys.dm_exec_query_stats AS s \
+         CROSS APPLY sys.dm_exec_sql_text(s.sql_handle) AS t \
+         WHERE CHARINDEX('tq_statement' + '_marker', t.text) > 0) AS p); \
+         EXEC (@free);",
+    );
+    assert!(
+        matches!(freed.last(), Some(Event::QueryDone { .. })),
+        "{freed:?}"
+    );
+    let worker = read_only_worker();
+    for _ in 0..3 {
+        for batch in [
+            TOP_QUERY_STATEMENT.to_owned(),
+            format!("SELECT 1 AS lead_in;\n{TOP_QUERY_STATEMENT}"),
+            format!("{TOP_QUERY_STATEMENT};\nSELECT 2 AS trailer;"),
+        ] {
+            rows_of(&run_query(&worker, &batch));
+        }
+    }
+    let hashes = rows_of(&run_query(
+        &worker,
+        "SELECT DISTINCT CONVERT(varchar(18), s.query_hash, 1) AS query_hash \
+         FROM sys.dm_exec_query_stats AS s CROSS APPLY sys.dm_exec_sql_text(s.sql_handle) AS t \
+         WHERE CHARINDEX('tq_statement' + '_marker', SUBSTRING(t.text, s.statement_start_offset / 2 + 1, \
+         (CASE WHEN s.statement_end_offset = -1 THEN DATALENGTH(t.text) ELSE s.statement_end_offset END \
+         - s.statement_start_offset) / 2 + 1)) > 0",
+    ));
+    assert_eq!(hashes.len(), 1, "{hashes:?}");
+    let hash = value(&hashes[0], "query_hash").expect("a query_hash");
+    for title in ["Top queries by CPU", "Top queries by reads"] {
+        let rows = rows_of(&run_query(&worker, &diagnostic(title)));
+        let row = rows
+            .iter()
+            .find(|row| value(row, "query_hash") == Some(hash))
+            .unwrap_or_else(|| panic!("{title}: {hash} not listed"));
+        let statement = value(row, "statement").map(|text| text.trim().trim_end_matches(';'));
+        assert_eq!(statement, Some(TOP_QUERY_STATEMENT), "{title}");
     }
 }
 
@@ -3860,7 +3914,7 @@ const QUERY_STORE_DATABASE: &str = "mssql_ui_live_qs";
 
 // With Query Store on, the scripts must not claim it is off and the top script has to list what ran:
 // an inverted `actual_state > 0` says "off" on every database that records. The statements run
-// here are flushed to the store first, or the view holds nothing yet.
+// here are rerun and flushed until the store, which turns on asynchronously, has captured them.
 #[test]
 #[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
 fn query_store_scripts_list_what_ran_when_query_store_is_on() {
@@ -3886,14 +3940,25 @@ fn query_store_scripts_list_what_ran_when_query_store_is_on() {
         &worker,
         "CREATE TABLE dbo.t (id int); INSERT dbo.t VALUES (1)",
     );
-    for _ in 0..3 {
+    let lists_marker = |rows: &[Vec<(String, Option<String>)>]| {
+        rows.iter().any(|row| {
+            value(row, "status") == Some("ok")
+                && value(row, "statement").is_some_and(|text| text.contains("qs_marker"))
+        })
+    };
+    let mut top = Vec::new();
+    for _ in 0..DIAGNOSTIC_TRIES {
         run_query(&worker, "SELECT id AS qs_marker FROM dbo.t");
+        run_query(&worker, "EXEC sp_query_store_flush_db");
+        top = rows_of(&run_query(
+            &worker,
+            &diagnostic("Query Store top consumers"),
+        ));
+        if lists_marker(&top) {
+            break;
+        }
+        std::thread::sleep(DIAGNOSTIC_PAUSE);
     }
-    run_query(&worker, "EXEC sp_query_store_flush_db");
-    let top = rows_of(&run_query(
-        &worker,
-        &diagnostic("Query Store top consumers"),
-    ));
     let regressed = rows_of(&run_query(
         &worker,
         &diagnostic("Query Store regressed queries"),
@@ -3907,11 +3972,7 @@ fn query_store_scripts_list_what_ran_when_query_store_is_on() {
         ),
     );
 
-    assert!(
-        top.iter().any(|row| value(row, "status") == Some("ok")
-            && value(row, "statement").is_some_and(|text| text.contains("qs_marker"))),
-        "{top:?}"
-    );
+    assert!(lists_marker(&top), "{top:?}");
     assert!(
         regressed
             .iter()
