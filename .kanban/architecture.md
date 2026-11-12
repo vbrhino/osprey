@@ -8,7 +8,7 @@ keychain, and a read-only connection is gated by the app itself, never by the lo
 
 | Need | Crate | Why |
 |---|---|---|
-| TDS driver | `tiberius =0.13.0` (`tds80`, `rustls`, `chrono`, `rust_decimal`, no default features) | mature (Prisma), streaming `QueryStream`, pure Rust TLS |
+| TDS driver | `tiberius =0.13.0` (`tds80`, `rustls`, `chrono`, `rust_decimal`, no default features), vendored in `vendor/tiberius` via `[patch.crates-io]`. Patch: `QueryItem::Info(TokenInfo)` (`PRINT`, statistics), `QueryItem::RowCount(u64)` (DONE/DONEINPROC with `DONE_COUNT`, once per statement, also inside a procedure), `QueryItem::Error(TokenError)` (every error) in stream order; the stream still ends with the first error as `Err`. `TokenInfo` has getters; `TokenInfo`/`TokenError` are exported at the crate root. `QueryStream::columns` drops messages it skips | mature (Prisma), streaming `QueryStream`, pure Rust TLS |
 | async runtime | `tokio 1` (`rt`, `net`, `time`, `sync`) + `tokio-util 0.7` (`compat`) | tiberius is runtime-agnostic; `compat_write()` adapts `TcpStream` |
 | stream helpers | `futures-util 0.3` | `TryStreamExt::try_next` on `QueryStream` |
 | GUI | `eframe`/`egui`/`egui_extras =0.37.0` | immediate mode, `TableBuilder::body(..).rows(h, n, ..)` renders only visible rows |

@@ -3585,6 +3585,114 @@ fn create_script_recreates_a_table_on_an_empty_database() {
     }
 }
 
+/// Runs `setup`, then `batch`, on one raw tiberius connection, and names every item `batch`
+/// streams, ending with how the stream ended.
+fn stream_items(setup: &str, batch: &str) -> Vec<String> {
+    use futures_util::TryStreamExt;
+    use tiberius::{Client, ColumnData, QueryItem};
+    use tokio_util::compat::TokioAsyncWriteCompatExt;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let config = live_server().to_tiberius();
+        let tcp = tokio::net::TcpStream::connect(config.get_addr())
+            .await
+            .unwrap();
+        let mut client = Client::connect(config, tcp.compat_write()).await.unwrap();
+        client
+            .simple_query(setup)
+            .await
+            .unwrap()
+            .into_results()
+            .await
+            .unwrap();
+
+        let mut stream = client.simple_query(batch).await.unwrap();
+        let mut items = Vec::new();
+        loop {
+            match stream.try_next().await {
+                Ok(Some(QueryItem::Metadata(_))) => items.push("metadata".to_owned()),
+                Ok(Some(QueryItem::Row(row))) => {
+                    let cells: Vec<String> = row
+                        .cells()
+                        .map(|(_, data)| match data {
+                            ColumnData::I32(Some(value)) => value.to_string(),
+                            other => format!("{other:?}"),
+                        })
+                        .collect();
+                    items.push(format!("row {}", cells.join(",")));
+                }
+                Ok(Some(QueryItem::Info(info))) => items.push(format!("info {}", info.message())),
+                Ok(Some(QueryItem::RowCount(rows))) => items.push(format!("count {rows}")),
+                Ok(Some(QueryItem::Error(error))) => {
+                    items.push(format!("error {}", error.message()));
+                }
+                Ok(None) => {
+                    items.push("end".to_owned());
+                    break;
+                }
+                Err(tiberius::error::Error::Server(error)) => {
+                    items.push(format!("failed {}", error.message()));
+                    break;
+                }
+                Err(other) => panic!("{other}"),
+            }
+        }
+        items
+    })
+}
+
+// Catches a driver that skips PRINT output or DONE counts, or reorders them around the rows.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn a_batch_streams_its_messages_rows_and_counts_in_order() {
+    let items = stream_items(
+        "CREATE TABLE #counted (n int); INSERT INTO #counted VALUES (1), (2), (3);",
+        "PRINT 'hello'; SELECT 1; UPDATE #counted SET n = n + 1;",
+    );
+
+    assert_eq!(
+        items,
+        [
+            "info hello",
+            "metadata",
+            "row 1",
+            "count 1",
+            "count 3",
+            "end"
+        ]
+    );
+}
+
+// Catches a driver that drops the counts a procedure reports through DONEINPROC, or counts its
+// statements twice through the DONEPROC that ends it.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn a_procedure_reports_each_count_once() {
+    let items = stream_items(
+        "CREATE TABLE #counted (n int); INSERT INTO #counted VALUES (1), (2), (3); \
+         EXEC('CREATE PROCEDURE #bump AS UPDATE #counted SET n = n + 1;');",
+        "EXEC #bump;",
+    );
+
+    assert_eq!(items, ["count 3", "end"]);
+}
+
+// Catches a driver that keeps only the first error of a batch.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn a_batch_reports_every_error() {
+    let items = stream_items(
+        "SELECT 1;",
+        "RAISERROR('first', 16, 1); RAISERROR('second', 16, 1);",
+    );
+
+    assert_eq!(items, ["error first", "error second", "failed first"]);
+}
+
 // Schema compare reads the source of a view and the column lines of a table in one query: a
 // STRING_AGG over 8 000 bytes fails unless cast to max, and a table must carry its column types.
 #[test]

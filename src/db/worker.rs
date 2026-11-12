@@ -1236,6 +1236,8 @@ async fn run_batch(
                         })?;
                     }
                 }
+                // The stream ends with the batch's first error; messages wait for a Messages tab.
+                QueryItem::Info(_) | QueryItem::RowCount(_) | QueryItem::Error(_) => {}
             }
         }
         Ok(rows)
