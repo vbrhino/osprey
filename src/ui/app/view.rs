@@ -27,6 +27,7 @@ use super::plan_ai::EXPLAIN_WITH_AI;
 use super::plan_file::OPEN_PLAN;
 use super::refresh::Refresh;
 use super::run::TAB_GONE;
+use super::run_on::RUN_ON;
 use super::schema_compare::COMPARE_SCHEMAS;
 use super::sort::{local_sort, order_of};
 use super::{App, Asked, ResultsTab, Side, link_id, set_of, slot_count, slot_index};
@@ -420,10 +421,14 @@ impl App {
         let running = link.session.is_running();
         let elastic = link.kind() == Kind::Elastic;
         let mssql = link.kind() == Kind::Mssql;
-        if !read_only && !running && !elastic && !mssql {
+        let several = self.links.len() > 1;
+        if !read_only && !running && !elastic && !mssql && !several {
             return;
         }
         ui.horizontal(|ui| {
+            if several && ui.button(RUN_ON).clicked() {
+                self.open_run_on();
+            }
             if mssql {
                 ui.checkbox(&mut self.io_time, IO_TIME);
             }
@@ -453,6 +458,7 @@ impl App {
                 // screen would put its rows in another connection's buffer.
                 if !self.show_tab(question.tab) {
                     self.run_error = Some(TAB_GONE.to_owned());
+                    self.continue_run_on();
                     return;
                 }
                 match question.asked {
@@ -481,14 +487,15 @@ impl App {
                     }
                 }
             }
-            Some(false) => {}
+            Some(false) => self.declined_in_run_on(question.tab),
             None => self.confirm = Some(question),
         }
+        self.continue_run_on();
     }
     /// Shows the tab `id` again and says whether a tab of that id is still there. The strip keeps no
     /// lookup by id, so the app walks it the way a click on the strip does; showing a tab past the
     /// last one leaves the tab on screen, so the walk stops where the tab it shows stops changing.
-    fn show_tab(&mut self, id: u64) -> bool {
+    pub(super) fn show_tab(&mut self, id: u64) -> bool {
         let mut index = 0;
         let mut previous: Option<u64> = None;
         loop {
