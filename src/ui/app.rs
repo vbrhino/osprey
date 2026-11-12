@@ -25,6 +25,7 @@ use crate::store::favorites::TableRef;
 use crate::store::history::DEFAULT_RETENTION_DAYS;
 use crate::store::profiles::Profile;
 use crate::store::secrets::{self, SecretError};
+use crate::store::settings::DEFAULT_ROW_LIMIT;
 use crate::store::tabs::SavedTab;
 use crate::ui::ai_panel::AiPanel;
 use crate::ui::details_view::Details;
@@ -260,6 +261,8 @@ pub struct App {
     /// Bytes of cell text a set may hold before its query fails: `ARENA_LIMIT`, the largest arena
     /// the grid can read. A test sets a smaller one to reach that failure without filling 4 GiB.
     append_limit: usize,
+    /// The runs held at their row allowance, by profile id.
+    paused: std::collections::BTreeMap<i64, paused::Pause>,
     /// Whether the next runs send `SET STATISTICS IO, TIME ON` with the script.
     io_time: bool,
     /// Why a plan of the tab on screen could not be read.
@@ -438,6 +441,10 @@ impl App {
             .as_ref()
             .and_then(|store| store.history_retention_days().ok())
             .unwrap_or(DEFAULT_RETENTION_DAYS);
+        settings.row_limit = store
+            .as_ref()
+            .and_then(|store| store.row_limit().ok())
+            .unwrap_or(DEFAULT_ROW_LIMIT);
         settings.set_snippets(
             store
                 .as_ref()
@@ -504,6 +511,7 @@ impl App {
             results_of,
             widths: Vec::new(),
             append_limit: ARENA_LIMIT,
+            paused: std::collections::BTreeMap::new(),
             io_time: false,
             plan_error: None,
             plan_files: plan_file::PlanFiles::default(),
@@ -879,6 +887,7 @@ mod kill;
 mod messages;
 mod panels;
 mod params;
+mod paused;
 mod plan_ai;
 mod plan_compare;
 mod plan_file;

@@ -728,6 +728,7 @@ impl App {
         egui::ScrollArea::horizontal()
             .id_salt("filter bar")
             .show(ui, |ui| self.show_table_filter_bar(ui));
+        self.show_paused_bar(ui);
         let slots = self.result_slots();
         if slots.is_empty() {
             return;

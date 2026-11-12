@@ -45,6 +45,7 @@ impl App {
             return;
         }
         let event = self.explain_failure(profile_id, event);
+        let event = self.stopped_by_user(profile_id, event);
         let Some(event) = self.index_details.apply(profile_id, event) else {
             return;
         };
@@ -184,9 +185,11 @@ impl App {
                 self.show_plans(profile_id, query_id, xml);
                 return;
             }
-            // The tab has nothing to show for a pause yet: the run stays busy until it is resumed
-            // or stopped.
-            Event::Paused { .. } => return,
+            // The run stays busy while it waits; the bar offers more rows or a stop.
+            Event::Paused { query_id, rows } => {
+                self.run_paused(profile_id, query_id, rows);
+                return;
+            }
             Event::Info { query_id, message } => {
                 self.note(profile_id, query_id, TabMessage::Info(message));
                 return;

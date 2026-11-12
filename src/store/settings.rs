@@ -8,6 +8,12 @@ use crate::store::db::{Store, StoreError};
 /// The `app_settings` name of the user's snippets.
 const SNIPPETS_SETTING: &str = "snippets";
 
+/// Rows a run reads before it pauses when the user never set a limit.
+pub const DEFAULT_ROW_LIMIT: u64 = 100_000;
+
+/// The `app_settings` name of the row limit.
+const ROW_LIMIT_SETTING: &str = "row_limit";
+
 /// A template the editor expands when its abbreviation is typed and Tab is pressed.
 ///
 /// `$1`..`$9` in the template are tab stops visited in that order, `$0` is the last one.
@@ -33,6 +39,31 @@ impl Store {
     /// Stores whether the panel `name` is folded away.
     pub fn set_panel_collapsed(&self, name: &str, collapsed: bool) -> Result<(), StoreError> {
         self.set_confirm_writes(PANEL_ROWS, name, collapsed)
+    }
+
+    /// Rows a run reads before it pauses; 0 = no limit, [`DEFAULT_ROW_LIMIT`] when never set.
+    pub fn row_limit(&self) -> Result<u64, StoreError> {
+        let stored = self
+            .conn()
+            .query_row(
+                "SELECT value FROM app_settings WHERE name = ?",
+                [ROW_LIMIT_SETTING],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(stored
+            .and_then(|text| text.parse().ok())
+            .unwrap_or(DEFAULT_ROW_LIMIT))
+    }
+
+    /// Stores how many rows a run reads before it pauses; 0 = no limit.
+    pub fn set_row_limit(&self, rows: u64) -> Result<(), StoreError> {
+        self.conn().execute(
+            "INSERT INTO app_settings (name, value) VALUES (?, ?) \
+             ON CONFLICT (name) DO UPDATE SET value = excluded.value",
+            params![ROW_LIMIT_SETTING, rows.to_string()],
+        )?;
+        Ok(())
     }
 
     /// The snippets the user wrote, in the order they were saved; none if none were saved or the
@@ -298,5 +329,29 @@ mod tests {
                 template: "PING".to_owned(),
             }]
         );
+    }
+
+    // A limit that comes back as the default after a restart, or a 0 read as "unset", pauses a run
+    // the user made unlimited.
+    #[test]
+    fn the_row_limit_survives_a_reopen_and_zero_stays_zero() {
+        let dir = std::env::temp_dir().join(format!("mssql-ui-row-limit-{}", std::process::id()));
+        let path = dir.join("store.sqlite3");
+        {
+            let store = Store::open(&path).expect("open");
+            assert_eq!(store.row_limit().expect("never set"), DEFAULT_ROW_LIMIT);
+            store.set_row_limit(250).expect("set");
+            store.set_row_limit(0).expect("set again");
+            store.set_row_limit(250).expect("and again");
+        }
+        let reopened = Store::open(&path).expect("reopen");
+        assert_eq!(reopened.row_limit().expect("read"), 250);
+        reopened.set_row_limit(0).expect("unlimited");
+        drop(reopened);
+
+        let again = Store::open(&path).expect("reopen");
+        assert_eq!(again.row_limit().expect("read"), 0);
+        drop(again);
+        std::fs::remove_dir_all(&dir).expect("clean up");
     }
 }

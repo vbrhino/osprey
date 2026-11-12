@@ -12,9 +12,11 @@ use crate::kv::memory::DEFAULT_SAMPLE;
 use crate::kv::protocol::KvCommand;
 use crate::sql::table_query::Filter;
 use crate::store::profiles::{Environment, Profile};
+use crate::ui::link::Backend;
 use crate::ui::run_gate::{ConfirmDialog, ConfirmKind, Gate, decide};
 
 use super::now_ms;
+use super::paused::starting_allowance;
 use super::script_pieces::database_pieces;
 use super::{App, Asked, Pending, Question, ResultsTab};
 
@@ -366,6 +368,8 @@ impl App {
             .link_mut(profile_id)
             .map(|link| link.session.start_query())?;
         if self.tabs.start(profile_id, query_id) {
+            self.paused.remove(&profile_id);
+            self.start_allowance(profile_id);
             return Some(query_id);
         }
         if let Some(link) = self.link_mut(profile_id) {
@@ -373,6 +377,15 @@ impl App {
         }
         self.run_error = Some(TAB_OF_ANOTHER_CONNECTION.to_owned());
         None
+    }
+    /// Gives the SQL run that starts on `profile_id` the allowance of the row limit.
+    fn start_allowance(&self, profile_id: i64) {
+        if let Some(Backend::Sql(handle)) = self.link(profile_id).map(|link| &link.backend) {
+            handle.allowance.store(
+                starting_allowance(self.settings.row_limit),
+                Ordering::Relaxed,
+            );
+        }
     }
     /// Sends the run the gate allowed: the override is spent by it, the script is filed under the
     /// database it runs in, and the tab on screen is the one its rows belong to. A tab of another

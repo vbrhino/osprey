@@ -5,6 +5,7 @@ use std::sync::Arc;
 use crate::engine::Kind;
 use crate::store::ai::AiProvider;
 use crate::store::history::DEFAULT_RETENTION_DAYS;
+use crate::store::settings::DEFAULT_ROW_LIMIT;
 use crate::store::settings::Snippet;
 use crate::ui::icons;
 
@@ -27,6 +28,8 @@ pub enum SettingsAction {
     Delete(i64),
     /// Keep the history this many days; 0 keeps all of it.
     HistoryRetention(u32),
+    /// Pause a run after this many rows; 0 never pauses.
+    RowLimit(u64),
     /// Keep exactly these snippets as the user's own.
     Snippets(Vec<Snippet>),
 }
@@ -58,6 +61,8 @@ pub struct Settings {
     pub server_health: bool,
     /// Days a history entry is kept after it last ran; 0 keeps all.
     pub history_retention_days: u32,
+    /// Rows a run reads before it pauses; 0 reads without a pause.
+    pub row_limit: u64,
     providers: Vec<AiProvider>,
     form: Option<Form>,
     snippets: Arc<Vec<Snippet>>,
@@ -69,6 +74,7 @@ impl Settings {
         Self {
             server_health: true,
             history_retention_days: DEFAULT_RETENTION_DAYS,
+            row_limit: DEFAULT_ROW_LIMIT,
             providers,
             form: None,
             snippets: Arc::default(),
@@ -187,6 +193,18 @@ impl Settings {
                 action = Some(SettingsAction::HistoryRetention(
                     self.history_retention_days,
                 ));
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Row limit");
+            let rows = egui::DragValue::new(&mut self.row_limit)
+                .suffix(" rows")
+                .speed(1000.0);
+            let response = ui
+                .add(rows)
+                .on_hover_text("A run pauses after this many rows; 0 never pauses");
+            if response.drag_stopped() || response.lost_focus() {
+                action = Some(SettingsAction::RowLimit(self.row_limit));
             }
         });
         action = self.show_snippets(ui).or(action);
