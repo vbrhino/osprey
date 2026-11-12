@@ -45,3 +45,4 @@ As a developer or DBA, I want the usual SQL Server health queries bundled, so th
 - 2026-11-11 23:36 kanban-flow: STOPPED for the overseer: merge conflict
 - 2026-11-12 overseer: back to implement after the night run stopped (weekly usage limit at ~01:00 made workers end without a report).
 - 2026-11-12 09:01 kanban-flow: implement on sonnet
+- 2026-11-12 09:03 kanban-flow: STOPPED for the overseer: merge conflict
