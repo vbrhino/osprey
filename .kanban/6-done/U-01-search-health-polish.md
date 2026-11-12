@@ -5,10 +5,10 @@ type: build
 complexity: mechanical
 depends_on: []
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -27,9 +27,9 @@ As a user, I want every filter chip visible, a missing full backup flagged and t
 
 ## Acceptance criteria
 
-- [ ] a filter bar with four chips in a 600-pt panel shows all four (kittest: each chip's value box is found)
-- [ ] `assess` with no full backup → warn (table test)
-- [ ] the pill text uses the same font size as the bar's other labels (test on the galley size)
+- [x] a filter bar with four chips in a 600-pt panel shows all four (kittest: each chip's value box is found)
+- [x] `assess` with no full backup → warn (table test)
+- [x] the pill text uses the same font size as the bar's other labels (test on the galley size)
 
 ## Artifacts
 
@@ -44,3 +44,4 @@ As a user, I want every filter chip visible, a missing full backup flagged and t
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-12 09:37 kanban-flow: implement on sonnet
 - 2026-11-12 09:41 kanban-flow: facets accept after 1 round(s) on sonnet; merged; functional review: overseer
+- 2026-11-12 11:13 overseer: functional accept — verified 2026-11-12 on build 9ff393a: 1414 unit, live SQL 86 / Redis 30 / ES 13, UAT 13 green; perf suites within budget (editor_type_50k → U-05) → 6-done
