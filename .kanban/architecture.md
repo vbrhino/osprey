@@ -20,6 +20,7 @@ keychain, and a read-only connection is gated by the app itself, never by the lo
 | file dialogs | `rfd =0.18.0` | native save dialog for exports |
 | XML | `roxmltree =0.21.2` | showplan XML → plan tree, pretty XML in the cell viewer |
 | Redis | `redis =1.8.1` (`tls-rustls`, `tls-rustls-insecure`, `tls-rustls-webpki-roots`, no default features) | sync client on the connection's thread, `rediss://` |
+| SQL Server driver patch | `vendor/tiberius` = tiberius 0.13.0 + a small patch (info messages, done counts, every error) via `[patch.crates-io]` | upstream drops these tokens; `scripts/tiberius-patch.sh` shows and re-applies the diff on a newer release; back to the registry crate once upstream exposes them |
 | HTTP (Elasticsearch) | `ureq =3.4.3` (`rustls`, no default features) | sync client on the connection's thread; same rustls 0.23 as redis/tiberius |
 | UI tests (dev) | `egui_kittest =0.37.0` (`eframe`, `snapshot`, `wgpu`) | drives the real `App` headless through AccessKit; renders screenshots |
 
@@ -1275,6 +1276,21 @@ lines) and `Event::StatementDone { query_id: u64, rows: u64 }` (one per DONE/DON
 error of a batch arrives, the first one fails the query. `Tab` gains `pub messages: Vec<TabMessage>`
 (`enum TabMessage { Info(String), RowsAffected(u64), Error(String) }`), cleared when the tab runs; a
 `Messages` results tab lists them in order.
+
+### Row limit
+
+A query stops reading at the **row limit** (setting, default 100 000 rows per run, 0 = no limit). The SQL worker
+does not cancel at the limit: it **pauses** — it stops reading the result stream (the server waits on TCP
+backpressure) and sends `Event::Paused { query_id, rows }`. The tab shows
+`Paused at 100 000 rows — Load 100 000 more · Load all · Stop`. The link stays busy while paused.
+- Load more raises the run's allowance by the limit; Load all lifts it; Stop cancels (rows kept, status
+  `stopped at N rows`). The allowance is a shared `Arc<AtomicU64>` on the worker handle, like the cancel flag.
+- Load all first counts: when the run is one `SELECT` (lexer check: one statement, no `INTO`), the app sends
+  `SELECT COUNT_BIG(*) FROM (<select without its ORDER BY>) AS q` on a short-lived second connection with the
+  same profile (it passes the read-only gate) and asks `About N rows (M more). Load all?`; when it cannot count
+  (several statements, EXEC, CTE that does not wrap), it asks `The total is unknown. Load all?`.
+- Redis and Elasticsearch replies are bounded by their commands (`size`, `COUNT`); the limit does not apply.
+- Export writes what is loaded; the export dialog says so while a run is paused.
 
 ### Editor and grid helpers
 
