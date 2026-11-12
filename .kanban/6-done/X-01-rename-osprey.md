@@ -1,0 +1,3 @@
+- 2026-11-12 18:38 kanban-flow: implement on sonnet
+- 2026-11-12 18:44 kanban-flow: facets accept after 3 round(s) on opus; merged; functional review: overseer
+- 2026-11-12 18:47 overseer: functional accept — functional accept: ACs checked; 1467 unit, live SQL 105, Redis 30, ES 13, UAT 13 green; real data dir moved on the owner's Mac (4 profiles). Overruled: vendor/tiberius doc line rename is our own patch text, kept. → 6-done
