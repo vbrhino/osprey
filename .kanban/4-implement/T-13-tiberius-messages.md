@@ -45,3 +45,4 @@ As a developer, I want PRINT output, row counts and every error of a batch, so t
 - 2026-11-12 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-12 09:31 kanban-flow: implement on opus
 - 2026-11-12 09:48 kanban-flow: STOPPED for the overseer: merge conflict
+- 2026-11-12 overseer: merge conflict with build; steered: merge build and keep both sides.

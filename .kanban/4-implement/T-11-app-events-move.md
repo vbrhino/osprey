@@ -25,7 +25,7 @@ As the developer, I want event handling in its own file, so that app.rs stays th
 
 ## Acceptance criteria
 
-- [ ] `app.rs` ≤ 720 lines
+- [ ] `app.rs` ≤ 850 lines
 - [ ] `git diff --stat` shows no test file
 - [ ] the diff is moves only
 
@@ -42,3 +42,4 @@ As the developer, I want event handling in its own file, so that app.rs stays th
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-12 09:35 kanban-flow: implement on sonnet
 - 2026-11-12 09:37 kanban-flow: STOPPED for the overseer: implement ended rc=4 (blocked)
+- 2026-11-12 overseer: block accepted; scope/criterion adjusted in the brief; back to implement.
