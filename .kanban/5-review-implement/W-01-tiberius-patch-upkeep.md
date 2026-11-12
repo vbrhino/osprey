@@ -42,3 +42,4 @@ As the owner, I want the tiberius patch kept as a small, re-appliable diff and r
 - 2026-11-12 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-12 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-12 15:56 kanban-flow: implement on sonnet
+- 2026-11-12 15:59 kanban-flow: facets accept after 2 round(s) on sonnet; merged; functional review: overseer
