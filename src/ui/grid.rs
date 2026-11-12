@@ -1267,8 +1267,7 @@ mod tests {
         vec![hover(), key(key_pressed, egui::Modifiers::NONE)]
     }
 
-    // the width of a dragged column has to live in the caller's widths: a width kept by the table
-    // per laid-out column is lost, or lands on another column, once the visible columns change.
+    // a width kept by the table per laid-out column is lost once the visible columns change.
     #[test]
     fn a_dragged_width_survives_scrolling_the_column_out_and_back() {
         let ctx = egui::Context::default();
@@ -1333,9 +1332,7 @@ mod tests {
         );
     }
 
-    // an arrow onto a column outside the view must scroll to it: that column is not laid out, so
-    // scrolling to the rect of its cell finds nothing, and the table's own row scroll pulls the
-    // view back to the left edge.
+    // a column outside the view is not laid out, so scrolling to its cell's rect never moves the view.
     #[test]
     fn an_arrow_to_a_column_out_of_view_scrolls_it_into_view() {
         let ctx = egui::Context::default();

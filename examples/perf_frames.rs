@@ -292,7 +292,7 @@ fn grid_wide_hscroll(
         .filter_map(|(text, _)| text.strip_prefix('c')?.parse::<usize>().ok())
         .min();
     match first_column {
-        Some(first) if first > 0 => Ok(timings),
+        Some(first) if first > frames => Ok(timings),
         other => {
             Err(format!("the grid did not scroll: first column on screen is {other:?}").into())
         }
