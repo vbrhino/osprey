@@ -5,10 +5,10 @@ type: build
 complexity: mechanical
 depends_on: []
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -26,9 +26,9 @@ As the owner, I want one page with every UAT scenario, its steps and screenshots
 
 ## Acceptance criteria
 
-- [ ] after a UAT run plus `cargo run --example uat_report` the page lists every scenario with its steps and screenshots in order
-- [ ] a failed scenario is marked failed and shows its last screenshot
-- [ ] dark page, relative image paths, opens from `file://` with no network
+- [x] after a UAT run plus `cargo run --example uat_report` the page lists every scenario with its steps and screenshots in order
+- [x] a failed scenario is marked failed and shows its last screenshot
+- [x] dark page, relative image paths, opens from `file://` with no network
 
 ## Artifacts
 
@@ -46,3 +46,4 @@ As the owner, I want one page with every UAT scenario, its steps and screenshots
 - 2026-11-12 overseer: back to implement after the night run stopped (weekly usage limit at ~01:00 made workers end without a report).
 - 2026-11-12 09:10 kanban-flow: implement on sonnet
 - 2026-11-12 09:15 kanban-flow: facets accept after 3 round(s) on opus; merged; functional review: overseer
+- 2026-11-12 11:13 overseer: functional accept — verified 2026-11-12 on build 9ff393a: 1414 unit, live SQL 86 / Redis 30 / ES 13, UAT 13 green; perf suites within budget (editor_type_50k → U-05) → 6-done
