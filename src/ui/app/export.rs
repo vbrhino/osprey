@@ -12,6 +12,7 @@ use crate::sql::lex::{Token, TokenKind, tokenize};
 use crate::ui::cell_view::show_cell;
 use crate::ui::icons;
 
+use super::paused::format_count;
 use super::plan_file::SAVE_PLAN;
 use super::sort::{display_rows, order_of, source_row};
 use super::{App, ResultsTab, set_of, slot_index};
@@ -99,7 +100,11 @@ impl App {
         }
         let mut asked_export = None;
         let mut asked_copy = None;
+        let paused = self.paused_rows();
         ui.menu_button(menu_label(icons::EXPORT, EXPORT), |ui| {
+            if let Some(rows) = paused {
+                ui.weak(format!("exports the {} loaded rows", format_count(rows)));
+            }
             for format in Format::ALL {
                 if ui.button(format.label()).clicked() {
                     ui.close();

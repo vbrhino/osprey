@@ -225,6 +225,7 @@ impl App {
             (Some(store), SettingsAction::HistoryRetention(days)) => {
                 Some(store.set_history_retention_days(*days))
             }
+            (Some(store), SettingsAction::RowLimit(rows)) => Some(store.set_row_limit(*rows)),
             (Some(store), SettingsAction::Snippets(snippets)) => Some(store.set_snippets(snippets)),
             (None, _) => None,
         };
