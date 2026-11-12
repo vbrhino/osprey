@@ -15,8 +15,8 @@ use ureq::http::{self, Response};
 use ureq::tls::TlsConfig;
 
 use crate::conn::config::DbKey;
-use crate::db::catalog::Item;
-use crate::db::protocol::Event;
+use crate::engine::event::Event;
+use crate::engine::event::Item;
 use crate::engine::health::Health;
 use crate::es::console::{Method, parse_console};
 use crate::es::details::details_sets;

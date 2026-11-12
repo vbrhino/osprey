@@ -216,6 +216,8 @@ src/
   kv/reply.rs       Q-20          kv/protocol.rs, kv/worker.rs Q-21
   assets/fonts/     Inter, JetBrains Mono, Phosphor + licences (overseer)
   engine/mod.rs     R-10, R-18 (Kind, Caps, check_read_only)
+  engine/event.rs   T-06 (Event, Item, Refused; db::protocol, db::catalog and sql::readonly re-export them)
+  model/filter.rs   T-06 (Filter, FilterOp; sql::table_query re-exports them)
   es/mod.rs         pub mod console; pub mod readonly; pub mod reply; pub mod protocol; pub mod worker;
   es/console.rs     R-13          es/readonly.rs     R-14
   es/reply.rs       R-15          es/protocol.rs, es/worker.rs R-16

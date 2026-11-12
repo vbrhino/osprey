@@ -1,6 +1,6 @@
 //! The Redis read-only gate: a command reaches the server only when it is on the list of reads.
 
-use crate::sql::readonly::Refused;
+use crate::engine::event::Refused;
 
 /// Commands that only read, upper-cased, sorted for `binary_search`.
 const ALLOWED: &[&str] = &[
