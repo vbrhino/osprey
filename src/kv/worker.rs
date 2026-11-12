@@ -2,21 +2,24 @@
 //! script, shaping every reply into a result set, stopping a query the UI cancels, and scanning the
 //! keys of the key tree.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
-use redis::{ErrorKind, RedisError, Value};
+use redis::{ConnectionLike, ErrorKind, RedisError, Value};
 
 use crate::conn::config::DbKey;
 use crate::db::catalog::Item;
 use crate::db::protocol::Event;
-use crate::kv::command::parse_line;
+use crate::kv::command::{is_comment, parse_line};
 use crate::kv::health;
+use crate::kv::memory::{self, KeyUsage};
 use crate::kv::protocol::{KvCommand, KvConfig};
 use crate::kv::readonly::check_read_only;
 use crate::kv::reply::shape;
+use crate::model::result::ResultSet;
 
 /// How long one connect attempt may take before the UI is told it failed.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -26,12 +29,22 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const CANCELLED: &str = "cancelled";
 /// What the UI is told about a command with no connection to run on.
 const NOT_CONNECTED: &str = "not connected";
+/// What a failed command adds when its connection did not survive the failure.
+const LOST: &str = "the connection was lost, reconnecting on the next run";
+/// What a command says when the lost connection it needed could not reopen, ahead of the reason.
+const RECONNECT_FAILED: &str = "reconnecting failed";
+/// What a health poll says while the connection waits to be reopened by the next run.
+const HEALTH_LOST: &str = "the connection was lost";
 /// What the status bar shows for a server that will not name its version.
 const UNVERSIONED: &str = "Redis";
 /// Keys one scan collects before it stops, wherever the cursor stands then.
 const SCAN_LIMIT: usize = 10_000;
 /// How many keys one `SCAN` round is asked to look at.
 const SCAN_COUNT: usize = 1_000;
+/// Keys one analysis pipeline asks `TYPE`, `MEMORY USAGE` and `TTL` of.
+const ANALYSE_CHUNK: usize = 100;
+/// The pause between two analysis pipelines, so a busy server is not flooded.
+const ANALYSE_PAUSE: Duration = Duration::from_millis(2);
 
 /// The channels to the Redis thread; dropping `commands` ends it, dropping `events` at its next event.
 pub struct KvHandle {
@@ -64,14 +77,14 @@ fn run(
     cancel: Arc<AtomicBool>,
     notify: impl Fn() + Send + 'static,
 ) {
-    let mut connection = None;
+    let mut slot = Slot::Closed;
     while let Ok(cmd) = cmd_rx.recv() {
         let uplink = Uplink {
             events: &evt_tx,
             notify: &notify,
             cancel: &cancel,
         };
-        if !handle(cmd, &mut connection, uplink) {
+        if !handle(cmd, &mut slot, uplink) {
             break;
         }
     }
@@ -108,13 +121,168 @@ struct Connection {
     reported: i64,
 }
 
+/// What the Redis thread holds between two commands.
+enum Slot {
+    /// No connection: none was opened, the UI closed it, or it could not reopen.
+    Closed,
+    /// A connection commands run on.
+    Open(Connection),
+    /// A connection whose socket broke or fell out of step with the server: its settings and the
+    /// database index it was in, which the next command that needs the server reopens it with.
+    Lost { config: KvConfig, db: i64 },
+}
+
+impl Slot {
+    /// The open connection, if there is one.
+    fn open(&mut self) -> Option<&mut Connection> {
+        match self {
+            Slot::Open(connection) => Some(connection),
+            Slot::Closed | Slot::Lost { .. } => None,
+        }
+    }
+
+    /// Marks the open connection lost, keeping what reopening it takes; its socket is dropped.
+    fn lose(&mut self) {
+        if let Slot::Open(connection) = std::mem::replace(self, Slot::Closed) {
+            *self = Slot::Lost {
+                config: connection.config,
+                db: connection.db,
+            };
+        }
+    }
+}
+
+/// A command that failed: the words the UI shows, and whether its connection went with it.
+struct Failure {
+    message: String,
+    lost: bool,
+}
+
+impl Failure {
+    /// How `error`, which a command on `con` failed with, is reported. A broken socket, an answer
+    /// the client could not read, and an answer that never came all leave the connection out of
+    /// step with the server: the next command would read the reply meant for this one.
+    fn of(con: &redis::Connection, error: &RedisError) -> Self {
+        let lost = !con.is_open() || error.is_unrecoverable_error() || error.is_timeout();
+        let text = error_text(error);
+        Failure {
+            message: if lost {
+                format!("{text}; {LOST}")
+            } else {
+                text
+            },
+            lost,
+        }
+    }
+
+    /// A failure that leaves the connection as it was.
+    fn kept(message: String) -> Self {
+        Failure {
+            message,
+            lost: false,
+        }
+    }
+}
+
+/// How a command finds its connection after a reopen of a lost one was tried.
+enum Revived {
+    /// The slot holds an open connection, or none that the command could reopen.
+    Ready,
+    /// Reopening failed for this reason; the slot is closed.
+    Failed(String),
+    /// The UI went away; the Redis thread ends.
+    Gone,
+}
+
+/// Whether `cmd` reopens a lost connection before it runs. A health poll is not the user asking for
+/// the server: it may not reopen a connection the user is not using, nor close it while the network
+/// is still down.
+fn reopens(cmd: &KvCommand) -> bool {
+    matches!(
+        cmd,
+        KvCommand::Execute { .. } | KvCommand::Scan { .. } | KvCommand::Analyse { .. }
+    )
+}
+
+/// The event `cmd` fails with, carrying `message`; `None` for a command that does not reopen a lost
+/// connection.
+fn failure_of(cmd: &KvCommand, message: String) -> Option<Event> {
+    match cmd {
+        KvCommand::Execute { query_id, .. } => Some(Event::QueryFailed {
+            query_id: *query_id,
+            message,
+        }),
+        KvCommand::Analyse { query_id, .. } => Some(Event::QueryFailed {
+            query_id: *query_id,
+            message,
+        }),
+        KvCommand::Scan { request_id, prefix } => Some(Event::ScanFailed {
+            request_id: *request_id,
+            prefix: prefix.clone(),
+            message,
+        }),
+        KvCommand::Connect(_) | KvCommand::Health | KvCommand::Disconnect | KvCommand::Shutdown => {
+            None
+        }
+    }
+}
+
+/// Reopens a lost connection once, with the settings it was opened with, back in the database index
+/// it was in. The UI is told `Connected`, which reloads its key tree, then the database it is in.
+/// A reopen that fails leaves the slot closed and its reason with the caller.
+fn revive(slot: &mut Slot, uplink: Uplink<'_>) -> Revived {
+    let lost = std::mem::replace(slot, Slot::Closed);
+    let Slot::Lost { config, db } = lost else {
+        *slot = lost;
+        return Revived::Ready;
+    };
+    let (mut con, server) = match connect(&config) {
+        Ok(opened) => opened,
+        Err(reason) => return Revived::Failed(reason),
+    };
+    // The connect lands in the profile's database; a `SELECT` since moved the session elsewhere. An
+    // index the server no longer takes leaves it where it landed, and the UI is told that one.
+    let landed = if db != config.db && redis::cmd("SELECT").arg(db).query::<()>(&mut con).is_ok() {
+        db
+    } else {
+        config.db
+    };
+    if !uplink.send(Event::Connected { server }) {
+        return Revived::Gone;
+    }
+    let key = context_of(&config, landed);
+    *slot = Slot::Open(Connection {
+        con,
+        config,
+        db: landed,
+        reported: landed,
+    });
+    // Told even when nothing moved: `Connected` makes the UI forget the database it was in.
+    if uplink.send(Event::ContextChanged(key)) {
+        Revived::Ready
+    } else {
+        Revived::Gone
+    }
+}
+
 /// Handles one command; false means the UI dropped its receiver and the thread should end.
-fn handle(cmd: KvCommand, connection: &mut Option<Connection>, uplink: Uplink<'_>) -> bool {
+fn handle(cmd: KvCommand, slot: &mut Slot, uplink: Uplink<'_>) -> bool {
+    if reopens(&cmd) {
+        match revive(slot, uplink) {
+            Revived::Ready => {}
+            Revived::Gone => return false,
+            Revived::Failed(reason) => {
+                let message = format!("{RECONNECT_FAILED}: {reason}");
+                return failure_of(&cmd, message).is_none_or(|failed| uplink.send(failed))
+                    && uplink.send(Event::Disconnected);
+            }
+        }
+    }
     match cmd {
         // A connect replaces the connection it follows, so a failed one leaves nothing behind that
         // the UI, which was told it failed, could still run a command on.
         KvCommand::Connect(cfg) => {
-            *connection = None;
+            *slot = Slot::Closed;
             let db = cfg.db;
             let (con, server) = match connect(&cfg) {
                 Ok(opened) => opened,
@@ -124,7 +292,7 @@ fn handle(cmd: KvCommand, connection: &mut Option<Connection>, uplink: Uplink<'_
                 return false;
             }
             let key = context_of(&cfg, db);
-            *connection = Some(Connection {
+            *slot = Slot::Open(Connection {
                 con,
                 config: cfg,
                 db,
@@ -139,22 +307,32 @@ fn handle(cmd: KvCommand, connection: &mut Option<Connection>, uplink: Uplink<'_
         } => {
             // A flag set for a query that already ended, or for none at all, may not eat this one.
             uplink.cancel.store(false, Ordering::Relaxed);
-            match connection.as_mut() {
-                None => uplink.send(Event::QueryFailed {
-                    query_id,
-                    message: NOT_CONNECTED.to_owned(),
-                }),
+            let ended = match slot.open() {
+                None => {
+                    return uplink.send(Event::QueryFailed {
+                        query_id,
+                        message: NOT_CONNECTED.to_owned(),
+                    });
+                }
                 // The single-use override: for this command alone the gate is not asked, whatever
                 // the connection itself allows.
                 Some(open) => execute(open, query_id, &script, allow_write, uplink),
+            };
+            match ended {
+                Ended::Reported => true,
+                Ended::Lost => {
+                    slot.lose();
+                    true
+                }
+                Ended::Gone => false,
             }
         }
         KvCommand::Scan { request_id, prefix } => {
             // A scan is cancellable too, and a flag left over from the query before it may not stop
             // this one before its first round goes out.
             uplink.cancel.store(false, Ordering::Relaxed);
-            let answer = match connection.as_mut() {
-                None => Err(NOT_CONNECTED.to_owned()),
+            let answer = match slot.open() {
+                None => Err(Failure::kept(NOT_CONNECTED.to_owned())),
                 Some(open) => scan(open, &prefix, uplink),
             };
             uplink.send(match answer {
@@ -164,23 +342,58 @@ fn handle(cmd: KvCommand, connection: &mut Option<Connection>, uplink: Uplink<'_
                     keys,
                     complete,
                 },
-                Err(message) => Event::ScanFailed {
-                    request_id,
-                    prefix,
-                    message,
-                },
+                Err(failure) => {
+                    if failure.lost {
+                        slot.lose();
+                    }
+                    Event::ScanFailed {
+                        request_id,
+                        prefix,
+                        message: failure.message,
+                    }
+                }
             })
         }
+        KvCommand::Analyse { query_id, sample } => {
+            uplink.cancel.store(false, Ordering::Relaxed);
+            let started = Instant::now();
+            let sets = match slot.open() {
+                None => Err(Failure::kept(NOT_CONNECTED.to_owned())),
+                Some(open) => analyse(open, sample, uplink),
+            };
+            match sets {
+                Ok(sets) => report_sets(query_id, sets, started, uplink),
+                Err(failure) => {
+                    if failure.lost {
+                        slot.lose();
+                    }
+                    uplink.send(Event::QueryFailed {
+                        query_id,
+                        message: failure.message,
+                    })
+                }
+            }
+        }
         // A fixed read of `INFO` that does not pass the read-only gate, like a catalog query.
-        KvCommand::Health => uplink.send(match connection.as_mut() {
-            None => Event::HealthFailed(NOT_CONNECTED.to_owned()),
-            Some(open) => match health::read(&mut open.con) {
-                Ok(health) => Event::Health(health),
-                Err(error) => Event::HealthFailed(error_text(&error)),
-            },
-        }),
+        KvCommand::Health => {
+            let answer = match slot {
+                Slot::Closed => Event::HealthFailed(NOT_CONNECTED.to_owned()),
+                Slot::Lost { .. } => Event::HealthFailed(HEALTH_LOST.to_owned()),
+                Slot::Open(open) => match health::read(&mut open.con) {
+                    Ok(health) => Event::Health(health),
+                    Err(error) => {
+                        let failure = Failure::of(&open.con, &error);
+                        if failure.lost {
+                            slot.lose();
+                        }
+                        Event::HealthFailed(failure.message)
+                    }
+                },
+            };
+            uplink.send(answer)
+        }
         KvCommand::Disconnect => {
-            *connection = None;
+            *slot = Slot::Closed;
             uplink.send(Event::Disconnected)
         }
         KvCommand::Shutdown => false,
@@ -234,7 +447,7 @@ fn redis_version(info: &str) -> Option<&str> {
 }
 
 /// Runs every non-empty line of one script as one command, each reply shaped into its own result
-/// set, and reports how the query ended; false means the UI dropped its receiver. A line the parser
+/// set, and reports how the query ended. A line the parser
 /// refuses, a line the gate refuses, or a reply the server answers with an error ends the query:
 /// Redis has no rollback, so what came before it stands and what comes after it never goes out.
 fn execute(
@@ -243,17 +456,21 @@ fn execute(
     script: &str,
     allow_write: bool,
     uplink: Uplink<'_>,
-) -> bool {
+) -> Ended {
     let started = Instant::now();
     let guarded = open.config.read_only && !allow_write;
     let mut set_index = 0;
     let mut total_rows = 0;
     let mut failed: Option<String> = None;
+    let mut lost = false;
 
     for line in script.lines() {
         if uplink.cancel.load(Ordering::Relaxed) {
             failed = Some(CANCELLED.to_owned());
             break;
+        }
+        if is_comment(line) {
+            continue;
         }
         let args = match parse_line(line) {
             Ok(args) if args.is_empty() => continue,
@@ -276,7 +493,9 @@ fn execute(
         let reply = match command.query::<Value>(&mut open.con) {
             Ok(reply) => reply,
             Err(error) => {
-                failed = Some(error_text(&error));
+                let failure = Failure::of(&open.con, &error);
+                lost = failure.lost;
+                failed = Some(failure.message);
                 break;
             }
         };
@@ -288,14 +507,14 @@ fn execute(
             set_index,
             columns: set.columns().to_vec(),
         }) {
-            return false;
+            return Ended::Gone;
         }
         if !uplink.send(Event::Rows {
             query_id,
             set_index,
             rows: set,
         }) {
-            return false;
+            return Ended::Gone;
         }
         set_index += 1;
 
@@ -310,6 +529,7 @@ fn execute(
 
     // A query that failed part way can still have moved the session: the database the UI shows, and
     // files its next query under, has to follow the connection, not the line the query ended on.
+    // A lost connection reports its database when it reopens.
     let reported = if let Some(message) = failed {
         uplink.send(Event::QueryFailed { query_id, message })
     } else {
@@ -319,7 +539,25 @@ fn execute(
             total_rows,
         })
     };
-    reported && report_context(open, uplink)
+    if !reported {
+        Ended::Gone
+    } else if lost {
+        Ended::Lost
+    } else if report_context(open, uplink) {
+        Ended::Reported
+    } else {
+        Ended::Gone
+    }
+}
+
+/// How a query ended, and what that means for the connection it ran on.
+enum Ended {
+    /// Its result is reported and the connection is still there.
+    Reported,
+    /// Its failure is reported, and the connection is out of step with the server: it has to go.
+    Lost,
+    /// The UI went away; the Redis thread ends.
+    Gone,
 }
 
 /// The keys under `prefix`, each with its type: `SCAN` rounds until the cursor comes back to 0 or
@@ -329,13 +567,13 @@ fn scan(
     open: &mut Connection,
     prefix: &str,
     uplink: Uplink<'_>,
-) -> Result<(Vec<Item>, bool), String> {
+) -> Result<(Vec<Item>, bool), Failure> {
     let pattern = format!("{}*", glob_escape(prefix));
     let mut keys: Vec<String> = Vec::new();
     let mut cursor = 0;
     let complete = loop {
         if uplink.cancel.load(Ordering::Relaxed) {
-            return Err(CANCELLED.to_owned());
+            return Err(Failure::kept(CANCELLED.to_owned()));
         }
         let (next, found): (u64, Vec<String>) = redis::cmd("SCAN")
             .arg(cursor)
@@ -344,7 +582,7 @@ fn scan(
             .arg("COUNT")
             .arg(SCAN_COUNT)
             .query(&mut open.con)
-            .map_err(|error| error_text(&error))?;
+            .map_err(|error| Failure::of(&open.con, &error))?;
         keys.extend(found);
         cursor = next;
         if cursor == 0 {
@@ -369,7 +607,7 @@ fn scan(
         }
         pipeline
             .query(&mut open.con)
-            .map_err(|error| error_text(&error))?
+            .map_err(|error| Failure::of(&open.con, &error))?
     };
 
     Ok((
@@ -379,6 +617,107 @@ fn scan(
             .collect(),
         complete,
     ))
+}
+
+/// Samples up to `sample` keys in `SCAN` order, asks the server what each weighs, and aggregates.
+/// Only `SCAN`, `DBSIZE`, `TYPE`, `MEMORY USAGE` and `TTL` go out, never `KEYS`; the cancel flag is
+/// read before every round and every pipeline.
+fn analyse(
+    open: &mut Connection,
+    sample: usize,
+    uplink: Uplink<'_>,
+) -> Result<Vec<ResultSet>, Failure> {
+    let cancelled = || uplink.cancel.load(Ordering::Relaxed);
+    let mut seen = HashSet::new();
+    let mut keys: Vec<String> = Vec::new();
+    let mut cursor = 0;
+    loop {
+        if cancelled() {
+            return Err(Failure::kept(CANCELLED.to_owned()));
+        }
+        let (next, found): (u64, Vec<String>) = redis::cmd("SCAN")
+            .arg(cursor)
+            .arg("COUNT")
+            .arg(SCAN_COUNT)
+            .query(&mut open.con)
+            .map_err(|error| Failure::of(&open.con, &error))?;
+        keys.extend(found.into_iter().filter(|key| seen.insert(key.clone())));
+        cursor = next;
+        if cursor == 0 || keys.len() >= sample {
+            break;
+        }
+    }
+    keys.truncate(sample);
+
+    let keyspace: u64 = redis::cmd("DBSIZE")
+        .query(&mut open.con)
+        .map_err(|error| Failure::of(&open.con, &error))?;
+    let mut usages = Vec::with_capacity(keys.len());
+    for chunk in keys.chunks(ANALYSE_CHUNK) {
+        if cancelled() {
+            return Err(Failure::kept(CANCELLED.to_owned()));
+        }
+        let mut pipeline = redis::pipe();
+        for key in chunk {
+            pipeline.cmd("TYPE").arg(key);
+            pipeline.cmd("MEMORY").arg("USAGE").arg(key);
+            pipeline.cmd("TTL").arg(key);
+        }
+        let replies: Vec<Value> = pipeline
+            .query(&mut open.con)
+            .map_err(|error| Failure::of(&open.con, &error))?;
+        for (key, reply) in chunk.iter().zip(replies.chunks(3)) {
+            if let Some(usage) = usage_of(key, reply) {
+                usages.push(usage);
+            }
+        }
+        std::thread::sleep(ANALYSE_PAUSE);
+    }
+    Ok(memory::report(&usages, keyspace))
+}
+
+/// One key's `TYPE`, `MEMORY USAGE` and `TTL` replies; `None` for a key that expired meanwhile.
+fn usage_of(key: &str, replies: &[Value]) -> Option<KeyUsage> {
+    let [kind, bytes, ttl] = replies else {
+        return None;
+    };
+    let kind: String = redis::from_redis_value_ref(kind).ok()?;
+    let bytes: u64 = redis::from_redis_value_ref(bytes).ok()?;
+    let ttl: i64 = redis::from_redis_value_ref(ttl).ok()?;
+    if kind == "none" || ttl == -2 {
+        return None;
+    }
+    Some(KeyUsage {
+        key: key.to_owned(),
+        kind,
+        bytes,
+        ttl: u64::try_from(ttl).ok(),
+    })
+}
+
+/// Sends the result sets of one analysis and its end; false when the UI dropped its receiver.
+fn report_sets(query_id: u64, sets: Vec<ResultSet>, started: Instant, uplink: Uplink<'_>) -> bool {
+    let mut total_rows = 0;
+    for (set_index, set) in sets.into_iter().enumerate() {
+        total_rows += set.row_count() as u64;
+        let columns = set.columns().to_vec();
+        if !uplink.send(Event::ResultStarted {
+            query_id,
+            set_index,
+            columns,
+        }) || !uplink.send(Event::Rows {
+            query_id,
+            set_index,
+            rows: set,
+        }) {
+            return false;
+        }
+    }
+    uplink.send(Event::QueryDone {
+        query_id,
+        elapsed: started.elapsed(),
+        total_rows,
+    })
 }
 
 /// The glob characters of a `MATCH` pattern behind a backslash, so a folder of the key tree is
@@ -564,6 +903,31 @@ mod tests {
         assert!(matches!(events[1], Event::ScanFailed { request_id: 2, .. }));
         assert!(matches!(events[2], Event::Disconnected));
         assert_eq!(notified.load(Ordering::Relaxed), 3);
+    }
+
+    // A key that expired between SCAN and the pipeline answers nil or "none"; weighing it as 0 bytes
+    // would rank a ghost, and a TTL of -1 read as a number would empty the no-TTL table.
+    #[test]
+    fn usage_of_drops_vanished_keys_and_maps_no_expiry_to_none() {
+        let reply = |kind: &str, bytes: Option<i64>, ttl: i64| {
+            [
+                Value::SimpleString(kind.to_owned()),
+                bytes.map_or(Value::Nil, Value::Int),
+                Value::Int(ttl),
+            ]
+        };
+        let kept = usage_of("a", &reply("hash", Some(64), -1)).unwrap();
+        assert_eq!(
+            (kept.kind.as_str(), kept.bytes, kept.ttl),
+            ("hash", 64, None)
+        );
+        assert_eq!(
+            usage_of("a", &reply("string", Some(8), 30)).unwrap().ttl,
+            Some(30)
+        );
+        assert_eq!(usage_of("a", &reply("none", None, -2)), None);
+        assert_eq!(usage_of("a", &reply("string", None, 30)), None);
+        assert_eq!(usage_of("a", &reply("string", Some(8), -2)), None);
     }
 
     // Shutdown has to leave the loop, or the thread and its connection outlive the window.

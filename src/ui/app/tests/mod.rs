@@ -433,6 +433,7 @@ fn new_link(handle: WorkerHandle, profile: Profile) -> Link {
         cancelling: false,
         health: None,
         health_poll: HealthPoll::default(),
+        session_set: Default::default(),
     }
 }
 
@@ -900,12 +901,16 @@ fn rects(pane: impl FnMut(&mut egui::Ui)) -> Vec<egui::epaint::RectShape> {
 }
 
 mod accessibility;
+mod aggregate;
 mod ai;
 mod catalog;
 mod connection;
+mod details;
+mod diag;
 mod env;
 mod es;
 mod export;
+mod filter;
 mod gate;
 mod health;
 mod index_tabs;

@@ -1,6 +1,8 @@
 use super::super::export::{COPY, EXPORT};
+use super::super::plan_compare::CLOSE_COMPARE;
 use super::*;
 use crate::ui::icons;
+use crate::ui::plan_view::{DIFFERS, NO_DIFFERENCES};
 
 /// A showplan document of one statement: `op` over `object`, one batch.
 fn showplan(statement: &str, op: &str, object: &str) -> String {
@@ -562,4 +564,540 @@ fn a_plan_of_another_tab_leaves_the_results_on_screen() {
 
     app.tabs.select(0);
     assert_eq!(app.tabs.active().plans.len(), 1, "it waits in its own tab");
+}
+
+/// A path in the temp dir that no other test of this run uses.
+fn plan_path(name: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("mssql-ui-plan-{}-{name}", std::process::id()))
+}
+
+// a saved plan is the document the server sent: a writer that went through the parsed tree would
+// drop the whitespace, the attributes the tree does not model, and the bytes the DBA's tools diff.
+#[test]
+fn a_saved_plan_is_the_xml_as_received() {
+    let (mut app, _sent, events) = app_on_test_channels();
+    let query_id = connected_query(&mut app, "SELECT id FROM dbo.orders");
+    let document = format!(
+        "{}\n<!-- kept -->\n",
+        showplan("SELECT id FROM dbo.orders", "Table Scan", "orders")
+    );
+    events
+        .send(Event::Plan {
+            query_id,
+            xml: vec![document.clone()],
+        })
+        .unwrap();
+    app.drain_events();
+    let path = plan_path("saved.sqlplan");
+
+    assert!(app.plan_is_savable());
+    app.save_plan_to(&path);
+
+    let saved = std::fs::read(&path).expect("the saved file");
+    std::fs::remove_file(&path).ok();
+    assert_eq!(saved, document.as_bytes());
+}
+
+// SSMS writes UTF-16 with a byte order mark; reading it as UTF-8 would refuse every file a DBA mails.
+#[test]
+fn a_utf16_plan_file_opens_without_a_connection_and_saves_back_as_it_was() {
+    let (mut app, sent, _events) = app_on_test_channels();
+    let document = showplan("SELECT id FROM dbo.orders", "Table Scan", "orders");
+    let mut bytes = vec![0xFF, 0xFE];
+    bytes.extend(document.encode_utf16().flat_map(u16::to_le_bytes));
+    let path = plan_path("mailed.sqlplan");
+    std::fs::write(&path, &bytes).expect("the plan file");
+
+    app.open_plan_file(&path);
+    std::fs::remove_file(&path).ok();
+
+    assert_eq!(app.tab, ResultsTab::Plan);
+    assert_eq!(app.tabs.active().plans.len(), 1);
+    assert_eq!(
+        app.tabs.active().title,
+        path.file_name().unwrap().to_string_lossy()
+    );
+    assert!(sent_commands(&sent).is_empty(), "opening asks no server");
+    let copy = plan_path("copy.sqlplan");
+    app.save_plan_to(&copy);
+    let saved = std::fs::read(&copy).expect("the saved file");
+    std::fs::remove_file(&copy).ok();
+    assert_eq!(saved, bytes);
+}
+
+// a file that is not a plan must say so and leave the tabs as they were; a panic or an empty plan
+// tab would lose the user's work or hide the reason.
+#[test]
+fn a_malformed_plan_file_shows_a_message_and_opens_no_tab() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    let tabs_before = app.tabs.saved().len();
+    let path = plan_path("broken.sqlplan");
+    std::fs::write(&path, "<ShowPlanXML><BatchSequence>").expect("the plan file");
+
+    app.open_plan_file(&path);
+    std::fs::remove_file(&path).ok();
+
+    assert_eq!(app.tabs.saved().len(), tabs_before);
+    assert!(app.tabs.active().plans.is_empty());
+    assert_eq!(
+        app.tab,
+        ResultsTab::Set(0),
+        "the results area stays where it was"
+    );
+    let message = app.plan_error.clone().expect("a message");
+    assert!(message.contains("broken.sqlplan"), "{message}");
+
+    for (name, bytes) in [
+        ("not-a-plan.sqlplan", b"<root/>".to_vec()),
+        ("binary.sqlplan", vec![0x00, 0x9F, 0xFF, 0xFE, 0x41]),
+        ("odd.sqlplan", vec![0xFF, 0xFE, b'<', 0x00, b'a']),
+    ] {
+        let path = plan_path(name);
+        std::fs::write(&path, bytes).expect("the plan file");
+        app.plan_error = None;
+        app.open_plan_file(&path);
+        std::fs::remove_file(&path).ok();
+        assert!(app.plan_error.is_some(), "{name} says why it is no plan");
+        assert_eq!(app.tabs.saved().len(), tabs_before, "{name} opens no tab");
+    }
+
+    let missing = plan_path("missing.sqlplan");
+    app.open_plan_file(&missing);
+    assert!(
+        app.plan_error
+            .as_deref()
+            .is_some_and(|text| text.contains("missing.sqlplan")
+                && text.to_lowercase().contains("no such file")),
+        "a file that cannot be read says so too: {:?}",
+        app.plan_error
+    );
+}
+
+/// A plan file `name` holding `document` in `encoding`, and its path.
+fn plan_file(name: &str, document: &str, encoding: &str) -> std::path::PathBuf {
+    let bytes: Vec<u8> = match encoding {
+        "utf8-bom" => [&[0xEF, 0xBB, 0xBF][..], document.as_bytes()].concat(),
+        "utf16-be" => [0xFE, 0xFF]
+            .into_iter()
+            .chain(document.encode_utf16().flat_map(u16::to_be_bytes))
+            .collect(),
+        _ => document.as_bytes().to_vec(),
+    };
+    let path = plan_path(name);
+    std::fs::write(&path, bytes).expect("the plan file");
+    path
+}
+
+// a byte order mark that stays in the text, or an endianness read the wrong way round, makes the
+// parser refuse a file a DBA mailed; and an opened file must add a tab, not replace the one in use.
+#[test]
+fn plan_files_in_every_encoding_open_in_a_tab_of_their_own() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    let document = showplan("SELECT id FROM dbo.orders", "Table Scan", "orders");
+    app.plan_error = Some("an earlier failure".to_owned());
+    app.tabs.active().editor.text = "SELECT 1".to_owned();
+    let first = app.tabs.active().id;
+
+    for (index, encoding) in ["utf8-bom", "utf16-be", "utf8"].into_iter().enumerate() {
+        let path = plan_file(&format!("{encoding}.sqlplan"), &document, encoding);
+        app.open_plan_file(&path);
+        std::fs::remove_file(&path).ok();
+        assert_eq!(app.tabs.saved().len(), index + 2, "{encoding}");
+        assert_eq!(app.tabs.active().plans.len(), 1, "{encoding}");
+        assert_eq!(app.plan_error, None, "{encoding}");
+    }
+    app.tabs.select(0);
+    assert_eq!(app.tabs.active().id, first);
+    assert_eq!(app.tabs.active().editor.text, "SELECT 1");
+}
+
+// the offsets of a save: the second document written over the first loses a plan, and a first one
+// renamed breaks the name the user chose.
+#[test]
+fn several_documents_save_beside_each_other_as_received() {
+    let (mut app, _sent, events) = app_on_test_channels();
+    let query_id = connected_query(&mut app, "SELECT 1; SELECT 2; SELECT 3");
+    let documents: Vec<String> = ["a", "b", "c"]
+        .iter()
+        .map(|object| showplan("SELECT 1", "Table Scan", object))
+        .collect();
+    events
+        .send(Event::Plan {
+            query_id,
+            xml: documents.clone(),
+        })
+        .unwrap();
+    app.drain_events();
+    let path = plan_path("batch.sqlplan");
+
+    app.save_plan_to(&path);
+
+    for (name, document) in [
+        ("batch.sqlplan", &documents[0]),
+        ("batch-2.sqlplan", &documents[1]),
+        ("batch-3.sqlplan", &documents[2]),
+    ] {
+        let file = plan_path(name);
+        let saved = std::fs::read(&file).expect(name);
+        std::fs::remove_file(&file).ok();
+        assert_eq!(saved, document.as_bytes(), "{name}");
+    }
+    assert_eq!(app.plan_error, None);
+}
+
+// a save that fails must say so (the user thinks the plan is on disk), and a later good save clears
+// the message.
+#[test]
+fn a_save_that_fails_says_why_and_a_good_save_clears_it() {
+    let (mut app, _sent, events) = app_on_test_channels();
+    let query_id = connected_query(&mut app, "SELECT 1");
+    events
+        .send(Event::Plan {
+            query_id,
+            xml: vec![showplan("SELECT 1", "Table Scan", "orders")],
+        })
+        .unwrap();
+    app.drain_events();
+
+    app.save_plan_to(&plan_path("no-such-dir").join("plan.sqlplan"));
+    assert!(
+        app.plan_error
+            .as_deref()
+            .is_some_and(|text| text.starts_with("saving the plan to")),
+        "{:?}",
+        app.plan_error
+    );
+
+    let path = plan_path("fine.sqlplan");
+    app.save_plan_to(&path);
+    std::fs::remove_file(&path).ok();
+    assert_eq!(app.plan_error, None);
+}
+
+// Save is offered from this predicate: a tab without a plan, or one whose plan a later run cleared,
+// must not offer a file of the plan before.
+#[test]
+fn only_a_tab_that_holds_a_plan_can_save_one() {
+    let (mut app, _sent, events) = app_on_test_channels();
+    assert!(!app.plan_is_savable(), "a new tab has no plan");
+    let query_id = connected_query(&mut app, "SELECT 1");
+    events
+        .send(Event::Plan {
+            query_id,
+            xml: vec![showplan("SELECT 1", "Table Scan", "orders")],
+        })
+        .unwrap();
+    app.drain_events();
+    assert!(app.plan_is_savable());
+
+    app.tabs.active().plans.clear();
+    assert!(!app.plan_is_savable(), "its plan is gone");
+}
+
+// a closed tab keeps no XML: a session that opens and closes plans would hold every one of them.
+#[test]
+fn closing_a_tab_drops_the_plan_documents_it_held() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    let document = showplan("SELECT 1", "Table Scan", "orders");
+    let path = plan_file("closing.sqlplan", &document, "utf8");
+    app.open_plan_file(&path);
+    std::fs::remove_file(&path).ok();
+    assert_eq!(app.plan_files.documents.len(), 1);
+
+    app.tabs.close_active();
+    app.forget_closed_plans();
+
+    assert!(app.plan_files.documents.is_empty());
+}
+
+/// A file dropped on the window.
+#[derive(Debug)]
+struct Dropped(std::path::PathBuf);
+
+impl egui::DroppedFile for Dropped {
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        std::fs::read(&self.0).map_err(|error| error.to_string())
+    }
+}
+
+// the drop is half of the card: an upper-case extension is a plan, another file is not one, and
+// every plan dropped together gets its own tab.
+#[test]
+fn dropped_plan_files_open_and_other_files_are_left_alone() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    let document = showplan("SELECT 1", "Table Scan", "orders");
+    let upper = plan_file("UPPER.SQLPLAN", &document, "utf8");
+    let lower = plan_file("lower.sqlplan", &document, "utf8");
+    let other = plan_file("notes.txt", &document, "utf8");
+    let ctx = egui::Context::default();
+    let input = egui::RawInput {
+        dropped_files: [&upper, &lower, &other]
+            .into_iter()
+            .map(|path| std::sync::Arc::new(Dropped(path.clone())) as egui::DroppedFileHandle)
+            .collect(),
+        ..Default::default()
+    };
+
+    ctx.run_ui(input, |ui| app.open_dropped_plans(ui.ctx()))
+        .drop_without_applying_deltas();
+
+    for path in [&upper, &lower, &other] {
+        std::fs::remove_file(path).ok();
+    }
+    assert_eq!(app.tabs.saved().len(), 3, "the first tab and one per plan");
+    assert_eq!(app.plan_error, None);
+}
+
+fn chosen_plan() -> Option<std::path::PathBuf> {
+    Some(plan_path("dialog.sqlplan"))
+}
+
+fn closed_dialog() -> Option<std::path::PathBuf> {
+    None
+}
+
+fn saved_name(name: &str) -> Option<std::path::PathBuf> {
+    assert_eq!(name, "plan.sqlplan");
+    Some(plan_path("dialog-saved.sqlplan"))
+}
+
+// the dialogs decide whether anything happens: closing one must neither open a tab nor write a
+// file, and a chosen path must be the one that is read and written.
+#[test]
+fn the_dialogs_open_and_save_only_when_a_file_is_chosen() {
+    let (mut app, _sent, events) = app_on_test_channels();
+    let query_id = connected_query(&mut app, "SELECT 1");
+    events
+        .send(Event::Plan {
+            query_id,
+            xml: vec![showplan("SELECT 1", "Table Scan", "orders")],
+        })
+        .unwrap();
+    app.drain_events();
+    let saved = plan_path("dialog-saved.sqlplan");
+    app.plan_files.dialog.open_file = closed_dialog;
+    app.plan_files.dialog.save_file = |_| None;
+    let tabs = app.tabs.saved().len();
+
+    app.open_plan_dialog();
+    app.save_plan_dialog();
+    assert_eq!(app.tabs.saved().len(), tabs);
+    assert!(!saved.exists());
+
+    app.plan_files.dialog.save_file = saved_name;
+    app.save_plan_dialog();
+    let written = std::fs::read(&saved).expect("the saved file");
+    std::fs::write(plan_path("dialog.sqlplan"), &written).expect("the plan file");
+    std::fs::remove_file(&saved).ok();
+    app.plan_files.dialog.open_file = chosen_plan;
+    app.open_plan_dialog();
+    std::fs::remove_file(plan_path("dialog.sqlplan")).ok();
+    assert_eq!(app.tabs.saved().len(), tabs + 1);
+    assert_eq!(app.tab, ResultsTab::Plan);
+}
+
+fn compared_file() -> Option<std::path::PathBuf> {
+    Some(plan_path("compared.sqlplan"))
+}
+
+// the plan of a run must compare with a file that was never connected to anything: a compare that
+// needs the file in a tab, or reads it as a second live plan, cannot answer "why did my query change".
+#[test]
+fn a_live_plan_compares_with_a_file_and_marks_what_differs() {
+    let (mut app, _sent, events) = app_on_test_channels();
+    let query_id = connected_query(&mut app, "SELECT id FROM dbo.orders");
+    events
+        .send(Event::Plan {
+            query_id,
+            xml: vec![showplan(
+                "SELECT id FROM dbo.orders",
+                "Table Scan",
+                "orders",
+            )],
+        })
+        .unwrap();
+    app.drain_events();
+    app.plan_files.dialog.open_file = compared_file;
+    let path = plan_path("compared.sqlplan");
+
+    std::fs::write(
+        &path,
+        showplan("SELECT id FROM dbo.orders", "Table Scan", "orders"),
+    )
+    .expect("the plan file");
+    app.compare_with_file();
+    let same = texts(|ui| app.show_results(ui));
+
+    std::fs::write(
+        &path,
+        showplan("SELECT id FROM dbo.orders", "Index Seek", "orders"),
+    )
+    .expect("the plan file");
+    app.compare_with_file();
+    let changed = texts(|ui| app.show_results(ui));
+    std::fs::remove_file(&path).ok();
+
+    assert!(names(&same, NO_DIFFERENCES), "{same:?}");
+    assert!(!names(&same, DIFFERS), "{same:?}");
+    assert!(!names(&changed, NO_DIFFERENCES), "{changed:?}");
+    assert!(names(&changed, DIFFERS), "{changed:?}");
+    assert!(changed.iter().any(|text| text.contains("Index Seek")));
+    assert_eq!(app.plan_error, None);
+}
+
+/// A connected app whose first tab holds the live plan of `Table Scan` over `orders`, shown on the
+/// Plan tab.
+fn app_with_live_plan() -> (App, Sender<Event>) {
+    let (mut app, _sent, events) = app_on_test_channels();
+    let query_id = connected_query(&mut app, "SELECT id FROM dbo.orders");
+    events
+        .send(Event::Plan {
+            query_id,
+            xml: vec![showplan(
+                "SELECT id FROM dbo.orders",
+                "Table Scan",
+                "orders",
+            )],
+        })
+        .unwrap();
+    events
+        .send(Event::QueryDone {
+            query_id,
+            elapsed: std::time::Duration::ZERO,
+            total_rows: 0,
+        })
+        .unwrap();
+    app.drain_events();
+    (app, events)
+}
+
+/// Writes a plan file of `Index Seek` over `orders` under `name` and returns its path.
+fn seek_file(name: &str) -> std::path::PathBuf {
+    let path = plan_path(name);
+    std::fs::write(
+        &path,
+        showplan("SELECT id FROM dbo.orders", "Index Seek", "orders"),
+    )
+    .expect("the plan file");
+    path
+}
+
+// the other half of "tabs or files": a plan opened in another tab must be the right-hand side, and
+// a document of that tab that no longer reads must not take the readable ones down with it.
+#[test]
+fn a_live_plan_compares_with_the_plans_of_another_tab() {
+    let (mut app, _events) = app_with_live_plan();
+    let live = app.tabs.active().id;
+    let path = seek_file("other-tab.sqlplan");
+    app.open_plan_file(&path);
+    std::fs::remove_file(&path).ok();
+    let other = app.tabs.active().id;
+    let seek = app.plan_files.documents[&other][0].clone();
+    app.plan_files.keep(other, vec![b"not xml".to_vec(), seek]);
+
+    app.tabs.select(0);
+    app.show_tab_results();
+    app.tab = ResultsTab::Plan;
+    assert_eq!(app.tabs.active().id, live);
+    app.compare_with_tab(other, "other".to_owned());
+    let drawn = texts(|ui| app.show_results(ui));
+
+    assert!(names(&drawn, DIFFERS), "{drawn:?}");
+    assert!(drawn.iter().any(|text| text.contains("Index Seek")));
+    assert!(drawn.iter().any(|text| text.contains("Table Scan")));
+}
+
+// a file that is no plan must not replace or clear the comparison on screen: the user would lose
+// the answer they were reading and get no reason
+#[test]
+fn an_unreadable_file_leaves_the_open_comparison_and_says_why() {
+    let (mut app, _events) = app_with_live_plan();
+    let path = seek_file("kept.sqlplan");
+    app.compare_with_path(&path);
+    std::fs::write(&path, "not xml").expect("the file");
+
+    app.compare_with_path(&path);
+    std::fs::remove_file(&path).ok();
+
+    let compare = app.plan_compare.as_ref().expect("the comparison stays");
+    assert_eq!(
+        compare.right.0,
+        "mssql-ui-plan-".to_owned() + &format!("{}-kept.sqlplan", std::process::id())
+    );
+    assert!(app.plan_error.is_some());
+}
+
+// zip would drop statements without a word; the user must be told that part was not compared
+#[test]
+fn statements_one_side_lacks_are_announced_not_dropped() {
+    let (mut app, _sent, events) = app_on_test_channels();
+    let query_id = connected_query(&mut app, "SELECT 1; SELECT 2");
+    events
+        .send(Event::Plan {
+            query_id,
+            xml: vec![
+                showplan("SELECT 1", "Table Scan", "orders"),
+                showplan("SELECT 2", "Table Scan", "orders"),
+            ],
+        })
+        .unwrap();
+    app.drain_events();
+    let path = seek_file("fewer.sqlplan");
+    app.compare_with_path(&path);
+    std::fs::remove_file(&path).ok();
+
+    let drawn = texts(|ui| app.show_results(ui));
+
+    assert!(
+        drawn
+            .iter()
+            .any(|text| text == "2 statements against 1: only the first 1 are compared"),
+        "{drawn:?}"
+    );
+}
+
+// a comparison left over from another tab or an earlier run would sit on top of the plan the user
+// is now looking at
+#[test]
+fn a_comparison_ends_when_another_tab_or_a_new_run_takes_over() {
+    let (mut app, _events) = app_with_live_plan();
+    let path = seek_file("stale.sqlplan");
+    app.compare_with_path(&path);
+    std::fs::remove_file(&path).ok();
+    assert!(app.plan_compare.is_some());
+
+    app.tabs.add();
+    app.show_tab_results();
+    assert!(app.plan_compare.is_none(), "another tab");
+
+    app.tabs.select(0);
+    app.show_tab_results();
+    app.tab = ResultsTab::Plan;
+    let path = seek_file("stale2.sqlplan");
+    app.compare_with_path(&path);
+    std::fs::remove_file(&path).ok();
+    assert!(app.plan_compare.is_some());
+    app.run("SELECT 2".to_owned());
+    assert!(app.plan_compare.is_none(), "a new run");
+}
+
+// closing the comparison must bring back the plain plan, or the user is stuck in the compare view
+#[test]
+fn closing_the_comparison_shows_the_plan_again() {
+    let (mut app, _events) = app_with_live_plan();
+    let path = seek_file("closed.sqlplan");
+    app.compare_with_path(&path);
+    std::fs::remove_file(&path).ok();
+
+    let ctx = egui::Context::default();
+    frame_of(|ui| app.show_results(ui), &ctx, Vec::new());
+    let close = text_center(&ctx, |ui| app.show_results(ui), CLOSE_COMPARE);
+    frame_of(|ui| app.show_results(ui), &ctx, press_and_release(close));
+
+    assert!(app.plan_compare.is_none());
+    let drawn = texts(|ui| app.show_results(ui));
+    assert!(!names(&drawn, CLOSE_COMPARE), "{drawn:?}");
 }

@@ -3,6 +3,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use crate::model::copy_as::{CopyAs, copy_as};
 use crate::model::export::{Format, export};
 use crate::model::result::ResultSet;
 use crate::sql::batch::split_batches;
@@ -10,6 +11,7 @@ use crate::sql::lex::{Token, TokenKind, tokenize};
 use crate::ui::cell_view::show_cell;
 use crate::ui::icons;
 
+use super::plan_file::SAVE_PLAN;
 use super::sort::{display_rows, order_of, source_row};
 use super::{App, ResultsTab, set_of, slot_index};
 
@@ -74,6 +76,12 @@ impl App {
     /// the menus are not drawn.
     pub(super) fn show_result_menus(&mut self, ui: &mut egui::Ui) {
         if set_of(self.tabs.active(), self.tab).is_none() {
+            if self.tab == ResultsTab::Plan && self.plan_is_savable() {
+                if ui.button(SAVE_PLAN).clicked() {
+                    self.save_plan_dialog();
+                }
+                self.show_compare_menu(ui);
+            }
             return;
         }
         let mut asked_export = None;
@@ -132,7 +140,8 @@ impl App {
         let Some(set) = set_of(tab, self.tab).cloned() else {
             return;
         };
-        let order = order_of(tab, self.sorted_slot, self.tab).map(<[u32]>::to_vec);
+        let order =
+            order_of(tab, self.sorted_slot, self.filtered.as_ref(), self.tab).map(<[u32]>::to_vec);
         let table = insert_table(self.query_sql.as_deref().unwrap_or_default());
         let sender = self.export_tx.clone();
         let ctx = ctx.clone();
@@ -151,11 +160,33 @@ impl App {
     /// Puts the whole set on screen on the clipboard in `format`, in the tab's row order; a set too
     /// big for a clipboard is sent to Export instead of being attempted.
     pub(super) fn copy_set(&mut self, ctx: &egui::Context, format: Format) {
+        self.copy_text_of(ctx, |set, order, table| {
+            let mut out = Vec::new();
+            export(set, None, order, format, table, &mut out)
+                .map(|()| text_of(out))
+                .map_err(|error| format!("the set is not on the clipboard: {error}"))
+        });
+    }
+    /// Puts the whole set on screen on the clipboard as `kind`, in the tab's row order; an `IN (...)`
+    /// list reads column `col`. A set too big for a clipboard is sent to Export instead.
+    pub(super) fn copy_set_as(&mut self, ctx: &egui::Context, kind: CopyAs, col: usize) {
+        self.copy_text_of(ctx, |set, order, table| {
+            copy_as(set, order, kind, col, table)
+                .ok_or_else(|| "the set is not on the clipboard".to_owned())
+        });
+    }
+    /// Copies what `text` makes of the set on screen, its row order and the `INSERT` table; a set
+    /// above [`COPY_MAX_ROWS`] is refused, and `copy_error` says why nothing was copied.
+    fn copy_text_of(
+        &mut self,
+        ctx: &egui::Context,
+        text: impl FnOnce(&ResultSet, Option<&[u32]>, &str) -> Result<String, String>,
+    ) {
         let tab = self.tabs.active();
         let Some(set) = set_of(tab, self.tab) else {
             return;
         };
-        let order = order_of(tab, self.sorted_slot, self.tab);
+        let order = order_of(tab, self.sorted_slot, self.filtered.as_ref(), self.tab);
         let rows = display_rows(set, order);
         if rows > COPY_MAX_ROWS {
             self.copy_error = Some(format!(
@@ -164,15 +195,12 @@ impl App {
             return;
         }
         let table = insert_table(self.query_sql.as_deref().unwrap_or_default());
-        let mut out = Vec::new();
-        match export(set, None, order, format, &table, &mut out) {
-            Ok(()) => {
+        match text(set, order, &table) {
+            Ok(text) => {
                 self.copy_error = None;
-                ctx.copy_text(text_of(out));
+                ctx.copy_text(text);
             }
-            Err(error) => {
-                self.copy_error = Some(format!("the set is not on the clipboard: {error}"));
-            }
+            Err(error) => self.copy_error = Some(error),
         }
     }
     /// The viewer of the selected cell: a bottom panel the user resizes and closes, showing the cell
@@ -189,7 +217,10 @@ impl App {
         let Some(set) = set_of(tab, self.tab) else {
             return;
         };
-        let Some(row) = source_row(order_of(tab, self.sorted_slot, self.tab), cell.row) else {
+        let Some(row) = source_row(
+            order_of(tab, self.sorted_slot, self.filtered.as_ref(), self.tab),
+            cell.row,
+        ) else {
             self.cell[index] = None;
             return;
         };

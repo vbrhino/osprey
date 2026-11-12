@@ -666,11 +666,11 @@ mod tests {
     #[test]
     fn profiles_in_a_folder_follow_environment_then_name() {
         let profiles = [
-            profile("acerta", "2 prod", Environment::Production),
-            profile("acerta", "0 tst", Environment::Test),
-            profile("acerta", "4 dev", Environment::Dev),
-            profile("acerta", "1 local", Environment::Local),
-            profile("acerta", "3 dev", Environment::Dev),
+            profile("example", "2 prod", Environment::Production),
+            profile("example", "0 tst", Environment::Test),
+            profile("example", "4 dev", Environment::Dev),
+            profile("example", "1 local", Environment::Local),
+            profile("example", "3 dev", Environment::Dev),
         ];
 
         let names = grouped(&profiles)[0]
@@ -700,7 +700,7 @@ mod tests {
     // reads the stored colour shows a stale swatch for a profile that has none.
     #[test]
     fn a_profile_without_a_colour_follows_its_environment() {
-        let mut profile = profile("", "acerta", Environment::Test);
+        let mut profile = profile("", "example", Environment::Test);
         assert_eq!(
             profile_color(&profile),
             environment_color(Environment::Test)
@@ -719,7 +719,7 @@ mod tests {
         let debug = format!(
             "{:?}",
             FormAction::Save {
-                profile: profile("", "acerta", Environment::Acceptance),
+                profile: profile("", "example", Environment::Acceptance),
                 password: Some("secret".into()),
             }
         );
@@ -730,7 +730,7 @@ mod tests {
     // an action leaking every frame, e.g. a click guard dropped, saves the profile over and over.
     #[test]
     fn a_frame_without_a_press_answers_nothing() {
-        let (mut form, ctx) = open(profile("", "acerta", Environment::Acceptance));
+        let (mut form, ctx) = open(profile("", "example", Environment::Acceptance));
         for _ in 0..3 {
             assert_eq!(frame(&mut form, &ctx, []).0, None);
         }
@@ -739,7 +739,7 @@ mod tests {
     // a Save that carries Some("") for an untouched password field overwrites the keychain entry with nothing.
     #[test]
     fn an_edit_keeps_the_stored_password_and_a_typed_one_replaces_it() {
-        let stored = profile("clients", "acerta", Environment::Acceptance);
+        let stored = profile("clients", "example", Environment::Acceptance);
         let (mut form, ctx) = open(stored.clone());
         assert_eq!(form.password, "");
         assert_eq!(
@@ -762,7 +762,7 @@ mod tests {
     // sensitive profile's schema to a cloud model whatever the user ticked.
     #[test]
     fn the_form_toggles_the_local_only_flag_into_the_saved_profile() {
-        let stored = profile("clients", "acerta", Environment::Acceptance);
+        let stored = profile("clients", "example", Environment::Acceptance);
         let (mut form, ctx) = open(stored.clone());
         let (_, shapes) = frame(&mut form, &ctx, []);
         let flag = center(&shapes, "AI: local providers only");
@@ -798,7 +798,7 @@ mod tests {
     // dropping the connect::validate call saves a profile that cannot connect.
     #[test]
     fn a_named_profile_without_a_host_is_not_saved() {
-        let mut unusable = profile("", "acerta", Environment::Dev);
+        let mut unusable = profile("", "example", Environment::Dev);
         unusable.cfg.host = String::new();
         let (mut form, ctx) = open(unusable);
         assert_eq!(press(&mut form, &ctx, "Save"), None);
@@ -809,7 +809,7 @@ mod tests {
     // leaves a Redis profile knocking on the SQL Server port.
     #[test]
     fn the_kind_selector_moves_a_default_port_and_keeps_a_typed_one() {
-        let (mut form, ctx) = open(profile("", "acerta", Environment::Dev));
+        let (mut form, ctx) = open(profile("", "example", Environment::Dev));
 
         pick_kind(&mut form, &ctx, MSSQL, REDIS);
         assert_eq!(form.profile.kind, Kind::Redis);
@@ -836,7 +836,7 @@ mod tests {
     // leaking, keeps a half-edited profile on screen; the Escape key closes it the same way.
     #[test]
     fn cancel_and_escape_close_the_form_without_saving() {
-        let (mut form, ctx) = open(saved(1, "acerta"));
+        let (mut form, ctx) = open(saved(1, "example"));
         form.profile.name = "renamed".into();
         assert_eq!(press(&mut form, &ctx, "Cancel"), Some(FormAction::Cancel));
         assert_eq!(
@@ -845,7 +845,7 @@ mod tests {
             "Cancel leaves nothing behind"
         );
 
-        let (mut form, ctx) = open(saved(1, "acerta"));
+        let (mut form, ctx) = open(saved(1, "example"));
         form.profile.name = "renamed".into();
         assert_eq!(
             frame(&mut form, &ctx, escape()).0,
@@ -875,7 +875,7 @@ mod tests {
             assert!(drawn.contains(&label), "{label} is missing");
         }
 
-        let (mut form, ctx) = open(saved(2, "acerta"));
+        let (mut form, ctx) = open(saved(2, "example"));
         let (_, shapes) = frame(&mut form, &ctx, []);
         let drawn = texts(&shapes);
         assert!(drawn.contains(&"Database"), "a SQL Server database");
@@ -887,7 +887,7 @@ mod tests {
     // database Elasticsearch does not have, and hide that a URL and an API key are accepted.
     #[test]
     fn the_elasticsearch_kind_is_offered_with_its_port_and_labels() {
-        let (mut form, ctx) = open(profile("", "acerta", Environment::Dev));
+        let (mut form, ctx) = open(profile("", "example", Environment::Dev));
         pick_kind(&mut form, &ctx, MSSQL, ELASTIC);
         assert_eq!(form.profile.kind, Kind::Elastic);
         assert_eq!(form.profile.cfg.port, 9200);
@@ -1052,7 +1052,7 @@ mod tests {
             "the picked colour"
         );
 
-        let (mut form, ctx) = open(saved(2, "acerta"));
+        let (mut form, ctx) = open(saved(2, "example"));
         let (_, shapes) = frame(&mut form, &ctx, []);
         assert!(
             framed_in(&shapes, environment_color(Environment::Acceptance)),
@@ -1063,7 +1063,7 @@ mod tests {
     // a Save that rebuilds the profile field by field drops the colour the picker set.
     #[test]
     fn a_picked_colour_is_saved_with_the_profile() {
-        let stored = saved(1, "acerta");
+        let stored = saved(1, "example");
         let (mut form, ctx) = open(stored.clone());
         form.profile.color = Some([0x12, 0x34, 0x56]);
         assert_eq!(
@@ -1081,7 +1081,7 @@ mod tests {
     // a field rebuilt from the profile every frame throws away what the user typed into it.
     #[test]
     fn what_is_typed_into_the_database_field_is_saved() {
-        let stored = saved(1, "acerta");
+        let stored = saved(1, "example");
         let (mut form, ctx) = open(stored);
         type_in(&mut form, &ctx, "the login's default", "sales");
         let (_, shapes) = frame(&mut form, &ctx, []);
@@ -1145,7 +1145,7 @@ mod tests {
     // a picker whose change is never read leaves the pill, and the saved profile, on the old colour.
     #[test]
     fn the_colour_picker_writes_its_colour_into_the_profile() {
-        let (mut form, ctx) = open(saved(1, "acerta"));
+        let (mut form, ctx) = open(saved(1, "example"));
         assert_eq!(form.profile.color, None, "an untouched swatch");
 
         let (_, shapes) = frame(&mut form, &ctx, []);

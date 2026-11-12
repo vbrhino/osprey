@@ -156,6 +156,7 @@ impl App {
             cancelling: false,
             health: None,
             health_poll: HealthPoll::default(),
+            session_set: Default::default(),
         });
         profile_id
     }

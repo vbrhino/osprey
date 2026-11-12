@@ -6,7 +6,7 @@ use crate::model::sort::{sort_order, value_kind};
 use crate::ui::session::Status;
 use crate::ui::tabs::Tab;
 
-use super::{App, ResultsTab, set_of};
+use super::{App, ResultsTab, filter, set_of};
 
 /// What the app waits a sort thread for: the tab and the result tab its header was clicked in, the
 /// query those rows came from, and the column and direction they were asked to be ordered in.
@@ -115,15 +115,8 @@ impl App {
     /// was computed for this very set — a tab keeps one order, so the app remembers which of its
     /// sets the permutation belongs to.
     fn sorted_of(&mut self, slot: ResultsTab) -> Option<(usize, bool)> {
-        let (tab_id, sorted_slot) = self.sorted_slot?;
-        let tab = self.tabs.active();
-        (tab.id == tab_id && sorted_slot == slot)
-            .then(|| {
-                tab.order
-                    .as_ref()
-                    .map(|&(col, descending, _)| (col, descending))
-            })
-            .flatten()
+        local_sort(self.tabs.active(), self.sorted_slot, slot)
+            .map(|&(col, descending, _)| (col, descending))
     }
 
     /// Files the row order a thread found on the tab and set that asked for it. An answer for an
@@ -144,15 +137,27 @@ impl App {
     }
 }
 
-/// The row order to draw `slot` of `tab` with: the tab's permutation, and only while it was
-/// computed for that set.
-pub(super) fn order_of(
+/// The row order to draw `slot` of `tab` with: the rows its filter kept, in the order they were
+/// filtered in, else the tab's permutation, and only while it was computed for that set.
+pub(super) fn order_of<'a>(
+    tab: &'a Tab,
+    sorted_slot: Option<(u64, ResultsTab)>,
+    filtered: Option<&'a filter::Answer>,
+    slot: ResultsTab,
+) -> Option<&'a [u32]> {
+    filter::order_in(tab, sorted_slot, filtered, slot)
+        .or_else(|| local_sort(tab, sorted_slot, slot).map(|(_, _, order)| order.as_slice()))
+}
+
+/// The local sort of `tab`: column, direction and permutation, and only while it was computed for
+/// the set in `slot`.
+pub(super) fn local_sort(
     tab: &Tab,
     sorted_slot: Option<(u64, ResultsTab)>,
     slot: ResultsTab,
-) -> Option<&[u32]> {
+) -> Option<&(usize, bool, Vec<u32>)> {
     (sorted_slot == Some((tab.id, slot)))
-        .then(|| tab.order.as_ref().map(|(_, _, order)| order.as_slice()))
+        .then_some(tab.order.as_ref())
         .flatten()
 }
 

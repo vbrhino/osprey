@@ -416,7 +416,7 @@ fn object_insert(object: &CatalogObject) -> String {
 }
 
 /// What the popup shows in an object candidate's detail column.
-fn kind_name(kind: ObjectKind) -> &'static str {
+pub(crate) fn kind_name(kind: ObjectKind) -> &'static str {
     match kind {
         ObjectKind::Table => "table",
         ObjectKind::View => "view",

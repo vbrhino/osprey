@@ -27,7 +27,7 @@ As a user who exports money and binary data, I want exact values, so that export
 
 ## Acceptance criteria
 
-- [ ] test: `922337203685477.5807` money renders exactly
+- [ ] test: money renders from the driver value rounded to 4 decimals (exact for |x| < 9×10^11; tiberius decodes money to f64 before the app sees it); a test with `123456789.1234` renders exactly
 - [ ] test: a 3 000-byte varbinary exports in full
 - [ ] test: `1e300` renders as `1e300`
 
@@ -43,3 +43,5 @@ As a user who exports money and binary data, I want exact values, so that export
 - 2026-11-11 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-11 22:48 kanban-flow: implement on sonnet
+- 2026-11-11 22:50 kanban-flow: STOPPED for the overseer: implement ended rc=4 (blocked)
+- 2026-11-12 overseer: block accepted; money criterion narrowed (tiberius decodes money to f64); back to implement.

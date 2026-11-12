@@ -5,8 +5,10 @@ use std::collections::HashMap;
 use egui::RichText;
 
 use crate::db::protocol::Command;
+use crate::engine::Kind;
 use crate::store::profiles::{Environment, Profile};
 use crate::ui::conn_tree;
+use crate::ui::details_view::{Details, show_details};
 use crate::ui::filter_bar::{FilterBarAction, show_filter_bar};
 use crate::ui::grid::{GridAction, GridView, column_widths, show_grid};
 use crate::ui::health_widget::show_health;
@@ -19,8 +21,10 @@ use crate::ui::tabs::Tab;
 use crate::ui::theme;
 
 use super::now_ms;
+use super::plan_ai::EXPLAIN_WITH_AI;
+use super::plan_file::OPEN_PLAN;
 use super::run::TAB_GONE;
-use super::sort::order_of;
+use super::sort::{local_sort, order_of};
 use super::{App, Asked, ResultsTab, Side, link_id, set_of, slot_count, slot_index};
 
 /// Rows of a result set sampled once for its column widths.
@@ -73,11 +77,20 @@ pub(super) const AI_TAB: &str = "AI";
 /// Toggle in the editor bar that lets the next run write on a read-only connection.
 pub(super) const OVERRIDE: &str = "Allow writes for next run";
 
+/// Toggle in the editor bar that profiles the searches of an Elasticsearch run.
+pub(super) const PROFILE: &str = "Profile";
+
 /// Button that asks the DB thread to stop the query it is running.
 pub(super) const CANCEL: &str = "Cancel";
 
+/// The label of the button that starts the memory analysis of a Redis connection.
+pub(super) const ANALYSE: &str = "Analyse";
+
 /// Tab of the results area that shows the execution plans of the query.
 pub(super) const PLAN_TAB: &str = "Plan";
+
+/// Label of the tab that shows the details of a table.
+const DETAILS_TAB: &str = "Details";
 
 /// What the status line says about a query whose cancel the DB thread has not answered yet.
 pub(super) const CANCELLING: &str = "cancelling…";
@@ -95,8 +108,10 @@ impl App {
         self.tab = ResultsTab::Set(0);
         self.widths.clear();
         self.cell.clear();
+        self.extent.clear();
         self.query_sql = None;
         self.plan_error = None;
+        self.plan_compare = None;
         self.editor_text.clone_from(&self.tabs.active().editor.text);
     }
     /// A buffer the user changed since the last frame is a hand edit: the tab stops browsing its
@@ -133,6 +148,9 @@ impl App {
         if !tab.plans.is_empty() {
             slots.push((ResultsTab::Plan, PLAN_TAB.to_owned()));
         }
+        if tab.table.is_some() {
+            slots.push((ResultsTab::Details, DETAILS_TAB.to_owned()));
+        }
         slots
     }
     /// Samples the widths of the set in `slot` on the first frame it has rows and keeps them after
@@ -157,6 +175,18 @@ impl App {
             MIN_SAMPLED_WIDTH,
             MAX_SAMPLED_WIDTH,
         );
+    }
+
+    /// The menu bar: File, with the entry that opens a plan file.
+    pub(super) fn show_menu(&mut self, ui: &mut egui::Ui) {
+        egui::MenuBar::new().ui(ui, |ui| {
+            ui.menu_button("File", |ui| {
+                if ui.button(OPEN_PLAN).clicked() {
+                    ui.close();
+                    self.open_plan_dialog();
+                }
+            });
+        });
     }
     /// The bar of an open connection: where it is — the environment as a pill in the profile's
     /// colour, the profile, the database its queries run in — whether it may write, what the server
@@ -208,6 +238,8 @@ impl App {
         let pill = (!link.health_poll.failed)
             .then_some(link.health.as_ref())
             .flatten();
+        let redis = link.kind() == Kind::Redis;
+        let mut analyse = false;
         let mut disconnect = false;
         let mut toggle_writes = false;
         let mut settings = false;
@@ -245,6 +277,7 @@ impl App {
                         }
                         settings = theme::icon_button(ui, SETTINGS, SETTINGS_NAME).clicked();
                         disconnect = ui.button("Disconnect").clicked();
+                        analyse = redis && ui.button(ANALYSE).clicked();
                         ui.label(RichText::new(server).weak());
                     });
                 });
@@ -271,6 +304,9 @@ impl App {
         if settings {
             self.settings_open = true;
         }
+        if analyse {
+            self.analyse();
+        }
         if disconnect {
             self.disconnect();
         }
@@ -283,10 +319,14 @@ impl App {
         };
         let read_only = link.profile.cfg.read_only;
         let running = link.session.is_running();
-        if !read_only && !running {
+        let elastic = link.kind() == Kind::Elastic;
+        if !read_only && !running && !elastic {
             return;
         }
         ui.horizontal(|ui| {
+            if elastic {
+                ui.checkbox(&mut self.profile_search, PROFILE);
+            }
             if read_only && let Some(link) = self.active_link_mut() {
                 ui.checkbox(&mut link.override_on, OVERRIDE);
             }
@@ -476,6 +516,16 @@ impl App {
 
         if let Some(slot) = chosen {
             self.tab = slot;
+            let tab = self.tabs.active();
+            if slot == ResultsTab::Details && matches!(tab.details, Some(Details::Failed(_))) {
+                tab.details = None;
+            }
+        }
+        if self.tab == ResultsTab::Details && self.tabs.active().table.is_none() {
+            self.tab = ResultsTab::Set(0);
+        }
+        if self.tab == ResultsTab::Details {
+            self.load_details();
         }
         if let Some(index) = unpinned {
             self.tabs.active().pinned.remove(index);
@@ -485,18 +535,41 @@ impl App {
             let sets = self.tabs.active().sets.len();
             self.widths.truncate(sets);
             self.cell.truncate(sets);
+            self.extent.truncate(sets);
         }
         if let Some(index) = pin {
             self.tabs.pin(index);
         }
         ui.separator();
 
+        self.open_filter_on_shortcut(ui);
+        self.show_filter_box(ui);
+        self.sync_filter(ui.ctx());
         match self.tab {
+            ResultsTab::Plan if self.plan_compare.is_some() => self.show_compare(ui),
             ResultsTab::Plan => {
-                for plan in &self.tabs.active().plans {
+                let mut explain = None;
+                for (index, plan) in self.tabs.active().plans.iter().enumerate() {
                     show_plan(ui, plan);
+                    if ui.button(EXPLAIN_WITH_AI).clicked() {
+                        explain = Some(index);
+                    }
+                }
+                if let Some(plan) =
+                    explain.and_then(|index| self.tabs.active().plans.get(index).cloned())
+                {
+                    self.explain_plan_with_ai(&plan);
                 }
             }
+            ResultsTab::Details => match &self.tabs.active().details {
+                Some(Details::Ready(details)) => show_details(ui, details),
+                Some(Details::Failed(message)) => {
+                    ui.colored_label(ui.visuals().error_fg_color, message);
+                }
+                Some(Details::Loading(_)) | None => {
+                    ui.spinner();
+                }
+            },
             ResultsTab::Set(_) | ResultsTab::Pinned(_) => self.show_slot(ui, self.tab),
         }
     }
@@ -551,6 +624,7 @@ impl App {
         let index = slot_index(self.tabs.active(), slot);
         let slots = slot_count(self.tabs.active());
         self.cell.resize(slots, None);
+        self.extent.resize(slots, None);
 
         let tab: &Tab = self.tabs.active();
         let Some(set) = set_of(tab, slot) else {
@@ -570,14 +644,11 @@ impl App {
         };
         // the arrow in a header marks the order these rows are drawn in: a table or index tab's
         // comes from its query, a free query tab's from the order this set was sorted into.
-        let order = order_of(tab, self.sorted_slot, slot);
-        let sorted = match order {
-            Some(_) => tab
-                .order
-                .as_ref()
-                .map(|&(column, descending, _)| (column, descending)),
-            None => tab
-                .table
+        let order = order_of(tab, self.sorted_slot, self.filtered.as_ref(), slot);
+        let local = local_sort(tab, self.sorted_slot, slot)
+            .map(|&(column, descending, _)| (column, descending));
+        let sorted = local.or_else(|| {
+            tab.table
                 .as_ref()
                 .and_then(|table| table.order.as_ref())
                 .or_else(|| tab.index.as_ref().and_then(|query| query.order.as_ref()))
@@ -586,8 +657,8 @@ impl App {
                         .iter()
                         .position(|held| held.name.eq_ignore_ascii_case(column))
                         .map(|column| (column, *descending))
-                }),
-        };
+                })
+        });
         let (cell, asked) = show_grid(
             ui,
             set,
@@ -597,12 +668,14 @@ impl App {
                 order,
                 sorted,
                 filterable: tab.table.is_some() || tab.index.is_some(),
+                extent: self.extent[index],
             },
         );
         self.cell[index] = cell;
         if let Some(asked) = asked {
             self.apply_grid_action(ui.ctx(), slot, asked);
         }
+        self.track_aggregate(ui.ctx(), slot);
     }
     /// What a click in the grid asks for: on a table or index tab a header cycles its query's order
     /// and runs it again, on a tab whose text is typed by hand a header sorts the rows the tab
@@ -629,6 +702,14 @@ impl App {
                         self.add_column_filter(&column, &type_name);
                     }
                 }
+            }
+            GridAction::CopyAs { kind, col } => self.copy_set_as(ctx, kind, col),
+            GridAction::Extend(corner) => {
+                let index = slot_index(self.tabs.active(), slot);
+                if self.extent.len() <= index {
+                    self.extent.resize(index + 1, None);
+                }
+                self.extent[index] = corner;
             }
             GridAction::FilterValue { col, row, exclude } => {
                 if let Some((column, type_name, value)) = self.cell_of(slot, row, col) {
@@ -709,6 +790,12 @@ impl App {
             ui.colored_label(color, error);
         }
         self.show_export_status(ui);
+        if let Some(text) = self.aggregate_text() {
+            ui.label(text);
+        }
+        if let Some(chip) = self.active_link().and_then(|link| link.session_set.chip()) {
+            ui.colored_label(ui.visuals().warn_fg_color, chip);
+        }
 
         let status = self.query_status();
         let failed = matches!(status, Status::Failed(_));

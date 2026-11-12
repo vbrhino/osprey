@@ -119,7 +119,7 @@ fn rows_of(app: &mut App, events: &Sender<Event>, set: ResultSet) {
 /// A connected app on a table tab for `dbo.Invoice`: its first run answered, its rows on screen,
 /// and its `Execute` taken off the channel, so what a test reads from `sent` next is what the tab
 /// did afterwards.
-fn table_tab(app: &mut App, sent: &Receiver<Command>, events: &Sender<Event>) {
+pub(super) fn table_tab(app: &mut App, sent: &Receiver<Command>, events: &Sender<Event>) {
     connect_to(app, "example.test", "shop");
     app.apply_explorer_action(
         APP_PROFILE,

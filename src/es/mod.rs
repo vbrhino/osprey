@@ -3,6 +3,7 @@
 pub mod console;
 pub mod health;
 pub mod index_query;
+pub mod profile;
 pub mod protocol;
 pub mod readonly;
 pub mod reply;

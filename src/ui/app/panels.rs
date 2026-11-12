@@ -242,11 +242,17 @@ impl App {
     /// cursor egui keeps for the buffer is remembered with it, because that is where a name from the
     /// search goes.
     pub(super) fn show_editor(&mut self, ui: &mut egui::Ui) -> Option<EditorAction> {
-        if ui
-            .ctx()
-            .input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::T))
-        {
+        let (add, close) = ui.ctx().input_mut(|input| {
+            (
+                input.consume_key(egui::Modifiers::COMMAND, egui::Key::T),
+                input.consume_key(egui::Modifiers::COMMAND, egui::Key::W),
+            )
+        });
+        if add {
             self.tabs.add();
+        }
+        if close {
+            self.tabs.close_active();
         }
         let Self { tabs, profiles, .. } = self;
         let profiles: &[Profile] = profiles;
@@ -332,6 +338,7 @@ impl App {
     ) {
         self.definition_id += 1;
         self.definition_title = Some(object.to_owned());
+        self.definition_find = None;
         self.definition_error = None;
         self.send_to(
             profile_id,
@@ -352,6 +359,26 @@ impl App {
         if let Some(title) = self.definition_title.take() {
             tab.title = title;
         }
+        let at = self
+            .definition_find
+            .take()
+            .and_then(|term| find_ignoring_case(&text, &term));
         tab.editor.set_text(text);
+        if let Some(index) = at {
+            tab.editor.reveal(index);
+        }
     }
+}
+
+/// The character index of the first place `term` occurs in `text`, ignoring case.
+pub(super) fn find_ignoring_case(text: &str, term: &str) -> Option<usize> {
+    let fold = |letter: char| letter.to_lowercase().next().unwrap_or(letter);
+    let term: Vec<char> = term.chars().map(fold).collect();
+    if term.is_empty() {
+        return None;
+    }
+    let letters: Vec<char> = text.chars().map(fold).collect();
+    letters
+        .windows(term.len())
+        .position(|window| window == term.as_slice())
 }

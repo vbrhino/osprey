@@ -21,7 +21,7 @@ use crate::model::cell::write_cell;
 use crate::model::result::{CapacityError, ColumnMeta};
 use crate::sql::batch::split_batches;
 use crate::sql::lex::{TokenKind, tokenize};
-use crate::sql::readonly::{Refused, check_read_only};
+use crate::sql::readonly::check_read_only;
 
 /// How long one connect attempt may take before the UI is told it timed out.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -29,8 +29,16 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const CANCEL_POLL: Duration = Duration::from_millis(50);
 /// What the UI is told about a query it cancelled itself.
 const CANCELLED: &str = "cancelled";
-/// What a failed query adds when its connection did not survive the failure.
-const LOST: &str = "the connection was lost";
+/// What a failed command adds when its connection did not survive the failure.
+const LOST: &str = "the connection was lost, reconnecting on the next run";
+/// What a command says when the lost connection it needed could not reopen, ahead of the reason.
+const RECONNECT_FAILED: &str = "reconnecting failed";
+/// What the UI is told about a connect the server never answered.
+const CONNECT_TIMED_OUT: &str = "connect timeout";
+/// What a health poll says while the connection waits to be reopened by the next run.
+const HEALTH_LOST: &str = "the connection was lost";
+/// Asks a connection whose fixed read failed whether it still answers.
+const ALIVE_QUERY: &str = "SELECT 1";
 /// Opens the backstop transaction a read-only connection runs its batches in.
 const BEGIN_TRANSACTION: &str = "BEGIN TRANSACTION";
 /// Closes that transaction again, undoing whatever the batches did to it.
@@ -125,14 +133,14 @@ fn run(
         }
     };
 
-    let mut connection = None;
+    let mut slot = Slot::Closed;
     while let Ok(cmd) = cmd_rx.recv() {
         let uplink = Uplink {
             events: &evt_tx,
             notify: &notify,
             cancel: &cancel,
         };
-        if !runtime.block_on(handle(cmd, &mut connection, uplink, connect_timeout)) {
+        if !runtime.block_on(handle(cmd, &mut slot, uplink, connect_timeout)) {
             break;
         }
     }
@@ -165,20 +173,249 @@ struct Connection {
     config: ConnConfig,
     /// `None` until the server has answered the context query on this connection.
     context: Option<DbKey>,
+    /// The second connection the fixed reads of the explorer, the catalog and the health report run
+    /// on, so a session option the user set (`ROWCOUNT`, `SHOWPLAN_*`, `TEXTSIZE`) cannot bend them.
+    reader: Option<Reader>,
+}
+
+/// The connection of the fixed reads and the database it last switched into.
+struct Reader {
+    client: Client<Compat<TcpStream>>,
+    database: Option<String>,
+}
+
+/// What the DB thread holds between two commands.
+enum Slot {
+    /// No connection: none was opened, the UI closed it, or it could not reopen.
+    Closed,
+    /// A connection commands run on.
+    Open(Box<Connection>),
+    /// A connection whose socket broke: its settings and last known database, which the next
+    /// command that needs the server reopens it with.
+    Lost {
+        config: ConnConfig,
+        context: Option<DbKey>,
+    },
+}
+
+impl Slot {
+    /// The open connection, if there is one.
+    fn open(&mut self) -> Option<&mut Connection> {
+        match self {
+            Slot::Open(connection) => Some(connection.as_mut()),
+            Slot::Closed | Slot::Lost { .. } => None,
+        }
+    }
+
+    /// The open connection taken out of the slot, which is left closed.
+    fn take(&mut self) -> Option<Connection> {
+        match std::mem::replace(self, Slot::Closed) {
+            Slot::Open(connection) => Some(*connection),
+            other => {
+                *self = other;
+                None
+            }
+        }
+    }
+
+    /// Marks the connection lost, keeping what reopening it takes; its client and socket are dropped.
+    fn lose(&mut self, connection: Connection) {
+        *self = Slot::Lost {
+            config: connection.config,
+            context: connection.context,
+        };
+    }
+}
+
+/// How a command finds its connection after a reopen of a lost one was tried.
+enum Revived {
+    /// The slot holds an open connection, or none that the command could reopen.
+    Ready,
+    /// Reopening failed for this reason; the slot is closed.
+    Failed(String),
+    /// The UI went away; the DB thread ends.
+    Gone,
+}
+
+/// Whether `cmd` reopens a lost connection before it runs. A health poll is not the user asking for
+/// the server: it may not reopen a connection the user is not using, nor close it while the network
+/// is still down.
+fn reopens(cmd: &Command) -> bool {
+    !matches!(
+        cmd,
+        Command::Connect(_) | Command::Health | Command::Disconnect | Command::Shutdown
+    )
+}
+
+/// The event `cmd` fails with, carrying `message`; `None` for a command that does not reopen a lost
+/// connection.
+fn failure_of(cmd: &Command, message: String) -> Option<Event> {
+    match cmd {
+        Command::Execute { query_id, .. } | Command::Explain { query_id, .. } => {
+            Some(Event::QueryFailed {
+                query_id: *query_id,
+                message,
+            })
+        }
+        Command::Explore { request_id, node } => Some(Event::ExploreFailed {
+            request_id: *request_id,
+            node: node.clone(),
+            message,
+        }),
+        Command::Definition { request_id, .. } => Some(Event::DefinitionFailed {
+            request_id: *request_id,
+            message,
+        }),
+        Command::TableDetails { request_id, .. } => Some(Event::TableDetailsFailed {
+            request_id: *request_id,
+            message,
+        }),
+        Command::Search {
+            request_id,
+            database,
+            ..
+        } => Some(Event::SearchFailed {
+            request_id: *request_id,
+            database: database.clone(),
+            message,
+        }),
+        Command::UseDatabase(database) | Command::LoadCatalog { database } => {
+            Some(Event::UseFailed {
+                database: database.clone(),
+                message,
+            })
+        }
+        Command::Connect(_) | Command::Health | Command::Disconnect | Command::Shutdown => None,
+    }
+}
+
+/// Reopens a lost connection once, with the settings it was opened with, back in the database it was
+/// in. The UI is told `Connected`, which reloads its tree, then the database it is in. A reopen
+/// that fails leaves the slot closed and its reason with the caller.
+async fn revive(slot: &mut Slot, connect_timeout: Duration, uplink: Uplink<'_>) -> Revived {
+    let lost = std::mem::replace(slot, Slot::Closed);
+    let Slot::Lost { config, context } = lost else {
+        *slot = lost;
+        return Revived::Ready;
+    };
+    let database = context.map(|key| key.database);
+    let (mut reopened, server) = match reopen(config, database.as_deref(), connect_timeout).await {
+        Ok(reopened) => reopened,
+        Err(reason) => return Revived::Failed(reason),
+    };
+    if !uplink.send(Event::Connected { server }) {
+        return Revived::Gone;
+    }
+    // `Connected` makes the UI forget the confirm-before-write settings of the database it was in;
+    // the context it is told after it reads them back, so it is told even when nothing moved.
+    let kept = report_context(&mut reopened, uplink).await;
+    *slot = Slot::Open(Box::new(reopened));
+    if kept { Revived::Ready } else { Revived::Gone }
+}
+
+/// `message`, the failure of a fixed read on the open connection, after a look at whether that
+/// connection survived it. The reads of the catalog and the health report fail as text, which says
+/// nothing of the socket; a client whose socket broke would fail every later command, so one round
+/// trip asks, and a connection that did not answer it is marked lost.
+async fn checked(slot: &mut Slot, message: String) -> String {
+    let Some(mut connection) = slot.take() else {
+        return message;
+    };
+    match drain(&mut connection.client, ALIVE_QUERY).await {
+        Err(error) if loses_connection(&error) => {
+            slot.lose(connection);
+            format!("{message}; {LOST}")
+        }
+        _ => {
+            *slot = Slot::Open(Box::new(connection));
+            message
+        }
+    }
+}
+
+/// The connection of the fixed reads, opened on first use and moved into the database the main
+/// connection is in, so reads that follow the current database see what the user sees.
+async fn reader(connection: &mut Connection) -> Result<&mut Client<Compat<TcpStream>>, String> {
+    if connection.reader.is_none() {
+        let (client, _) = connect(&connection.config)
+            .await
+            .map_err(|error| error.to_string())?;
+        connection.reader = Some(Reader {
+            client,
+            database: None,
+        });
+    }
+    let wanted = connection.context.as_ref().map(|key| key.database.as_str());
+    let Some(reader) = connection.reader.as_mut() else {
+        return Err("the reading connection is not open".to_owned());
+    };
+    if let Some(database) = wanted
+        && reader.database.as_deref() != Some(database)
+    {
+        let batch = format!("USE {}", quote_ident(database));
+        drain(&mut reader.client, &batch)
+            .await
+            .map_err(|error| error.to_string())?;
+        reader.database = Some(database.to_owned());
+    }
+    Ok(&mut reader.client)
+}
+
+/// Drops the reading connection after a failed read, so the next read opens a fresh one.
+fn forget_failed_reader<T>(connection: &mut Connection, read: &Result<T, String>) {
+    if read.is_err() {
+        connection.reader = None;
+    }
+}
+
+/// Opens a connection with `config` and `USE`s into `database`; the server's version line comes
+/// with it. A database it cannot open is no failure of the connection: the context query that
+/// follows names the one it landed in.
+async fn reopen(
+    config: ConnConfig,
+    database: Option<&str>,
+    connect_timeout: Duration,
+) -> Result<(Connection, String), String> {
+    let (client, server) = match timeout(connect_timeout, connect(&config)).await {
+        Ok(Ok(opened)) => opened,
+        Ok(Err(error)) => return Err(error.to_string()),
+        Err(_) => return Err(CONNECT_TIMED_OUT.to_owned()),
+    };
+    let mut connection = Connection {
+        client,
+        config,
+        context: None,
+        reader: None,
+    };
+    if let Some(database) = database {
+        let _ = use_database(&mut connection, database).await;
+    }
+    Ok((connection, server))
 }
 
 /// Handles one command; false means the UI dropped its receiver and the thread should end.
 async fn handle(
     cmd: Command,
-    connection: &mut Option<Connection>,
+    slot: &mut Slot,
     uplink: Uplink<'_>,
     connect_timeout: Duration,
 ) -> bool {
+    if reopens(&cmd) {
+        match revive(slot, connect_timeout, uplink).await {
+            Revived::Ready => {}
+            Revived::Gone => return false,
+            Revived::Failed(reason) => {
+                let message = format!("{RECONNECT_FAILED}: {reason}");
+                return failure_of(&cmd, message).is_none_or(|failed| uplink.send(failed))
+                    && uplink.send(Event::Disconnected);
+            }
+        }
+    }
     match cmd {
         // A connect replaces the connection it follows, so a failed one leaves nothing behind that
         // the UI, which was told it failed, could still run a query on.
         Command::Connect(cfg) => {
-            *connection = None;
+            *slot = Slot::Closed;
             match timeout(connect_timeout, connect(&cfg)).await {
                 Ok(Ok((client, server))) => {
                     if !uplink.send(Event::Connected { server }) {
@@ -188,16 +425,17 @@ async fn handle(
                         client,
                         config: cfg,
                         context: None,
+                        reader: None,
                     };
                     let kept = report_context(&mut opened, uplink).await;
-                    *connection = Some(opened);
+                    *slot = Slot::Open(Box::new(opened));
                     kept
                 }
                 Ok(Err(e)) => uplink.send(Event::ConnectFailed {
                     message: e.to_string(),
                 }),
                 Err(_) => uplink.send(Event::ConnectFailed {
-                    message: "connect timeout".to_owned(),
+                    message: CONNECT_TIMED_OUT.to_owned(),
                 }),
             }
         }
@@ -208,11 +446,11 @@ async fn handle(
         } => {
             // The single-use override: for this command alone the gate and the backstop transaction
             // stay closed, whatever the connection itself allows.
-            let guarded = connection
-                .as_ref()
+            let guarded = slot
+                .open()
                 .is_some_and(|open| open.config.read_only && !allow_write);
             query(
-                connection,
+                slot,
                 query_id,
                 sql,
                 guarded,
@@ -230,35 +468,29 @@ async fn handle(
             sql,
             actual,
         } => {
-            let guarded = connection
-                .as_ref()
-                .is_some_and(|open| open.config.read_only);
+            let guarded = slot.open().is_some_and(|open| open.config.read_only);
             let plans = if actual {
                 Plans::Actual
             } else {
                 Plans::Estimated
             };
-            query(
-                connection,
-                query_id,
-                sql,
-                guarded,
-                plans,
-                connect_timeout,
-                uplink,
-            )
-            .await
+            query(slot, query_id, sql, guarded, plans, connect_timeout, uplink).await
         }
         // No context query after it: the explorer reads databases other than the current one, and
         // the UI would reload its history and favorites over a database nothing moved to.
-        Command::Explore { request_id, node } => match connection.as_mut() {
+        Command::Explore { request_id, node } => match slot.open() {
             None => uplink.send(Event::ExploreFailed {
                 request_id,
                 node,
                 message: "not connected".to_owned(),
             }),
             Some(connection) => {
-                let answer = match catalog::children(&mut connection.client, &node).await {
+                let listed = match reader(connection).await {
+                    Ok(client) => catalog::children(client, &node).await,
+                    Err(message) => Err(message),
+                };
+                forget_failed_reader(connection, &listed);
+                let answer = match listed {
                     Ok(items) => Event::Explored {
                         request_id,
                         node,
@@ -267,23 +499,38 @@ async fn handle(
                     Err(message) => Event::ExploreFailed {
                         request_id,
                         node,
-                        message,
+                        message: checked(slot, message).await,
                     },
                 };
                 uplink.send(answer)
             }
         },
-        Command::UseDatabase(database) => match connection.as_mut() {
+        Command::UseDatabase(database) => match slot.take() {
             None => uplink.send(Event::UseFailed {
                 database,
                 message: "not connected".to_owned(),
             }),
-            Some(connection) => {
-                if let Err(message) = use_database(connection, &database).await {
-                    return uplink.send(Event::UseFailed { database, message });
+            Some(mut connection) => match use_database(&mut connection, &database).await {
+                Ok(()) => {
+                    let kept = report_context(&mut connection, uplink).await;
+                    *slot = Slot::Open(Box::new(connection));
+                    kept
                 }
-                report_context(connection, uplink).await
-            }
+                Err(error) if loses_connection(&error) => {
+                    slot.lose(connection);
+                    uplink.send(Event::UseFailed {
+                        database,
+                        message: format!("{error}; {LOST}"),
+                    })
+                }
+                Err(error) => {
+                    *slot = Slot::Open(Box::new(connection));
+                    uplink.send(Event::UseFailed {
+                        database,
+                        message: error.to_string(),
+                    })
+                }
+            },
         },
         // No context query after either of these: both read a database named in the command, with
         // every name in the query qualified to it, so the session never moves.
@@ -292,47 +539,126 @@ async fn handle(
             database,
             schema,
             object,
-        } => match connection.as_mut() {
+        } => match slot.open() {
             None => uplink.send(Event::DefinitionFailed {
                 request_id,
                 message: "not connected".to_owned(),
             }),
             Some(connection) => {
-                let answer =
-                    match catalog::definition(&mut connection.client, &database, &schema, &object)
-                        .await
-                    {
-                        Ok(text) => Event::Definition { request_id, text },
-                        Err(message) => Event::DefinitionFailed {
-                            request_id,
-                            message,
-                        },
-                    };
+                let read = match reader(connection).await {
+                    Ok(client) => catalog::definition(client, &database, &schema, &object).await,
+                    Err(message) => Err(message),
+                };
+                forget_failed_reader(connection, &read);
+                let answer = match read {
+                    Ok(text) => Event::Definition { request_id, text },
+                    Err(message) => Event::DefinitionFailed {
+                        request_id,
+                        message: checked(slot, message).await,
+                    },
+                };
                 uplink.send(answer)
+            }
+        },
+        Command::TableDetails {
+            request_id,
+            database,
+            schema,
+            table,
+        } => match slot.open() {
+            None => uplink.send(Event::TableDetailsFailed {
+                request_id,
+                message: "not connected".to_owned(),
+            }),
+            Some(connection) => {
+                let read = match reader(connection).await {
+                    Ok(client) => catalog::table_details(client, &database, &schema, &table).await,
+                    Err(message) => Err(message),
+                };
+                forget_failed_reader(connection, &read);
+                let answer = match read {
+                    Ok(details) => Event::TableDetails {
+                        request_id,
+                        details: Box::new(details),
+                    },
+                    Err(message) => Event::TableDetailsFailed {
+                        request_id,
+                        message: checked(slot, message).await,
+                    },
+                };
+                uplink.send(answer)
+            }
+        },
+        Command::Search {
+            request_id,
+            database,
+            term,
+        } => match slot.open() {
+            None => uplink.send(Event::SearchFailed {
+                request_id,
+                database,
+                message: "not connected".to_owned(),
+            }),
+            Some(connection) => {
+                let read = match reader(connection).await {
+                    Ok(client) => catalog::search(client, &database, &term).await,
+                    Err(message) => Err(message),
+                };
+                forget_failed_reader(connection, &read);
+                uplink.send(match read {
+                    Ok(hits) => Event::SearchHits {
+                        request_id,
+                        database,
+                        hits,
+                    },
+                    Err(message) => Event::SearchFailed {
+                        request_id,
+                        database,
+                        message: checked(slot, message).await,
+                    },
+                })
             }
         },
         // A catalog that could not be read has no event of its own to fail with; `UseFailed` is what
         // the status line shows for a database this connection cannot read.
-        Command::LoadCatalog { database } => match connection.as_mut() {
+        Command::LoadCatalog { database } => match slot.open() {
             None => uplink.send(Event::UseFailed {
                 database,
                 message: "not connected".to_owned(),
             }),
-            Some(connection) => match catalog::catalog(&mut connection.client, &database).await {
-                Ok(objects) => uplink.send(Event::Catalog { database, objects }),
-                Err(message) => uplink.send(Event::UseFailed { database, message }),
-            },
+            Some(connection) => {
+                let read = match reader(connection).await {
+                    Ok(client) => catalog::catalog(client, &database).await,
+                    Err(message) => Err(message),
+                };
+                forget_failed_reader(connection, &read);
+                match read {
+                    Ok(objects) => uplink.send(Event::Catalog { database, objects }),
+                    Err(message) => {
+                        let message = checked(slot, message).await;
+                        uplink.send(Event::UseFailed { database, message })
+                    }
+                }
+            }
         },
         // Fixed reads like the catalog queries: outside the read-only gate, no context query after.
-        Command::Health => match connection.as_mut() {
-            None => uplink.send(Event::HealthFailed("not connected".to_owned())),
-            Some(connection) => uplink.send(match health::read(&mut connection.client).await {
-                Ok(health) => Event::Health(health),
-                Err(message) => Event::HealthFailed(message),
-            }),
+        Command::Health => match slot {
+            Slot::Closed => uplink.send(Event::HealthFailed("not connected".to_owned())),
+            Slot::Lost { .. } => uplink.send(Event::HealthFailed(HEALTH_LOST.to_owned())),
+            Slot::Open(connection) => {
+                let read = match reader(connection).await {
+                    Ok(client) => health::read(client).await,
+                    Err(message) => Err(message),
+                };
+                forget_failed_reader(connection, &read);
+                uplink.send(match read {
+                    Ok(health) => Event::Health(health),
+                    Err(message) => Event::HealthFailed(checked(slot, message).await),
+                })
+            }
         },
         Command::Disconnect => {
-            *connection = None;
+            *slot = Slot::Closed;
             uplink.send(Event::Disconnected)
         }
         Command::Shutdown => false,
@@ -343,7 +669,7 @@ async fn handle(
 /// `guarded`, and reports how it ended; false means the UI dropped its receiver. `plans` asks the
 /// server for the plan of the script, estimated or of a real run.
 async fn query(
-    connection: &mut Option<Connection>,
+    slot: &mut Slot,
     query_id: u64,
     sql: String,
     guarded: bool,
@@ -355,7 +681,7 @@ async fn query(
     uplink.cancel.store(false, Ordering::Relaxed);
     // The connection is held out of its slot for the length of its query: a cancel hands it to the
     // reconnect, which may leave the UI without one.
-    let Some(mut open) = connection.take() else {
+    let Some(mut open) = slot.take() else {
         return uplink.send(Event::QueryFailed {
             query_id,
             message: "not connected".to_owned(),
@@ -363,48 +689,54 @@ async fn query(
     };
     // Refused before a single byte of the script goes out: a batch that ran already wrote. An
     // estimated plan is not a run, so the gate is not asked about it — except in a script that
-    // changes the plan request itself, which would run with nothing gating it.
-    let refused = if !guarded {
-        None
-    } else if plans.runs() {
-        check_read_only(&sql).err()
-    } else {
+    // changes the plan request itself, which would run with nothing gating it, on any connection.
+    let refused = if !plans.runs() {
         check_estimated_script(&sql).err()
+    } else if guarded {
+        check_read_only(&sql)
+            .err()
+            .map(|refused| refused.to_string())
+    } else {
+        None
     };
     if let Some(refused) = refused {
-        *connection = Some(open);
+        *slot = Slot::Open(Box::new(open));
         return uplink.send(Event::QueryFailed {
             query_id,
-            message: refused.to_string(),
+            message: refused,
         });
     }
     match execute(&mut open, query_id, sql, guarded, plans, uplink).await {
         Ended::Gone => false,
         Ended::Reported => {
             let kept = report_context(&mut open, uplink).await;
-            *connection = Some(open);
+            *slot = Slot::Open(Box::new(open));
             kept
         }
         Ended::Cancelled => {
-            reconnect_after_cancel(connection, open, query_id, connect_timeout, uplink).await
+            reconnect_after_cancel(slot, open, query_id, connect_timeout, uplink).await
         }
-        // `open` and its socket are dropped here: a client out of step with the server would fail
-        // every later query. Closing the session also rolls back the backstop transaction.
-        Ended::Lost => uplink.send(Event::Disconnected),
+        // The client and its socket are dropped here: a client out of step with the server would
+        // fail every later query. Closing the session also rolls back the backstop transaction. The
+        // query that hit the loss is never sent again: whether it wrote is unknown.
+        Ended::Lost => {
+            slot.lose(open);
+            true
+        }
     }
 }
 
-/// Why an estimated plan of `sql` may not be asked for on a read-only connection: the script changes
+/// Why an estimated plan of `sql` may not be asked for: the script changes
 /// the plan request itself, so its batches run for real with nothing gating them. A script that does
 /// not tokenize is refused with it, as the gate refuses it.
-fn check_estimated_script(sql: &str) -> Result<(), Refused> {
-    for token in tokenize(sql).map_err(|error| Refused(error.to_string()))? {
+fn check_estimated_script(sql: &str) -> Result<(), String> {
+    for token in tokenize(sql).map_err(|error| error.to_string())? {
         if !matches!(token.kind, TokenKind::Word | TokenKind::QuotedIdent) {
             continue;
         }
         let word = unquoted(token.text);
         if word.to_uppercase().starts_with(SHOWPLAN_WORD) {
-            return Err(Refused(format!("an estimated plan may not change {word}")));
+            return Err(format!("an estimated plan may not change {word}"));
         }
     }
     Ok(())
@@ -417,19 +749,20 @@ fn unquoted(name: &str) -> &str {
 }
 
 /// Switches the connection to another database, naming it the way the server does.
-async fn use_database(connection: &mut Connection, database: &str) -> Result<(), String> {
+async fn use_database(
+    connection: &mut Connection,
+    database: &str,
+) -> Result<(), tiberius::error::Error> {
     let batch = format!("USE {}", quote_ident(database));
-    drain(&mut connection.client, &batch)
-        .await
-        .map_err(|error| error.to_string())
+    drain(&mut connection.client, &batch).await
 }
 
 /// Reopens the connection a cancel dropped, with the settings kept on it, and `USE`s back into the
 /// database the cancelled query ran in; false means the UI dropped its receiver. The cancelled query
 /// is reported once the connection is settled — the UI keeps the rows that came before the cancel —
-/// and what the UI is left with, a reopened connection or none, goes into `connection`.
+/// and what the UI is left with, a reopened connection or none, goes into `slot`.
 async fn reconnect_after_cancel(
-    connection: &mut Option<Connection>,
+    slot: &mut Slot,
     dropped: Connection,
     query_id: u64,
     connect_timeout: Duration,
@@ -441,15 +774,7 @@ async fn reconnect_after_cancel(
         config, context, ..
     } = dropped;
     let database = context.as_ref().map(|key| key.database.clone());
-    let reopened = timeout(connect_timeout, connect(&config))
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .map(|(client, _)| Connection {
-            client,
-            config,
-            context,
-        });
+    let reopened = reopen(config, database.as_deref(), connect_timeout).await;
 
     if !uplink.send(Event::QueryFailed {
         query_id,
@@ -457,16 +782,13 @@ async fn reconnect_after_cancel(
     }) {
         return false;
     }
-    let Some(mut reopened) = reopened else {
+    let Ok((mut reopened, _)) = reopened else {
         return uplink.send(Event::Disconnected);
     };
-    if let Some(database) = database {
-        // A database the reopened connection cannot open is no failure of its own: the context
-        // query below names the one it did land in, and the UI follows that.
-        let _ = use_database(&mut reopened, &database).await;
-    }
+    // The UI already knows the database it was in: only a move is news to it.
+    reopened.context = context;
     let kept = report_context(&mut reopened, uplink).await;
-    *connection = Some(reopened);
+    *slot = Slot::Open(Box::new(reopened));
     kept
 }
 

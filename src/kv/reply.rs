@@ -12,13 +12,25 @@ const FIELD_VALUE: [(&str, &str); 2] = [("field", ""), ("value", "")];
 /// Columns of a reply the command asked for with `WITHSCORES`.
 const MEMBER_SCORE: [(&str, &str); 2] = [("member", ""), ("score", "float")];
 
-/// The reply of `args` as a table: scalars one cell `value`; HGETALL/CONFIG GET pairs `field`,`value`;
-/// a `WITHSCORES` reply `member`,`score`; XRANGE `id`,`field`,`value`; other arrays `#`,`value`;
+/// The reply of `args` as a table: `SLOWLOG GET` one row per entry (`id`, `time`, `duration_us`,
+/// `command`, `client`); `CLIENT LIST` one row per client with its `key=value` fields as columns;
+/// `INFO commandstats` `command`, `calls`, `usec`, `usec_per_call`; scalars one cell `value`;
+/// HGETALL/CONFIG GET pairs `field`,`value`; a `WITHSCORES` reply `member`,`score`; XRANGE `id`,`field`,`value`; other arrays `#`,`value`;
 /// nested collections as one line of text; nil as a NULL cell. A server error is not shaped here.
 pub fn shape(args: &[String], reply: &Value) -> ResultSet {
     match reply {
         Value::ServerError(_) => ResultSet::default(),
         Value::Attribute { data, .. } => shape(args, data),
+        Value::BulkString(_) | Value::VerbatimString { .. }
+            if arg_is(args, 0, "CLIENT") && arg_is(args, 1, "LIST") =>
+        {
+            clients_set(&text_of(reply))
+        }
+        Value::BulkString(_) | Value::VerbatimString { .. }
+            if arg_is(args, 0, "INFO") && arg_is(args, 1, "commandstats") =>
+        {
+            commandstats_set(&text_of(reply))
+        }
         Value::Array(items) => array_set(args, items),
         Value::Set(items) => list_set(items),
         Value::Map(pairs) => map_set(args, pairs),
@@ -55,6 +67,9 @@ fn array_set(args: &[String], items: &[Value]) -> ResultSet {
     }
     if arg_is(args, 0, "HGETALL") || (arg_is(args, 0, "CONFIG") && arg_is(args, 1, "GET")) {
         return pairs_set(FIELD_VALUE, items);
+    }
+    if arg_is(args, 0, "SLOWLOG") && arg_is(args, 1, "GET") {
+        return slowlog_set(items);
     }
     if arg_is(args, 0, "XRANGE") || arg_is(args, 0, "XREVRANGE") {
         return stream_set(items);
@@ -99,6 +114,141 @@ fn list_set(items: &[Value]) -> ResultSet {
         push_cell(&mut set, Some(item));
     }
     set
+}
+
+/// `SLOWLOG GET`: entries `[id, unix seconds, microseconds, [argument, …], client address, name]`.
+fn slowlog_set(entries: &[Value]) -> ResultSet {
+    let mut set = ResultSet::new(columns(&[
+        ("id", "int"),
+        ("time", ""),
+        ("duration_us", "int"),
+        ("command", ""),
+        ("client", ""),
+    ]));
+    for entry in entries {
+        let parts: &[Value] = match entry {
+            Value::Array(parts) => parts,
+            _ => &[],
+        };
+        push_cell(&mut set, parts.first());
+        let stamp = match parts.get(1) {
+            Some(Value::Int(seconds)) => chrono::DateTime::from_timestamp(*seconds, 0),
+            _ => None,
+        };
+        let _ = set.push_cell(|out| {
+            stamp.is_some_and(|stamp| write!(out, "{}", stamp.format("%Y-%m-%d %H:%M:%S")).is_ok())
+        });
+        push_cell(&mut set, parts.get(2));
+        let _ = set.push_cell(|out| match parts.get(3) {
+            Some(Value::Array(words)) => {
+                for (index, word) in words.iter().enumerate() {
+                    if index > 0 {
+                        out.push(' ');
+                    }
+                    write_nested(out, word);
+                }
+                true
+            }
+            _ => false,
+        });
+        let _ = set.push_cell(|out| {
+            if !parts.get(4).is_some_and(|addr| write_value(out, addr)) {
+                return false;
+            }
+            if let Some(Value::BulkString(name)) = parts.get(5)
+                && !name.is_empty()
+            {
+                out.push_str(" (");
+                write_bytes(out, name);
+                out.push(')');
+            }
+            true
+        });
+    }
+    set
+}
+
+/// `CLIENT LIST`: one line per client of `key=value` fields; the columns are the keys in the order
+/// they first appear, a client without a key gets a NULL cell.
+fn clients_set(text: &str) -> ResultSet {
+    let mut keys: Vec<&str> = Vec::new();
+    let mut rows: Vec<Vec<(&str, &str)>> = Vec::new();
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        let fields: Vec<(&str, &str)> = line
+            .split(' ')
+            .filter_map(|field| field.split_once('='))
+            .collect();
+        for (key, _) in &fields {
+            if !keys.contains(key) {
+                keys.push(key);
+            }
+        }
+        rows.push(fields);
+    }
+    let spec: Vec<(&str, &str)> = keys.iter().map(|key| (*key, "")).collect();
+    let mut set = ResultSet::new(columns(&spec));
+    for fields in &rows {
+        for key in &keys {
+            let value = fields
+                .iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| *value);
+            let _ = set.push_cell(|out| {
+                value.is_some_and(|value| {
+                    out.push_str(value);
+                    true
+                })
+            });
+        }
+    }
+    set
+}
+
+/// `INFO commandstats`: lines `cmdstat_<name>:calls=…,usec=…,usec_per_call=…`.
+fn commandstats_set(text: &str) -> ResultSet {
+    let mut set = ResultSet::new(columns(&[
+        ("command", ""),
+        ("calls", "int"),
+        ("usec", "int"),
+        ("usec_per_call", "float"),
+    ]));
+    for line in text.lines() {
+        let Some((name, stats)) = line
+            .trim()
+            .strip_prefix("cmdstat_")
+            .and_then(|rest| rest.split_once(':'))
+        else {
+            continue;
+        };
+        let field = |wanted: &str| {
+            stats
+                .split(',')
+                .filter_map(|pair| pair.split_once('='))
+                .find(|(key, _)| *key == wanted)
+                .map(|(_, value)| value)
+        };
+        let _ = set.push_cell(|out| {
+            out.push_str(name);
+            true
+        });
+        for wanted in ["calls", "usec", "usec_per_call"] {
+            let value = field(wanted);
+            let _ = set.push_cell(|out| {
+                value.is_some_and(|value| {
+                    out.push_str(value);
+                    true
+                })
+            });
+        }
+    }
+    set
+}
+
+/// The text of a string reply, bytes that are not UTF-8 as escapes.
+fn text_of(value: &Value) -> String {
+    let mut out = String::new();
+    write_value(&mut out, value);
+    out
 }
 
 /// XRANGE/XREVRANGE: every entry `[id, [field, value, …]]` gives one row per field.
@@ -449,6 +599,130 @@ mod tests {
         let set = shape(&args("GET"), &reply);
         assert!(set.columns().is_empty());
         assert_eq!(set.row_count(), 0);
+    }
+
+    // SLOWLOG GET nests the command as an array and the time as unix seconds: the user reads one
+    // command line and a date, and a client name only when the client set one.
+    #[test]
+    fn slowlog_entries_read_as_rows() {
+        let reply = Value::Array(vec![
+            Value::Array(vec![
+                Value::Int(7),
+                Value::Int(1_700_000_000),
+                Value::Int(12_345),
+                Value::Array(vec![bulk("KEYS"), bulk("*")]),
+                bulk("127.0.0.1:5000"),
+                bulk("app"),
+            ]),
+            Value::Array(vec![
+                Value::Int(6),
+                Value::Int(0),
+                Value::Int(10),
+                Value::Array(vec![bulk("GET"), bulk("k")]),
+                bulk("127.0.0.1:5001"),
+                bulk(""),
+            ]),
+        ]);
+        let set = shape(&args("SLOWLOG GET 10"), &reply);
+        assert_eq!(
+            names(&set),
+            ["id", "time", "duration_us", "command", "client"]
+        );
+        assert_eq!(
+            rows(&set),
+            [
+                vec![
+                    Some("7"),
+                    Some("2023-11-14 22:13:20"),
+                    Some("12345"),
+                    Some("KEYS *"),
+                    Some("127.0.0.1:5000 (app)"),
+                ],
+                vec![
+                    Some("6"),
+                    Some("1970-01-01 00:00:00"),
+                    Some("10"),
+                    Some("GET k"),
+                    Some("127.0.0.1:5001"),
+                ],
+            ]
+        );
+    }
+
+    // A pre-4.0 entry has no client, an out-of-range time or a non-array command is not a date or a
+    // command line, and an empty log is a header with no rows: none may panic or invent a cell.
+    #[test]
+    fn slowlog_entries_with_missing_parts_keep_null_cells() {
+        let short = Value::Array(vec![Value::Array(vec![
+            Value::Int(1),
+            Value::Int(i64::MAX),
+            Value::Int(5),
+            bulk("not-an-array"),
+        ])]);
+        let set = shape(&args("SLOWLOG GET"), &short);
+        assert_eq!(rows(&set), [vec![Some("1"), None, Some("5"), None, None]]);
+        let set = shape(&args("SLOWLOG GET"), &Value::Array(vec![]));
+        assert_eq!(names(&set).len(), 5);
+        assert_eq!(set.row_count(), 0);
+    }
+
+    // CLIENT LIST is one text line per client; clients with different field sets (older servers,
+    // modules) must still line up under the same column, with NULL where a client has no such field.
+    #[test]
+    fn client_list_gives_each_client_a_row_of_its_fields() {
+        let reply =
+            bulk("id=3 addr=1.2.3.4:5 name= cmd=client|list\nid=4 addr=1.2.3.4:6 lib-name=x\n");
+        let set = shape(&args("CLIENT LIST"), &reply);
+        assert_eq!(names(&set), ["id", "addr", "name", "cmd", "lib-name"]);
+        assert_eq!(
+            rows(&set),
+            [
+                vec![
+                    Some("3"),
+                    Some("1.2.3.4:5"),
+                    Some(""),
+                    Some("client|list"),
+                    None
+                ],
+                vec![Some("4"), Some("1.2.3.4:6"), None, None, Some("x")],
+            ]
+        );
+    }
+
+    // INFO commandstats names commands `cmdstat_<name>`; a command like `client|list` keeps its pipe,
+    // and the section header line is no row.
+    #[test]
+    fn commandstats_gives_a_row_per_command() {
+        let reply = Value::VerbatimString {
+            format: redis::VerbatimFormat::Text,
+            text: "# Commandstats\r\ncmdstat_get:calls=10,usec=50,usec_per_call=5.00,rejected_calls=0,failed_calls=0\r\ncmdstat_client|list:calls=2,usec=9,usec_per_call=4.50\r\n".to_owned(),
+        };
+        let set = shape(&args("INFO commandstats"), &reply);
+        assert_eq!(names(&set), ["command", "calls", "usec", "usec_per_call"]);
+        assert_eq!(
+            rows(&set),
+            [
+                vec![Some("get"), Some("10"), Some("50"), Some("5.00")],
+                vec![Some("client|list"), Some("2"), Some("9"), Some("4.50")],
+            ]
+        );
+    }
+
+    // RESP2 sends INFO as a bulk string, the section name is typed in any case, and a value with
+    // `=` in it stays whole.
+    #[test]
+    fn bulk_replies_and_lowercase_arguments_shape_too() {
+        let stats = shape(
+            &args("info CommandStats"),
+            &bulk("# Commandstats\r\ncmdstat_get:calls=1,usec=2\r\n"),
+        );
+        assert_eq!(
+            rows(&stats),
+            [vec![Some("get"), Some("1"), Some("2"), None]]
+        );
+        let clients = shape(&args("client list"), &bulk("id=1 name=a=b\n"));
+        assert_eq!(rows(&clients), [vec![Some("1"), Some("a=b")]]);
+        assert_eq!(shape(&args("CLIENT LIST"), &bulk("")).row_count(), 0);
     }
 
     // Every TYPE has its own read; a type this app does not know asks for TYPE instead of a wrong command.
