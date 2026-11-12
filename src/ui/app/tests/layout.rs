@@ -18,7 +18,7 @@ fn harness(width: f32) -> egui_kittest::Harness<'static, Probe> {
 
 /// `harness` on a given `app`.
 fn harness_of(mut app: App, width: f32) -> egui_kittest::Harness<'static, Probe> {
-    app.tabs.active().sets.push(chunk(3, 20, "value"));
+    app.tabs.active().sets.push(Arc::new(chunk(3, 20, "value")));
     egui_kittest::Harness::builder()
         .with_context_setup(crate::ui::theme::install)
         .with_size(egui::vec2(width, 600.0))
@@ -188,7 +188,7 @@ fn a_new_result_fills_the_window_again_after_a_column_was_dragged() {
     harness.set_size(egui::vec2(1800.0, 1000.0));
     harness.run_steps(4);
 
-    harness.state_mut().app.tabs.active().sets[0] = chunk(4, 20, "other");
+    harness.state_mut().app.tabs.active().sets[0] = Arc::new(chunk(4, 20, "other"));
     harness.run_steps(5);
     let room = harness.state().center;
     let width = grid_width(&harness, "c3");

@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 
+use super::super::events::set_at;
 use super::super::export::{CLOSE, COPY, COPY_MAX_ROWS, Dialog, EXPORT, Export, export_name};
 use super::*;
 use crate::model::copy_as::CopyAs;
@@ -34,7 +35,7 @@ fn dialog_asks() -> Vec<(Format, String)> {
 }
 
 /// A two-column, two-row set whose cells all hold different text.
-fn sample_set() -> ResultSet {
+fn sample_set() -> Arc<ResultSet> {
     let mut set = ResultSet::new(columns(2));
     for value in ["one", "two", "three", "four"] {
         set.push_cell(|text| {
@@ -43,7 +44,7 @@ fn sample_set() -> ResultSet {
         })
         .unwrap();
     }
-    set
+    Arc::new(set)
 }
 
 /// The CSV `sample_set` writes: its header and both rows.
@@ -342,7 +343,7 @@ fn the_export_options_reach_the_written_file() {
         })
         .unwrap();
     }
-    app.tabs.active().sets = vec![set];
+    app.tabs.active().sets = vec![Arc::new(set)];
     app.export_options = ExportOptions {
         null_token: "NULL".to_owned(),
         bom: true,
@@ -363,7 +364,10 @@ fn the_export_options_reach_the_written_file() {
 #[test]
 fn exporting_the_second_of_two_sets_writes_the_second_set() {
     let (mut app, _sent, _events) = app_on_test_channels();
-    app.tabs.active().sets = vec![chunk(1, 2, "first"), chunk(1, 3, "second")];
+    app.tabs.active().sets = vec![
+        Arc::new(chunk(1, 2, "first")),
+        Arc::new(chunk(1, 3, "second")),
+    ];
     let path = temp_file("P-14-second.csv");
 
     app.tab = ResultsTab::Set(1);
@@ -415,7 +419,7 @@ fn a_copy_puts_the_whole_set_on_the_clipboard_and_forgets_an_earlier_failure() {
 #[test]
 fn a_copy_above_the_guard_asks_for_an_export_instead() {
     let (mut app, _sent, _events) = app_on_test_channels();
-    app.tabs.active().sets = vec![chunk(1, COPY_MAX_ROWS + 1, "x")];
+    app.tabs.active().sets = vec![Arc::new(chunk(1, COPY_MAX_ROWS + 1, "x"))];
     assert_eq!(
         copy_of(&mut app, Format::Csv),
         "",
@@ -434,7 +438,7 @@ fn a_copy_above_the_guard_asks_for_an_export_instead() {
 #[test]
 fn a_copy_of_exactly_the_guarded_number_of_rows_still_copies() {
     let (mut app, _sent, _events) = app_on_test_channels();
-    app.tabs.active().sets = vec![chunk(1, COPY_MAX_ROWS, "x")];
+    app.tabs.active().sets = vec![Arc::new(chunk(1, COPY_MAX_ROWS, "x"))];
     let copied = copy_of(&mut app, Format::Csv);
     assert_eq!(
         copied.lines().count(),
@@ -449,9 +453,9 @@ fn a_copy_of_exactly_the_guarded_number_of_rows_still_copies() {
 #[test]
 fn copying_from_a_pinned_result_tab_copies_the_pinned_set() {
     let (mut app, _sent, _events) = app_on_test_channels();
-    app.tabs.active().sets = vec![chunk(1, 2, "first")];
+    app.tabs.active().sets = vec![Arc::new(chunk(1, 2, "first"))];
     app.tabs.pin(0);
-    app.tabs.active().sets = vec![chunk(1, 3, "second")];
+    app.tabs.active().sets = vec![Arc::new(chunk(1, 3, "second"))];
 
     app.tab = ResultsTab::Pinned(0);
 
@@ -463,9 +467,9 @@ fn copying_from_a_pinned_result_tab_copies_the_pinned_set() {
 #[test]
 fn the_viewer_of_a_pinned_result_tab_shows_a_cell_of_the_pinned_set() {
     let (mut app, _sent, _events) = app_on_test_channels();
-    app.tabs.active().sets = vec![chunk(1, 2, "first")];
+    app.tabs.active().sets = vec![Arc::new(chunk(1, 2, "first"))];
     app.tabs.pin(0);
-    app.tabs.active().sets = vec![chunk(1, 2, "live")];
+    app.tabs.active().sets = vec![Arc::new(chunk(1, 2, "live"))];
     app.cell = vec![None, Some(Selection { row: 1, col: 0 })];
 
     app.tab = ResultsTab::Pinned(0);
@@ -479,7 +483,10 @@ fn the_viewer_of_a_pinned_result_tab_shows_a_cell_of_the_pinned_set() {
 #[test]
 fn a_click_selects_the_cell_of_the_set_on_screen() {
     let (mut app, _sent, _events) = app_on_test_channels();
-    app.tabs.active().sets = vec![chunk(2, 1, "left"), chunk(2, 1, "right")];
+    app.tabs.active().sets = vec![
+        Arc::new(chunk(2, 1, "left")),
+        Arc::new(chunk(2, 1, "right")),
+    ];
     app.cell = vec![Some(Selection { row: 0, col: 1 }), None];
     app.tab = ResultsTab::Set(1);
 
@@ -565,7 +572,7 @@ fn copy_as_in_list_reads_the_clicked_column() {
 #[test]
 fn copy_as_above_the_guard_copies_nothing_and_says_why() {
     let (mut app, _sent, _events) = app_on_test_channels();
-    app.tabs.active().sets = vec![chunk(1, COPY_MAX_ROWS + 1, "x")];
+    app.tabs.active().sets = vec![Arc::new(chunk(1, COPY_MAX_ROWS + 1, "x"))];
     assert_eq!(copy_as_of(&mut app, CopyAs::Insert, 0), "");
     let drawn = texts(|ui| app.show_status(ui));
     assert!(
@@ -583,4 +590,30 @@ fn copy_as_insert_names_the_table_of_the_query() {
     app.tabs.active().sets = vec![sample_set()];
     app.query_sql = Some("SELECT * FROM orders".to_owned());
     assert!(copy_as_of(&mut app, CopyAs::Insert, 0).starts_with("INSERT INTO orders ("));
+}
+
+// an export that reads the live set instead of the one it started with writes the rows that
+// arrive while the file is being written, and reports a count the file does not match.
+#[test]
+fn rows_arriving_during_an_export_stay_out_of_the_file() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    app.tabs.active().sets = vec![sample_set()];
+    let path = temp_file("T-12-arriving.csv");
+
+    app.write_export(&egui::Context::default(), Format::Csv, path.clone());
+    let arriving = chunk(2, 3, "late");
+    set_at(app.tabs.active(), 0).append(arriving).unwrap();
+    await_export(&mut app, |export| matches!(export, Export::Done { .. }));
+
+    let written = std::fs::read_to_string(&path).unwrap_or_default();
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(
+        written, SAMPLE_CSV,
+        "the file holds the rows it started with"
+    );
+    assert_eq!(
+        app.tabs.active().sets[0].row_count(),
+        5,
+        "the live set grew"
+    );
 }

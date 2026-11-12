@@ -1,6 +1,7 @@
 //! The application window: the panes, the connections it keeps open, and the threads behind them.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -678,7 +679,7 @@ const ARENA_LIMIT: usize = u32::MAX as usize;
 
 /// The set of `tab` that a slot of the results area draws: one of its own result sets, one of the
 /// sets it pinned, and neither while its plans are on screen.
-fn set_of(tab: &Tab, slot: ResultsTab) -> Option<&ResultSet> {
+fn set_of(tab: &Tab, slot: ResultsTab) -> Option<&Arc<ResultSet>> {
     match slot {
         ResultsTab::Set(index) => tab.sets.get(index),
         ResultsTab::Pinned(index) => tab.pinned.get(index).map(|(_, set)| set),

@@ -1,6 +1,7 @@
 //! Editor tabs, each keeping its own results and plans.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use crate::es::index_query::IndexQuery;
 use crate::model::plan::Plan;
@@ -49,13 +50,13 @@ pub struct Tab {
     /// The SQL typed in this tab.
     pub editor: Editor,
     /// Result sets of the query this tab ran, by set index.
-    pub sets: Vec<ResultSet>,
+    pub sets: Vec<Arc<ResultSet>>,
     /// What the query of this tab is doing.
     pub status: Status,
     /// Execution plans of the query this tab ran.
     pub plans: Vec<Plan>,
-    /// Copies of result sets the user pinned: title and set, kept across runs.
-    pub pinned: Vec<(String, ResultSet)>,
+    /// Shares of result sets the user pinned: title and set, kept across runs.
+    pub pinned: Vec<(String, Arc<ResultSet>)>,
     /// What this tab shows: a table, a key, an index search, or nothing but the typed SQL.
     pub source: TabSource,
     /// How this tab shows its rows: the column it sorts on, whether that descends, and the order
@@ -403,11 +404,11 @@ impl Tabs {
         self.finish(profile_id);
     }
 
-    /// Copies set `set_index` of the active tab into its pinned list, titled
+    /// Shares set `set_index` of the active tab into its pinned list, titled
     /// `Result {set_index} — HH:MM`; a set the tab does not have pins nothing.
     pub fn pin(&mut self, set_index: usize) {
         let index = self.active;
-        let Some(set) = self.tabs[index].sets.get(set_index).cloned() else {
+        let Some(set) = self.tabs[index].sets.get(set_index).map(Arc::clone) else {
             return;
         };
         let clock = chrono::Local::now().format("%H:%M");
@@ -568,7 +569,7 @@ mod tests {
     }
 
     /// A result set of one column and one row holding `value`.
-    fn result_set(value: &str) -> ResultSet {
+    fn result_set(value: &str) -> Arc<ResultSet> {
         let mut set = ResultSet::new(vec![ColumnMeta {
             name: "n".into(),
             type_name: "int".into(),
@@ -579,7 +580,7 @@ mod tests {
             true
         })
         .expect("one cell");
-        set
+        Arc::new(set)
     }
 
     /// An execution plan of one statement without operations.

@@ -10,6 +10,7 @@ use std::error::Error;
 use std::fs::OpenOptions;
 use std::hint::black_box;
 use std::io::Write;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
@@ -122,7 +123,7 @@ const SCENARIOS: [Scenario; 8] = [
     Scenario {
         name: "clone_set_1m",
         n: ROWS,
-        budget_ms: 2.0,
+        budget_ms: 0.01,
         big: true,
         gate_p95: false,
     },
@@ -173,7 +174,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "{:<16} {:>9} {:>4} {:>10} {:>10} {:>10} {:>10}  over",
         "scenario", "n", "runs", "median_ms", "p95_ms", "max_ms", "budget_ms"
     );
-    let mut set: Option<ResultSet> = None;
+    let mut set: Option<Arc<ResultSet>> = None;
     for scenario in &SCENARIOS {
         if only.as_deref().is_some_and(|name| name != scenario.name) {
             continue;
@@ -220,11 +221,11 @@ fn is_over(stats: &Stats, scenario: &Scenario) -> bool {
 fn run(
     scenario: &Scenario,
     runs: usize,
-    set: &mut Option<ResultSet>,
+    set: &mut Option<Arc<ResultSet>>,
 ) -> Result<Stats, Box<dyn Error>> {
     if scenario.name == "ingest_1m" {
         let (timings, built) = measure(runs, || Ok(ingest(ROWS)?))?;
-        *set = Some(built);
+        *set = Some(Arc::new(built));
         return Ok(summarize(timings));
     }
     if scenario.name == "kv_shape_100k" {
@@ -241,7 +242,7 @@ fn run(
         return complete_20k(runs);
     }
     if set.is_none() {
-        *set = Some(ingest(ROWS)?);
+        *set = Some(Arc::new(ingest(ROWS)?));
     }
     let rs = set.as_ref().ok_or("the 1M set is not built")?;
     let timings = match scenario.name {
@@ -278,7 +279,7 @@ fn run(
             })?
             .0
         }
-        "clone_set_1m" => measure(runs, || Ok(rs.clone()))?.0,
+        "clone_set_1m" => measure(runs, || Ok(Arc::clone(rs)))?.0,
         other => return Err(format!("no runner for scenario `{other}`").into()),
     };
     Ok(summarize(timings))

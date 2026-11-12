@@ -2,6 +2,7 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::model::copy_as::{CopyAs, copy_as};
 use crate::model::export::{ExportOptions, Format, export, export_with};
@@ -158,7 +159,7 @@ impl App {
             return;
         }
         let tab = self.tabs.active();
-        let Some(set) = set_of(tab, self.tab).cloned() else {
+        let Some(set) = set_of(tab, self.tab).map(Arc::clone) else {
             return;
         };
         let order =

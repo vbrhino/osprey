@@ -29,7 +29,7 @@ fn names_and_quantities() -> ResultSet {
 /// A free query tab holding [`names_and_quantities`].
 fn tab_of_four(app: &mut App, sent: &Receiver<Command>, events: &Sender<Event>) {
     free_query_tab(app, sent, events);
-    app.tabs.active().sets[0] = names_and_quantities();
+    app.tabs.active().sets[0] = Arc::new(names_and_quantities());
 }
 
 fn ctrl_f() -> egui::Event {
@@ -182,7 +182,7 @@ fn tab_of_many(app: &mut App, sent: &Receiver<Command>, events: &Sender<Event>, 
             .unwrap();
         }
     }
-    app.tabs.active().sets[0] = set;
+    app.tabs.active().sets[0] = Arc::new(set);
 }
 
 // the card names the display `1 204 000`: a thousands separator that is missing or in the wrong place
