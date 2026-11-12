@@ -42,8 +42,8 @@ fn harness(width: f32) -> egui_kittest::Harness<'static, Probe> {
 }
 
 /// Width of the columns of the grid, from the first header to the last.
-fn grid_width(harness: &egui_kittest::Harness<'_, Probe>) -> f32 {
-    harness.get_by_label("c2").rect().right() - harness.get_by_label("c0").rect().left()
+fn grid_width(harness: &egui_kittest::Harness<'_, Probe>, last: &str) -> f32 {
+    harness.get_by_label(last).rect().right() - harness.get_by_label("c0").rect().left()
 }
 
 // panels that keep the width of the first, small window leave the added space unused.
@@ -80,27 +80,53 @@ fn both_panels_and_the_results_area_grow_with_the_window() {
     );
 }
 
-// a fraction that is reset to the default on every window change throws the user's drag away.
+/// Drags the pointer from `from` by `by` points along x and lets go.
+fn drag(harness: &mut egui_kittest::Harness<'_, Probe>, from: egui::Pos2, by: f32) {
+    harness.hover_at(from);
+    harness.run_steps(2);
+    harness.drag_at(from);
+    harness.run_steps(2);
+    harness.hover_at(from + egui::vec2(by, 0.0));
+    harness.run_steps(2);
+    harness.drop_at(from + egui::vec2(by, 0.0));
+    harness.run_steps(4);
+}
+
+// a fraction that is reset to the default on every window change throws the user's drag away; the
+// two panels keep theirs apart.
 #[test]
 fn a_panel_dragged_by_hand_keeps_its_fraction_when_the_window_grows() {
-    let mut harness = harness(900.0);
-    harness.run_steps(4);
-    let edge = harness.state().left;
-    harness.hover_at(egui::pos2(edge, 300.0));
-    harness.run_steps(2);
-    harness.drag_at(egui::pos2(edge, 300.0));
-    harness.run_steps(2);
-    harness.hover_at(egui::pos2(edge + 90.0, 300.0));
-    harness.run_steps(2);
-    harness.drop_at(egui::pos2(edge + 90.0, 300.0));
-    harness.run_steps(3);
-    let dragged = harness.state().left;
-    assert!(dragged > edge + 50.0, "dragged from {edge} to {dragged}");
+    for left in [true, false] {
+        let mut harness = harness(900.0);
+        harness.run_steps(4);
+        let width = |h: &egui_kittest::Harness<'_, Probe>| {
+            if left {
+                h.state().left
+            } else {
+                h.state().right
+            }
+        };
+        let before = width(&harness);
+        let (edge, by) = if left {
+            (before, 90.0)
+        } else {
+            (900.0 - before, -60.0)
+        };
+        drag(&mut harness, egui::pos2(edge, 300.0), by);
+        let dragged = width(&harness);
+        assert!(
+            (dragged - before).abs() > 40.0,
+            "left={left}: dragged from {before} to {dragged}"
+        );
 
-    harness.set_size(egui::vec2(1800.0, 600.0));
-    harness.run_steps(4);
-    let grown = harness.state().left;
-    assert!((grown - dragged * 2.0).abs() < 3.0, "{dragged} → {grown}");
+        harness.set_size(egui::vec2(1800.0, 1000.0));
+        harness.run_steps(4);
+        let grown = width(&harness);
+        assert!(
+            (grown - dragged * 2.0).abs() < 3.0,
+            "left={left}: {dragged} → {grown}"
+        );
+    }
 }
 
 // columns sampled at the first window's width must widen with the window, or the extra width is
@@ -109,11 +135,11 @@ fn a_panel_dragged_by_hand_keeps_its_fraction_when_the_window_grows() {
 fn a_grid_opened_small_fills_the_window_after_it_grows() {
     let mut harness = harness(900.0);
     harness.run_steps(4);
-    let small = grid_width(&harness);
+    let small = grid_width(&harness, "c2");
 
-    harness.set_size(egui::vec2(1800.0, 600.0));
+    harness.set_size(egui::vec2(1800.0, 1000.0));
     harness.run_steps(5);
-    let grown = grid_width(&harness);
+    let grown = grid_width(&harness, "c2");
     let room = harness.state().center;
     assert!(grown > small * 1.5, "grid width {small} → {grown}");
     assert!(grown > room - 70.0, "grid width {grown} of {room}");
@@ -124,23 +150,42 @@ fn a_grid_opened_small_fills_the_window_after_it_grows() {
 fn a_column_dragged_by_hand_is_not_stretched_by_the_window() {
     let mut harness = harness(900.0);
     harness.run_steps(4);
-    let border = harness.get_by_label("c1").rect().right() + 4.0;
-    let y = harness.get_by_label("c1").rect().center().y;
-    harness.hover_at(egui::pos2(border, y));
-    harness.run_steps(2);
-    harness.drag_at(egui::pos2(border, y));
-    harness.run_steps(2);
-    harness.hover_at(egui::pos2(border - 20.0, y));
-    harness.run_steps(2);
-    harness.drop_at(egui::pos2(border - 20.0, y));
-    harness.run_steps(4);
-    let dragged = grid_width(&harness);
-
-    harness.set_size(egui::vec2(1800.0, 600.0));
-    harness.run_steps(5);
-    assert!(
-        (grid_width(&harness) - dragged).abs() < 2.0,
-        "grid width {dragged} → {}",
-        grid_width(&harness)
+    let before = grid_width(&harness, "c2");
+    let header = harness.get_by_label("c1").rect();
+    drag(
+        &mut harness,
+        egui::pos2(header.right() + 4.0, header.center().y),
+        -20.0,
     );
+    let dragged = grid_width(&harness, "c2");
+    assert!(dragged < before - 10.0, "grid width {before} → {dragged}");
+
+    harness.set_size(egui::vec2(1800.0, 1000.0));
+    harness.run_steps(5);
+    let after = grid_width(&harness, "c2");
+    assert!(
+        (after - dragged).abs() < 2.0,
+        "grid width {dragged} → {after}"
+    );
+}
+
+// a drag that outlived its result set would freeze every later result at its first widths.
+#[test]
+fn a_new_result_fills_the_window_again_after_a_column_was_dragged() {
+    let mut harness = harness(900.0);
+    harness.run_steps(4);
+    let header = harness.get_by_label("c1").rect();
+    drag(
+        &mut harness,
+        egui::pos2(header.right() + 4.0, header.center().y),
+        -20.0,
+    );
+    harness.set_size(egui::vec2(1800.0, 1000.0));
+    harness.run_steps(4);
+
+    harness.state_mut().app.tabs.active().sets[0] = chunk(4, 20, "other");
+    harness.run_steps(5);
+    let room = harness.state().center;
+    let width = grid_width(&harness, "c3");
+    assert!(width > room - 70.0, "grid width {width} of {room}");
 }
