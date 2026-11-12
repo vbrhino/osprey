@@ -923,6 +923,7 @@ mod layout;
 mod messages;
 mod panels;
 mod params;
+mod paused;
 mod plan;
 mod redis;
 mod refresh;

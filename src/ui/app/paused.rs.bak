@@ -1,0 +1,191 @@
+//! A run held at its row allowance: the bar that offers more rows, all of them, or a stop.
+
+use std::sync::atomic::Ordering;
+
+use crate::db::protocol::Event;
+use crate::ui::link::Backend;
+
+use super::App;
+use super::run_on::STOPPED;
+
+/// Button of the paused bar that lifts the allowance for good.
+pub(super) const LOAD_ALL: &str = "Load all";
+
+/// Button of the paused bar that cancels the run and keeps the rows.
+pub(super) const STOP: &str = "Stop";
+
+/// Question the paused bar asks before it lifts the allowance.
+pub(super) const LOAD_ALL_ASK: &str = "The total is unknown. Load all?";
+
+/// Answer of the question that lifts the allowance.
+pub(super) const YES: &str = "Yes";
+
+/// Answer of the question that leaves the run paused.
+pub(super) const NO: &str = "No";
+
+/// A run the worker holds at its row allowance.
+#[derive(Debug)]
+pub(super) struct Pause {
+    query_id: u64,
+    rows: u64,
+    asking_all: bool,
+    stopped: bool,
+}
+
+/// The allowance a run starts with: the row limit, or none for a limit of 0.
+pub(super) fn starting_allowance(limit: u64) -> u64 {
+    if limit == 0 { u64::MAX } else { limit }
+}
+
+/// `rows` in groups of three digits, as the bar and the status line write counts.
+pub(super) fn format_count(rows: u64) -> String {
+    let digits = rows.to_string();
+    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            grouped.push(' ');
+        }
+        grouped.push(digit);
+    }
+    grouped
+}
+
+impl App {
+    /// Notes that the run `query_id` of `profile_id` waits at `rows`; a pause of a run the session
+    /// no longer follows is dropped.
+    pub(super) fn run_paused(&mut self, profile_id: i64, query_id: u64, rows: u64) {
+        let current = self
+            .link(profile_id)
+            .is_some_and(|link| link.session.query_id == query_id && link.session.is_running());
+        if current {
+            self.paused.insert(
+                profile_id,
+                Pause {
+                    query_id,
+                    rows,
+                    asking_all: false,
+                    stopped: false,
+                },
+            );
+        }
+    }
+
+    /// The pause of the run `profile_id` is on now; None once that run has ended or been replaced.
+    fn pause_of(&self, profile_id: i64) -> Option<&Pause> {
+        let pause = self.paused.get(&profile_id)?;
+        self.link(profile_id)
+            .is_some_and(|link| {
+                link.session.query_id == pause.query_id && link.session.is_running()
+            })
+            .then_some(pause)
+    }
+
+    /// Rows loaded so far by the paused run of the tab on screen; None when it is not paused.
+    pub(super) fn paused_rows(&mut self) -> Option<u64> {
+        let profile_id = self.tabs.active().profile_id?;
+        let cancelling = self.link(profile_id)?.cancelling;
+        let pause = self.pause_of(profile_id).filter(|_| !cancelling)?;
+        let (query_id, rows) = (pause.query_id, pause.rows);
+        let active = self.tabs.active().id;
+        let ran_here = self
+            .tabs
+            .running(profile_id, query_id)
+            .is_some_and(|tab| tab.id == active);
+        ran_here.then_some(rows)
+    }
+
+    /// Gives a cancelled run that the user stopped at a pause the words they stopped it with.
+    pub(super) fn stopped_by_user(&mut self, profile_id: i64, event: Event) -> Event {
+        let Event::QueryFailed { query_id, message } = event else {
+            return event;
+        };
+        let stopped_at = self
+            .paused
+            .get(&profile_id)
+            .filter(|pause| pause.stopped && pause.query_id == query_id && message == STOPPED)
+            .map(|pause| pause.rows);
+        let message = match stopped_at {
+            Some(rows) => {
+                self.paused.remove(&profile_id);
+                format!("stopped at {} rows", format_count(rows))
+            }
+            None => message,
+        };
+        Event::QueryFailed { query_id, message }
+    }
+
+    /// The bar above the results of the paused run: how far it got and what to do next.
+    pub(super) fn show_paused_bar(&mut self, ui: &mut egui::Ui) {
+        let Some(rows) = self.paused_rows() else {
+            return;
+        };
+        let Some(profile_id) = self.tabs.active().profile_id else {
+            return;
+        };
+        let limit = self.settings.row_limit;
+        let asking = self
+            .pause_of(profile_id)
+            .is_some_and(|pause| pause.asking_all);
+        let (mut more, mut all, mut stop, mut yes, mut no) = (false, false, false, false, false);
+        ui.horizontal(|ui| {
+            ui.label(format!("Paused at {} rows —", format_count(rows)));
+            if asking {
+                ui.label(LOAD_ALL_ASK);
+                yes = ui.button(YES).clicked();
+                no = ui.button(NO).clicked();
+            } else {
+                if limit > 0 {
+                    more = ui
+                        .button(format!("Load {} more", format_count(limit)))
+                        .clicked();
+                }
+                all = ui.button(LOAD_ALL).clicked();
+                stop = ui.button(STOP).clicked();
+            }
+        });
+        if more {
+            self.load_more(profile_id, limit);
+        } else if all || no {
+            if let Some(pause) = self.paused.get_mut(&profile_id) {
+                pause.asking_all = all;
+            }
+        } else if yes {
+            self.load_all(profile_id);
+        } else if stop {
+            self.stop_paused(profile_id);
+        }
+    }
+
+    /// Lets the run read `limit` rows more before it pauses again.
+    fn load_more(&mut self, profile_id: i64, limit: u64) {
+        let Some(Backend::Sql(handle)) = self.link(profile_id).map(|link| &link.backend) else {
+            return;
+        };
+        let _ = handle
+            .allowance
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
+                Some(held.saturating_add(limit))
+            });
+        self.paused.remove(&profile_id);
+    }
+
+    /// Lets the run read to its end.
+    fn load_all(&mut self, profile_id: i64) {
+        let Some(Backend::Sql(handle)) = self.link(profile_id).map(|link| &link.backend) else {
+            return;
+        };
+        handle.allowance.store(u64::MAX, Ordering::Relaxed);
+        self.paused.remove(&profile_id);
+    }
+
+    /// Cancels the paused run; the rows already loaded stay.
+    fn stop_paused(&mut self, profile_id: i64) {
+        if let Some(link) = self.link_mut(profile_id) {
+            link.cancel_flag().store(true, Ordering::Relaxed);
+            link.cancelling = true;
+        }
+        if let Some(pause) = self.paused.get_mut(&profile_id) {
+            pause.stopped = true;
+        }
+    }
+}

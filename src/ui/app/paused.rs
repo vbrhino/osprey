@@ -163,7 +163,7 @@ impl App {
         };
         let _ = handle
             .allowance
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
                 Some(held.saturating_add(limit))
             });
         self.paused.remove(&profile_id);
