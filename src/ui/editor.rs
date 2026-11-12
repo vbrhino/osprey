@@ -1081,6 +1081,13 @@ fn colored_job(
         end = to;
     }
     section(end..text.len(), Tone::Plain);
+    if text.is_empty() {
+        job.sections.push(egui::text::LayoutSection {
+            leading_space: 0.0,
+            byte_range: egui::text::ByteIndex(0)..egui::text::ByteIndex(0),
+            format: egui::TextFormat::simple(font.clone(), theme::tone_color(Tone::Plain)),
+        });
+    }
     job
 }
 
@@ -2751,13 +2758,22 @@ mod tests {
         editor.set_text(text);
         let top = top_left(&mut editor, &ctx);
         show(&mut editor, &ctx, &[], click(top + egui::vec2(8.0, 30.0)));
-        show(&mut editor, &ctx, &[], typed("/*"));
-        let shapes = settle(&mut editor, &ctx, &[]);
         let comment = theme::tone_color(Tone::Comment);
+        let number = theme::tone_color(Tone::Number);
+        for key in ["/", "*"] {
+            show(&mut editor, &ctx, &[], typed(key));
+            settle(&mut editor, &ctx, &[]);
+        }
+        let shapes = settle(&mut editor, &ctx, &[]);
         assert_eq!(color_of(&shapes, "foo"), Some(comment));
         assert_eq!(color_of(&shapes, "2"), Some(comment));
-        show(&mut editor, &ctx, &[], typed("*/"));
+        assert_eq!(color_of(&shapes, "1"), Some(comment));
+        for key in ["*", "/"] {
+            show(&mut editor, &ctx, &[], typed(key));
+            settle(&mut editor, &ctx, &[]);
+        }
         let shapes = settle(&mut editor, &ctx, &[]);
+        assert_eq!(color_of(&shapes, "1"), Some(number));
         assert_eq!(
             color_of(&shapes, "foo"),
             Some(theme::tone_color(Tone::Plain))
@@ -2974,5 +2990,125 @@ mod tests {
     fn brackets_in_comments_and_names_do_not_pair() {
         assert!(washes(&cursor_at("(1 -- )", 0)).is_empty());
         assert!(washes(&cursor_at("select [a)] , (1", 15)).is_empty());
+    }
+
+    // the incremental lexer after any edit gives the runs a fresh lex of the new text gives:
+    // shifted tails after inserted and deleted newlines, strings and comments opened and closed,
+    // edits at both ends and behind multi-byte characters.
+    #[test]
+    fn relexing_after_an_edit_equals_lexing_the_new_text() {
+        let pairs = [
+            ("select 1\nselect 2\n", "select 1\nselect 22\n"),
+            ("select 1\nselect 2\n", "select 1select 2\n"),
+            ("select 1\nselect 2\n", "select 1\n\nselect 2\n"),
+            ("select 1\nselect 2\n", "/*select 1\nselect 2\n"),
+            ("/*select 1\nselect 2\n*/ go", "/select 1\nselect 2\n*/ go"),
+            ("a 'x\ny' b\nselect 1", "a 'x\ny b\nselect 1"),
+            ("a 'x\ny b\nselect 1", "a 'x\ny' b\nselect 1"),
+            ("select 1 -- c\nselect 2", "select 1 - c\nselect 2"),
+            ("select 1 - c\nselect 2", "select 1 -- c\nselect 2"),
+            ("é select 1\nfrom t", "é select 1\nfrom ét"),
+            ("select 1", "select 1 from t"),
+            ("select 1 from t", "select 1"),
+            ("aaa", "aaaa"),
+            ("", "select 1"),
+            ("select 1", ""),
+            ("select 1\n", "select 1\n"),
+        ];
+        for (old, new) in pairs {
+            let (spans, _) = sql_respan(new, &sql_spans(old), &Edit::between(old, new));
+            assert_eq!(spans, sql_spans(new), "{old:?} -> {new:?}");
+        }
+    }
+
+    // the edit holds exactly the unshared middle: a wrong back overlap or a start inside a
+    // multi-byte character would shift every run after it.
+    #[test]
+    fn an_edit_is_the_unshared_middle_of_both_texts() {
+        let edit = Edit::between("aaa", "aaaa");
+        assert_eq!((edit.start, edit.new_end, edit.delta), (3, 4, 1));
+        let edit = Edit::between("abcd", "abd");
+        assert_eq!((edit.start, edit.new_end, edit.delta), (2, 2, -1));
+        let edit = Edit::between("aéb", "aèb");
+        assert_eq!((edit.start, edit.new_end, edit.delta), (1, 3, 0));
+        let edit = Edit::between("same", "same");
+        assert_eq!((edit.start, edit.new_end, edit.delta), (4, 4, 0));
+    }
+
+    fn laid(ctx: &egui::Context, held: Option<LaidOut>, text: &str, wrap_width: f32) -> LaidOut {
+        let font = egui::FontId::monospace(14.0);
+        ctx.fonts_mut(|fonts| lay_out(fonts, held, Kind::Mssql, text, &font, wrap_width, 1.0))
+    }
+
+    fn fonts_ready() -> egui::Context {
+        let ctx = egui::Context::default();
+        ctx.run_ui(egui::RawInput::default(), |_| {})
+            .textures_delta
+            .clear();
+        ctx
+    }
+
+    // an edit lays out again only the line it touches: the lines around it keep their galley, also
+    // when the edit moved them by inserting or deleting characters or a line break.
+    #[test]
+    fn an_edit_keeps_the_galleys_of_the_lines_around_it() {
+        let ctx = fonts_ready();
+        let first = laid(&ctx, None, "select 1\nselect 2\nselect 3\n", f32::INFINITY);
+        let (above, below) = (
+            Arc::clone(&first.paragraphs[0].galley),
+            Arc::clone(&first.paragraphs[2].galley),
+        );
+        let touched = Arc::clone(&first.paragraphs[1].galley);
+        let second = laid(
+            &ctx,
+            Some(first),
+            "select 1\nselect 22\nselect 3\n",
+            f32::INFINITY,
+        );
+        assert!(Arc::ptr_eq(&second.paragraphs[0].galley, &above));
+        assert!(!Arc::ptr_eq(&second.paragraphs[1].galley, &touched));
+        assert!(Arc::ptr_eq(&second.paragraphs[2].galley, &below));
+        let third = laid(&ctx, Some(second), "select 1\nselect 3\n", f32::INFINITY);
+        assert!(Arc::ptr_eq(&third.paragraphs[0].galley, &above));
+        assert!(Arc::ptr_eq(&third.paragraphs[1].galley, &below));
+    }
+
+    // the joined galley has the rows, the size and the cursor places a direct layout of the whole
+    // text has: wrapped lines, a trailing line break and an empty buffer included.
+    #[test]
+    fn the_joined_galley_equals_a_direct_layout() {
+        let ctx = fonts_ready();
+        let font = egui::FontId::monospace(14.0);
+        for (text, wrap) in [
+            ("select aaaa bbbb cccc dddd\nselect 2\n\nx", 80.0),
+            ("select 1\nselect 2\n", f32::INFINITY),
+            ("one line", f32::INFINITY),
+            ("", f32::INFINITY),
+        ] {
+            let joined = laid(&ctx, None, text, wrap).galley;
+            let direct = ctx.fonts_mut(|fonts| {
+                fonts.layout_job(colored_job(text, &sql_spans(text), 0, &font, wrap))
+            });
+            assert_eq!(joined.rows.len(), direct.rows.len(), "{text:?}");
+            assert_eq!(joined.rect, direct.rect, "{text:?}");
+            let end = egui::text::CCursor::new(text.chars().count());
+            assert_eq!(
+                joined.pos_from_cursor(end),
+                direct.pos_from_cursor(end),
+                "{text:?}"
+            );
+        }
+    }
+
+    // a new wrap width lays every line out again, and the other engines highlight in full.
+    #[test]
+    fn a_new_wrap_width_lays_out_every_line_again() {
+        let ctx = fonts_ready();
+        let text = "select aaaa bbbb cccc dddd\nselect 2\n";
+        let wide = laid(&ctx, None, text, f32::INFINITY);
+        let kept = Arc::clone(&wide.paragraphs[1].galley);
+        let narrow = laid(&ctx, Some(wide), text, 80.0);
+        assert!(!Arc::ptr_eq(&narrow.paragraphs[1].galley, &kept));
+        assert!(narrow.galley.rows.len() > 2);
     }
 }
