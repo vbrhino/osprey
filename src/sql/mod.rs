@@ -2,6 +2,7 @@
 
 pub mod batch;
 pub mod lex;
+pub mod params;
 pub mod readonly;
 pub mod script_as;
 pub mod statistics;
