@@ -47,3 +47,4 @@ As a developer, I want logical reads and CPU per table after a run, so that tuni
 - 2026-11-12 10:33 kanban-flow: STOPPED for the overseer: merge conflict
 - 2026-11-12 overseer: T-13 landed; signatures added to architecture (Messages); steered to merge build.
 - 2026-11-12 10:34 kanban-flow: implement on sonnet
+- 2026-11-12 10:36 kanban-flow: facets accept after 1 round(s) on sonnet; merged; functional review: overseer
