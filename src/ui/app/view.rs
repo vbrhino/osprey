@@ -44,6 +44,27 @@ pub(super) const CONNECTIONS_WIDTH: f32 = 260.0;
 /// Width of the side panel before the user drags it.
 pub(super) const SIDE_WIDTH: f32 = 320.0;
 
+/// The panel salt, and the name the store keeps its folded state under, of the connections panel.
+pub(super) const CONNECTIONS_PANEL: &str = "connections";
+
+/// The panel salt, and the name the store keeps its folded state under, of the side panel.
+pub(super) const SIDE_PANEL: &str = "side";
+
+/// What the button that folds the connections panel away is called.
+pub(super) const HIDE_CONNECTIONS: &str = "Hide connections";
+
+/// What the button on the strip that brings the connections panel back is called.
+pub(super) const SHOW_CONNECTIONS: &str = "Show connections";
+
+/// What the button that folds the side panel away is called.
+pub(super) const HIDE_SIDE: &str = "Hide history and AI";
+
+/// What the button on the strip that brings the side panel back is called.
+pub(super) const SHOW_SIDE: &str = "Show history and AI";
+
+/// Width of the strip a folded panel leaves.
+const STRIP_WIDTH: f32 = 40.0;
+
 /// What the fraction of the window a panel takes is kept under between frames.
 const PANEL_FRACTION: &str = "panel fraction";
 
@@ -82,6 +103,15 @@ fn fit_panel(ui: &egui::Ui, salt: &'static str, default: f32) -> PanelFit {
         fraction: fit.fraction,
         window,
     }
+}
+
+/// Shows the slim strip of a folded panel with one button named `name`; says whether it was clicked.
+fn show_strip(ui: &mut egui::Ui, panel: egui::Panel, icon: &str, name: &str) -> bool {
+    panel
+        .resizable(false)
+        .exact_size(STRIP_WIDTH)
+        .show(ui, |ui| theme::icon_button(ui, icon, name).clicked())
+        .inner
 }
 
 /// Keeps the share of the window the panel `salt` ended up with, when the user dragged it.
@@ -471,39 +501,111 @@ impl App {
                     .map(|context| (link_id(link), context.database.clone()))
             })
             .collect();
-        let left = fit_panel(ui, "connections", CONNECTIONS_WIDTH);
-        let shown = egui::Panel::left("connections")
-            .resizable(true)
-            .default_size(left.fraction * left.window)
-            .show(ui, |ui| {
-                let Self {
-                    links,
-                    profiles,
-                    tree_filter,
-                    connect_error,
-                    ..
-                } = self;
-                conn_tree::show_tree(
-                    ui,
-                    profiles,
-                    links,
-                    tree_filter,
-                    connect_error,
-                    |profile_id| current.get(&profile_id).cloned(),
-                )
-            });
-        remember_panel(ui, "connections", left, shown.response.rect.width());
-        let actions = shown.inner;
-        for action in actions {
-            self.apply_tree_action(action);
+        self.toggle_panels_on_shortcut(ui);
+        if self.connections_folded {
+            if show_strip(
+                ui,
+                egui::Panel::left("connections strip"),
+                icons::CARET_RIGHT,
+                SHOW_CONNECTIONS,
+            ) {
+                self.set_folded(CONNECTIONS_PANEL, false);
+            }
+        } else {
+            let left = fit_panel(ui, CONNECTIONS_PANEL, CONNECTIONS_WIDTH);
+            let shown = egui::Panel::left(CONNECTIONS_PANEL)
+                .resizable(true)
+                .default_size(left.fraction * left.window)
+                .show(ui, |ui| {
+                    let fold = ui
+                        .with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                            theme::icon_button(ui, icons::CARET_LEFT, HIDE_CONNECTIONS).clicked()
+                        })
+                        .inner;
+                    let Self {
+                        links,
+                        profiles,
+                        tree_filter,
+                        connect_error,
+                        ..
+                    } = self;
+                    let actions = conn_tree::show_tree(
+                        ui,
+                        profiles,
+                        links,
+                        tree_filter,
+                        connect_error,
+                        |profile_id| current.get(&profile_id).cloned(),
+                    );
+                    (fold, actions)
+                });
+            remember_panel(ui, CONNECTIONS_PANEL, left, shown.response.rect.width());
+            let (fold, actions) = shown.inner;
+            if fold {
+                self.set_folded(CONNECTIONS_PANEL, true);
+            }
+            for action in actions {
+                self.apply_tree_action(action);
+            }
         }
 
-        let right = fit_panel(ui, "side", SIDE_WIDTH);
-        let shown = egui::Panel::right("side")
-            .resizable(true)
-            .default_size(right.fraction * right.window)
-            .show(ui, |ui| self.show_side_panel(ui));
-        remember_panel(ui, "side", right, shown.response.rect.width());
+        if self.side_folded {
+            if show_strip(
+                ui,
+                egui::Panel::right("side strip"),
+                icons::CARET_LEFT,
+                SHOW_SIDE,
+            ) {
+                self.set_folded(SIDE_PANEL, false);
+            }
+        } else {
+            let right = fit_panel(ui, SIDE_PANEL, SIDE_WIDTH);
+            let shown = egui::Panel::right(SIDE_PANEL)
+                .resizable(true)
+                .default_size(right.fraction * right.window)
+                .show(ui, |ui| self.show_side_panel(ui));
+            remember_panel(ui, SIDE_PANEL, right, shown.response.rect.width());
+            if shown.inner {
+                self.set_folded(SIDE_PANEL, true);
+            }
+        }
+    }
+    /// Cmd/Ctrl+B folds or unfolds the connections panel, Cmd/Ctrl+Alt+B the side panel.
+    fn toggle_panels_on_shortcut(&mut self, ui: &egui::Ui) {
+        let (side, connections) = ui.input_mut(|input| {
+            // most specific first: `consume_shortcut` ignores an Alt it was not told about.
+            (
+                input.consume_shortcut(&egui::KeyboardShortcut::new(
+                    egui::Modifiers::COMMAND | egui::Modifiers::ALT,
+                    egui::Key::B,
+                )),
+                input.consume_shortcut(&egui::KeyboardShortcut::new(
+                    egui::Modifiers::COMMAND,
+                    egui::Key::B,
+                )),
+            )
+        });
+        if connections {
+            self.set_folded(CONNECTIONS_PANEL, !self.connections_folded);
+        }
+        if side {
+            self.set_folded(SIDE_PANEL, !self.side_folded);
+        }
+    }
+    /// Folds or unfolds the panel `name` and keeps the choice for the next start.
+    fn set_folded(&mut self, name: &str, folded: bool) {
+        if name == CONNECTIONS_PANEL {
+            self.connections_folded = folded;
+        } else {
+            self.side_folded = folded;
+        }
+        if let Some(Err(error)) = self
+            .store
+            .as_ref()
+            .map(|store| store.set_panel_collapsed(name, folded))
+        {
+            self.settings_error = Some(format!("panel state is not saved: {error}"));
+        }
     }
     /// Brings the query log to the connection of the tab on screen: another connection means its own
     /// log, and a tab whose connection is closed has none to show.
@@ -519,15 +621,22 @@ impl App {
             .and_then(|key| self.read_history(&key));
         self.set_history(loaded);
     }
-    /// The side panel: its two tabs and, under the one on screen, the query log or the AI panel.
-    pub(super) fn show_side_panel(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            for (tab, label) in [(Side::History, HISTORY_TAB), (Side::Ai, AI_TAB)] {
-                if ui.selectable_label(self.side == tab, label).clicked() {
-                    self.side = tab;
+    /// The side panel: its two tabs and, under the one on screen, the query log or the AI panel;
+    /// says whether the button that folds the panel away was clicked.
+    pub(super) fn show_side_panel(&mut self, ui: &mut egui::Ui) -> bool {
+        let fold = ui
+            .horizontal(|ui| {
+                for (tab, label) in [(Side::History, HISTORY_TAB), (Side::Ai, AI_TAB)] {
+                    if ui.selectable_label(self.side == tab, label).clicked() {
+                        self.side = tab;
+                    }
                 }
-            }
-        });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                    theme::icon_button(ui, icons::CARET_RIGHT, HIDE_SIDE).clicked()
+                })
+                .inner
+            })
+            .inner;
         match self.side {
             Side::History => {
                 if let Some(action) = self.history.show(ui, now_ms()) {
@@ -536,6 +645,7 @@ impl App {
             }
             Side::Ai => self.show_ai_panel(ui),
         }
+        fold
     }
     /// What the tab on screen gave: a tab per result set, a tab per set it pinned, and, when its
     /// query planned, a `Plan` tab; the export and copy menus, a pin for the set on screen, and

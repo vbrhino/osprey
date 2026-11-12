@@ -189,3 +189,72 @@ fn a_new_result_fills_the_window_again_after_a_column_was_dragged() {
     let width = grid_width(&harness, "c3");
     assert!(width > room - 70.0, "grid width {width} of {room}");
 }
+
+// a fold that forgets the width, or leaves no button to unfold with, strands the user at the default
+// width or without the panel.
+#[test]
+fn a_folded_panel_unfolds_at_the_width_it_had() {
+    for (hide, show, left) in [
+        ("Hide connections", "Show connections", true),
+        ("Hide history and AI", "Show history and AI", false),
+    ] {
+        let mut harness = harness(900.0);
+        harness.run_steps(4);
+        let width = |h: &egui_kittest::Harness<'_, Probe>| {
+            if left {
+                h.state().left
+            } else {
+                h.state().right
+            }
+        };
+        let before = width(&harness);
+        let center = harness.state().center;
+
+        harness.get_by_label(hide).click();
+        harness.run_steps(4);
+        assert!(harness.query_by_label(hide).is_none(), "{hide} still there");
+        assert!(
+            harness.state().center > center + before - 60.0,
+            "centre {center} → {}",
+            harness.state().center
+        );
+
+        harness.get_by_label(show).click();
+        harness.run_steps(4);
+        assert!(harness.query_by_label(show).is_none(), "{show} still there");
+        assert!(
+            (width(&harness) - before).abs() < 1.0,
+            "width {before} → {}",
+            width(&harness)
+        );
+    }
+}
+
+// Cmd/Ctrl+B and Cmd/Ctrl+Alt+B each fold their own panel: Alt swallowed by the plain shortcut folds
+// both, and the choice has to reach the store for the next start.
+#[test]
+fn the_shortcuts_fold_one_panel_each_and_the_choice_is_stored() {
+    let mut harness = harness(900.0);
+    harness.run_steps(2);
+
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::B);
+    harness.run_steps(2);
+    assert!(harness.state().app.connections_folded);
+    assert!(!harness.state().app.side_folded);
+
+    harness.key_press_modifiers(
+        egui::Modifiers::COMMAND | egui::Modifiers::ALT,
+        egui::Key::B,
+    );
+    harness.run_steps(2);
+    assert!(harness.state().app.connections_folded);
+    assert!(harness.state().app.side_folded);
+    let app = &harness.state().app;
+    assert!(store(app).panel_collapsed("connections").expect("stored"));
+    assert!(store(app).panel_collapsed("side").expect("stored"));
+
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::B);
+    harness.run_steps(2);
+    assert!(!harness.state().app.connections_folded);
+    assert!(harness.state().app.side_folded);
+}

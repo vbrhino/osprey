@@ -204,6 +204,10 @@ pub struct App {
     settings_open: bool,
     /// Which half of the side panel is on screen.
     side: Side,
+    /// Whether the connections panel is folded away to its strip.
+    connections_folded: bool,
+    /// Whether the side panel is folded away to its strip.
+    side_folded: bool,
     /// The quick object search of Ctrl+P.
     palette: Palette,
     /// Where the user's diagnostic scripts live: `<data dir>/diagnostics`; None reads only the
@@ -397,6 +401,13 @@ impl App {
         let (mut tabs, tabs_error) = open_tabs(store.as_ref());
         let (ai_providers, ai_error) = open_ai_providers(store.as_ref());
         let saved_tabs = tabs.saved();
+        let folded = |name: &str| {
+            store
+                .as_ref()
+                .and_then(|store| store.panel_collapsed(name).ok())
+                .unwrap_or(false)
+        };
+        let (connections_folded, side_folded) = (folded(CONNECTIONS_PANEL), folded(SIDE_PANEL));
         let results_of = tabs.active().id;
         let mut app = Self {
             links: Vec::new(),
@@ -437,6 +448,8 @@ impl App {
             settings: Settings::new(ai_providers),
             settings_open: false,
             side: Side::default(),
+            connections_folded,
+            side_folded,
             palette: Palette::new(),
             diagnostics_dir: None,
             insert_at: 0,
@@ -1266,6 +1279,7 @@ mod schema_compare;
 mod search;
 mod sort;
 mod view;
+use view::{CONNECTIONS_PANEL, SIDE_PANEL};
 
 #[cfg(test)]
 mod tests;
