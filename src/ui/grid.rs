@@ -616,6 +616,21 @@ mod tests {
         assert_eq!(column_widths(&rs, 10, 8.0, 40.0, 200.0), vec![40.0, 200.0]);
     }
 
+    // stretching keeps the columns' proportions and never shrinks them: a room narrower than the
+    // sampled widths would otherwise squeeze every column below what its content needs.
+    #[test]
+    fn stretching_scales_proportionally_and_never_shrinks() {
+        assert_eq!(stretched(&[100.0, 300.0], 800.0), vec![200.0, 600.0]);
+        assert_eq!(stretched(&[100.0, 300.0], 200.0), vec![100.0, 300.0]);
+    }
+
+    // columns that sum to nothing have no proportion to keep: dividing by their sum fills them with NaN.
+    #[test]
+    fn stretching_zero_widths_leaves_them_as_they_are() {
+        assert_eq!(stretched(&[0.0, 0.0], 800.0), vec![0.0, 0.0]);
+        assert_eq!(stretched(&[], 800.0), Vec::<f32>::new());
+    }
+
     /// What one frame of the grid did: the selection it returned, what it asked the caller for, the
     /// text it asked the platform to copy, and what it drew and where.
     struct Drawn {
