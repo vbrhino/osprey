@@ -2472,4 +2472,158 @@ mod tests {
         );
         assert!(type_then_tab(Kind::Elastic, Vec::new(), "search").starts_with("GET //_search"),);
     }
+
+    /// Shows `text` on an engine for two frames and returns the shapes of the second.
+    fn shown_text(kind: Kind, text: &str) -> Vec<egui::epaint::ClippedShape> {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new();
+        editor.set_engine(kind);
+        editor.set_text(text.to_owned());
+        show(&mut editor, &ctx, &[], []);
+        settle(&mut editor, &ctx, &[])
+    }
+
+    /// The colour the last occurrence of `needle` is drawn in.
+    fn color_of(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<egui::Color32> {
+        shapes.iter().find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(shape) => {
+                let at = shape.galley.job.text.rfind(needle)?;
+                shape
+                    .galley
+                    .job
+                    .sections
+                    .iter()
+                    .find(|section| section.byte_range.contains(&egui::text::ByteIndex(at)))
+                    .map(|section| section.format.color)
+            }
+            _ => None,
+        })
+    }
+
+    // a block comment that opens far above the first line still colours the lines below it, and the
+    // keyword after its end is a keyword again.
+    #[test]
+    fn a_comment_opened_far_above_colours_the_lines_it_covers() {
+        let text = format!("/*\n{}*/ select 1", "select foo\n".repeat(300));
+        let shapes = shown_text(Kind::Mssql, &text);
+        let comment = theme::tone_color(Tone::Comment);
+        assert_eq!(color_of(&shapes, "foo"), Some(comment));
+        assert_eq!(
+            color_of(&shapes, "select"),
+            Some(theme::tone_color(Tone::Keyword))
+        );
+        assert_eq!(
+            color_of(&shapes, "1"),
+            Some(theme::tone_color(Tone::Number))
+        );
+    }
+
+    // a `--` or a keyword inside a string literal is string text, not a comment or a keyword.
+    #[test]
+    fn a_string_hides_what_looks_like_a_comment_or_keyword() {
+        let shapes = shown_text(Kind::Mssql, "select 'from -- x' as [from]");
+        assert_eq!(
+            color_of(&shapes, "'from -- x'"),
+            Some(theme::tone_color(Tone::Str))
+        );
+        assert_eq!(
+            color_of(&shapes, "[from]"),
+            Some(theme::tone_color(Tone::Ident))
+        );
+    }
+
+    // redis-cli: the command is a keyword, a number argument a number, a quoted argument a string.
+    #[test]
+    fn redis_lines_colour_command_number_and_string() {
+        let shapes = shown_text(Kind::Redis, "SET key 42\nGET \"a b\"");
+        assert_eq!(
+            color_of(&shapes, "SET"),
+            Some(theme::tone_color(Tone::Keyword))
+        );
+        assert_eq!(
+            color_of(&shapes, "42"),
+            Some(theme::tone_color(Tone::Number))
+        );
+        assert_eq!(
+            color_of(&shapes, "\"a b\""),
+            Some(theme::tone_color(Tone::Str))
+        );
+    }
+
+    // console: the method is a keyword, a JSON key differs from a JSON string value, and a `#` line is a comment.
+    #[test]
+    fn console_colours_request_line_and_json_body() {
+        let text = "# note\nGET /idx/_search\n{\"query\": \"a\", \"size\": 10, \"x\": true}";
+        let shapes = shown_text(Kind::Elastic, text);
+        assert_eq!(
+            color_of(&shapes, "# note"),
+            Some(theme::tone_color(Tone::Comment))
+        );
+        assert_eq!(
+            color_of(&shapes, "GET"),
+            Some(theme::tone_color(Tone::Keyword))
+        );
+        assert_eq!(
+            color_of(&shapes, "/idx/_search"),
+            Some(theme::tone_color(Tone::Variable))
+        );
+        assert_eq!(
+            color_of(&shapes, "\"query\""),
+            Some(theme::tone_color(Tone::Key))
+        );
+        assert_eq!(
+            color_of(&shapes, "\"a\""),
+            Some(theme::tone_color(Tone::Str))
+        );
+        assert_eq!(
+            color_of(&shapes, "10"),
+            Some(theme::tone_color(Tone::Number))
+        );
+        assert_eq!(
+            color_of(&shapes, "true"),
+            Some(theme::tone_color(Tone::Keyword))
+        );
+    }
+
+    /// The x ranges of the bracket washes drawn, left to right.
+    fn washes(shapes: &[egui::epaint::ClippedShape]) -> Vec<(f32, f32)> {
+        let mut found: Vec<_> = shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) if rect.fill == theme::bracket_fill() => {
+                    Some((rect.rect.min.x, rect.rect.max.x))
+                }
+                _ => None,
+            })
+            .collect();
+        found.sort_by(|a, b| a.0.total_cmp(&b.0));
+        found
+    }
+
+    /// Two frames of `text` with the cursor before character `at`.
+    fn cursor_at(text: &str, at: usize) -> Vec<egui::epaint::ClippedShape> {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new();
+        editor.set_text(text.to_owned());
+        show(&mut editor, &ctx, &[], []);
+        editor.reveal(at);
+        show(&mut editor, &ctx, &[], []);
+        settle(&mut editor, &ctx, &[])
+    }
+
+    // the bracket under the cursor and its partner are washed, the partner skipping a bracket inside a string.
+    #[test]
+    fn the_matching_bracket_is_highlighted() {
+        let wash = washes(&cursor_at("(')' + 1)", 0));
+        assert_eq!(wash.len(), 2, "{wash:?}");
+        let width = wash[0].1 - wash[0].0;
+        assert!(wash[1].0 - wash[0].0 > 6.0 * width, "{wash:?}");
+    }
+
+    // a cursor away from any bracket washes nothing, and a bracket without partner washes nothing.
+    #[test]
+    fn no_wash_without_a_pair() {
+        assert!(washes(&cursor_at("select 1", 3)).is_empty());
+        assert!(washes(&cursor_at("select (1", 7)).is_empty());
+    }
 }
