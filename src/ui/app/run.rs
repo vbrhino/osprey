@@ -14,6 +14,7 @@ use crate::sql::table_query::Filter;
 use crate::store::profiles::{Environment, Profile};
 use crate::ui::run_gate::{ConfirmDialog, ConfirmKind, Gate, decide};
 
+use super::messages::with_statistics;
 use super::now_ms;
 use super::script_pieces::database_pieces;
 use super::{App, Asked, Pending, Question, ResultsTab};
@@ -386,12 +387,15 @@ impl App {
             return;
         };
         self.record(profile_id, &sql);
+        let statistics = self.io_time && self.kind(profile_id) == Kind::Mssql;
         if let Some(link) = self.link_mut(profile_id) {
             link.session_set.apply(&sql);
         }
         self.clear_results();
         self.query_sql = Some(sql.clone());
-        let sent = if self.profile_search && self.kind(profile_id) == Kind::Elastic {
+        let sent = if statistics {
+            with_statistics(&sql)
+        } else if self.profile_search && self.kind(profile_id) == Kind::Elastic {
             with_profile(&sql)
         } else {
             sql

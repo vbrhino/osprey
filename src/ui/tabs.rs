@@ -55,6 +55,8 @@ pub struct Tab {
     pub status: Status,
     /// Execution plans of the query this tab ran.
     pub plans: Vec<Plan>,
+    /// Info messages the server sent for the query this tab ran.
+    pub messages: Vec<String>,
     /// Shares of result sets the user pinned: title and set, kept across runs.
     pub pinned: Vec<(String, Arc<ResultSet>)>,
     /// What this tab shows: a table, a key, an index search, or nothing but the typed SQL.
@@ -268,6 +270,7 @@ impl Tabs {
             sets: Vec::new(),
             status: Status::Idle,
             plans: Vec::new(),
+            messages: Vec::new(),
             pinned: Vec::new(),
             source: TabSource::Free,
             order: None,
@@ -357,6 +360,7 @@ impl Tabs {
         let tab = &mut self.tabs[index];
         tab.sets.clear();
         tab.plans.clear();
+        tab.messages.clear();
         tab.order = None;
         tab.status = Status::Running { rows: 0 };
         self.running.retain(|(owner, _, _)| *owner != profile_id);
