@@ -41,3 +41,6 @@ As a DBA, I want to end a runaway session from the activity view after a clear c
 - 2026-11-11 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-12 10:34 kanban-flow: implement on sonnet
+- 2026-11-12 10:44 kanban-flow: STOPPED for the overseer: merge conflict
+- 2026-11-12 overseer: merge conflict; steered to merge build.
+- 2026-11-12 11:10 kanban-flow: implement on sonnet

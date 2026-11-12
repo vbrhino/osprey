@@ -1,10 +1,13 @@
 //! The SQL editor pane: the buffer, completion over the catalog, and what it asks the app to do.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use crate::db::catalog::CatalogObject;
 use crate::engine::Kind;
+use crate::store::settings::Snippet;
 use crate::ui::complete::{Candidate, complete, identifier_at};
+use crate::ui::theme::{self, Tone};
 
 /// The SQL to run: the selected text if the selection is non-empty, else the whole buffer, trimmed.
 ///
@@ -41,6 +44,8 @@ pub enum EditorAction {
         /// The plan with the rows and timings of a run, rather than the estimate.
         actual: bool,
     },
+    /// Open the window that turns a pasted bind log into SQL.
+    PasteWithBinds,
     /// Show the definition of the object named at the cursor.
     GoToDefinition {
         /// Schema the identifier names; `None` lets the app pick the usual one.
@@ -49,6 +54,9 @@ pub enum EditorAction {
         name: String,
     },
 }
+
+/// Label of the button that opens the bind-log window.
+pub(crate) const PASTE_WITH_BINDS: &str = "Paste with binds";
 
 /// Shown in an empty editor.
 const HINT: &str = "SQL — Cmd/Ctrl+Enter or Run";
@@ -67,6 +75,139 @@ const LIMIT: usize = 12;
 
 /// Gap between the text cursor and the popup below it.
 const POPUP_GAP: f32 = 2.0;
+
+/// The popup's detail column for a snippet candidate.
+const SNIPPET_DETAIL: &str = "snippet";
+
+/// The snippets every editor of an engine starts with, as (abbreviation, template); a user snippet with
+/// the same abbreviation takes the place of one of these.
+fn built_in_snippets(kind: Kind) -> &'static [(&'static str, &'static str)] {
+    match kind {
+        Kind::Mssql => &[
+            ("sel", "SELECT $1\nFROM $2\nWHERE $0"),
+            ("selt", "SELECT TOP (100) *\nFROM $0"),
+            ("cnt", "SELECT COUNT(*)\nFROM $0"),
+            ("ins", "INSERT INTO $1 ($2)\nVALUES ($0)"),
+            ("upd", "UPDATE $1\nSET $2\nWHERE $0"),
+            ("del", "DELETE FROM $1\nWHERE $0"),
+        ],
+        Kind::Redis => &[("scan", "SCAN 0 MATCH $1 COUNT 100")],
+        Kind::Elastic => &[(
+            "search",
+            "GET /$1/_search\n{\n  \"query\": {\n    \"match_all\": {}\n  }\n}",
+        )],
+    }
+}
+
+/// The snippets an editor of `kind` offers: the user's first, then the built-in ones they did not replace.
+fn snippets_for(kind: Kind, user: &[Snippet]) -> Vec<(&str, &str)> {
+    let mut all: Vec<(&str, &str)> = user
+        .iter()
+        .filter(|snippet| snippet.engine == kind)
+        .map(|snippet| (snippet.abbreviation.as_str(), snippet.template.as_str()))
+        .collect();
+    let taken = all.len();
+    for (abbreviation, template) in built_in_snippets(kind) {
+        if !all[..taken]
+            .iter()
+            .any(|(taken, _)| taken.eq_ignore_ascii_case(abbreviation))
+        {
+            all.push((abbreviation, template));
+        }
+    }
+    all
+}
+
+/// The word that ends at char `caret` and the char range it covers, when a snippet may expand there:
+/// not after a `.`, and not inside a string, quoted name or comment.
+fn snippet_word(text: &str, caret: usize) -> Option<(Range<usize>, String)> {
+    let before: Vec<char> = text.chars().take(caret).collect();
+    let start = before
+        .iter()
+        .rposition(|ch| !(ch.is_alphanumeric() || *ch == '_'))
+        .map_or(0, |at| at + 1);
+    let word: String = before[start..].iter().collect();
+    let dotted = start > 0 && before[start - 1] == '.';
+    (!word.is_empty() && !dotted && !in_string_or_comment(&before)).then_some((start..caret, word))
+}
+
+/// Whether the end of `before` lies inside a `'string'`, `"quoted"` or `[bracketed]` name, a `--` line
+/// comment or a `/* block */` comment.
+fn in_string_or_comment(before: &[char]) -> bool {
+    #[derive(PartialEq)]
+    enum State {
+        Code,
+        Quote(char),
+        Line,
+        Block,
+    }
+    let mut state = State::Code;
+    let mut at = 0;
+    while at < before.len() {
+        let ch = before[at];
+        let next = before.get(at + 1).copied();
+        match state {
+            State::Code => match (ch, next) {
+                ('-', Some('-')) => {
+                    state = State::Line;
+                    at += 1;
+                }
+                ('/', Some('*')) => {
+                    state = State::Block;
+                    at += 1;
+                }
+                ('\'' | '"', _) => state = State::Quote(ch),
+                ('[', _) => state = State::Quote(']'),
+                _ => {}
+            },
+            State::Quote(close) => {
+                if ch == close {
+                    if next == Some(close) {
+                        at += 1;
+                    } else {
+                        state = State::Code;
+                    }
+                }
+            }
+            State::Line => {
+                if ch == '\n' {
+                    state = State::Code;
+                }
+            }
+            State::Block => {
+                if ch == '*' && next == Some('/') {
+                    state = State::Code;
+                    at += 1;
+                }
+            }
+        }
+        at += 1;
+    }
+    state != State::Code
+}
+
+/// The text of `template` without its tab stops, and the char offsets of the stops in visiting
+/// order: `$1` to `$9` as they come, `$0` last.
+fn parse_template(template: &str) -> (String, Vec<usize>) {
+    let mut text = String::new();
+    let mut stops: Vec<(u32, usize)> = Vec::new();
+    let mut chars = template.chars().peekable();
+    let mut length = 0;
+    while let Some(ch) = chars.next() {
+        match (ch, chars.peek().and_then(|next| next.to_digit(10))) {
+            ('$', Some(number)) => {
+                chars.next();
+                stops.push((if number == 0 { 10 } else { number }, length));
+            }
+            _ => {
+                text.push(ch);
+                length += 1;
+            }
+        }
+    }
+    stops.sort_by_key(|(number, _)| *number);
+    (text, stops.into_iter().map(|(_, at)| at).collect())
+}
 
 /// The completion popup between frames: the word its candidates replace, which one stands out,
 /// and whether Ctrl+Space is holding it open.
@@ -95,6 +236,8 @@ struct Keys {
     down: usize,
     /// Tab or Enter while the popup is open.
     accept: bool,
+    /// Tab with the popup closed, where a snippet expands or a tab stop waits.
+    snippet: bool,
     /// Esc while the popup is open.
     dismiss: bool,
 }
@@ -115,6 +258,16 @@ pub struct Editor {
     hint: &'static str,
     /// Whether the engine of the tab can explain a query, so the Explain button is shown.
     explain: bool,
+    /// The engine of the tab, whose snippets the editor offers.
+    kind: Kind,
+    /// The snippets the user wrote, which take the place of the built-in ones of the same name.
+    snippets: Arc<Vec<Snippet>>,
+    /// Char offsets of the tab stops a Tab still visits after the last expansion.
+    stops: Vec<usize>,
+    /// Chars in `text` when `stops` last matched it, to move the stops along with what is typed.
+    stops_len: usize,
+    /// The coloured layout of `text`, kept until the text, the engine or the width changes.
+    laid_out: Option<LaidOut>,
 }
 
 impl Editor {
@@ -128,11 +281,17 @@ impl Editor {
             completion: None,
             hint: HINT,
             explain: true,
+            kind: Kind::default(),
+            snippets: Arc::default(),
+            stops: Vec::new(),
+            stops_len: 0,
+            laid_out: None,
         }
     }
 
     /// Lets the empty buffer say what `kind` runs, so a tab on another engine does not ask for SQL.
     pub(crate) fn set_engine(&mut self, kind: Kind) {
+        self.kind = kind;
         self.explain = kind.caps().explain;
         self.hint = match kind {
             Kind::Mssql | Kind::Redis => HINT,
@@ -140,9 +299,15 @@ impl Editor {
         };
     }
 
+    /// Lets the editor expand and offer the snippets the user wrote next to the built-in ones.
+    pub(crate) fn set_snippets(&mut self, snippets: Arc<Vec<Snippet>>) {
+        self.snippets = snippets;
+    }
+
     /// Replace the buffer and forget the selection, so the next run sends the whole new text.
     pub fn set_text(&mut self, text: String) {
         self.text = text;
+        self.stops.clear();
         self.selection = None;
         self.stale_cursor = true;
         self.completion = None;
@@ -166,7 +331,9 @@ impl Editor {
     /// [`EditorAction::GoToDefinition`] for the identifier at the cursor. Ctrl+Space, or typing a
     /// word character, opens a popup of at most [`LIMIT`] candidates from `catalog` below the
     /// cursor: Up and Down select, Tab and Enter accept one by replacing the word it stands on,
-    /// Esc closes it, and typing narrows it.
+    /// Esc closes it, and typing narrows it. Snippets whose abbreviation starts with the word come
+    /// first in it; Tab on a word that is an abbreviation, popup or not, expands it with the cursor on
+    /// its first tab stop, and Tab then visits the next stop. Nothing expands inside a string or comment.
     pub fn show(&mut self, ui: &mut egui::Ui, catalog: &[CatalogObject]) -> Option<EditorAction> {
         let id = ui.make_persistent_id(TEXT_ID);
         if self.stale_cursor {
@@ -179,21 +346,66 @@ impl Editor {
             .and_then(|state| state.cursor.char_range())
             .map(|cursor| cursor.primary.index.0..cursor.secondary.index.0);
 
-        let keys = request_keys(ui, self.completion.is_some());
+        let caret = self
+            .selection
+            .as_ref()
+            .filter(|range| range.start == range.end)
+            .map(|range| range.start);
+        self.follow_stops();
+        let tab_waits = self.completion.is_none()
+            && ui.input(|input| input.key_pressed(egui::Key::Tab))
+            && caret.is_some_and(|caret| self.expansion(caret).is_some() || !self.stops.is_empty());
+        let keys = request_keys(ui, self.completion.is_some(), tab_waits);
 
         let buttons = ui.horizontal(|ui| {
             (
                 ui.button("Run").clicked(),
                 self.explain && ui.button("Explain").clicked(),
+                self.kind == Kind::Mssql && ui.button(PASTE_WITH_BINDS).clicked(),
             )
         });
+        let (run_clicked, explain_clicked, paste_clicked) = buttons.inner;
 
+        let font = egui::TextStyle::Monospace.resolve(ui.style());
+        let kind = self.kind;
+        let laid_out = &mut self.laid_out;
+        let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, wrap_width: f32| {
+            let pixels_per_point = ui.pixels_per_point();
+            let text = text.as_str();
+            let fresh = laid_out.take().filter(|held| {
+                held.kind == kind && held.text == text && held.pixels_per_point == pixels_per_point
+            });
+            let held = match fresh {
+                Some(held) if held.wrap_width == wrap_width => held,
+                other => {
+                    let (text, spans) = other.map_or_else(
+                        || (text.to_owned(), highlight(kind, text)),
+                        |held| (held.text, held.spans),
+                    );
+                    let galley = ui.fonts_mut(|fonts| {
+                        fonts.layout_job(colored_job(&text, &spans, &font, wrap_width))
+                    });
+                    LaidOut {
+                        kind,
+                        text,
+                        pixels_per_point,
+                        wrap_width,
+                        spans,
+                        galley,
+                    }
+                }
+            };
+            let galley = Arc::clone(&held.galley);
+            *laid_out = Some(held);
+            galley
+        };
         let output = egui::TextEdit::multiline(&mut self.text)
             .id(id)
             .code_editor()
             .desired_width(f32::INFINITY)
             .desired_rows(12)
             .hint_text(self.hint)
+            .layouter(&mut layouter)
             .show(ui);
 
         if let Some(index) = self.reveal.take() {
@@ -212,6 +424,11 @@ impl Editor {
         }
 
         let cursor = output.cursor_range.map_or(0, |range| range.primary.index.0);
+        if let Some(laid_out) = &self.laid_out
+            && output.cursor_range.is_some()
+        {
+            paint_bracket_match(ui, &output, laid_out, cursor);
+        }
         let (typed_something, typed_word_char) = typed_chars(ui);
         if keys.dismiss {
             self.completion = None;
@@ -219,11 +436,23 @@ impl Editor {
         let previous = self.completion.take();
         let was_open = previous.is_some();
         let held = previous.as_ref().is_some_and(|previous| previous.held) && !typed_something;
-        let (range, candidates) = if keys.complete || typed_word_char || was_open {
+        let (range, mut candidates) = if keys.complete || typed_word_char || was_open {
             complete(&self.text, cursor, catalog, LIMIT)
         } else {
             (cursor..cursor, Vec::new())
         };
+        let (snippet_range, snippets) = if keys.complete || typed_word_char || was_open {
+            self.snippet_candidates(cursor)
+        } else {
+            (cursor..cursor, Vec::new())
+        };
+        let snippet_count = snippets.len();
+        if snippet_count > 0 {
+            let mut all = snippets;
+            all.append(&mut candidates);
+            all.truncate(LIMIT);
+            candidates = all;
+        }
         let mut selected = previous
             .filter(|previous| previous.range == range)
             .map_or(0, |previous| previous.selected);
@@ -238,9 +467,20 @@ impl Editor {
             && !candidates.is_empty()
             && (keys.complete || typed_word_char || (was_open && (!range.is_empty() || held)));
 
-        match accepted {
-            Some(candidate) => {
-                let end = apply_candidate(&mut self.text, range, &candidate.insert);
+        let placed = match accepted {
+            Some(candidate) if selected < snippet_count => {
+                Some(self.expand(snippet_range, &candidate.insert))
+            }
+            Some(candidate) => Some(apply_candidate(
+                &mut self.text,
+                range.clone(),
+                &candidate.insert,
+            )),
+            None if keys.snippet => caret.and_then(|caret| self.tab(caret)),
+            None => None,
+        };
+        match placed {
+            Some(end) => {
                 let mut state = output.state;
                 state
                     .cursor
@@ -260,13 +500,91 @@ impl Editor {
             None => {}
         }
 
+        if paste_clicked {
+            return Some(EditorAction::PasteWithBinds);
+        }
         request(
             &keys,
-            buttons.inner,
+            (run_clicked, explain_clicked),
             &self.text,
             self.selection.as_ref(),
             cursor,
         )
+    }
+}
+
+impl Editor {
+    /// The snippet whose abbreviation is the word ending at `caret`: the char range it replaces and
+    /// its template.
+    fn expansion(&self, caret: usize) -> Option<(Range<usize>, String)> {
+        let (range, word) = snippet_word(&self.text, caret)?;
+        snippets_for(self.kind, &self.snippets)
+            .into_iter()
+            .find(|(abbreviation, _)| abbreviation.eq_ignore_ascii_case(&word))
+            .map(|(_, template)| (range, template.to_owned()))
+    }
+
+    /// The word before `caret` and the popup candidates for the snippets whose abbreviation starts
+    /// with it, an exact match first.
+    fn snippet_candidates(&self, caret: usize) -> (Range<usize>, Vec<Candidate>) {
+        let Some((range, word)) = snippet_word(&self.text, caret) else {
+            return (caret..caret, Vec::new());
+        };
+        let lower = word.to_lowercase();
+        let mut found: Vec<(bool, Candidate)> = snippets_for(self.kind, &self.snippets)
+            .into_iter()
+            .filter(|(abbreviation, _)| abbreviation.to_lowercase().starts_with(&lower))
+            .map(|(abbreviation, template)| {
+                (
+                    abbreviation.eq_ignore_ascii_case(&word),
+                    Candidate {
+                        label: abbreviation.to_owned(),
+                        insert: template.to_owned(),
+                        detail: SNIPPET_DETAIL.to_owned(),
+                    },
+                )
+            })
+            .collect();
+        found.sort_by_key(|(exact, _)| !exact);
+        (
+            range,
+            found.into_iter().map(|(_, candidate)| candidate).collect(),
+        )
+    }
+
+    /// Replaces `range` with `template` and keeps its tab stops for Tab; the char index of the first.
+    fn expand(&mut self, range: Range<usize>, template: &str) -> usize {
+        let (text, stops) = parse_template(template);
+        let start = range.start;
+        let end = apply_candidate(&mut self.text, range, &text);
+        let mut stops = stops.into_iter().map(|at| start + at);
+        let first = stops.next().unwrap_or(end);
+        self.stops = stops.collect();
+        self.stops_len = self.text.chars().count();
+        first
+    }
+
+    /// Tab with the popup closed: expands the abbreviation at `caret`, else moves to the next tab
+    /// stop; the char index the cursor goes to.
+    fn tab(&mut self, caret: usize) -> Option<usize> {
+        if let Some((range, template)) = self.expansion(caret) {
+            return Some(self.expand(range, &template));
+        }
+        (!self.stops.is_empty()).then(|| self.stops.remove(0))
+    }
+
+    /// Moves the remaining tab stops by what was typed since they were last in step with the buffer.
+    fn follow_stops(&mut self) {
+        if self.stops.is_empty() {
+            return;
+        }
+        let length = self.text.chars().count();
+        if length != self.stops_len {
+            for stop in &mut self.stops {
+                *stop = stop.saturating_add_signed(length as isize - self.stops_len as isize);
+            }
+            self.stops_len = length;
+        }
     }
 }
 
@@ -308,7 +626,7 @@ fn sql_to_send(text: &str, selection: Option<&Range<usize>>) -> Option<String> {
 
 /// The keys the editor answers, taken before the `TextEdit` sees them. While the popup is open it
 /// also takes the keys that move its selection or answer it, so Enter never inserts a newline there.
-fn request_keys(ui: &egui::Ui, popup_open: bool) -> Keys {
+fn request_keys(ui: &egui::Ui, popup_open: bool, tab_waits: bool) -> Keys {
     ui.input_mut(|input| {
         // most specific first: `consume_shortcut` ignores a Shift it was not told about.
         let explain = if input.consume_shortcut(&shortcut(
@@ -336,6 +654,8 @@ fn request_keys(ui: &egui::Ui, popup_open: bool) -> Keys {
                 + count_plain_press(input, egui::Key::Tab)
                 > 0;
             keys.dismiss = count_plain_press(input, egui::Key::Escape) > 0;
+        } else if tab_waits {
+            keys.snippet = count_plain_press(input, egui::Key::Tab) > 0;
         }
         keys
     })
@@ -429,6 +749,569 @@ fn show_popup(ui: &egui::Ui, pos: egui::Pos2, candidates: &[Candidate], selected
                     }
                 });
         });
+}
+
+/// The most bytes a bracket search reads before it gives up.
+const BRACKET_REACH: usize = 20_000;
+
+/// Width of the wash of a bracket that ends its row, in points.
+const WRAPPED_BRACKET_WIDTH: f32 = 8.0;
+
+/// Corner radius of the bracket wash, in points.
+const WASH_RADIUS: f32 = 2.0;
+
+/// The brackets that pair up, as (open, close).
+const BRACKETS: [(u8, u8); 3] = [(b'(', b')'), (b'[', b']'), (b'{', b'}')];
+
+/// A run of the buffer that is not plain text: its byte range and what it is.
+type Span = (Range<usize>, Tone);
+
+/// The colouring and the layout of the buffer, kept while none of what they depend on changes.
+struct LaidOut {
+    kind: Kind,
+    text: String,
+    pixels_per_point: f32,
+    wrap_width: f32,
+    spans: Vec<Span>,
+    galley: Arc<egui::Galley>,
+}
+
+/// T-SQL words drawn as keywords.
+const SQL_KEYWORDS: &[&str] = &[
+    "ADD",
+    "ALL",
+    "ALTER",
+    "AND",
+    "ANY",
+    "AS",
+    "ASC",
+    "BACKUP",
+    "BEGIN",
+    "BETWEEN",
+    "BREAK",
+    "BY",
+    "CASE",
+    "CATCH",
+    "CHECK",
+    "CLOSE",
+    "CLUSTERED",
+    "COLUMN",
+    "COMMIT",
+    "CONSTRAINT",
+    "CONTINUE",
+    "CREATE",
+    "CROSS",
+    "CURSOR",
+    "DATABASE",
+    "DEALLOCATE",
+    "DECLARE",
+    "DEFAULT",
+    "DELETE",
+    "DESC",
+    "DISTINCT",
+    "DROP",
+    "ELSE",
+    "END",
+    "EXEC",
+    "EXECUTE",
+    "EXISTS",
+    "FETCH",
+    "FOREIGN",
+    "FROM",
+    "FULL",
+    "FUNCTION",
+    "GO",
+    "GOTO",
+    "GRANT",
+    "GROUP",
+    "HAVING",
+    "IDENTITY",
+    "IF",
+    "IN",
+    "INDEX",
+    "INNER",
+    "INSERT",
+    "INTERSECT",
+    "INTO",
+    "IS",
+    "JOIN",
+    "KEY",
+    "LEFT",
+    "LIKE",
+    "MERGE",
+    "NOT",
+    "NULL",
+    "OFFSET",
+    "ON",
+    "ONLY",
+    "OPEN",
+    "OPTION",
+    "OR",
+    "ORDER",
+    "OUTER",
+    "OUTPUT",
+    "OVER",
+    "PARTITION",
+    "PERCENT",
+    "PIVOT",
+    "PRIMARY",
+    "PRINT",
+    "PROC",
+    "PROCEDURE",
+    "RAISERROR",
+    "REFERENCES",
+    "RETURN",
+    "REVOKE",
+    "RIGHT",
+    "ROLLBACK",
+    "ROWS",
+    "SELECT",
+    "SET",
+    "TABLE",
+    "THEN",
+    "THROW",
+    "TOP",
+    "TRAN",
+    "TRANSACTION",
+    "TRIGGER",
+    "TRUNCATE",
+    "TRY",
+    "UNION",
+    "UNIQUE",
+    "UNPIVOT",
+    "UPDATE",
+    "USE",
+    "VALUES",
+    "VIEW",
+    "WAITFOR",
+    "WHEN",
+    "WHERE",
+    "WHILE",
+    "WITH",
+];
+
+/// HTTP methods a console request line starts with.
+const METHODS: &[&str] = &["GET", "POST", "PUT", "DELETE", "HEAD", "PATCH"];
+
+/// Whether `word` is one of `list`, whatever its case.
+fn listed(list: &[&str], word: &str) -> bool {
+    list.iter().any(|item| item.eq_ignore_ascii_case(word))
+}
+
+/// The runs of `text` that have a colour, in order, for the language `kind` speaks.
+fn highlight(kind: Kind, text: &str) -> Vec<Span> {
+    match kind {
+        Kind::Mssql => sql_spans(text),
+        Kind::Redis => redis_spans(text),
+        Kind::Elastic => console_spans(text),
+    }
+}
+
+/// The layout of `text` with every span in its colour and everything between in the plain one.
+fn colored_job(
+    text: &str,
+    spans: &[Span],
+    font: &egui::FontId,
+    wrap_width: f32,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob {
+        text: text.to_owned(),
+        ..Default::default()
+    };
+    job.wrap.max_width = wrap_width;
+    let mut section = |range: Range<usize>, tone: Tone| {
+        if !range.is_empty() {
+            job.sections.push(egui::text::LayoutSection {
+                leading_space: 0.0,
+                byte_range: egui::text::ByteIndex(range.start)..egui::text::ByteIndex(range.end),
+                format: egui::TextFormat::simple(font.clone(), theme::tone_color(tone)),
+            });
+        }
+    };
+    let mut end = 0;
+    for (range, tone) in spans {
+        section(end..range.start, Tone::Plain);
+        section(range.clone(), *tone);
+        end = range.end;
+    }
+    section(end..text.len(), Tone::Plain);
+    job
+}
+
+/// Whether `byte` can be part of a T-SQL word; every byte of a non-ASCII character can.
+fn is_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'#' | b'$' | b'@') || byte >= 0x80
+}
+
+/// The index of the first byte at or after `from` that is one of `breaks`, or the end.
+fn line_end(bytes: &[u8], from: usize, breaks: &[u8]) -> usize {
+    run_end(bytes, from, |byte| !breaks.contains(&byte))
+}
+
+/// The index after the quoted run whose opening quote ends at `from`, where a backslash escapes the
+/// next byte; an unclosed run ends at `limit`.
+fn escaped_end(bytes: &[u8], from: usize, limit: usize, close: u8) -> usize {
+    let mut at = from;
+    while at < limit && bytes[at] != close {
+        at += if bytes[at] == b'\\' { 2 } else { 1 };
+    }
+    (at + 1).min(limit)
+}
+
+/// The index after the block comment whose `/*` ends at `from`, nested ones included; the end of
+/// the buffer when it never closes.
+fn block_comment_end(bytes: &[u8], from: usize) -> usize {
+    let (mut depth, mut at) = (1, from);
+    while at < bytes.len() {
+        match bytes[at..] {
+            [b'/', b'*', ..] => depth += 1,
+            [b'*', b'/', ..] => depth -= 1,
+            _ => {
+                at += 1;
+                continue;
+            }
+        }
+        at += 2;
+        if depth == 0 {
+            return at;
+        }
+    }
+    bytes.len()
+}
+
+/// The index after the quoted run whose opening quote ends at `from`, where a doubled `close` stays
+/// inside it. An unclosed run ends at the end of the buffer, or at its line when `one_line`.
+fn quoted_end(bytes: &[u8], from: usize, close: u8, one_line: bool) -> usize {
+    let mut at = from;
+    while at < bytes.len() {
+        match bytes[at] {
+            byte if byte == close && bytes.get(at + 1) == Some(&close) => at += 1,
+            byte if byte == close => return at + 1,
+            b'\n' if one_line => return at,
+            _ => {}
+        }
+        at += 1;
+    }
+    bytes.len()
+}
+
+/// The index after the run from `from` that `accept` holds for.
+fn run_end(bytes: &[u8], from: usize, accept: impl Fn(u8) -> bool) -> usize {
+    bytes[from..]
+        .iter()
+        .position(|&byte| !accept(byte))
+        .map_or(bytes.len(), |at| from + at)
+}
+
+/// The colour runs of a T-SQL script, tolerant of what is half typed. `sql::lex::tokenize` cannot
+/// serve: it drops comments and fails on an unterminated string or comment, and highlighting needs
+/// both kept.
+fn sql_spans(text: &str) -> Vec<Span> {
+    let bytes = text.as_bytes();
+    let mut spans = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let start = at;
+        let next = bytes.get(at + 1).copied();
+        let tone = match bytes[at] {
+            b'-' if next == Some(b'-') => {
+                at = line_end(bytes, at, b"\n\r");
+                Tone::Comment
+            }
+            b'/' if next == Some(b'*') => {
+                at = block_comment_end(bytes, at + 2);
+                Tone::Comment
+            }
+            b'\'' => {
+                at = quoted_end(bytes, at + 1, b'\'', false);
+                Tone::Str
+            }
+            b'N' | b'n' if next == Some(b'\'') => {
+                at = quoted_end(bytes, at + 2, b'\'', false);
+                Tone::Str
+            }
+            b'[' => {
+                at = quoted_end(bytes, at + 1, b']', true);
+                Tone::Ident
+            }
+            b'"' => {
+                at = quoted_end(bytes, at + 1, b'"', true);
+                Tone::Ident
+            }
+            b'@' => {
+                at = run_end(bytes, at + 1, is_word_byte);
+                Tone::Variable
+            }
+            b'0'..=b'9' => {
+                at = run_end(bytes, at, |byte| {
+                    byte.is_ascii_alphanumeric() || byte == b'.'
+                });
+                Tone::Number
+            }
+            byte if is_word_byte(byte) => {
+                at = run_end(bytes, at, is_word_byte);
+                if listed(SQL_KEYWORDS, &text[start..at]) {
+                    Tone::Keyword
+                } else {
+                    Tone::Plain
+                }
+            }
+            _ => {
+                at += 1;
+                Tone::Plain
+            }
+        };
+        if tone != Tone::Plain {
+            spans.push((start..at, tone));
+        }
+    }
+    spans
+}
+
+/// The index of the line break that ends the line starting at `from`, or the end of the buffer.
+fn newline_after(bytes: &[u8], from: usize) -> usize {
+    line_end(bytes, from, b"\n")
+}
+
+/// The colour runs of redis-cli lines: the command, quoted arguments and numbers.
+fn redis_spans(text: &str) -> Vec<Span> {
+    let bytes = text.as_bytes();
+    let mut spans = Vec::new();
+    let mut line_start = 0;
+    while line_start < bytes.len() {
+        let end = newline_after(bytes, line_start);
+        let mut at = line_start;
+        let mut first = true;
+        while at < end {
+            if bytes[at].is_ascii_whitespace() {
+                at += 1;
+                continue;
+            }
+            let start = at;
+            let tone = match bytes[at] {
+                quote @ (b'"' | b'\'') => {
+                    at = escaped_end(bytes, at + 1, end, quote);
+                    Tone::Str
+                }
+                _ => {
+                    at = run_end(&bytes[..end], at, |byte| !byte.is_ascii_whitespace());
+                    if first {
+                        Tone::Keyword
+                    } else if text[start..at].parse::<f64>().is_ok() {
+                        Tone::Number
+                    } else {
+                        Tone::Plain
+                    }
+                }
+            };
+            first = false;
+            if tone != Tone::Plain {
+                spans.push((start..at, tone));
+            }
+        }
+        line_start = end + 1;
+    }
+    spans
+}
+
+/// The method that opens the console request `line`, if it is one.
+fn request_method(line: &str) -> Option<&'static str> {
+    METHODS.iter().copied().find(|method| {
+        line.get(..method.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(method))
+            && line[method.len()..]
+                .chars()
+                .next()
+                .is_none_or(char::is_whitespace)
+    })
+}
+
+/// The colour runs of an Elasticsearch console: request lines, `#` and `//` comments and the JSON
+/// bodies, whose `"""` literals may span lines.
+fn console_spans(text: &str) -> Vec<Span> {
+    let bytes = text.as_bytes();
+    let mut spans = Vec::new();
+    let mut literal = false;
+    let mut line_start = 0;
+    while line_start < bytes.len() {
+        let end = newline_after(bytes, line_start);
+        let line = &text[line_start..end];
+        let indent = line.len() - line.trim_start().len();
+        let body = line[indent..].trim_end();
+        let at = line_start + indent;
+        if literal {
+            literal = json_spans(&text[..end], line_start, true, &mut spans);
+        } else if body.starts_with('#') || body.starts_with("//") {
+            spans.push((at..at + body.len(), Tone::Comment));
+        } else if let Some(method) = request_method(body) {
+            spans.push((at..at + method.len(), Tone::Keyword));
+            let path = body[method.len()..].trim_start();
+            if !path.is_empty() {
+                let from = at + body.len() - path.len();
+                spans.push((from..from + path.len(), Tone::Variable));
+            }
+        } else {
+            literal = json_spans(&text[..end], line_start, false, &mut spans);
+        }
+        line_start = end + 1;
+    }
+    spans
+}
+
+/// Pushes the colour runs of the JSON on the last line of `text`, which starts at `from`; `inside`
+/// says the line starts inside a `"""` literal. Returns whether the line ends inside one.
+fn json_spans(text: &str, from: usize, inside: bool, spans: &mut Vec<Span>) -> bool {
+    let bytes = text.as_bytes();
+    let mut at = from;
+    if inside {
+        match text[at..].find("\"\"\"") {
+            Some(close) => {
+                spans.push((at..at + close + 3, Tone::Str));
+                at += close + 3;
+            }
+            None => {
+                spans.push((at..bytes.len(), Tone::Str));
+                return true;
+            }
+        }
+    }
+    while at < bytes.len() {
+        let start = at;
+        match bytes[at] {
+            b'"' if text[at..].starts_with("\"\"\"") => match text[at + 3..].find("\"\"\"") {
+                Some(close) => {
+                    at += close + 6;
+                    spans.push((start..at, Tone::Str));
+                }
+                None => {
+                    spans.push((start..bytes.len(), Tone::Str));
+                    return true;
+                }
+            },
+            b'"' => {
+                at = escaped_end(bytes, at + 1, bytes.len(), b'"');
+                let key = text[at..].trim_start().starts_with(':');
+                spans.push((start..at, if key { Tone::Key } else { Tone::Str }));
+            }
+            b'-' | b'0'..=b'9' => {
+                at = run_end(bytes, at + 1, |byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'+' | b'-')
+                });
+                spans.push((start..at, Tone::Number));
+            }
+            byte if byte.is_ascii_alphabetic() => {
+                at = run_end(bytes, at, |byte| byte.is_ascii_alphabetic());
+                if matches!(&text[start..at], "true" | "false" | "null") {
+                    spans.push((start..at, Tone::Keyword));
+                }
+            }
+            _ => at += 1,
+        }
+    }
+    false
+}
+
+/// What `spans` say the byte at `at` is.
+fn tone_at(spans: &[Span], at: usize) -> Tone {
+    let after = spans.partition_point(|(range, _)| range.end <= at);
+    spans
+        .get(after)
+        .filter(|(range, _)| range.start <= at)
+        .map_or(Tone::Plain, |(_, tone)| *tone)
+}
+
+/// Whether `byte` is a bracket.
+fn is_bracket(byte: u8) -> bool {
+    BRACKETS
+        .iter()
+        .any(|&(open, close)| byte == open || byte == close)
+}
+
+/// The byte indices of the bracket next to the caret at byte `caret` and of the one it pairs with.
+/// The bracket before the caret wins over the one after it; brackets inside strings, quoted names
+/// and comments do not count.
+fn matching_bracket(text: &str, spans: &[Span], caret: usize) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let counts = |at: usize| {
+        !matches!(
+            tone_at(spans, at),
+            Tone::Str | Tone::Comment | Tone::Ident | Tone::Key
+        )
+    };
+    [caret.checked_sub(1), Some(caret)]
+        .into_iter()
+        .flatten()
+        .filter(|&at| at < bytes.len() && is_bracket(bytes[at]) && counts(at))
+        .find_map(|at| {
+            let (open, close) = *BRACKETS
+                .iter()
+                .find(|(open, close)| *open == bytes[at] || *close == bytes[at])?;
+            let forward = bytes[at] == open;
+            let (same, other) = if forward {
+                (open, close)
+            } else {
+                (close, open)
+            };
+            let mut depth = 0usize;
+            let mut cursor = at;
+            for _ in 0..BRACKET_REACH {
+                let byte = bytes[cursor];
+                if (byte == same || byte == other) && counts(cursor) {
+                    if byte == same {
+                        depth += 1;
+                    } else {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some((at, cursor));
+                        }
+                    }
+                }
+                cursor = if forward {
+                    cursor + 1
+                } else {
+                    cursor.checked_sub(1)?
+                };
+                if cursor >= bytes.len() {
+                    return None;
+                }
+            }
+            None
+        })
+}
+
+/// Washes the bracket next to the caret and the one it pairs with.
+fn paint_bracket_match(
+    ui: &egui::Ui,
+    output: &egui::text_edit::TextEditOutput,
+    laid_out: &LaidOut,
+    cursor: usize,
+) {
+    let text = laid_out.text.as_str();
+    if text != output.galley.text() {
+        return;
+    }
+    let caret = byte_of_char(text, cursor);
+    let Some((first, second)) = matching_bracket(text, &laid_out.spans, caret) else {
+        return;
+    };
+    for byte in [first, second] {
+        let index = text[..byte].chars().count();
+        let from = output
+            .galley
+            .pos_from_cursor(egui::text::CCursor::new(index));
+        let to = output
+            .galley
+            .pos_from_cursor(egui::text::CCursor::new(index + 1));
+        let right = if to.min.y == from.min.y {
+            to.min.x
+        } else {
+            from.min.x + WRAPPED_BRACKET_WIDTH
+        };
+        let rect = egui::Rect::from_min_max(from.min, egui::pos2(right, from.max.y))
+            .translate(output.galley_pos.to_vec2());
+        ui.painter()
+            .rect_filled(rect, WASH_RADIUS, theme::bracket_fill());
+    }
 }
 
 #[cfg(test)]
@@ -1373,5 +2256,486 @@ mod tests {
             [enter(egui::Modifiers::NONE)],
         );
         assert_eq!(editor.text, "SELECT * FROM orders WHERE note = 1\n");
+    }
+
+    fn tab() -> [egui::Event; 1] {
+        [key(egui::Key::Tab, egui::Modifiers::NONE)]
+    }
+
+    /// A frame with the popup off after typing `text`: Esc closes it.
+    fn type_and_dismiss(editor: &mut Editor, ctx: &egui::Context, text: &str) {
+        let top = top_left(editor, ctx);
+        focus_and_type(editor, ctx, &[], top, text);
+        show(
+            editor,
+            ctx,
+            &[],
+            [key(egui::Key::Escape, egui::Modifiers::NONE)],
+        );
+        settle(editor, ctx, &[]);
+    }
+
+    // The expansion must leave the cursor on the first stop and not behind the template, and the
+    // next Tab must find the second stop where the text typed at the first one pushed it.
+    #[test]
+    fn sel_tab_expands_to_the_template_with_the_cursor_on_the_first_stop() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new();
+        let top = top_left(&mut editor, &ctx);
+        focus_and_type(&mut editor, &ctx, &[], top, "sel");
+
+        show(&mut editor, &ctx, &[], tab());
+        settle(&mut editor, &ctx, &[]);
+        assert_eq!(editor.text, "SELECT \nFROM \nWHERE ");
+        assert_eq!(editor.selection, Some(7..7));
+
+        show(&mut editor, &ctx, &[], typed("1"));
+        show(&mut editor, &ctx, &[], tab());
+        settle(&mut editor, &ctx, &[]);
+        assert_eq!(editor.selection, Some(14..14));
+    }
+
+    // With the popup closed Tab still expands; a popup-only expansion leaves the Esc user with a tab.
+    #[test]
+    fn tab_expands_an_abbreviation_when_the_popup_is_closed() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new();
+        type_and_dismiss(&mut editor, &ctx, "del");
+
+        show(&mut editor, &ctx, &[], tab());
+        assert_eq!(editor.text, "DELETE FROM \nWHERE ");
+    }
+
+    // Quotes that closed again, and a comment that ended with its line, must not keep the editor
+    // from expanding the next word.
+    #[test]
+    fn tab_expands_after_a_closed_string_and_a_finished_comment() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new();
+        let top = top_left(&mut editor, &ctx);
+        focus_and_type(
+            &mut editor,
+            &ctx,
+            &[],
+            top,
+            "/* 'c */ SELECT 'it''s' AS a; -- note",
+        );
+        show(&mut editor, &ctx, &[], [enter(egui::Modifiers::SHIFT)]);
+        show(&mut editor, &ctx, &[], typed("upd"));
+        show(
+            &mut editor,
+            &ctx,
+            &[],
+            [key(egui::Key::Escape, egui::Modifiers::NONE)],
+        );
+        settle(&mut editor, &ctx, &[]);
+
+        show(&mut editor, &ctx, &[], tab());
+        assert!(
+            editor.text.ends_with("UPDATE \nSET \nWHERE "),
+            "{}",
+            editor.text
+        );
+    }
+
+    // A user snippet that does not shadow a built-in of the same abbreviation is never reached.
+    #[test]
+    fn a_user_snippet_replaces_the_built_in_of_the_same_abbreviation() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new();
+        editor.set_snippets(Arc::new(vec![Snippet {
+            engine: Kind::Mssql,
+            abbreviation: "SEL".to_owned(),
+            template: "SELECT TOP 1 $0".to_owned(),
+        }]));
+        type_and_dismiss(&mut editor, &ctx, "sel");
+
+        show(&mut editor, &ctx, &[], tab());
+        assert_eq!(editor.text, "SELECT TOP 1 ");
+    }
+
+    /// Types `text`, closes the popup, presses Tab, and returns the buffer.
+    fn type_then_tab(kind: Kind, user: Vec<Snippet>, text: &str) -> String {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new();
+        editor.set_engine(kind);
+        editor.set_snippets(Arc::new(user));
+        type_and_dismiss(&mut editor, &ctx, text);
+        show(&mut editor, &ctx, &[], tab());
+        editor.text
+    }
+
+    // Snippets that only the Tab knows about are invisible: they must head the popup, before the
+    // catalog's own candidates, with the exact abbreviation first.
+    #[test]
+    fn snippets_head_the_popup_with_the_exact_abbreviation_first() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new();
+        let top = top_left(&mut editor, &ctx);
+        let shapes = focus_and_type(&mut editor, &ctx, &catalog(), top, "sel");
+
+        let y = |label: &str| rect_of(&shapes, label).map(|rect| rect.top());
+        let (sel, selt) = (y("sel"), y("selt"));
+        assert!(sel.is_some() && selt.is_some(), "{:?}", drawn(&shapes));
+        assert!(sel < selt, "the exact match comes first");
+        let keyword = y("SELECT").expect("the keyword candidate is drawn");
+        assert!(
+            selt.is_some_and(|selt| selt < keyword),
+            "snippets before keywords"
+        );
+        assert!(drew(&shapes, "snippet"));
+    }
+
+    // `$0` is visited last whatever its place in the text, stops go in number order, and a `$` with
+    // no digit is text; a missed stop sends the cursor to the wrong place.
+    #[test]
+    fn tab_visits_the_stops_in_number_order_with_zero_last() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new();
+        editor.set_snippets(Arc::new(vec![Snippet {
+            engine: Kind::Mssql,
+            abbreviation: "ord".to_owned(),
+            template: "$2a$1b$0 $x".to_owned(),
+        }]));
+        type_and_dismiss(&mut editor, &ctx, "ord");
+
+        let mut visited = Vec::new();
+        for _ in 0..3 {
+            show(&mut editor, &ctx, &[], tab());
+            settle(&mut editor, &ctx, &[]);
+            visited.push(editor.selection.clone());
+        }
+        assert_eq!(editor.text, "ab $x");
+        assert_eq!(visited, [Some(1..1), Some(0..0), Some(2..2)]);
+    }
+
+    // A template without stops leaves the cursor at its start, where the next word is typed backwards.
+    #[test]
+    fn a_template_without_stops_leaves_the_cursor_behind_it() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new();
+        editor.set_snippets(Arc::new(vec![Snippet {
+            engine: Kind::Mssql,
+            abbreviation: "done".to_owned(),
+            template: "COMMIT;".to_owned(),
+        }]));
+        type_and_dismiss(&mut editor, &ctx, "done");
+        show(&mut editor, &ctx, &[], tab());
+        settle(&mut editor, &ctx, &[]);
+        assert_eq!(editor.selection, Some(7..7));
+    }
+
+    // Stops of a buffer that was replaced point into text that is gone.
+    #[test]
+    fn loading_a_new_buffer_forgets_the_pending_stops() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new();
+        type_and_dismiss(&mut editor, &ctx, "sel");
+        show(&mut editor, &ctx, &[], tab());
+        settle(&mut editor, &ctx, &[]);
+
+        editor.set_text("SELECT 1".to_owned());
+        show(&mut editor, &ctx, &[], tab());
+        assert!(editor.stops.is_empty());
+        assert!(editor.text.starts_with("SELECT 1"), "{}", editor.text);
+    }
+
+    // Every string, comment and name form that hides a word leaves the buffer as typed, including the
+    // doubled closing quote that does not end it; a word after a dot is a column, not an abbreviation.
+    #[test]
+    fn tab_leaves_hidden_and_qualified_words_alone() {
+        for text in [
+            "SELECT 'sel",
+            "SELECT 'it''s sel",
+            "SELECT \"sel",
+            "SELECT \"a\"\"sel",
+            "-- sel",
+            "/* sel",
+            "SELECT [sel",
+            "SELECT [a]]sel",
+            "t.sel",
+        ] {
+            let result = type_then_tab(Kind::Mssql, Vec::new(), text);
+            assert!(
+                result == text || result == format!("{text}\t"),
+                "{text}: {result}"
+            );
+        }
+    }
+
+    // The engine list is per engine: a user snippet of another engine must not expand, and the
+    // built-ins of the other engines must expand in their own editor.
+    #[test]
+    fn snippets_belong_to_their_engine() {
+        let redis_snippet = Snippet {
+            engine: Kind::Redis,
+            abbreviation: "rx".to_owned(),
+            template: "PING".to_owned(),
+        };
+        let result = type_then_tab(Kind::Mssql, vec![redis_snippet.clone()], "rx");
+        assert!(!result.contains("PING"), "{result}");
+        assert_eq!(
+            type_then_tab(Kind::Redis, vec![redis_snippet], "rx"),
+            "PING"
+        );
+
+        assert_eq!(
+            type_then_tab(Kind::Redis, Vec::new(), "scan"),
+            "SCAN 0 MATCH  COUNT 100"
+        );
+        assert!(type_then_tab(Kind::Elastic, Vec::new(), "search").starts_with("GET //_search"),);
+    }
+
+    /// Shows `text` on an engine for two frames and returns the shapes of the second.
+    fn shown_text(kind: Kind, text: &str) -> Vec<egui::epaint::ClippedShape> {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new();
+        editor.set_engine(kind);
+        editor.set_text(text.to_owned());
+        show(&mut editor, &ctx, &[], []);
+        settle(&mut editor, &ctx, &[])
+    }
+
+    /// The colour the last occurrence of `needle` is drawn in.
+    fn color_of(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<egui::Color32> {
+        shapes.iter().find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(shape) => {
+                let at = shape.galley.job.text.rfind(needle)?;
+                shape
+                    .galley
+                    .job
+                    .sections
+                    .iter()
+                    .find(|section| section.byte_range.contains(&egui::text::ByteIndex(at)))
+                    .map(|section| section.format.color)
+            }
+            _ => None,
+        })
+    }
+
+    // a block comment that opens far above the first line still colours the lines below it, and the
+    // keyword after its end is a keyword again.
+    #[test]
+    fn a_comment_opened_far_above_colours_the_lines_it_covers() {
+        let text = format!("/*\n{}*/ select 1", "select foo\n".repeat(300));
+        let shapes = shown_text(Kind::Mssql, &text);
+        let comment = theme::tone_color(Tone::Comment);
+        assert_eq!(color_of(&shapes, "foo"), Some(comment));
+        assert_eq!(
+            color_of(&shapes, "select"),
+            Some(theme::tone_color(Tone::Keyword))
+        );
+        assert_eq!(
+            color_of(&shapes, "1"),
+            Some(theme::tone_color(Tone::Number))
+        );
+    }
+
+    // a `--` or a keyword inside a string literal is string text, not a comment or a keyword.
+    #[test]
+    fn a_string_hides_what_looks_like_a_comment_or_keyword() {
+        let shapes = shown_text(Kind::Mssql, "select 'from -- x' as [from]");
+        assert_eq!(
+            color_of(&shapes, "'from -- x'"),
+            Some(theme::tone_color(Tone::Str))
+        );
+        assert_eq!(
+            color_of(&shapes, "[from]"),
+            Some(theme::tone_color(Tone::Ident))
+        );
+    }
+
+    // redis-cli: the command is a keyword, a number argument a number, a quoted argument a string.
+    #[test]
+    fn redis_lines_colour_command_number_and_string() {
+        let shapes = shown_text(Kind::Redis, "SET key 42\nGET \"a b\"");
+        assert_eq!(
+            color_of(&shapes, "SET"),
+            Some(theme::tone_color(Tone::Keyword))
+        );
+        assert_eq!(
+            color_of(&shapes, "42"),
+            Some(theme::tone_color(Tone::Number))
+        );
+        assert_eq!(
+            color_of(&shapes, "\"a b\""),
+            Some(theme::tone_color(Tone::Str))
+        );
+    }
+
+    // console: the method is a keyword, a JSON key differs from a JSON string value, and a `#` line is a comment.
+    #[test]
+    fn console_colours_request_line_and_json_body() {
+        let text = "# note\nGET /idx/_search\n{\"query\": \"a\", \"size\": 10, \"x\": true}";
+        let shapes = shown_text(Kind::Elastic, text);
+        assert_eq!(
+            color_of(&shapes, "# note"),
+            Some(theme::tone_color(Tone::Comment))
+        );
+        assert_eq!(
+            color_of(&shapes, "GET"),
+            Some(theme::tone_color(Tone::Keyword))
+        );
+        assert_eq!(
+            color_of(&shapes, "/idx/_search"),
+            Some(theme::tone_color(Tone::Variable))
+        );
+        assert_eq!(
+            color_of(&shapes, "\"query\""),
+            Some(theme::tone_color(Tone::Key))
+        );
+        assert_eq!(
+            color_of(&shapes, "\"a\""),
+            Some(theme::tone_color(Tone::Str))
+        );
+        assert_eq!(
+            color_of(&shapes, "10"),
+            Some(theme::tone_color(Tone::Number))
+        );
+        assert_eq!(
+            color_of(&shapes, "true"),
+            Some(theme::tone_color(Tone::Keyword))
+        );
+    }
+
+    /// The x ranges of the bracket washes drawn, left to right.
+    fn washes(shapes: &[egui::epaint::ClippedShape]) -> Vec<(f32, f32)> {
+        let mut found: Vec<_> = shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) if rect.fill == theme::bracket_fill() => {
+                    Some((rect.rect.min.x, rect.rect.max.x))
+                }
+                _ => None,
+            })
+            .collect();
+        found.sort_by(|a, b| a.0.total_cmp(&b.0));
+        found
+    }
+
+    /// Two frames of `text` with the cursor before character `at`.
+    fn cursor_at(text: &str, at: usize) -> Vec<egui::epaint::ClippedShape> {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new();
+        editor.set_text(text.to_owned());
+        show(&mut editor, &ctx, &[], []);
+        editor.reveal(at);
+        show(&mut editor, &ctx, &[], []);
+        settle(&mut editor, &ctx, &[])
+    }
+
+    // the bracket under the cursor and its partner are washed, the partner skipping a bracket inside a string.
+    #[test]
+    fn the_matching_bracket_is_highlighted() {
+        let wash = washes(&cursor_at("(')' + 1)", 0));
+        assert_eq!(wash.len(), 2, "{wash:?}");
+        let width = wash[0].1 - wash[0].0;
+        assert!(wash[1].0 - wash[0].0 > 6.0 * width, "{wash:?}");
+    }
+
+    // a cursor away from any bracket washes nothing, and a bracket without partner washes nothing.
+    #[test]
+    fn no_wash_without_a_pair() {
+        assert!(washes(&cursor_at("select 1", 3)).is_empty());
+        assert!(washes(&cursor_at("select (1", 7)).is_empty());
+    }
+
+    // the colours follow an edit and an engine switch: a layout kept from the previous text or engine would stay.
+    #[test]
+    fn colours_follow_the_text_and_the_engine() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new();
+        editor.set_text("select 1".to_owned());
+        show(&mut editor, &ctx, &[], []);
+        editor.set_text("-- select 1".to_owned());
+        let shapes = settle(&mut editor, &ctx, &[]);
+        assert_eq!(
+            color_of(&shapes, "select"),
+            Some(theme::tone_color(Tone::Comment))
+        );
+        editor.set_text("select 1".to_owned());
+        editor.set_engine(Kind::Redis);
+        let shapes = settle(&mut editor, &ctx, &[]);
+        assert_eq!(
+            color_of(&shapes, "1"),
+            Some(theme::tone_color(Tone::Number))
+        );
+        assert_eq!(
+            color_of(&shapes, "select"),
+            Some(theme::tone_color(Tone::Keyword))
+        );
+    }
+
+    // an unclosed block comment runs to the end, a nested one closes at the outer `*/` only.
+    #[test]
+    fn block_comments_nest_and_may_stay_open() {
+        let comment = Some(theme::tone_color(Tone::Comment));
+        let open = shown_text(Kind::Mssql, "select 1 /* never\nselect 2");
+        assert_eq!(color_of(&open, "select 2"), comment);
+        let nested = shown_text(Kind::Mssql, "/* a /* b */ select 1 */ select 2");
+        assert_eq!(color_of(&nested, "select 1"), comment);
+        assert_eq!(
+            color_of(&nested, "select 2"),
+            Some(theme::tone_color(Tone::Keyword))
+        );
+    }
+
+    // a `--` comment ends at its line, a doubled quote stays in the string, an escaped quote stays in a redis argument.
+    #[test]
+    fn quotes_and_line_comments_end_where_the_language_says() {
+        let sql = shown_text(Kind::Mssql, "-- a\nselect 'it''s' from t");
+        assert_eq!(
+            color_of(&sql, "'it''s'"),
+            Some(theme::tone_color(Tone::Str))
+        );
+        assert_eq!(
+            color_of(&sql, "from"),
+            Some(theme::tone_color(Tone::Keyword))
+        );
+        let redis = shown_text(Kind::Redis, "SET k \"a\\\" b\" 7");
+        assert_eq!(
+            color_of(&redis, "\"a\\\" b\""),
+            Some(theme::tone_color(Tone::Str))
+        );
+        assert_eq!(color_of(&redis, "7"), Some(theme::tone_color(Tone::Number)));
+    }
+
+    // a `"""` literal spans lines in the console: its braces are string text, and the line after it is JSON again.
+    #[test]
+    fn console_triple_quotes_span_lines() {
+        let text = "POST /i/_search\n{\"s\": \"\"\"a\n{b}\n\"\"\", \"n\": 3}";
+        let shapes = shown_text(Kind::Elastic, text);
+        assert_eq!(color_of(&shapes, "{b}"), Some(theme::tone_color(Tone::Str)));
+        assert_eq!(
+            color_of(&shapes, "3"),
+            Some(theme::tone_color(Tone::Number))
+        );
+    }
+
+    // the wash picks the bracket before the caret first, searches backwards from a closer, and pairs by depth.
+    #[test]
+    fn brackets_pair_by_depth_in_both_directions() {
+        let text = "(a(b)c)";
+        let pitch = {
+            let wash = washes(&cursor_at(text, 0));
+            (wash[1].0 - wash[0].0) / 6.0
+        };
+        let cases = [(0, 0, 6), (7, 0, 6), (5, 2, 4), (3, 2, 4)];
+        for (caret, first, second) in cases {
+            let wash = washes(&cursor_at(text, caret));
+            assert_eq!(wash.len(), 2, "caret {caret}: {wash:?}");
+            let steps = (wash[1].0 - wash[0].0) / pitch;
+            assert!(
+                (steps - (second - first) as f32).abs() < 0.1,
+                "caret {caret}: {wash:?}"
+            );
+        }
+    }
+
+    // a bracket in a comment or a quoted name is not a bracket.
+    #[test]
+    fn brackets_in_comments_and_names_do_not_pair() {
+        assert!(washes(&cursor_at("(1 -- )", 0)).is_empty());
+        assert!(washes(&cursor_at("select [a)] , (1", 15)).is_empty());
     }
 }

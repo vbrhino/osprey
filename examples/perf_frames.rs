@@ -1,5 +1,6 @@
 //! Performance suite for the widgets that scale with data (the result grid, the key tree, the object tree)
-//! and for the whole app frame: five connections streaming, a million rows idle, a 5 000 character editor.
+//! and for the whole app frame: five connections streaming, a million rows idle, a 5 000 character editor,
+//! a 50 000-line script scrolled and typed into.
 //! The app scenarios run on fake database threads and an in-memory store: no network, no file.
 //!
 //! `cargo run --release --example perf_frames`. It reports and never gates: a scenario whose p95 frame
@@ -34,6 +35,7 @@ use mssql_ui::store::db::Store;
 use mssql_ui::store::profiles::{Environment, Kind, Profile};
 use mssql_ui::store::secrets::SecretError;
 use mssql_ui::ui::app::{App, Keychain};
+use mssql_ui::ui::editor::Editor;
 use mssql_ui::ui::explorer::{Explorer, ExplorerAction};
 use mssql_ui::ui::grid::{GridView, column_widths, show_grid};
 use mssql_ui::ui::key_tree::{KeyTree, KeyTreeAction};
@@ -83,6 +85,12 @@ const IDLE_ROWS: usize = 1_000_000;
 const IDLE_CHUNK_ROWS: usize = 10_000;
 /// Characters in the editor of `editor_type_5k` before the first measured keystroke.
 const EDITOR_CHARS: usize = 5_000;
+/// Lines of the script of `editor_scroll_50k` and `editor_type_50k`.
+const SCRIPT_LINES: usize = 50_000;
+/// A line of that script: keywords, a string, a number, a comment.
+const SCRIPT_LINE: &str = "select a, 'b' from dbo.t where (id = 1) -- note\n";
+/// Where `editor_type_50k` clicks to put the cursor in the script, below the editor's buttons.
+const SCRIPT_CLICK: egui::Pos2 = egui::pos2(200.0, 80.0);
 /// The query every app scenario runs.
 const QUERY: &str = "select 1";
 /// A line of the editor text.
@@ -99,7 +107,7 @@ struct Scenario {
 }
 
 /// Every scenario, in run order.
-const SCENARIOS: [Scenario; 8] = [
+const SCENARIOS: [Scenario; 10] = [
     Scenario {
         name: "grid_wide_scroll",
         n: WIDE_ROWS,
@@ -145,6 +153,18 @@ const SCENARIOS: [Scenario; 8] = [
     Scenario {
         name: "editor_type_5k",
         n: EDITOR_CHARS,
+        frames: 60,
+        budget_ms: APP_BUDGET_MS,
+    },
+    Scenario {
+        name: "editor_scroll_50k",
+        n: SCRIPT_LINES,
+        frames: 60,
+        budget_ms: APP_BUDGET_MS,
+    },
+    Scenario {
+        name: "editor_type_50k",
+        n: SCRIPT_LINES,
         frames: 60,
         budget_ms: APP_BUDGET_MS,
     },
@@ -247,6 +267,8 @@ fn run(scenario: &Scenario, frames: usize) -> Result<Vec<Duration>, Box<dyn Erro
         "app_stream_5_links" => app_stream(LINKS, CHUNK_ROWS, frames),
         "app_idle_1m" => app_idle(scenario.n, frames),
         "editor_type_5k" => editor_type(scenario.n, frames),
+        "editor_scroll_50k" => editor_scroll(scenario.n, frames),
+        "editor_type_50k" => editor_type_script(scenario.n, frames),
         other => Err(format!("no runner for scenario `{other}`").into()),
     }
 }
@@ -783,6 +805,99 @@ fn editor_type(chars: usize, frames: usize) -> Result<Vec<Duration>, Box<dyn Err
     }
 }
 
+/// A highlighted script of `lines` lines in an editor scrolled [`SCROLL_POINTS`] per frame; a frame
+/// is the layout and the tessellation, with accessibility off as in a window nobody reads aloud.
+/// Fails when the last frame still shows the top: an editor that did not scroll is not the scenario.
+fn editor_scroll(lines: usize, frames: usize) -> Result<Vec<Duration>, Box<dyn Error>> {
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    let mut editor = Editor::new();
+    editor.set_text(SCRIPT_LINE.repeat(lines));
+    let mut offset = 0.0;
+    let mut frame = |scrolling: bool| {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(WINDOW[0], WINDOW[1]),
+            )),
+            ..Default::default()
+        };
+        let started = Instant::now();
+        let mut output = ctx.run_ui(input, |ui| {
+            if scrolling {
+                ui.scroll_with_delta_animation(
+                    egui::vec2(0.0, -SCROLL_POINTS),
+                    egui::style::ScrollAnimation::none(),
+                );
+            }
+            let area = egui::ScrollArea::vertical().show(ui, |ui| editor.show(ui, &[]));
+            offset = area.state.unclamped_offset().y;
+        });
+        output.textures_delta.clear();
+        let meshes = ctx.tessellate(output.shapes, output.pixels_per_point);
+        let elapsed = started.elapsed();
+        drop(meshes);
+        elapsed
+    };
+    frame(false);
+    let timings: Vec<Duration> = (0..frames).map(|_| frame(true)).collect();
+    if offset > SCROLL_POINTS {
+        Ok(timings)
+    } else {
+        Err(format!("the editor did not scroll: offset is {offset}").into())
+    }
+}
+
+/// A highlighted script of `lines` lines with one character typed per frame, so every frame lexes and
+/// lays out the whole buffer again; a frame is the layout and the tessellation, accessibility off.
+/// A `TextEdit` takes one galley of the whole buffer, so egui's layout of it, not the lexer, sets the
+/// cost of a keystroke and this scenario reports `over` at 50 000 lines.
+/// Fails when the script does not hold the typed characters.
+fn editor_type_script(lines: usize, frames: usize) -> Result<Vec<Duration>, Box<dyn Error>> {
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    let mut editor = Editor::new();
+    let script = SCRIPT_LINE.repeat(lines);
+    editor.set_text(script.clone());
+    let mut frame = |events: Vec<egui::Event>| {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(WINDOW[0], WINDOW[1]),
+            )),
+            events,
+            ..Default::default()
+        };
+        let started = Instant::now();
+        let mut output = ctx.run_ui(input, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| editor.show(ui, &[]));
+        });
+        output.textures_delta.clear();
+        let meshes = ctx.tessellate(output.shapes, output.pixels_per_point);
+        let elapsed = started.elapsed();
+        drop(meshes);
+        elapsed
+    };
+    frame(Vec::new());
+    let click = |pressed| egui::Event::PointerButton {
+        pos: SCRIPT_CLICK,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    frame(vec![egui::Event::PointerMoved(SCRIPT_CLICK), click(true)]);
+    frame(vec![click(false)]);
+    let timings: Vec<Duration> = (0..frames)
+        .map(|_| frame(vec![egui::Event::Text("x".to_owned())]))
+        .collect();
+    let typed = editor.text.len() - script.len();
+    if typed == frames {
+        Ok(timings)
+    } else {
+        Err(format!("the script took {typed} typed characters, not {frames}").into())
+    }
+}
+
 /// Steps `harness` `frames` times; returns the time of each step.
 fn time_frames<S>(harness: &mut Harness<'_, S>, frames: usize) -> Vec<Duration> {
     (0..frames)
@@ -975,6 +1090,8 @@ mod tests {
                 ("app_stream_5_links", 10_000, 60, 16.0),
                 ("app_idle_1m", 1_000_000, 60, 16.0),
                 ("editor_type_5k", 5_000, 60, 16.0),
+                ("editor_scroll_50k", 50_000, 60, 16.0),
+                ("editor_type_50k", 50_000, 60, 16.0),
             ]
         );
         assert_eq!(
@@ -1001,6 +1118,20 @@ mod tests {
     #[test]
     fn the_editor_scenario_types_into_the_editor() {
         let timings = editor_type(300, 3).unwrap();
+        assert_eq!(timings.len(), 3);
+    }
+
+    // an editor that does not scroll times a script at the top, and the scenario would pass with cheap frames.
+    #[test]
+    fn the_editor_scroll_scenario_scrolls_down() {
+        let timings = editor_scroll(500, 3).unwrap();
+        assert_eq!(timings.len(), 3);
+    }
+
+    // a keystroke that misses the editor times a script that is lexed and laid out once, not per edit.
+    #[test]
+    fn the_editor_type_script_scenario_types_into_the_script() {
+        let timings = editor_type_script(500, 3).unwrap();
         assert_eq!(timings.len(), 3);
     }
 

@@ -38,24 +38,17 @@ code (`show*`) is exempt; its pure helpers are not.
 Your previous findings are below. Judge ONLY whether they are fixed, and whether the fix introduced a new defect.
 Do not raise new findings about code that did not change since then. Unfixed or newly broken = rework; otherwise accept.
 
-# F-15 review — test-coverage (r2)
+# F-15 review — test-coverage (r3)
 
-`cargo test -q`: green (1338 passed). Status of r1 findings:
+`cargo test -q`: green. Changes since r2 (822067a), both tests only:
 
-1. FIXED — the `Kind::Mssql` guard moved out; run.rs now sends the flag, the toggle test covers off/on/off with the script untouched. Non-MSSQL kinds ignore the flag (Kv backend), so no new defect.
-2. FIXED — English case asserts `messages == [ENGLISH]`.
-3. PARTLY — unknown `query_id` is covered (`messages_of_another_query_are_dropped`). Still untested: a Messages event for a query on a NON-active tab must not switch `app.tab` (`on_screen` in src/ui/app/messages.rs:17). Dropping that check passes all tests and hijacks the user's tab.
-4. FIXED — `a_new_run_clears_the_messages`.
-5. FIXED — "no messages: no tab" asserted; present case is reached through the tab selection test.
-6. FIXED — sum of several time blocks, missing counters, `#tmp`, counterless table line.
-7. NOT FIXED, minor — English table line + German time line (partial parse) not covered. Not blocking.
-8. PARTLY — worker now has a live test (`tests/live.rs`, ignored) for Messages emitted on a statistics run and none on a plain run. Still untested: `Collected::push_message` byte cap (src/db/worker.rs, `MESSAGES_LIMIT`, `<=` boundary): pure, one unit test (drop a message that would pass the limit, keep a later smaller one or not — pin the behaviour). A flipped `<=`/`>` or a missing `bytes +=` passes today.
-9. OK — gate.rs assertion change is needed because the test app has an MSSQL link by default (IO/Time checkbox draws); the override assertion still covers its purpose. No defect.
-10. MOOT — `with_statistics` removed; script asserted unchanged incl. `-- x`.
+- #3 FIXED — `statistics_of_a_tab_off_screen_leave_the_results_view_alone`: new active tab, event for the first tab's query; asserts `app.tab` unchanged, active tab's messages empty, messages land on tab 0. Fails if the `on_screen` check is dropped or messages go to the active tab.
+- #8 FIXED — `info_messages_stop_at_the_byte_limit`: exact-fit kept, overflow dropped, later fitting message kept. Catches flipped bound and missing `bytes +=`.
+- #7 remains minor, non-blocking.
 
-Open (rework): #3 non-active-tab case, #8 `push_message` cap unit test.
+No new defects.
 
-VERDICT: rework
+VERDICT: accept
 
 ## Report
 Findings as a short list: file:line — problem — why it matters. Only actionable findings; no praise.

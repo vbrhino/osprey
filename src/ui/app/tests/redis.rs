@@ -618,3 +618,16 @@ fn analyse_on_a_sql_connection_sends_nothing() {
         "the SQL thread was sent a command"
     );
 }
+
+// a `?` or `:x` in a Redis command or an Elasticsearch URL is part of the command: a prompt there
+// would stop every `_search?q=` request.
+#[test]
+fn a_redis_command_with_a_question_mark_runs_without_a_prompt() {
+    let (mut app, workers) = app_on_kv_workers();
+    let (sent, _events, _cancel) = open_redis(&mut app, &workers, redis_profile(7, true, "0"));
+
+    app.run_with_parameters("GET a?b".to_owned());
+
+    assert!(app.param_prompt.is_none());
+    assert!(!no_kv_run_sent(&sent), "the command ran");
+}

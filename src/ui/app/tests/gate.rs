@@ -123,10 +123,8 @@ fn confirming_a_write_question_sends_no_override() {
 #[test]
 fn the_editor_bar_offers_the_override_only_on_a_read_only_connection() {
     let (mut app, _sent, _events) = app_on_test_channels();
-    assert!(
-        texts(|ui| app.show_editor_bar(ui)).is_empty(),
-        "no connection: no bar"
-    );
+    let drawn = texts(|ui| app.show_editor_bar(ui));
+    assert!(!names(&drawn, OVERRIDE), "{drawn:?}");
 
     connect_as(&mut app, Environment::Acceptance, false, "reporting");
     let drawn = texts(|ui| app.show_editor_bar(ui));
