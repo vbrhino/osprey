@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [F-20]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -25,9 +25,9 @@ As a developer, I want templates for an object, so that I write DML and EXEC cal
 
 ## Acceptance criteria
 
-- [ ] table DDL recreates PK, defaults and FKs on an empty database (live test)
-- [ ] identity and computed columns left out of INSERT
-- [ ] EXEC lists every parameter with its type as a comment
+- [x] table DDL recreates PK, defaults and FKs on an empty database (live test)
+- [x] identity and computed columns left out of INSERT
+- [x] EXEC lists every parameter with its type as a comment
 
 ## Artifacts
 
@@ -45,3 +45,4 @@ As a developer, I want templates for an object, so that I write DML and EXEC cal
 - 2026-11-12 overseer: back to implement after the night run stopped (weekly usage limit at ~01:00 made workers end without a report).
 - 2026-11-12 09:02 kanban-flow: implement on sonnet
 - 2026-11-12 09:15 kanban-flow: facets accept after 2 round(s) on sonnet; merged; functional review: overseer
+- 2026-11-12 11:13 overseer: functional accept — verified 2026-11-12 on build 9ff393a: 1414 unit, live SQL 86 / Redis 30 / ES 13, UAT 13 green; perf suites within budget (editor_type_50k → U-05) → 6-done
