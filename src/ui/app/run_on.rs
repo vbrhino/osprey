@@ -3,6 +3,7 @@
 //! "no" or a failure on one leaves the others running.
 
 use std::collections::VecDeque;
+use std::sync::atomic::Ordering;
 
 use crate::ui::profiles::profile_color;
 use crate::ui::run_gate::Gate;
@@ -184,23 +185,19 @@ impl App {
         else {
             return false;
         };
-        if self
+        let asked = self
             .confirm
-            .as_ref()
-            .is_some_and(|question| run.tabs.iter().any(|(id, _)| *id == question.tab))
-        {
-            self.confirm = None;
-        }
-        for (tab, _) in &run.waiting {
-            self.fail_tab(*tab, STOPPED);
+            .take_if(|question| run.tabs.iter().any(|(id, _)| *id == question.tab))
+            .map(|question| question.tab);
+        for tab in run.waiting.iter().map(|(tab, _)| *tab).chain(asked) {
+            self.fail_tab(tab, STOPPED);
         }
         self.show_tab(shown);
         for (_, profile_id) in &run.tabs {
             if let Some(link) = self.link_mut(*profile_id)
                 && link.session.is_running()
             {
-                link.cancel_flag()
-                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                link.cancel_flag().store(true, Ordering::Relaxed);
                 link.cancelling = true;
             }
         }

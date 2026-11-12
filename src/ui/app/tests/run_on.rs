@@ -1,4 +1,5 @@
-use super::super::run_on::{NOT_CONFIRMED, STOPPED};
+use super::super::run::ANOTHER_RUNNING;
+use super::super::run_on::{NOT_CONFIRMED, NOT_READY, STOPPED};
 use super::*;
 
 /// Four open connections: a writable test one, a production and an acceptance one that ask before
@@ -185,8 +186,103 @@ fn cancel_stops_every_connection_of_the_run_and_what_still_waits() {
     }
     assert!(app.confirm.is_none(), "the open question is dropped");
     assert_eq!(status_of(&mut app, 54), Status::Failed(STOPPED.into()));
+    assert_eq!(
+        status_of(&mut app, 52),
+        Status::Failed(STOPPED.into()),
+        "the tab whose question was open is not left blank"
+    );
     assert!(
         no_run_sent(&prd_sent) && no_run_sent(&acc_sent),
         "nothing more is sent"
     );
+}
+
+// Cancel in a tab that is not part of the run is an ordinary cancel: a run on several connections
+// that swallowed it would leave that tab's own query running.
+#[test]
+fn cancel_in_a_tab_outside_the_run_cancels_only_that_tab() {
+    let (mut app, workers) = app_on_test_workers();
+    let [_tst, _prd, _acc, _ro] = four_connections(&mut app, &workers);
+    app.run_on("SELECT 1".to_owned(), &[51]);
+    app.tabs.add_for(Some(53));
+    app.run("SELECT 2".to_owned());
+
+    app.request_cancel();
+
+    assert!(
+        app.link(53)
+            .is_some_and(|link| link.cancel_flag().load(Ordering::Relaxed)),
+        "the tab on screen is cancelled"
+    );
+    assert!(
+        app.link(51)
+            .is_some_and(|link| !link.cancel_flag().load(Ordering::Relaxed)),
+        "the run is left alone"
+    );
+}
+
+// a finished run is forgotten: one that stayed would make every later Run on… do nothing.
+#[test]
+fn a_run_that_is_over_lets_the_next_one_open_its_tabs() {
+    let (mut app, workers) = app_on_test_workers();
+    let [(_sent, tst), ..] = four_connections(&mut app, &workers);
+    app.run_on("SELECT 1".to_owned(), &[51]);
+    let query_id = app.link(51).expect("tst").session.query_id;
+    tst.send(Event::QueryDone {
+        query_id,
+        elapsed: Duration::from_millis(1),
+        total_rows: 0,
+    })
+    .unwrap();
+    app.drain_events();
+    let before = app.tabs.ids().count();
+
+    app.run_on("SELECT 2".to_owned(), &[51]);
+
+    assert_eq!(app.tabs.ids().count(), before + 1);
+}
+
+// a connection that cannot take the script says so in its own tab and the others still run: a
+// queue that stopped there would leave them unasked.
+#[test]
+fn a_connection_that_cannot_start_fails_its_tab_and_the_queue_goes_on() {
+    let (mut app, workers) = app_on_test_workers();
+    let [(tst_sent, _tst), _, _, _ro] = four_connections(&mut app, &workers);
+    app.link_mut(52).expect("prd").session.server = None;
+    app.link_mut(54).expect("acc").session.start_query();
+
+    app.run_on("SELECT 1".to_owned(), &[52, 54, 51]);
+
+    assert_eq!(status_of(&mut app, 52), Status::Failed(NOT_READY.into()));
+    assert_eq!(
+        status_of(&mut app, 54),
+        Status::Failed(ANOTHER_RUNNING.into())
+    );
+    assert_eq!(sent_execute(&tst_sent).0, "SELECT 1");
+}
+
+// the tab that asked is closed while the question is open: the connections behind it must still
+// start, or they wait for an answer nobody can give.
+#[test]
+fn closing_the_tab_of_an_open_question_does_not_stall_the_queue() {
+    let (mut app, workers) = app_on_test_workers();
+    let [_tst, _prd, (acc_sent, _acc), _ro] = four_connections(&mut app, &workers);
+    app.run_on("DELETE FROM t".to_owned(), &[52, 54]);
+    let asked = app.confirm.as_ref().expect("production asks").tab;
+    let index = (0..app.tabs.ids().count())
+        .find(|index| {
+            app.tabs.select(*index);
+            app.tabs.active().id == asked
+        })
+        .expect("the tab of the question");
+    app.tabs.close(index);
+
+    confirm(&mut app);
+
+    assert_eq!(
+        app.confirm.as_ref().map(|question| question.profile_id),
+        Some(54),
+        "acceptance asks next"
+    );
+    assert!(no_run_sent(&acc_sent));
 }
