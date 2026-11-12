@@ -46,3 +46,4 @@ As the developer, I want engines to depend on `engine::*`, not on the SQL module
 - 2026-11-12 09:17 kanban-flow: implement on sonnet
 - 2026-11-12 09:19 kanban-flow: STOPPED for the overseer: implement ended rc=4 (blocked)
 - 2026-11-12 overseer: block accepted; scope/criterion adjusted in the brief; back to implement.
+- 2026-11-12 09:58 kanban-flow: implement on sonnet
