@@ -146,7 +146,7 @@ impl App {
             return;
         };
         if state.awaiting {
-            state.take_in(self.tabs.active().sets.first(), now);
+            state.take_in(self.tabs.active().sets.first().map(AsRef::as_ref), now);
         }
     }
 
@@ -228,7 +228,7 @@ impl App {
         };
         let tab = self.tabs.active();
         let title = format!("Compare {}", tab.title);
-        tab.pinned.push((title, set));
+        tab.pinned.push((title, std::sync::Arc::new(set)));
         self.tab = ResultsTab::Pinned(tab.pinned.len() - 1);
     }
 
