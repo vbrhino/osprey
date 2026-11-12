@@ -15,6 +15,7 @@ use crate::store::profiles::{Environment, Profile};
 use crate::ui::run_gate::{ConfirmDialog, ConfirmKind, Gate, decide};
 
 use super::now_ms;
+use super::script_pieces::database_pieces;
 use super::{App, Asked, Pending, Question, ResultsTab};
 
 /// What the status line says about a run the app refused because a query already runs on that
@@ -73,18 +74,48 @@ impl App {
     fn override_on(&self, profile_id: i64) -> bool {
         self.link(profile_id).is_some_and(|link| link.override_on)
     }
+    /// Whether the environment of `profile_id` is one where writes are asked about by default.
+    fn sensitive(&self, profile_id: i64) -> bool {
+        self.link(profile_id).is_some_and(|link| {
+            matches!(
+                link.profile.environment,
+                Environment::Acceptance | Environment::Production
+            )
+        })
+    }
+    /// The confirm-before-write setting of `database` on `profile_id` as a run is judged by it: what
+    /// the connection shows, else what the store holds, else the default of its environment.
+    fn confirm_writes_of(&self, profile_id: i64, database: &str) -> bool {
+        let shown = self.link(profile_id).and_then(|link| {
+            link.confirm_writes
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(database))
+                .map(|(_, on)| *on)
+        });
+        if let Some(on) = shown {
+            return on;
+        }
+        match self
+            .store
+            .as_ref()
+            .map(|store| store.confirm_writes(profile_id, database))
+        {
+            Some(Ok(Some(on))) => on,
+            Some(Ok(None) | Err(_)) => self.sensitive(profile_id),
+            None => false,
+        }
+    }
     /// The confirm-before-write setting of `key` as the app shows and uses it on `profile_id`: what
     /// the store holds, or the default it stores for a database reached through an environment where
     /// writes are sensitive. Unset means off, and nothing is stored for an environment that is not
     /// sensitive.
     pub(super) fn load_confirm_writes(&mut self, profile_id: i64, key: &DbKey) {
-        let sensitive = self.link(profile_id).is_some_and(|link| {
-            matches!(
-                link.profile.environment,
-                Environment::Acceptance | Environment::Production
-            )
-        });
-        let stored = self.store.as_ref().map(|store| store.confirm_writes(key));
+        let sensitive = self.sensitive(profile_id);
+        let database = key.database.as_str();
+        let stored = self
+            .store
+            .as_ref()
+            .map(|store| store.confirm_writes(profile_id, database));
         let mut failed: Option<String> = None;
         let on = match stored {
             Some(Ok(Some(on))) => on,
@@ -94,7 +125,7 @@ impl App {
                 match self
                     .store
                     .as_ref()
-                    .map(|store| store.set_confirm_writes(key, true))
+                    .map(|store| store.set_confirm_writes(profile_id, database, true))
                 {
                     Some(Ok(())) => true,
                     Some(Err(error)) => {
@@ -156,22 +187,50 @@ impl App {
             return;
         }
         match self.gate_for(profile_id, &sql) {
-            Gate::Run { allow_write } => self.send_run(profile_id, sql, allow_write),
-            Gate::Confirm { kind, reason } => self.ask(profile_id, sql, kind, reason, Asked::Run),
+            (Gate::Run { allow_write }, _) => self.send_run(profile_id, sql, allow_write),
+            (Gate::Confirm { kind, reason }, database) => {
+                self.ask(profile_id, sql, (kind, reason, database), Asked::Run)
+            }
         }
     }
-    /// Which gate a run of `sql` goes through on `profile_id`: the engine classifies its own script.
-    fn gate_for(&self, profile_id: i64, sql: &str) -> Gate {
+    /// Which gate a run of `sql` goes through on `profile_id`, and the database that gate judged:
+    /// the engine classifies its own script.
+    fn gate_for(&self, profile_id: i64, sql: &str) -> (Gate, String) {
+        let kind = self.kind(profile_id);
         let read_only = self.read_only(profile_id);
         let override_on = self.override_on(profile_id);
-        let confirm_writes = self.confirm_writes_on(profile_id);
-        decide(
-            self.kind(profile_id),
-            sql,
-            read_only,
-            override_on,
-            confirm_writes,
-        )
+        let context = self
+            .link(profile_id)
+            .and_then(|link| link.session.context.as_ref())
+            .map(|context| context.database.clone())
+            .unwrap_or_default();
+        let whole = || {
+            let current = self.confirm_writes_on(profile_id);
+            (
+                decide(kind, sql, read_only, override_on, current),
+                context.clone(),
+            )
+        };
+        if kind != Kind::Mssql || context.is_empty() {
+            return whole();
+        }
+        // A script that switches database with `USE` is judged piece by piece, each on the setting of
+        // the database it runs in; the first piece the gate wants asked about decides.
+        let mut first = None;
+        for (database, piece) in database_pieces(sql, &context) {
+            let gate = decide(
+                kind,
+                &piece,
+                read_only,
+                override_on,
+                self.confirm_writes_of(profile_id, &database),
+            );
+            if matches!(gate, Gate::Confirm { .. }) {
+                return (gate, database);
+            }
+            first.get_or_insert((gate, database));
+        }
+        first.unwrap_or_else(whole)
     }
     /// Starts `sql` as a plan request for the tab on screen. An estimated plan runs nothing, so no
     /// question is asked of it; an actual plan runs the script and goes through the same gate as a
@@ -199,18 +258,12 @@ impl App {
             self.send_explain(profile_id, sql, false);
             return;
         }
-        match decide(
-            self.kind(profile_id),
-            &sql,
-            self.read_only(profile_id),
-            self.override_on(profile_id),
-            self.confirm_writes_on(profile_id),
-        ) {
+        match self.gate_for(profile_id, &sql) {
             // A plan request carries no `allow_write`: on a read-only connection the worker keeps
             // every plan request inside the backstop transaction.
-            Gate::Run { .. } => self.send_explain(profile_id, sql, true),
-            Gate::Confirm { kind, reason } => {
-                self.ask(profile_id, sql, kind, reason, Asked::ActualPlan)
+            (Gate::Run { .. }, _) => self.send_explain(profile_id, sql, true),
+            (Gate::Confirm { kind, reason }, database) => {
+                self.ask(profile_id, sql, (kind, reason, database), Asked::ActualPlan)
             }
         }
     }
@@ -291,17 +344,12 @@ impl App {
         &mut self,
         profile_id: i64,
         sql: String,
-        kind: ConfirmKind,
-        reason: String,
+        (kind, reason, database): (ConfirmKind, String, String),
         asked: Asked,
     ) {
         if let Some(link) = self.link_mut(profile_id) {
             link.override_on = false;
         }
-        let database = self
-            .link(profile_id)
-            .and_then(|link| link.session.context.as_ref())
-            .map_or(String::new(), |context| context.database.clone());
         self.confirm = Some(Question {
             dialog: ConfirmDialog::new(sql, database, kind, reason),
             asked,
@@ -419,7 +467,7 @@ impl App {
     /// a SELECT, so it goes through the same gate as typed SQL; a filter whose value the query will
     /// not take says so in the status line and sends nothing.
     pub(super) fn run_table_query(&mut self) {
-        let Some(table) = self.tabs.active().table.clone() else {
+        let Some(table) = self.tabs.active().table().cloned() else {
             return;
         };
         match table.sql() {
@@ -434,18 +482,17 @@ impl App {
     /// again, because sorting the rows the server already trimmed would lie about the rest. A tab
     /// with no table has no query to order and sends nothing.
     pub(super) fn sort_table_tab(&mut self, column: &str) {
-        let Some(mut table) = self.tabs.active().table.clone() else {
+        let Some(table) = self.tabs.active().table_mut() else {
             return;
         };
         table.cycle_order(column);
-        self.tabs.active().table = Some(table);
         self.run_table_query();
     }
     /// `Filter on column` in a header's menu: a chip for that column with its type's default
     /// operator, its value box taking the keyboard next frame. Nothing runs: an empty value filters
     /// on nothing.
     pub(super) fn add_column_filter(&mut self, column: &str, type_name: &str) {
-        let Some(table) = self.tabs.active().table.as_mut() else {
+        let Some(table) = self.tabs.active().table_mut() else {
             return;
         };
         table.filters.push(Filter::new(column, type_name));
@@ -460,7 +507,7 @@ impl App {
         value: Option<&str>,
         exclude: bool,
     ) {
-        let Some(table) = self.tabs.active().table.as_mut() else {
+        let Some(table) = self.tabs.active().table_mut() else {
             return;
         };
         table
@@ -509,36 +556,21 @@ impl App {
     /// Whether writes to the database the tab on screen runs in are confirmed first: what its
     /// connection holds for it, which is what the bar above it shows.
     pub(super) fn confirm_writes_on(&self, profile_id: i64) -> bool {
-        self.link(profile_id).is_some_and(|link| {
-            link.session.context.as_ref().is_some_and(|context| {
-                link.confirm_writes
-                    .get(&context.database)
-                    .is_some_and(|on| *on)
-            })
-        })
+        self.link(profile_id)
+            .and_then(|link| link.session.context.as_ref())
+            .is_some_and(|context| self.confirm_writes_of(profile_id, &context.database))
     }
     /// Turns confirm-before-write for `database` of `profile_id` over in the store and shows the
     /// tree what it took; a store that refuses leaves the app on what it still holds.
     pub(super) fn set_confirm_writes(&mut self, profile_id: i64, database: &str, on: bool) {
-        let Some(server_name) = self
-            .link(profile_id)
-            .and_then(|link| link.session.context.as_ref())
-            .map(|context| context.server_name.clone())
-        else {
-            return;
-        };
-        let key = DbKey {
-            server_name,
-            database: database.to_owned(),
-        };
         let written = self
             .store
             .as_ref()
-            .map(|store| store.set_confirm_writes(&key, on));
+            .map(|store| store.set_confirm_writes(profile_id, database, on));
         match written {
             Some(Ok(())) => {
                 if let Some(link) = self.link_mut(profile_id) {
-                    link.confirm_writes.insert(key.database, on);
+                    link.confirm_writes.insert(database.to_owned(), on);
                 }
                 self.settings_error = None;
             }
@@ -551,23 +583,18 @@ impl App {
     /// The stored setting of every database the tree of `profile_id` just listed, so its menu shows
     /// the check where the store has one.
     pub(super) fn show_confirm_writes_of(&mut self, profile_id: i64, databases: &[Item]) {
-        let read = match (
-            self.link(profile_id)
-                .and_then(|link| link.session.context.clone()),
-            self.store.as_ref(),
-        ) {
-            (Some(context), Some(store)) => databases
-                .iter()
-                .map(|database| {
-                    let key = DbKey {
-                        server_name: context.server_name.clone(),
-                        database: database.name.clone(),
-                    };
-                    (database.name.clone(), store.confirm_writes(&key))
-                })
-                .collect::<Vec<_>>(),
-            _ => return,
+        let Some(store) = self.store.as_ref() else {
+            return;
         };
+        let read = databases
+            .iter()
+            .map(|database| {
+                (
+                    database.name.clone(),
+                    store.confirm_writes(profile_id, &database.name),
+                )
+            })
+            .collect::<Vec<_>>();
         for (database, setting) in read {
             match setting {
                 Ok(on) => {

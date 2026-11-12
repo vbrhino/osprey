@@ -1,12 +1,8 @@
 //! The read-only gate: a script passes only when every statement of every `GO` batch only reads.
 
+pub use crate::engine::event::Refused;
 use crate::sql::batch::split_batches;
 use crate::sql::lex::{Token, TokenKind, tokenize};
-
-/// A script the read-only gate will not send.
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
-#[error("read-only connection: {0}")]
-pub struct Refused(pub String);
 
 /// The procs `EXEC`/`EXECUTE` may name, with or without the `sys.` prefix.
 const INFO_PROCS: &[&str] = &[

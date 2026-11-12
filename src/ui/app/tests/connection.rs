@@ -187,6 +187,34 @@ fn connecting_a_saved_profile_takes_its_password_from_the_keychain() {
     );
 }
 
+// a new profile that lands on an account holding an old profile's password would send that secret
+// to the new host; saving it without a password must clear the entry, so connect reads none.
+#[test]
+fn a_new_profile_without_a_password_does_not_inherit_a_stale_keychain_entry() {
+    let (mut app, workers) = app_on_test_workers();
+    save_profile(
+        &mut app,
+        &profile(Some(800), "", "old", Environment::Dev, false),
+    );
+    seed_password(801, "stale");
+
+    app.save(profile(None, "", "fresh", Environment::Dev, false), None);
+    let fresh = app
+        .profiles
+        .iter()
+        .find(|profile| profile.name == "fresh")
+        .and_then(|profile| profile.id)
+        .expect("the new profile is listed");
+    assert_eq!(fresh, 801, "the new profile takes the next id");
+    app.apply_tree_action(TreeAction::Connect(fresh));
+
+    let (sent, _events) = workers.last().expect("the worker of the connection");
+    let Command::Connect(cfg) = sent.try_recv().expect("Connect sends Command::Connect") else {
+        panic!("the tree's Connect asks the worker to connect");
+    };
+    assert_eq!(cfg.password, "", "the stale entry is gone");
+}
+
 // a keychain that cannot be read must not open a connection without a password, and without a
 // prompt the user on a system with no keychain could never connect; the typed password must serve
 // the reconnect too, or the user is asked again after every disconnect.

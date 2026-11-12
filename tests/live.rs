@@ -2816,6 +2816,401 @@ fn blocking_puts_the_sleeping_head_blocker_first_and_its_waiter_under_it() {
     assert_eq!(value(waiter, "blocked_by"), Some(holder_spid.as_str()));
 }
 
+/// The table the lock and open-transaction tests hold row locks on.
+const LOCKS_TABLE: &str = "tempdb.dbo.mssql_ui_live_locks";
+/// How many rows `hold_row_lock` locks.
+const LOCKED_ROWS: usize = 3;
+
+/// The column names of the first row of `rows`.
+fn column_names(rows: &[Vec<(String, Option<String>)>]) -> Vec<&str> {
+    rows.first()
+        .map(|row| row.iter().map(|(name, _)| name.as_str()).collect())
+        .unwrap_or_default()
+}
+
+/// Opens a transaction on `holder` that holds row locks on all `LOCKED_ROWS` rows of `LOCKS_TABLE`.
+fn hold_row_lock(holder: &WorkerHandle) {
+    run_query(
+        holder,
+        &format!(
+            "IF OBJECT_ID('{LOCKS_TABLE}') IS NULL \
+             BEGIN CREATE TABLE {LOCKS_TABLE} (id int); \
+             INSERT {LOCKS_TABLE} VALUES (1), (2), (3); END"
+        ),
+    );
+    let held = run_query(
+        holder,
+        &format!("BEGIN TRAN; UPDATE {LOCKS_TABLE} SET id = id + 1;"),
+    );
+    assert!(
+        matches!(held.last(), Some(Event::QueryDone { .. })),
+        "{held:?}"
+    );
+}
+
+// Locks has to list the WAIT row of a blocked session before the GRANT rows of the holder, name
+// the object (of the current database), count the holder's row locks as one group and mark only
+// the app's own session: a script ordered by session shows the holder first and the victim last,
+// and one without GROUP BY lists a thousand rows for a thousand-row update.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn locks_list_the_waiting_request_first_and_group_the_holders_row_locks() {
+    let holder = connected_worker();
+    let holder_spid = spid_of(&holder);
+    hold_row_lock(&holder);
+    let blocked = connected_worker();
+    let blocked_spid = spid_of(&blocked);
+    send_query(
+        &blocked,
+        &format!("SET LOCK_TIMEOUT 20000; SELECT id FROM {LOCKS_TABLE}"),
+        false,
+    );
+
+    let reader = read_only_worker();
+    run_query(&reader, "USE tempdb");
+    let script = diagnostic("Locks");
+    let mut rows = Vec::new();
+    for _ in 0..DIAGNOSTIC_TRIES {
+        rows = rows_of(&run_query(&reader, &script));
+        if rows
+            .first()
+            .is_some_and(|row| value(row, "status") == Some("WAIT"))
+        {
+            break;
+        }
+        std::thread::sleep(DIAGNOSTIC_PAUSE);
+    }
+    run_query(&holder, "ROLLBACK");
+    collect(&blocked, QUERY_WITHIN);
+    run_query(&holder, &format!("DROP TABLE {LOCKS_TABLE}"));
+
+    assert_eq!(
+        column_names(&rows),
+        [
+            "session",
+            "database",
+            "resource_type",
+            "object",
+            "index",
+            "mode",
+            "status",
+            "locks",
+            "is_me",
+        ]
+    );
+    let first = &rows[0];
+    assert_eq!(value(first, "status"), Some("WAIT"));
+    assert_eq!(value(first, "session"), Some(blocked_spid.as_str()));
+    assert_eq!(value(first, "object"), Some("mssql_ui_live_locks"));
+    assert_eq!(value(first, "is_me"), Some("0"));
+    let row_locks = rows
+        .iter()
+        .find(|row| {
+            value(row, "session") == Some(holder_spid.as_str())
+                && value(row, "resource_type") == Some("RID")
+                && value(row, "status") == Some("GRANT")
+        })
+        .expect("the holder's row locks");
+    assert_eq!(value(row_locks, "mode"), Some("X"));
+    assert_eq!(
+        value(row_locks, "locks"),
+        Some(LOCKED_ROWS.to_string().as_str())
+    );
+    assert!(
+        rows.iter().any(|row| value(row, "is_me") == Some("1")),
+        "the reader's own session is marked: {rows:?}"
+    );
+}
+
+// Open transactions has to list a session that sleeps with its transaction open, with the
+// database it wrote to, the log it holds, its age and its last statement, mark the app's own
+// session, and give the log reuse wait of every database; a script joining only the session view
+// misses the database and the log.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn open_transactions_list_a_sleeping_holder_and_mark_the_own_session() {
+    let holder = connected_worker();
+    let holder_spid = spid_of(&holder);
+    hold_row_lock(&holder);
+    let script = diagnostic("Open transactions");
+
+    let reader = read_only_worker();
+    let events = run_query(&reader, &script);
+    let own = rows_of(&run_query(&holder, &script));
+    run_query(&holder, "ROLLBACK");
+    run_query(&holder, &format!("DROP TABLE {LOCKS_TABLE}"));
+
+    let rows = rows_of(&events);
+    assert_eq!(
+        column_names(&rows),
+        [
+            "session",
+            "login",
+            "host",
+            "database",
+            "started",
+            "age_s",
+            "log_bytes",
+            "sleeping",
+            "last_statement",
+            "is_me",
+        ]
+    );
+    let in_tempdb = |rows: &'_ [Vec<(String, Option<String>)>]| {
+        rows.iter()
+            .find(|row| {
+                value(row, "session") == Some(holder_spid.as_str())
+                    && value(row, "database") == Some("tempdb")
+            })
+            .cloned()
+            .expect("the holder's transaction in tempdb")
+    };
+    let held = in_tempdb(&rows);
+    assert_eq!(value(&held, "sleeping"), Some("1"));
+    assert_eq!(value(&held, "is_me"), Some("0"));
+    assert!(
+        value(&held, "log_bytes").is_some_and(|bytes| bytes != "0"),
+        "{held:?}"
+    );
+    assert!(value(&held, "started").is_some(), "{held:?}");
+    assert!(value(&held, "age_s").is_some(), "{held:?}");
+    assert!(
+        value(&held, "last_statement").is_some_and(|text| !text.is_empty()),
+        "{held:?}"
+    );
+    assert_eq!(value(&in_tempdb(&own), "is_me"), Some("1"));
+
+    let databases = events
+        .iter()
+        .find_map(|event| match event {
+            Event::Rows {
+                set_index: 1, rows, ..
+            } => Some(rows),
+            _ => None,
+        })
+        .expect("the log reuse wait per database");
+    let names: Vec<_> = databases
+        .columns()
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect();
+    assert_eq!(names, ["database", "log_reuse_wait_desc"]);
+    assert!(databases.row_count() >= 4, "master, tempdb, model, msdb");
+    assert!(
+        (0..databases.row_count()).all(|row| databases.cell(row, 1).is_some()),
+        "every database has a log reuse wait"
+    );
+}
+
+// Waits has to leave the benign waits out and rank by wait time: the idle `WAITFOR` of a quiet
+// server tops the list otherwise and hides every wait that matters. The test makes sure the wait
+// is in the server's counters, or the absence proves nothing.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn waits_leave_out_the_benign_waits_and_rank_by_wait_time() {
+    let worker = read_only_worker();
+    run_query(&worker, "WAITFOR DELAY '00:00:01'");
+    let raw = rows_of(&run_query(
+        &worker,
+        "SELECT wait_type FROM sys.dm_os_wait_stats \
+         WHERE wait_type IN ('WAITFOR', 'SLEEP_TASK') AND waiting_tasks_count > 0",
+    ));
+    assert!(
+        raw.iter()
+            .any(|row| value(row, "wait_type") == Some("WAITFOR")),
+        "WAITFOR is in the counters: {raw:?}"
+    );
+    let rows = rows_of(&run_query(&worker, &diagnostic("Waits")));
+
+    assert_eq!(
+        column_names(&rows),
+        [
+            "wait_type",
+            "waiting_tasks",
+            "wait_ms",
+            "signal_ms",
+            "resource_ms",
+            "avg_ms",
+        ]
+    );
+    assert!(
+        rows.iter()
+            .all(|row| !matches!(value(row, "wait_type"), Some("SLEEP_TASK" | "WAITFOR"))),
+        "{rows:?}"
+    );
+    let waited: Vec<f64> = rows
+        .iter()
+        .filter_map(|row| value(row, "wait_ms")?.parse().ok())
+        .collect();
+    assert_eq!(waited.len(), rows.len());
+    assert!(
+        waited.windows(2).all(|pair| pair[0] >= pair[1]),
+        "{waited:?}"
+    );
+}
+
+/// The table the missing-index test queries without an index.
+const MISSING_TABLE: &str = "dbo.mssql_ui_live_missing";
+/// The scratch database of the missing-index test: the server records no misses for system databases.
+const SCRATCH_DATABASE: &str = "mssql_ui_live_missing_db";
+
+// Missing indexes has to compose create_index from the equality column, then the inequality
+// column, then INCLUDE, rank by the improvement measure and give the engine start: a swapped
+// order builds an index the optimizer never asked for, and an empty result proves nothing, so the
+// test seeds a miss.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn missing_indexes_compose_the_create_index_from_a_seeded_miss() {
+    let worker = connected_worker();
+    run_query(
+        &worker,
+        &format!(
+            "IF DB_ID('{SCRATCH_DATABASE}') IS NOT NULL DROP DATABASE {SCRATCH_DATABASE}; \
+             CREATE DATABASE {SCRATCH_DATABASE}"
+        ),
+    );
+    run_query(&worker, &format!("USE {SCRATCH_DATABASE}"));
+    run_query(
+        &worker,
+        &format!(
+            "IF OBJECT_ID('{MISSING_TABLE}') IS NOT NULL DROP TABLE {MISSING_TABLE}; \
+             CREATE TABLE {MISSING_TABLE} (id int, eq int, ineq int, payload int); \
+             INSERT {MISSING_TABLE} SELECT TOP (20000) n, n % 100, n % 1000, n \
+             FROM (SELECT ROW_NUMBER() OVER (ORDER BY (SELECT 1)) AS n \
+                   FROM sys.all_objects a CROSS JOIN sys.all_objects b) AS numbers;"
+        ),
+    );
+    let reader = read_only_worker();
+    let script = diagnostic("Missing indexes");
+    let mut mine = None;
+    let mut rows = Vec::new();
+    for _ in 0..DIAGNOSTIC_TRIES {
+        run_query(
+            &worker,
+            &format!(
+                "SELECT payload FROM {MISSING_TABLE} WHERE eq = 97 AND ineq > 990 AND EXISTS (SELECT 1 FROM sys.objects)"
+            ),
+        );
+        rows = rows_of(&run_query(&reader, &script));
+        mine = rows
+            .iter()
+            .find(|row| value(row, "table").is_some_and(|t| t.contains("mssql_ui_live_missing")))
+            .cloned();
+        if mine.is_some() {
+            break;
+        }
+        std::thread::sleep(DIAGNOSTIC_PAUSE);
+    }
+    run_query(&worker, "USE master");
+    run_query(&worker, &format!("DROP DATABASE {SCRATCH_DATABASE}"));
+
+    assert_eq!(
+        column_names(&rows),
+        [
+            "table",
+            "improvement",
+            "seeks",
+            "scans",
+            "impact_pct",
+            "equality_columns",
+            "inequality_columns",
+            "included_columns",
+            "create_index",
+            "engine_started",
+        ]
+    );
+    let mine = mine.expect("the seeded miss is listed");
+    assert_eq!(value(&mine, "equality_columns"), Some("[eq]"));
+    assert_eq!(value(&mine, "inequality_columns"), Some("[ineq]"));
+    assert_eq!(value(&mine, "included_columns"), Some("[payload]"));
+    let create = value(&mine, "create_index").expect("a create_index");
+    assert!(
+        create.starts_with("CREATE INDEX [IX_missing_")
+            && create.ends_with("mssql_ui_live_missing] ([eq], [ineq]) INCLUDE ([payload])"),
+        "{create}"
+    );
+    assert!(value(&mine, "engine_started").is_some());
+    let improvements: Vec<f64> = rows
+        .iter()
+        .filter_map(|row| value(row, "improvement")?.parse().ok())
+        .collect();
+    assert_eq!(improvements.len(), rows.len());
+    assert!(
+        improvements.windows(2).all(|pair| pair[0] >= pair[1]),
+        "{improvements:?}"
+    );
+    assert!(improvements.iter().all(|measure| *measure > 0.0));
+}
+
+// Index usage has to flag a written, never-read index as unused and exempt the primary key and a
+// unique index; it also has to list an index that has no usage-stats row yet, as an untouched
+// heap shows: an inner join drops never-used indexes, and a missing exemption tells the DBA to
+// drop a constraint.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn index_usage_flags_a_written_never_read_index_and_exempts_keys_and_unique_indexes() {
+    let worker = connected_worker();
+    run_query(&worker, "USE tempdb");
+    run_query(
+        &worker,
+        "IF OBJECT_ID('dbo.mssql_ui_live_usage') IS NOT NULL DROP TABLE dbo.mssql_ui_live_usage; \
+         IF OBJECT_ID('dbo.mssql_ui_live_heap') IS NOT NULL DROP TABLE dbo.mssql_ui_live_heap; \
+         CREATE TABLE dbo.mssql_ui_live_usage (id int PRIMARY KEY, v int, w int); \
+         CREATE INDEX ix_unread ON dbo.mssql_ui_live_usage (v); \
+         CREATE UNIQUE INDEX ux_unread ON dbo.mssql_ui_live_usage (w); \
+         CREATE TABLE dbo.mssql_ui_live_heap (id int); \
+         INSERT dbo.mssql_ui_live_usage VALUES (1, 1, 1);",
+    );
+    let rows = rows_of(&run_query(&worker, &diagnostic("Index usage")));
+    run_query(
+        &worker,
+        "DROP TABLE dbo.mssql_ui_live_usage; DROP TABLE dbo.mssql_ui_live_heap",
+    );
+
+    assert_eq!(
+        column_names(&rows),
+        [
+            "schema",
+            "table",
+            "index",
+            "type",
+            "primary_key",
+            "is_unique",
+            "seeks",
+            "scans",
+            "lookups",
+            "reads",
+            "updates",
+            "last_read",
+            "unused",
+        ]
+    );
+    let of = |table: &str, index: &str| {
+        rows.iter()
+            .find(|row| value(row, "table") == Some(table) && value(row, "index") == Some(index))
+            .unwrap_or_else(|| panic!("no row for {table}.{index}"))
+    };
+    assert_eq!(
+        value(of("mssql_ui_live_usage", "ix_unread"), "unused"),
+        Some("1")
+    );
+    assert_eq!(
+        value(of("mssql_ui_live_usage", "ux_unread"), "unused"),
+        Some("0")
+    );
+    let key = rows
+        .iter()
+        .find(|row| {
+            value(row, "table") == Some("mssql_ui_live_usage")
+                && value(row, "primary_key") == Some("1")
+        })
+        .expect("the primary key");
+    assert_eq!(value(key, "unused"), Some("0"));
+    let heap = of("mssql_ui_live_heap", "HEAP");
+    assert_eq!(value(heap, "unused"), Some("0"));
+    assert_eq!(value(heap, "reads"), Some("0"));
+}
+
 // The details of the demo table are read from the server, not guessed: its identity column, its
 // index, the key it has and the key a table has on it, and a row count that is there.
 #[test]
@@ -3296,4 +3691,416 @@ fn a_batch_reports_every_error() {
     );
 
     assert_eq!(items, ["error first", "error second", "failed first"]);
+}
+
+// Schema compare reads the source of a view and the column lines of a table in one query: a
+// STRING_AGG over 8 000 bytes fails unless cast to max, and a table must carry its column types.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn schema_read_returns_view_source_and_table_columns() {
+    let worker = connected_worker();
+    create_live_database(&worker);
+    create_live_view(&worker);
+    let wide: Vec<String> = (0..300)
+        .map(|n| format!("c_{n:03}_with_a_long_name_to_pass_8000_bytes int null"))
+        .collect();
+    for sql in [
+        "IF OBJECT_ID('dbo.wide') IS NOT NULL BEGIN DROP TABLE dbo.wide END".to_owned(),
+        format!("CREATE TABLE dbo.wide ({})", wide.join(", ")),
+    ] {
+        let events = run_query(&worker, &sql);
+        assert!(
+            matches!(events.last(), Some(Event::QueryDone { .. })),
+            "dbo.wide could not be prepared: {events:?}"
+        );
+    }
+
+    worker
+        .commands
+        .send(Command::ReadSchema {
+            request_id: 9,
+            database: LIVE_DATABASE.to_owned(),
+        })
+        .unwrap();
+    let event = worker.events.recv_timeout(QUERY_WITHIN).unwrap();
+
+    let Event::Schema {
+        request_id,
+        objects,
+    } = event
+    else {
+        panic!("the schema was not read: {event:?}");
+    };
+    assert_eq!(request_id, 9);
+    let find = |name: &str| objects.iter().find(|object| object.name == name).unwrap();
+    assert!(find("v").text.contains("FROM dbo.t"));
+    assert_eq!(
+        find("t").text,
+        "[id] INT NOT NULL\n[name] NVARCHAR(50) NULL"
+    );
+    assert_eq!(find("wide").text.lines().count(), 300);
+}
+
+/// The names of the columns of the first result set of `events`.
+fn column_list(events: &[Event]) -> Vec<String> {
+    columns_of(events, 0)
+        .iter()
+        .map(|column| column.name.clone())
+        .collect()
+}
+
+// The second batch of scripts has to run through the read-only gate and name the columns the card
+// lists: a T-SQL typo or a dropped column fails only on a live server. The Agent and Query Store
+// views may hold no rows there, so the columns come from the result header; every script is
+// judged, so one typo does not hide the other six.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn the_second_batch_of_diagnostics_runs_read_only_and_names_its_columns() {
+    let worker = read_only_worker();
+    let cases: [(&str, &[&str]); 7] = [
+        (
+            "Top queries by CPU",
+            &[
+                "query_hash",
+                "executions",
+                "total_cpu_ms",
+                "avg_cpu_ms",
+                "avg_elapsed_ms",
+                "total_reads",
+                "avg_reads",
+                "creation_time",
+                "last_execution_time",
+                "database",
+                "statement",
+            ],
+        ),
+        (
+            "Top queries by reads",
+            &[
+                "query_hash",
+                "executions",
+                "total_cpu_ms",
+                "avg_cpu_ms",
+                "total_reads",
+                "avg_reads",
+                "creation_time",
+                "statement",
+            ],
+        ),
+        (
+            "Database properties",
+            &[
+                "database",
+                "compatibility",
+                "recovery_model",
+                "collation",
+                "rcsi",
+                "query_store",
+                "files",
+                "files_growth",
+                "last_full_backup",
+                "full_age_hours",
+                "last_diff_backup",
+                "diff_age_hours",
+                "last_log_backup",
+                "log_age_hours",
+            ],
+        ),
+        (
+            "Query Store top consumers",
+            &[
+                "status",
+                "query_id",
+                "plan_id",
+                "executions",
+                "avg_cpu_ms",
+                "avg_duration_ms",
+                "avg_reads",
+                "forced",
+                "statement",
+            ],
+        ),
+        (
+            "Query Store regressed queries",
+            &[
+                "status",
+                "query_id",
+                "recent_executions",
+                "history_executions",
+                "recent_avg_ms",
+                "history_avg_ms",
+                "ratio",
+                "statement",
+            ],
+        ),
+        (
+            "Agent jobs",
+            &[
+                "job",
+                "enabled",
+                "last_outcome",
+                "last_run",
+                "last_duration_s",
+                "next_run",
+                "running_now",
+            ],
+        ),
+        (
+            "Deadlocks",
+            &[
+                "time",
+                "victim_process",
+                "victim_login",
+                "victim_statement",
+                "deadlock_xml",
+            ],
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (title, expected) in cases {
+        let events = run_query(&worker, &diagnostic(title));
+        if !matches!(events.last(), Some(Event::QueryDone { .. })) {
+            failures.push(format!("{title}: {events:?}"));
+            continue;
+        }
+        let names = column_list(&events);
+        for column in expected {
+            if !names.iter().any(|name| name == column) {
+                failures.push(format!("{title} lacks {column}: {names:?}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+// A database that was never backed up has to show `n/a` in every backup column: a NULL or empty
+// cell reads as a missing value rather than "no backup".
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn a_database_without_backups_shows_n_a_in_the_backup_columns() {
+    let worker = read_only_worker();
+    let rows = rows_of(&run_query(&worker, &diagnostic("Database properties")));
+    let tempdb = rows
+        .iter()
+        .find(|row| value(row, "database") == Some("tempdb"))
+        .expect("a row for tempdb");
+    for column in [
+        "last_full_backup",
+        "full_age_hours",
+        "last_diff_backup",
+        "diff_age_hours",
+        "last_log_backup",
+        "log_age_hours",
+    ] {
+        assert_eq!(value(tempdb, column), Some("n/a"), "{column}");
+    }
+}
+
+// Each top-queries script has to rank by its own measure and give one row per query_hash: a copied
+// ORDER BY or a missing group shows the same statement twice or ranks reads by CPU. The test runs
+// distinct statements first so the plan cache holds something to rank.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn top_queries_rank_by_their_own_measure_with_one_row_per_query_hash() {
+    let worker = read_only_worker();
+    for n in 0..5 {
+        run_query(
+            &worker,
+            &format!(
+                "SELECT COUNT(*) AS c{n} FROM sys.all_objects AS a CROSS JOIN sys.all_columns AS b"
+            ),
+        );
+    }
+    for (title, measure) in [
+        ("Top queries by CPU", "total_cpu_ms"),
+        ("Top queries by reads", "total_reads"),
+    ] {
+        let rows = rows_of(&run_query(&worker, &diagnostic(title)));
+        assert!(!rows.is_empty(), "{title}: the plan cache is empty");
+        let measured: Vec<f64> = rows
+            .iter()
+            .filter_map(|row| value(row, measure)?.parse().ok())
+            .collect();
+        assert_eq!(measured.len(), rows.len(), "{title}");
+        assert!(
+            measured.windows(2).all(|pair| pair[0] >= pair[1]),
+            "{title}: {measured:?}"
+        );
+        let mut hashes: Vec<Option<&str>> =
+            rows.iter().map(|row| value(row, "query_hash")).collect();
+        hashes.sort_unstable();
+        hashes.dedup();
+        assert_eq!(hashes.len(), rows.len(), "{title}: a hash is listed twice");
+    }
+}
+
+/// The statement the top-queries statement-text test looks for.
+const TOP_QUERY_STATEMENT: &str = "SELECT 'tq_statement_marker' AS m, COUNT(*) AS c FROM sys.all_objects AS a CROSS JOIN sys.all_columns AS b";
+
+// The statement text has to be cut from the batch the offsets belong to: offsets of one plan applied
+// to another plan's batch of the same query_hash show a garbled or foreign statement. The same
+// statement runs alone, behind a lead-in and before a trailer, so its plans have different batches
+// and offsets. Plans of earlier runs are freed first: which batch a wrong pairing picks depends on
+// the cached sql_handles, and these three leave the lead-in batch, the one with the largest offsets,
+// without the largest handle.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn top_queries_show_the_statement_of_their_query_hash() {
+    let freed = run_query(
+        &connected_worker(),
+        "DECLARE @free nvarchar(max) = (SELECT STRING_AGG(CONVERT(nvarchar(max), \
+         'DBCC FREEPROCCACHE(' + CONVERT(varchar(130), p.plan_handle, 1) + ') WITH NO_INFOMSGS;'), ' ') \
+         FROM (SELECT DISTINCT s.plan_handle FROM sys.dm_exec_query_stats AS s \
+         CROSS APPLY sys.dm_exec_sql_text(s.sql_handle) AS t \
+         WHERE CHARINDEX('tq_statement' + '_marker', t.text) > 0) AS p); \
+         EXEC (@free);",
+    );
+    assert!(
+        matches!(freed.last(), Some(Event::QueryDone { .. })),
+        "{freed:?}"
+    );
+    let worker = read_only_worker();
+    for _ in 0..3 {
+        for batch in [
+            TOP_QUERY_STATEMENT.to_owned(),
+            format!("SELECT 1 AS lead_in;\n{TOP_QUERY_STATEMENT}"),
+            format!("{TOP_QUERY_STATEMENT};\nSELECT 2 AS trailer;"),
+        ] {
+            rows_of(&run_query(&worker, &batch));
+        }
+    }
+    let hashes = rows_of(&run_query(
+        &worker,
+        "SELECT DISTINCT CONVERT(varchar(18), s.query_hash, 1) AS query_hash \
+         FROM sys.dm_exec_query_stats AS s CROSS APPLY sys.dm_exec_sql_text(s.sql_handle) AS t \
+         WHERE CHARINDEX('tq_statement' + '_marker', SUBSTRING(t.text, s.statement_start_offset / 2 + 1, \
+         (CASE WHEN s.statement_end_offset = -1 THEN DATALENGTH(t.text) ELSE s.statement_end_offset END \
+         - s.statement_start_offset) / 2 + 1)) > 0",
+    ));
+    assert_eq!(hashes.len(), 1, "{hashes:?}");
+    let hash = value(&hashes[0], "query_hash").expect("a query_hash");
+    for title in ["Top queries by CPU", "Top queries by reads"] {
+        let rows = rows_of(&run_query(&worker, &diagnostic(title)));
+        let row = rows
+            .iter()
+            .find(|row| value(row, "query_hash") == Some(hash))
+            .unwrap_or_else(|| panic!("{title}: {hash} not listed"));
+        let statement = value(row, "statement").map(|text| text.trim().trim_end_matches(';'));
+        assert_eq!(statement, Some(TOP_QUERY_STATEMENT), "{title}");
+    }
+}
+
+// With Query Store off the two scripts have to answer with one row saying so: an empty grid reads
+// as "no regressions" on a database that records nothing.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn query_store_scripts_say_so_in_one_row_when_query_store_is_off() {
+    let worker = read_only_worker();
+    let off = rows_of(&run_query(
+        &worker,
+        "SELECT name FROM sys.databases WHERE is_query_store_on = 0 AND name = 'master'",
+    ));
+    assert_eq!(off.len(), 1, "Query Store is on in master");
+    let used = run_query(&worker, "USE master");
+    assert!(
+        matches!(used.last(), Some(Event::QueryDone { .. })),
+        "{used:?}"
+    );
+    for title in ["Query Store top consumers", "Query Store regressed queries"] {
+        let rows = rows_of(&run_query(&worker, &diagnostic(title)));
+        assert_eq!(rows.len(), 1, "{title}: {rows:?}");
+        assert_eq!(
+            value(&rows[0], "status"),
+            Some("Query Store is off in master"),
+            "{title}"
+        );
+    }
+}
+
+/// The scratch database of the Query Store test.
+const QUERY_STORE_DATABASE: &str = "mssql_ui_live_qs";
+
+// With Query Store on, the scripts must not claim it is off and the top script has to list what ran:
+// an inverted `actual_state > 0` says "off" on every database that records. The statements run
+// here are rerun and flushed until the store, which turns on asynchronously, has captured them.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn query_store_scripts_list_what_ran_when_query_store_is_on() {
+    let worker = connected_worker();
+    run_query(
+        &worker,
+        &format!(
+            "IF DB_ID('{QUERY_STORE_DATABASE}') IS NOT NULL BEGIN \
+             ALTER DATABASE [{QUERY_STORE_DATABASE}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; \
+             DROP DATABASE [{QUERY_STORE_DATABASE}] END; \
+             CREATE DATABASE [{QUERY_STORE_DATABASE}]"
+        ),
+    );
+    run_query(
+        &worker,
+        &format!(
+            "ALTER DATABASE [{QUERY_STORE_DATABASE}] SET QUERY_STORE = ON \
+             (OPERATION_MODE = READ_WRITE, QUERY_CAPTURE_MODE = ALL, DATA_FLUSH_INTERVAL_SECONDS = 60)"
+        ),
+    );
+    run_query(&worker, &format!("USE [{QUERY_STORE_DATABASE}]"));
+    run_query(
+        &worker,
+        "CREATE TABLE dbo.t (id int); INSERT dbo.t VALUES (1)",
+    );
+    let lists_marker = |rows: &[Vec<(String, Option<String>)>]| {
+        rows.iter().any(|row| {
+            value(row, "status") == Some("ok")
+                && value(row, "statement").is_some_and(|text| text.contains("qs_marker"))
+        })
+    };
+    let mut top = Vec::new();
+    for _ in 0..DIAGNOSTIC_TRIES {
+        run_query(&worker, "SELECT id AS qs_marker FROM dbo.t");
+        run_query(&worker, "EXEC sp_query_store_flush_db");
+        top = rows_of(&run_query(
+            &worker,
+            &diagnostic("Query Store top consumers"),
+        ));
+        if lists_marker(&top) {
+            break;
+        }
+        std::thread::sleep(DIAGNOSTIC_PAUSE);
+    }
+    let regressed = rows_of(&run_query(
+        &worker,
+        &diagnostic("Query Store regressed queries"),
+    ));
+    run_query(&worker, "USE master");
+    run_query(
+        &worker,
+        &format!(
+            "ALTER DATABASE [{QUERY_STORE_DATABASE}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; \
+             DROP DATABASE [{QUERY_STORE_DATABASE}]"
+        ),
+    );
+
+    assert!(lists_marker(&top), "{top:?}");
+    assert!(
+        regressed
+            .iter()
+            .all(|row| value(row, "status") == Some("ok")),
+        "{regressed:?}"
+    );
+}
+
+// Every row of Deadlocks has to carry a deadlock report: the script reads the whole system_health
+// file, and a lost `xml_deadlock_report` filter lists every other event as a deadlock. The server
+// may hold none, so the check is on the rows there are.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn every_row_of_deadlocks_carries_a_deadlock_report() {
+    let worker = read_only_worker();
+    let rows = rows_of(&run_query(&worker, &diagnostic("Deadlocks")));
+    for row in &rows {
+        assert!(
+            value(row, "deadlock_xml").is_some_and(|xml| xml.contains("<deadlock")),
+            "{row:?}"
+        );
+    }
 }

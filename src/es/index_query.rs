@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Number, Value, json};
 
+use crate::model::filter::{Filter, FilterOp};
 use crate::model::sort::ValueKind;
-use crate::sql::table_query::{Filter, FilterOp};
 
 /// The search over one index: its text, filters, order and size.
 #[derive(Clone, Debug, PartialEq)]

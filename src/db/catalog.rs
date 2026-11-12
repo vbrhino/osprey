@@ -8,6 +8,8 @@ use tiberius::{Client, Row, ToSql};
 use tokio::net::TcpStream;
 use tokio_util::compat::Compat;
 
+pub use crate::engine::event::Item;
+
 /// The kind of object a branch of the object tree lists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ObjectKind {
@@ -62,15 +64,6 @@ pub struct CatalogObject {
     pub kind: ObjectKind,
     /// Columns in declared order; empty for an object that has none.
     pub columns: Vec<Item>,
-}
-
-/// One child of a node: its name and what the server says about it.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Item {
-    /// Name of the database, schema, object or column.
-    pub name: String,
-    /// Column type or database state; empty where there is nothing to show.
-    pub detail: String,
 }
 
 /// Every kind: a schema is worth showing once it holds an object of any of them. A new `ObjectKind`
@@ -519,6 +512,64 @@ fn text_opt(row: &Row, column: usize) -> Result<Option<String>, String> {
 fn required(row: &Row, column: usize) -> Result<&str, String> {
     text_at(row, column)?
         .ok_or_else(|| format!("the catalog query found no value in column {column}"))
+}
+
+/// One object of a database as schema compare reads it: the source of a view, procedure or function,
+/// the lines of the columns of a table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SchemaObject {
+    /// Schema the object belongs to.
+    pub schema: String,
+    /// Name of the object as the server names it.
+    pub name: String,
+    /// Which kind of object this is.
+    pub kind: ObjectKind,
+    /// What is compared: the source of a module, one line per column (name, type, nullability) of a
+    /// table; empty for an object whose source the server does not keep.
+    pub text: String,
+}
+
+/// One row per object of `database` (schema, object, `sys.objects` type code, text) for every kind the
+/// explorer lists, ordered by schema and object.
+pub fn schema_query(database: &str) -> String {
+    let db = quote_ident(database);
+    let codes = type_codes_in(&KINDS);
+    format!(
+        "SELECT s.name, o.name, o.type, \
+         CASE WHEN o.type = 'U' THEN cols.lines ELSE m.definition END \
+         FROM {db}.sys.objects o \
+         JOIN {db}.sys.schemas s ON s.schema_id = o.schema_id \
+         LEFT JOIN {db}.sys.sql_modules m ON m.object_id = o.object_id \
+         OUTER APPLY (SELECT STRING_AGG(CAST(QUOTENAME(c.name) + N' ' \
+                      + UPPER({COLUMN_DETAIL}) AS nvarchar(max)), CHAR(10)) \
+                      WITHIN GROUP (ORDER BY c.column_id) AS lines \
+                      FROM {db}.sys.columns c \
+                      JOIN {db}.sys.types t ON t.user_type_id = c.user_type_id \
+                      WHERE c.object_id = o.object_id AND o.type = 'U') cols \
+         WHERE o.type IN ({codes}) \
+         ORDER BY s.name, o.name"
+    )
+}
+
+/// Every object of `database` on `client` with the text schema compare sets side by side.
+pub async fn schema(
+    client: &mut Client<Compat<TcpStream>>,
+    database: &str,
+) -> Result<Vec<SchemaObject>, String> {
+    let sql = schema_query(database);
+    let rows = first_result(client, &sql, &[]).await?;
+
+    rows.iter()
+        .map(|row| {
+            let code = required(row, 2)?.trim();
+            Ok(SchemaObject {
+                schema: required(row, 0)?.to_owned(),
+                name: required(row, 1)?.to_owned(),
+                kind: kind_for_code(code).ok_or_else(|| format!("unknown object type: {code}"))?,
+                text: text(row, 3)?,
+            })
+        })
+        .collect()
 }
 
 /// One column of a table as the details view lists it.

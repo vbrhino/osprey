@@ -75,6 +75,9 @@ fn ai_frame(app: &mut App, ctx: &egui::Context) -> Vec<String> {
 fn connect_local_only(app: &mut App) {
     connect_as(app, Environment::Test, false, "reporting");
     link_mut(app).profile.ai_local_only = true;
+    for profile in &mut app.profiles {
+        profile.ai_local_only = profile.id == Some(STORED_PROFILE);
+    }
 }
 
 /// Gives the buffer of the tab on screen a selection by dragging the pointer over it: press past
@@ -174,6 +177,95 @@ fn a_local_only_profile_lists_only_the_providers_that_run_here() {
     );
 }
 
+// the rule belongs to the tab's profile, not to the open link: with the link gone the tab keeps its
+// rows, and a rule read from the link would list the cloud providers and let them take those rows.
+#[test]
+fn a_local_only_profile_stays_local_only_after_the_connection_closed() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    let (ai_sent, _ai_events) = hold_ai(&mut app);
+    connect_local_only(&mut app);
+    seed_providers(
+        &mut app,
+        &[
+            provider("here", "qwen", true),
+            provider("cloud", "claude", false),
+        ],
+    );
+    let cloud = ask(&app, "cloud");
+
+    app.close_link(STORED_PROFILE);
+
+    let drawn = ai_frame(&mut app, &egui::Context::default());
+    assert!(
+        !names(&drawn, "cloud"),
+        "a provider that leaves the machine is offered: {drawn:?}"
+    );
+    app.apply_ai_action(cloud);
+    assert!(
+        ai_sent.try_recv().is_err(),
+        "a cloud provider is asked for the rows of a closed local-only connection"
+    );
+}
+
+// a profile deleted while its tab stays open is unknown, and unknown fails closed: reading it as
+// "no rule" would send the rows of a possibly protected profile to a cloud provider.
+#[test]
+fn a_tab_whose_profile_was_deleted_counts_as_local_only() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    let (ai_sent, _ai_events) = hold_ai(&mut app);
+    connect_as(&mut app, Environment::Test, false, "reporting");
+    seed_providers(
+        &mut app,
+        &[
+            provider("here", "qwen", true),
+            provider("cloud", "claude", false),
+        ],
+    );
+    let cloud = ask(&app, "cloud");
+
+    app.delete(STORED_PROFILE);
+
+    let drawn = ai_frame(&mut app, &egui::Context::default());
+    assert!(
+        !names(&drawn, "cloud"),
+        "a provider that leaves the machine is offered: {drawn:?}"
+    );
+    app.apply_ai_action(cloud);
+    assert!(
+        ai_sent.try_recv().is_err(),
+        "a cloud provider is asked for a tab whose profile is gone"
+    );
+}
+
+// closing the connection is not the rule: a profile without it keeps its cloud providers after the
+// disconnect, and a tab that belongs to no profile at all is read as local-only.
+#[test]
+fn only_the_profile_decides_what_a_closed_or_unbound_tab_may_ask() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    connect_as(&mut app, Environment::Test, false, "reporting");
+    seed_providers(
+        &mut app,
+        &[
+            provider("here", "qwen", true),
+            provider("cloud", "claude", false),
+        ],
+    );
+
+    app.close_link(STORED_PROFILE);
+    let drawn = ai_frame(&mut app, &egui::Context::default());
+    assert!(
+        names(&drawn, "cloud"),
+        "a closed connection of a free profile loses its providers: {drawn:?}"
+    );
+
+    app.tabs.active().profile_id = None;
+    let drawn = ai_frame(&mut app, &egui::Context::default());
+    assert!(
+        !names(&drawn, "cloud"),
+        "a tab without a profile is offered a cloud provider: {drawn:?}"
+    );
+}
+
 // the filter follows the profile, not the `local` flag alone: filtering on the flag hides every
 // provider that does not run here from a profile that allows them.
 #[test]
@@ -244,6 +336,9 @@ fn the_local_only_rule_refuses_nothing_else() {
     );
 
     connect_as(&mut app, Environment::Test, false, "reporting");
+    for profile in &mut app.profiles {
+        profile.ai_local_only = false;
+    }
     app.apply_ai_action(ask(&app, "cloud"));
     assert!(
         matches!(ai_sent.try_recv(), Ok(AiCommand::Run { .. })),
@@ -335,7 +430,10 @@ fn without_include_results_the_prompt_holds_no_rows() {
     let (ai_sent, _ai_events) = hold_ai(&mut app);
     connect_to(&mut app, "example.test", "reporting");
     seed_providers(&mut app, &[provider("here", "qwen", true)]);
-    app.tabs.active().sets.push(chunk(1, 2, "rowvalue"));
+    app.tabs
+        .active()
+        .sets
+        .push(Arc::new(chunk(1, 2, "rowvalue")));
 
     let without = asked_prompt(&mut app, &ai_sent, false);
     assert!(!without.contains("rowvalue"), "the prompt holds {without}");
@@ -353,8 +451,14 @@ fn the_prompt_holds_the_first_result_set_of_the_tab() {
     let (ai_sent, _ai_events) = hold_ai(&mut app);
     connect_to(&mut app, "example.test", "reporting");
     seed_providers(&mut app, &[provider("here", "qwen", true)]);
-    app.tabs.active().sets.push(chunk(1, 1, "firstvalue"));
-    app.tabs.active().sets.push(chunk(1, 1, "secondvalue"));
+    app.tabs
+        .active()
+        .sets
+        .push(Arc::new(chunk(1, 1, "firstvalue")));
+    app.tabs
+        .active()
+        .sets
+        .push(Arc::new(chunk(1, 1, "secondvalue")));
 
     let prompt = asked_prompt(&mut app, &ai_sent, true);
     assert!(prompt.contains("firstvalue"), "the prompt holds {prompt}");
@@ -626,7 +730,9 @@ fn a_waiting_plan_prompt_is_checked_again_when_it_is_sent() {
     app.explain_plan_with_ai(&scan_plan());
     assert!(app.plan_prompt.is_some());
 
-    link_mut(&mut app).profile.ai_local_only = true;
+    for profile in &mut app.profiles {
+        profile.ai_local_only = profile.id == Some(STORED_PROFILE);
+    }
     app.send_plan_prompt();
 
     assert!(ai_sent.try_recv().is_err(), "a remote provider was called");

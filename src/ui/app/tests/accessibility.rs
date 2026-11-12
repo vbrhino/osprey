@@ -2,6 +2,7 @@ use egui_kittest::kittest::{NodeT, Queryable};
 
 use super::*;
 use crate::sql::table_query::{Filter, TableQuery};
+use crate::ui::tabs::TabSource;
 
 /// The name every icon-only button of the window has to carry: spelled out here, because the
 /// names are what a screen reader says and what a test clicks.
@@ -99,9 +100,9 @@ fn app_with_every_button(cc: &mut eframe::CreationContext<'_>) -> App {
     let sql = table.sql().expect("a finished filter has SQL");
     let tab = app.tabs.active();
     tab.profile_id = Some(STORED_PROFILE);
-    tab.sets.push(chunk(2, 3, "x"));
+    tab.sets.push(Arc::new(chunk(2, 3, "x")));
     tab.editor.set_text(sql);
-    tab.table = Some(table);
+    tab.source = TabSource::Table(table);
     app.tabs.pin(0);
     app
 }

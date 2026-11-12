@@ -9,8 +9,9 @@ use super::ai::{AI_THREAD_STOPPED, LOCAL_ONLY, PROVIDER_GONE};
 use super::connection::{PASSWORD_NOT_TOUCHED, THREAD_STOPPED};
 use super::panels::HISTORY_LIMIT;
 use super::view::{
-    AI_TAB, CANCEL, CANCELLING, CONNECTIONS_WIDTH, HISTORY_TAB, OVERRIDE, PLAN_TAB, READ_ONLY,
-    SETTINGS, SIDE_WIDTH, status_text,
+    AI_TAB, CANCEL, CANCELLING, CONNECTIONS_PANEL, CONNECTIONS_WIDTH, HIDE_CONNECTIONS, HIDE_SIDE,
+    HISTORY_TAB, OVERRIDE, PLAN_TAB, READ_ONLY, SETTINGS, SHOW_CONNECTIONS, SHOW_SIDE, SIDE_PANEL,
+    SIDE_WIDTH, status_text,
 };
 use super::*;
 use crate::ai::runner::{AiCommand, AiEvent, AiHandle};
@@ -817,7 +818,7 @@ fn store_that_takes_no_settings(store: &Store) {
     store
         .conn()
         .execute(
-            "CREATE TABLE db_settings (server_name TEXT NOT NULL, \"database\" TEXT NOT NULL, \
+            "CREATE TABLE db_settings (profile_id INTEGER NOT NULL, \"database\" TEXT NOT NULL, \
                  confirm_writes INTEGER NOT NULL CHECK (confirm_writes = 42))",
             [],
         )
@@ -915,10 +916,12 @@ mod follow;
 mod gate;
 mod health;
 mod index_tabs;
+mod layout;
 mod panels;
 mod plan;
 mod redis;
 mod run;
+mod schema_compare;
 mod sort;
 mod table_tabs;
 mod tabs;

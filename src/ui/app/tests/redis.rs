@@ -241,7 +241,7 @@ fn a_redis_write_on_a_confirming_database_asks() {
     let (mut app, workers) = app_on_kv_workers();
     let (sent, _events, _cancel) = open_redis(&mut app, &workers, redis_profile(7, false, "0"));
     store(&app)
-        .set_confirm_writes(&redis_key("0"), true)
+        .set_confirm_writes(7, "0", true)
         .expect("confirm writes on");
     app.load_confirm_writes(7, &redis_key("0"));
 
@@ -266,7 +266,7 @@ fn a_redis_read_on_a_confirming_database_runs_without_asking() {
     let (mut app, workers) = app_on_kv_workers();
     let (sent, _events, _cancel) = open_redis(&mut app, &workers, redis_profile(7, false, "0"));
     store(&app)
-        .set_confirm_writes(&redis_key("0"), true)
+        .set_confirm_writes(7, "0", true)
         .expect("confirm writes on");
     app.load_confirm_writes(7, &redis_key("0"));
 
@@ -298,7 +298,7 @@ fn the_key_tree_lists_keys_and_a_click_opens_one_with_its_command() {
         ask: TreeAsk::Keys(KeyTreeAction::Open("config".to_owned())),
     });
     assert_eq!(
-        app.tabs.active().key.as_deref(),
+        app.tabs.active().key(),
         Some("config"),
         "the key got a tab of its own"
     );

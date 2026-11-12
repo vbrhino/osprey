@@ -15,9 +15,10 @@ use ureq::http::{self, Response};
 use ureq::tls::TlsConfig;
 
 use crate::conn::config::DbKey;
-use crate::db::catalog::Item;
-use crate::db::protocol::Event;
+use crate::engine::event::Event;
+use crate::engine::event::Item;
 use crate::engine::health::Health;
+use crate::engine::{Handle, Uplink};
 use crate::es::console::{Method, parse_console};
 use crate::es::details::details_sets;
 use crate::es::health::assess;
@@ -49,15 +50,8 @@ const CAT_INDICES: &str = "/_cat/indices?format=json&h=index,health,docs.count&s
 /// The index tree's list of aliases.
 const CAT_ALIASES: &str = "/_cat/aliases?format=json&h=alias,index&s=alias";
 
-/// The channels to the Elasticsearch thread; dropping `commands` ends it, dropping `events` at its next event.
-pub struct EsHandle {
-    /// Send requests to the Elasticsearch thread here.
-    pub commands: Sender<EsCommand>,
-    /// Read what happened on the Elasticsearch thread from here.
-    pub events: Receiver<Event>,
-    /// Set by the UI to ask the Elasticsearch thread to cancel the query it is running.
-    pub cancel: Arc<AtomicBool>,
-}
+/// The channels to the engine thread; see [`Handle`].
+pub type EsHandle = Handle<EsCommand>;
 
 /// Starts the Elasticsearch thread. `notify` is called after every event sent (UI passes ctx.request_repaint).
 pub fn spawn(notify: impl Fn() + Send + 'static) -> EsHandle {
@@ -66,7 +60,7 @@ pub fn spawn(notify: impl Fn() + Send + 'static) -> EsHandle {
     let cancel = Arc::new(AtomicBool::new(false));
     let handle_cancel = Arc::clone(&cancel);
     std::thread::spawn(move || run(cmd_rx, evt_tx, cancel, notify));
-    EsHandle {
+    Handle {
         commands,
         events,
         cancel: handle_cancel,
@@ -90,25 +84,6 @@ fn run(
         if !handle(cmd, &mut cluster, uplink) {
             break;
         }
-    }
-}
-
-/// The way back to the UI, and the flag it raises to stop the query the Elasticsearch thread is running.
-#[derive(Clone, Copy)]
-struct Uplink<'a> {
-    events: &'a Sender<Event>,
-    notify: &'a dyn Fn(),
-    cancel: &'a AtomicBool,
-}
-
-impl Uplink<'_> {
-    /// Sends one event, then wakes the UI; false when the UI dropped its receiver.
-    fn send(&self, event: Event) -> bool {
-        if self.events.send(event).is_err() {
-            return false;
-        }
-        (self.notify)();
-        true
     }
 }
 

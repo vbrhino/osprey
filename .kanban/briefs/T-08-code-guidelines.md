@@ -33,6 +33,22 @@ Standards section. Idiomatic Rust: borrow instead of clone, no needless `String`
 - The change is on this branch: `git log --oneline -5`, `git diff main...HEAD`.
 - You may run `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test -q`.
 
+## This is a re-review (convergence rule)
+Your previous findings are below. Judge ONLY whether they are fixed, and whether the fix introduced a new defect.
+Do not raise new findings about code that did not change since then. Unfixed or newly broken = rework; otherwise accept.
+
+# T-08 review: code-guidelines (r1)
+
+Checked: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test -q` all clean. No `#[allow]` added.
+
+Findings (minor, not defects):
+- src/ui/grid.rs:`show_grid` — `column_lefts` allocates a `Vec<f32>` (cols+1) and `header_rects` a `Vec` every frame; small next to layout cost, but a hot path. Acceptable at 200 columns.
+- src/ui/grid.rs:`resize_handle` — takes 5 args; fine, no action.
+
+No borrow/clone misuse, no dead code, `match` used where fitting, header label no longer clones the column name.
+
+VERDICT: accept
+
 ## Report
 Findings as a short list: file:line — problem — why it matters. Only actionable findings; no praise.
 Then one line exactly: `VERDICT: accept` or `VERDICT: rework` (rework only for real defects in this facet, not taste).

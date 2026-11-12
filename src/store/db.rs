@@ -94,6 +94,50 @@ ALTER TABLE profiles ADD COLUMN kind TEXT NOT NULL DEFAULT 'mssql';
 ALTER TABLE profiles ADD COLUMN color TEXT;
 ALTER TABLE tabs ADD COLUMN profile_id INTEGER;
 "#,
+    // AUTOINCREMENT: a deleted profile's id is never handed out again, so no new profile can
+    // inherit the keychain entry `profile-<id>` of an old one.
+    r#"
+CREATE TABLE profiles_next (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    folder        TEXT    NOT NULL,
+    name          TEXT    NOT NULL,
+    environment   TEXT    NOT NULL,
+    host          TEXT    NOT NULL,
+    port          INTEGER NOT NULL,
+    "database"    TEXT,
+    "user"        TEXT    NOT NULL,
+    trust_cert    INTEGER NOT NULL,
+    encrypt       INTEGER NOT NULL,
+    read_only     INTEGER NOT NULL,
+    ai_local_only INTEGER NOT NULL DEFAULT 0,
+    kind          TEXT    NOT NULL DEFAULT 'mssql',
+    color         TEXT
+);
+
+INSERT INTO profiles_next
+    (id, folder, name, environment, host, port, "database", "user", trust_cert, encrypt,
+     read_only, ai_local_only, kind, color)
+SELECT id, folder, name, environment, host, port, "database", "user", trust_cert, encrypt,
+       read_only, ai_local_only, kind, color
+FROM profiles;
+
+DROP TABLE profiles;
+ALTER TABLE profiles_next RENAME TO profiles;
+"#,
+    r#"
+CREATE TABLE db_settings_next (
+    profile_id     INTEGER NOT NULL,
+    "database"     TEXT    NOT NULL,
+    confirm_writes INTEGER NOT NULL,
+    PRIMARY KEY (profile_id, "database")
+);
+
+INSERT INTO db_settings_next (profile_id, "database", confirm_writes)
+SELECT 0, "database", confirm_writes FROM db_settings WHERE server_name = '';
+
+DROP TABLE db_settings;
+ALTER TABLE db_settings_next RENAME TO db_settings;
+"#,
 ];
 
 /// The local SQLite file holding profiles, query history and favorite tables.
@@ -284,7 +328,7 @@ mod tests {
 
     // Without user_version the next open runs migration 1 again and dies on CREATE TABLE.
     #[test]
-    fn the_migrations_create_every_table_and_record_version_three() {
+    fn the_migrations_create_every_table_and_record_version_five() {
         let store = Store::open_in_memory().expect("in memory");
 
         assert_eq!(
@@ -314,13 +358,13 @@ mod tests {
             .conn()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("user_version");
-        assert_eq!(version, 3);
+        assert_eq!(version, 5);
     }
 
     // A migration that only runs on a fresh file, or a NOT NULL column without a default,
     // leaves an existing store stuck at its old version or its profiles unreadable.
     #[test]
-    fn a_version_one_file_with_a_profile_migrates_to_three_and_keeps_the_profile() {
+    fn a_version_one_file_with_a_profile_migrates_to_five_and_keeps_the_profile() {
         let file = TempPath::new("v1");
         {
             // A store as an older build left it: migration 1 only, version recorded as 1.
@@ -346,7 +390,7 @@ mod tests {
             .conn()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("user_version");
-        assert_eq!(version, 3);
+        assert_eq!(version, 5);
         assert_eq!(
             names(
                 store.conn(),
@@ -360,7 +404,7 @@ mod tests {
     // A column added only to the fresh-file script, or a NOT NULL kind the older rows cannot get,
     // leaves a version two store unopenable or its profile and tab gone on the next start.
     #[test]
-    fn a_version_two_file_with_a_profile_and_a_tab_migrates_to_three_and_keeps_both() {
+    fn a_version_two_file_with_a_profile_and_a_tab_migrates_to_five_and_keeps_both() {
         let file = TempPath::new("v2");
         {
             // A store as the build before this one left it: migrations 1 and 2, version 2.
@@ -394,7 +438,7 @@ mod tests {
             .conn()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("user_version");
-        assert_eq!(version, 3);
+        assert_eq!(version, 5);
         let profiles = store.profiles().expect("profiles of the older build");
         assert_eq!(
             profiles
@@ -517,7 +561,7 @@ mod tests {
 
         assert_eq!(
             error.to_string(),
-            "store: written by a newer mssql-ui: schema 99, this build knows 3"
+            "store: written by a newer mssql-ui: schema 99, this build knows 5"
         );
     }
 
@@ -533,7 +577,94 @@ mod tests {
             .conn()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("user_version");
-        assert_eq!(version, 3);
+        assert_eq!(version, 5);
+    }
+
+    // A migration that renumbers profiles strands their keychain entries `profile-<id>`, and one
+    // without AUTOINCREMENT lets a profile created after a delete inherit the old password.
+    #[test]
+    fn a_version_three_file_keeps_profile_ids_and_never_hands_out_a_deleted_id_again() {
+        let file = TempPath::new("v3");
+        {
+            let other = Connection::open(file.path()).expect("older build opens");
+            for script in &MIGRATIONS[..3] {
+                other.execute_batch(script).expect("older migration");
+            }
+            other
+                .pragma_update(None, "user_version", 3u32)
+                .expect("older version");
+            other
+                .execute(
+                    "INSERT INTO profiles \
+                     (id, folder, name, environment, host, port, \"user\", \
+                      trust_cert, encrypt, read_only) \
+                     VALUES (5, '', 'local', 'local', 'example.test', 1433, 'sa', 0, 1, 1)",
+                    [],
+                )
+                .expect("profile of the older build");
+        }
+
+        let store = Store::open(file.path()).expect("open a version three store");
+
+        let ids = |store: &Store| -> Vec<Option<i64>> {
+            store
+                .profiles()
+                .expect("profiles")
+                .iter()
+                .map(|profile| profile.id)
+                .collect()
+        };
+        assert_eq!(ids(&store), [Some(5)], "the profile keeps its keychain id");
+
+        let insert = |name: &str| {
+            store
+                .conn()
+                .execute(
+                    "INSERT INTO profiles \
+                     (folder, name, environment, host, port, \"user\", \
+                      trust_cert, encrypt, read_only) \
+                     VALUES ('', ?, 'dev', 'example.test', 1433, 'sa', 0, 1, 1)",
+                    [name],
+                )
+                .expect("insert");
+            store.conn().last_insert_rowid()
+        };
+        let six = insert("six");
+        store.delete_profile(six).expect("delete");
+        let next = insert("next");
+        assert_eq!((six, next), (6, 7), "a deleted id is not reused");
+    }
+
+    // Settings keyed on a server name belong to no profile once the key is the profile: carrying them
+    // over under any id would hand one profile's choice to another, and losing a panel row refolds nothing.
+    #[test]
+    fn a_version_four_file_drops_server_settings_and_keeps_panel_rows() {
+        let file = TempPath::new("v4");
+        {
+            let other = Connection::open(file.path()).expect("older build opens");
+            for script in &MIGRATIONS[..4] {
+                other.execute_batch(script).expect("older migration");
+            }
+            other
+                .pragma_update(None, "user_version", 4u32)
+                .expect("older version");
+            other
+                .execute_batch(
+                    "INSERT INTO db_settings VALUES ('example.test', 'master', 0); \
+                     INSERT INTO db_settings VALUES ('', 'connections', 1);",
+                )
+                .expect("settings of the older build");
+        }
+
+        let store = Store::open(file.path()).expect("open a version four store");
+
+        assert!(store.panel_collapsed("connections").expect("panel"));
+        assert_eq!(store.confirm_writes(1, "master").expect("profile"), None);
+        let rows: i64 = store
+            .conn()
+            .query_row("SELECT count(*) FROM db_settings", [], |row| row.get(0))
+            .expect("count");
+        assert_eq!(rows, 1, "only the panel row survives");
     }
 
     // Two processes open a fresh file at once: the second must wait, not run the migration twice.

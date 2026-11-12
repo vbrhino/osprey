@@ -37,14 +37,16 @@ Standards section. Idiomatic Rust: borrow instead of clone, no needless `String`
 Your previous findings are below. Judge ONLY whether they are fixed, and whether the fix introduced a new defect.
 Do not raise new findings about code that did not change since then. Unfixed or newly broken = rework; otherwise accept.
 
-# F-02 review — code-guidelines (r1)
+# F-02 review — code-guidelines (r2)
 
-`cargo fmt --check`, `clippy --all-targets -D warnings` and `cargo test -q` pass. No `#[allow]`, no dead code, no needless clones in the diff.
+fmt, clippy -D warnings and cargo test pass.
 
-Findings (all minor, none block):
-- tests/live.rs (`missing_indexes_run_with_their_columns`) — the column assertion sits inside `if let Some(row) = rows.first()`, so on a server with no recorded misses the test checks nothing. Taste-level; the script-runs check still holds.
-- tests/live.rs (comment above `locks_list_the_waiting_request_first...`) — one comment line is far over the width of its neighbours. Rustfmt does not wrap comments; rewrap by hand.
-- tests/live.rs (`index_usage_flags...`, last assertion) — `filter`/`filter_map`/`find(..) == None` chain says "no PK row has unused = 1"; `!rows.iter().any(..)` would read plainer.
+r1 findings:
+- missing-indexes column assertion conditional — fixed: test now seeds a miss in a scratch database, retries, and asserts unconditionally (`mine.expect`, columns, create_index order).
+- over-wide comment above locks test — fixed: rewrapped.
+- PK `find(..) == None` chain — fixed: `find(..).expect("the primary key")` + `assert_eq!(unused, "0")`.
+
+New defects from the fixes: none. (tests/live.rs ~2917: one `format!` string literal exceeds 100 cols; rustfmt cannot wrap it; taste only.)
 
 VERDICT: accept
 

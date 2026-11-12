@@ -33,7 +33,8 @@ impl App {
             return;
         }
         let has_error = failure(&self.tabs.active().status).is_some();
-        let providers = allowed_providers(&self.ai_providers, self.ai_local_only());
+        let local_only = self.ai_local_only();
+        let providers = allowed_providers(&self.ai_providers, local_only);
         if let Some(action) = self.ai_panel.show(ui, &providers, has_error) {
             self.apply_ai_action(action);
         }
@@ -74,6 +75,7 @@ impl App {
     /// The provider `provider_id` when the store holds it and the profile may use it; otherwise
     /// None, with the reason in the status line.
     pub(super) fn permitted_provider(&mut self, provider_id: i64) -> Option<AiProvider> {
+        let local_only = self.ai_local_only();
         let provider = self
             .ai_providers
             .iter()
@@ -82,7 +84,7 @@ impl App {
             self.ai_error = Some(PROVIDER_GONE.to_owned());
             return None;
         };
-        if self.ai_local_only() && !provider.local {
+        if local_only && !provider.local {
             self.ai_error = Some(LOCAL_ONLY.to_owned());
             return None;
         }
@@ -108,7 +110,8 @@ impl App {
     /// The provider a request from outside the panel goes to: the default of the ones this profile
     /// may ask, else the first of them; None, with the reason in the status line, when there is none.
     pub(super) fn default_provider(&mut self) -> Option<AiProvider> {
-        let providers = allowed_providers(&self.ai_providers, self.ai_local_only());
+        let local_only = self.ai_local_only();
+        let providers = allowed_providers(&self.ai_providers, local_only);
         let chosen = providers
             .iter()
             .find(|provider| provider.is_default)
@@ -157,11 +160,15 @@ impl App {
         true
     }
 
-    /// Whether the profile of the connection the tab on screen runs on only allows AI providers that
-    /// run on this machine: the rule behind both what the panel may list and what a request may use.
-    fn ai_local_only(&self) -> bool {
-        self.active_link()
-            .is_some_and(|link| link.profile.ai_local_only)
+    /// Whether the stored profile of the tab on screen only allows AI providers that run on this
+    /// machine: the rule behind both what the panel may list and what a request may use. It holds
+    /// after the connection closed, because the tab keeps its results; a tab without a stored
+    /// profile counts as local-only.
+    fn ai_local_only(&mut self) -> bool {
+        let profile_id = self.tabs.active().profile_id;
+        profile_id
+            .and_then(|id| self.profiles.iter().find(|profile| profile.id == Some(id)))
+            .is_none_or(|profile| profile.ai_local_only)
     }
 
     /// The context of the tab on screen: its SQL and the selection in it, why its last query
@@ -190,7 +197,7 @@ impl App {
             selection: selected.map(|(from, to)| chars_between(&tab.editor.text, from, to)),
             last_error: failure(&tab.status),
             catalog,
-            result: tab.sets.first(),
+            result: tab.sets.first().map(std::sync::Arc::as_ref),
             include_rows,
         })
     }

@@ -1,6 +1,7 @@
 //! Editor tabs, each keeping its own results and plans.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use crate::es::index_query::IndexQuery;
 use crate::model::plan::Plan;
@@ -49,20 +50,15 @@ pub struct Tab {
     /// The SQL typed in this tab.
     pub editor: Editor,
     /// Result sets of the query this tab ran, by set index.
-    pub sets: Vec<ResultSet>,
+    pub sets: Vec<Arc<ResultSet>>,
     /// What the query of this tab is doing.
     pub status: Status,
     /// Execution plans of the query this tab ran.
     pub plans: Vec<Plan>,
-    /// Copies of result sets the user pinned: title and set, kept across runs.
-    pub pinned: Vec<(String, ResultSet)>,
-    /// The table this tab browses; None for a tab whose SQL is typed by hand.
-    pub table: Option<TableQuery>,
-    /// The key this tab shows, None for a tab that is not a key tab.
-    pub key: Option<String>,
-    /// The search this tab runs on an index; None for a tab that is not an index tab or whose
-    /// console text was typed by hand.
-    pub index: Option<IndexQuery>,
+    /// Shares of result sets the user pinned: title and set, kept across runs.
+    pub pinned: Vec<(String, Arc<ResultSet>)>,
+    /// What this tab shows: a table, a key, an index search, or nothing but the typed SQL.
+    pub source: TabSource,
     /// How this tab shows its rows: the column it sorts on, whether that descends, and the order
     /// the rows of its sets are drawn and copied and exported in.
     pub order: Option<(usize, bool, Vec<u32>)>,
@@ -71,24 +67,77 @@ pub struct Tab {
     pub details: Option<Details>,
 }
 
+/// What a tab shows; a tab is one kind at a time.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TabSource {
+    /// A tab whose SQL is typed by hand.
+    Free,
+    /// A browse of one table.
+    Table(TableQuery),
+    /// One key of a key-value store.
+    Key(String),
+    /// A search on an index whose console text has not been typed over.
+    Index(IndexQuery),
+}
+
 impl Tab {
+    /// The table this tab browses; None for any other kind of tab.
+    pub fn table(&self) -> Option<&TableQuery> {
+        match &self.source {
+            TabSource::Table(table) => Some(table),
+            _ => None,
+        }
+    }
+
+    /// The table this tab browses, for change; None for any other kind of tab.
+    pub fn table_mut(&mut self) -> Option<&mut TableQuery> {
+        match &mut self.source {
+            TabSource::Table(table) => Some(table),
+            _ => None,
+        }
+    }
+
+    /// The key this tab shows; None for any other kind of tab.
+    pub fn key(&self) -> Option<&str> {
+        match &self.source {
+            TabSource::Key(key) => Some(key),
+            _ => None,
+        }
+    }
+
+    /// The index search this tab runs; None for any other kind of tab.
+    pub fn index(&self) -> Option<&IndexQuery> {
+        match &self.source {
+            TabSource::Index(query) => Some(query),
+            _ => None,
+        }
+    }
+
+    /// The index search this tab runs, for change; None for any other kind of tab.
+    pub fn index_mut(&mut self) -> Option<&mut IndexQuery> {
+        match &mut self.source {
+            TabSource::Index(query) => Some(query),
+            _ => None,
+        }
+    }
+
     /// Turns the tab into a free query tab when its editor no longer holds exactly the SQL of the
     /// table it browses, or the console request of the index search it holds.
     pub fn sync_table(&mut self) {
-        if let Some(query) = &self.index
+        if let Some(query) = self.index()
             && query
                 .console(&BTreeMap::new())
                 .is_ok_and(|text| self.editor.text != text)
         {
-            self.index = None;
+            self.source = TabSource::Free;
         }
         // A query with a filter that is not finished typing has no SQL to compare against: the tab
         // keeps its table, because the editor cannot have been edited into that SQL.
-        let Some(sql) = self.table.as_ref().and_then(|table| table.sql().ok()) else {
+        let Some(sql) = self.table().and_then(|table| table.sql().ok()) else {
             return;
         };
         if self.editor.text != sql {
-            self.table = None;
+            self.source = TabSource::Free;
         }
     }
 }
@@ -220,9 +269,7 @@ impl Tabs {
             status: Status::Idle,
             plans: Vec::new(),
             pinned: Vec::new(),
-            table: None,
-            key: None,
-            index: None,
+            source: TabSource::Free,
             order: None,
             details: None,
         }
@@ -233,9 +280,11 @@ impl Tabs {
     /// the index of the tab shown. A tab already browsing the table keeps its filters, its order
     /// and its results, and the same table on another connection gets a tab of its own.
     pub fn open_table(&mut self, profile_id: i64, query: TableQuery) -> usize {
-        if let Some(index) = self.tabs.iter().position(|tab| {
-            tab.profile_id == Some(profile_id) && same_table(tab.table.as_ref(), &query)
-        }) {
+        if let Some(index) = self
+            .tabs
+            .iter()
+            .position(|tab| tab.profile_id == Some(profile_id) && same_table(tab.table(), &query))
+        {
             self.select(index);
             return index;
         }
@@ -247,7 +296,7 @@ impl Tabs {
             query.sql().unwrap_or_default(),
             Some(profile_id),
         );
-        tab.table = Some(query);
+        tab.source = TabSource::Table(query);
         self.tabs.push(tab);
         self.active = index;
         index
@@ -259,14 +308,14 @@ impl Tabs {
         if let Some(index) = self
             .tabs
             .iter()
-            .position(|tab| tab.profile_id == Some(profile_id) && tab.key.as_deref() == Some(key))
+            .position(|tab| tab.profile_id == Some(profile_id) && tab.key() == Some(key))
         {
             self.select(index);
             return index;
         }
         let index = self.tabs.len();
         let mut tab = self.fresh_tab(key.to_owned(), String::new(), Some(profile_id));
-        tab.key = Some(key.to_owned());
+        tab.source = TabSource::Key(key.to_owned());
         self.tabs.push(tab);
         self.active = index;
         index
@@ -279,7 +328,7 @@ impl Tabs {
     pub fn open_index(&mut self, profile_id: i64, index: &str) -> usize {
         if let Some(position) = self.tabs.iter().position(|tab| {
             tab.profile_id == Some(profile_id)
-                && tab.index.as_ref().is_some_and(|query| query.index == index)
+                && tab.index().is_some_and(|query| query.index == index)
         }) {
             self.select(position);
             return position;
@@ -288,7 +337,7 @@ impl Tabs {
         let query = IndexQuery::new(index);
         let script = query.console(&BTreeMap::new()).unwrap_or_default();
         let mut tab = self.fresh_tab(index.to_owned(), script, Some(profile_id));
-        tab.index = Some(query);
+        tab.source = TabSource::Index(query);
         self.tabs.push(tab);
         self.active = position;
         position
@@ -355,11 +404,11 @@ impl Tabs {
         self.finish(profile_id);
     }
 
-    /// Copies set `set_index` of the active tab into its pinned list, titled
+    /// Shares set `set_index` of the active tab into its pinned list, titled
     /// `Result {set_index} — HH:MM`; a set the tab does not have pins nothing.
     pub fn pin(&mut self, set_index: usize) {
         let index = self.active;
-        let Some(set) = self.tabs[index].sets.get(set_index).cloned() else {
+        let Some(set) = self.tabs[index].sets.get(set_index).map(Arc::clone) else {
             return;
         };
         let clock = chrono::Local::now().format("%H:%M");
@@ -520,7 +569,7 @@ mod tests {
     }
 
     /// A result set of one column and one row holding `value`.
-    fn result_set(value: &str) -> ResultSet {
+    fn result_set(value: &str) -> Arc<ResultSet> {
         let mut set = ResultSet::new(vec![ColumnMeta {
             name: "n".into(),
             type_name: "int".into(),
@@ -531,7 +580,7 @@ mod tests {
             true
         })
         .expect("one cell");
-        set
+        Arc::new(set)
     }
 
     /// An execution plan of one statement without operations.
@@ -987,6 +1036,11 @@ mod tests {
         let started = chrono::Local::now().format("%H:%M").to_string();
 
         tabs.pin(1);
+        let tab = tabs.active();
+        assert!(
+            Arc::ptr_eq(&tab.sets[1], &tab.pinned[0].1),
+            "the pinned set is the live set, shared"
+        );
         tabs.start(PROFILE, 5);
         let ended = chrono::Local::now().format("%H:%M").to_string();
 
@@ -1044,7 +1098,10 @@ mod tests {
             tabs.active().editor.text,
             "SELECT TOP (1000) * FROM [shop].[sales].[orders];"
         );
-        assert_eq!(tabs.active().table, Some(table("sales", "orders")));
+        assert_eq!(
+            tabs.active().table().cloned(),
+            Some(table("sales", "orders"))
+        );
     }
 
     // Opening a table again adding a second tab, or rebuilding its tab, throws away the filters
@@ -1053,7 +1110,7 @@ mod tests {
     fn opening_a_browsed_table_again_focuses_its_tab_and_keeps_its_state() {
         let mut tabs = Tabs::new(Vec::new());
         let index = tabs.open_table(PROFILE, table("sales", "orders"));
-        tabs.active().table.as_mut().expect("a table tab").filters =
+        tabs.active().table_mut().expect("a table tab").filters =
             vec![Filter::on_value("naam", "nvarchar", Some("ada"), false)];
         tabs.active().order = Some((3, true, vec![1, 0]));
         tabs.add();
@@ -1064,7 +1121,7 @@ mod tests {
         assert_eq!(tabs.tabs.len(), 3, "no second tab for one table");
         let tab = tabs.active();
         assert_eq!(
-            tab.table.as_ref().expect("still a table tab").filters,
+            tab.table().expect("still a table tab").filters,
             [Filter::on_value("naam", "nvarchar", Some("ada"), false)]
         );
         assert_eq!(tab.order, Some((3, true, vec![1, 0])));
@@ -1082,7 +1139,7 @@ mod tests {
         assert_eq!((orders, customers), (1, 2));
         assert_eq!(tabs.tabs.len(), 3);
         assert_eq!(tabs.tabs[0].title, "notes");
-        assert_eq!(tabs.tabs[0].table, None);
+        assert_eq!(tabs.tabs[0].table(), None);
         assert_eq!(tabs.tabs[0].editor.text, "SELECT 1");
         assert_eq!(tabs.tabs[2].title, "sales.customers");
     }
@@ -1119,8 +1176,8 @@ mod tests {
 
         assert_eq!(index, 1);
         assert_eq!(tabs.tabs.len(), 2, "the free tab is left alone");
-        assert_eq!(tabs.tabs[0].table, None);
-        assert_eq!(tabs.tabs[1].table, Some(table("sales", "orders")));
+        assert_eq!(tabs.tabs[0].table(), None);
+        assert_eq!(tabs.tabs[1].table(), Some(&table("sales", "orders")));
     }
 
     // One table tab for the whole app, or reuse by table name alone, shows one server's rows in the
@@ -1156,7 +1213,7 @@ mod tests {
         assert_eq!(tabs.tabs[first].title, "orders");
         assert_eq!(tabs.tabs[first].profile_id, Some(PROFILE));
         let fresh = IndexQuery::new("orders");
-        assert_eq!(tabs.tabs[first].index, Some(fresh.clone()));
+        assert_eq!(tabs.tabs[first].index(), Some(&fresh));
         assert_eq!(
             tabs.tabs[first].editor.text,
             fresh
@@ -1174,13 +1231,13 @@ mod tests {
     fn reopening_an_index_tab_keeps_its_search_filters_and_order() {
         let mut tabs = Tabs::new(Vec::new());
         let first = tabs.open_index(PROFILE, "orders");
-        let query = tabs.active().index.as_mut().expect("an index tab");
+        let query = tabs.active().index_mut().expect("an index tab");
         query.search = "paid".to_owned();
         query.order = Some(("total".to_owned(), true));
         let refined = query.clone();
 
         assert_eq!(tabs.open_index(PROFILE, "orders"), first);
-        assert_eq!(tabs.tabs[first].index, Some(refined));
+        assert_eq!(tabs.tabs[first].index(), Some(&refined));
     }
 
     // An edited console text left bound to the query would be overwritten by the generated request
@@ -1190,11 +1247,14 @@ mod tests {
         let mut tabs = Tabs::new(Vec::new());
         tabs.open_index(PROFILE, "orders");
         tabs.active().sync_table();
-        assert!(tabs.active().index.is_some(), "untouched text stays bound");
+        assert!(
+            tabs.active().index().is_some(),
+            "untouched text stays bound"
+        );
 
         tabs.active().editor.text.push_str("\n ");
         tabs.active().sync_table();
-        assert_eq!(tabs.active().index, None);
+        assert_eq!(tabs.active().index(), None);
     }
 
     // A key tab reused across connections, or a new tab for every click on the same key, either
@@ -1214,7 +1274,7 @@ mod tests {
         assert_eq!(tabs.tabs.len(), 4);
         assert_eq!(tabs.tabs[again].profile_id, Some(PROFILE));
         assert_eq!(tabs.active().title, "cache:user:1");
-        assert_eq!(tabs.active().key.as_deref(), Some("cache:user:1"));
+        assert_eq!(tabs.active().key(), Some("cache:user:1"));
         assert_eq!(tabs.active().profile_id, Some(OTHER));
     }
 
@@ -1228,7 +1288,7 @@ mod tests {
 
         tabs.active().sync_table();
         assert!(
-            tabs.active().table.is_some(),
+            tabs.active().table().is_some(),
             "untouched SQL stays a table tab"
         );
 
@@ -1236,14 +1296,14 @@ mod tests {
         tabs.active().editor.set_text(sql.clone());
         tabs.active().sync_table();
         assert!(
-            tabs.active().table.is_some(),
+            tabs.active().table().is_some(),
             "SQL back as generated stays a table tab"
         );
 
         // one character off the generated SQL, a space at the end, is still a hand edit
         tabs.active().editor.set_text(format!("{sql} "));
         tabs.active().sync_table();
-        assert_eq!(tabs.active().table, None);
+        assert_eq!(tabs.active().table(), None);
     }
 
     // A filter chip the user has not finished typing makes the query unbuildable: comparing the
@@ -1252,13 +1312,13 @@ mod tests {
     fn a_table_whose_sql_cannot_be_built_keeps_its_tab() {
         let mut tabs = Tabs::new(Vec::new());
         tabs.open_table(PROFILE, table("sales", "orders"));
-        tabs.active().table.as_mut().expect("a table tab").filters =
+        tabs.active().table_mut().expect("a table tab").filters =
             vec![Filter::on_value("qty", "int", Some("veel"), false)];
         tabs.active().editor.set_text("SELECT 1".into());
 
         tabs.active().sync_table();
 
-        assert!(tabs.active().table.is_some());
+        assert!(tabs.active().table().is_some());
     }
 
     // Rows of a new run shown in the order the user had sorted the previous run's rows by, and a
