@@ -1610,6 +1610,93 @@ fn a_cancel_while_paused_ends_the_query_and_the_connection_runs_the_next() {
     assert_eq!(chunk_of(&next, 0).cell(0, 0), Some("1"));
 }
 
+// A pause after the last allowed row, not on the row past it, hangs a result of exactly the
+// allowance in `Paused` instead of ending it.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn a_result_of_exactly_the_allowance_ends_without_a_pause() {
+    let worker = connected_worker();
+    worker.allowance.store(1_000, Ordering::Relaxed);
+
+    let events = run_query(
+        &worker,
+        "SELECT TOP 1000 a.object_id FROM sys.all_objects a CROSS JOIN sys.all_objects b",
+    );
+
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, Event::Paused { .. })),
+        "{events:?}"
+    );
+    assert!(
+        matches!(
+            events.last(),
+            Some(Event::QueryDone {
+                total_rows: 1_000,
+                ..
+            })
+        ),
+        "{:?}",
+        events.last()
+    );
+}
+
+// A counter per set or per batch lets a script of several statements read the allowance once for
+// each of them: the run pauses on the rows of all its sets and batches together.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn the_allowance_counts_the_rows_of_every_set_and_batch_of_the_run() {
+    let worker = connected_worker();
+    worker.allowance.store(1_000, Ordering::Relaxed);
+    let select = "SELECT TOP 400 a.object_id FROM sys.all_objects a CROSS JOIN sys.all_objects b";
+
+    send_query(
+        &worker,
+        &format!("{select};\n{select};\nGO\n{select}"),
+        false,
+    );
+    let paused = collect_until_paused(&worker);
+    assert_eq!(chunks(&paused), [(0, 400), (1, 400), (2, 200)]);
+    assert!(
+        matches!(paused.last(), Some(Event::Paused { rows: 1_000, .. })),
+        "{:?}",
+        paused.last()
+    );
+
+    worker.allowance.store(u64::MAX, Ordering::Relaxed);
+    let rest = collect(&worker, QUERY_WITHIN);
+    assert!(
+        matches!(
+            rest.last(),
+            Some(Event::QueryDone {
+                total_rows: 1_200,
+                ..
+            })
+        ),
+        "{:?}",
+        rest.last()
+    );
+}
+
+// The plan an actual run reports comes as a row after the data rows: counted against the allowance,
+// it pauses a run that read no more rows than it was allowed.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn the_plan_of_an_actual_run_does_not_count_against_the_allowance() {
+    let worker = connected_worker();
+    worker.allowance.store(5, Ordering::Relaxed);
+
+    let events = run_plan(&worker, "SELECT TOP 5 name FROM sys.objects", true);
+
+    assert_eq!(sequence(&events), ["started(0)", "rows(0)", "plan", "done"]);
+    assert!(
+        matches!(events.last(), Some(Event::QueryDone { total_rows: 5, .. })),
+        "{:?}",
+        events.last()
+    );
+}
+
 // A cancel whose connection cannot reopen still ends the query for the UI, and then tells him the
 // connection is gone: the order is the one his status bar and his Run button follow.
 #[test]
