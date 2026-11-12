@@ -684,6 +684,7 @@ impl App {
                 pin = Some(index);
             }
             self.show_result_menus(ui);
+            self.show_refresh_menu(ui);
         });
 
         if let Some(slot) = chosen {

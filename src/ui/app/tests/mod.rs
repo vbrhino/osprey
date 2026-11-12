@@ -920,6 +920,7 @@ mod layout;
 mod panels;
 mod plan;
 mod redis;
+mod refresh;
 mod run;
 mod schema_compare;
 mod sort;
