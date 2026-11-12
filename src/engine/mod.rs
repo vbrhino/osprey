@@ -191,6 +191,15 @@ fn check_es_script(script: &str) -> Result<(), Refused> {
 mod tests {
     use super::*;
 
+    // The Redis gate skips comment lines and reads a non-UTF-8 argument: a `#` line taken as a
+    // command refuses PING on a read-only profile, and a refused `\xff` blocks GET of a binary key.
+    #[test]
+    fn the_redis_gate_skips_comments_and_reads_binary_arguments() {
+        assert_eq!(check_kv_script("# c\nPING"), Ok(()));
+        assert_eq!(check_kv_script("GET \"\\xff\""), Ok(()));
+        assert!(check_kv_script("# c\nSET a b").is_err());
+    }
+
     // A cap is the app's only question of whether an engine can do something: Redis or
     // Elasticsearch answering true for Explain would send a plan request its server cannot answer, and a false cap on SQL
     // Server silently drops a feature the user expects.

@@ -1,5 +1,7 @@
 //! One Redis command line into arguments, split the way redis-cli splits it.
 
+use std::fmt::Write as _;
+
 /// How an argument is opened: `"` reads escapes, `'` keeps everything literal.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Quote {
@@ -31,10 +33,17 @@ pub(crate) fn is_comment(line: &str) -> bool {
 
 /// An argument as `parse_line` reads it back: bare when safe, else double-quoted with escapes.
 pub fn quote_arg(arg: &str) -> String {
-    if !arg.is_empty() && arg.bytes().all(is_bare_byte) {
-        return arg.to_owned();
+    quote_escaped(&escape_bytes(arg.as_bytes()))
+}
+
+/// A name already written by `escape_bytes` as an argument: bare when safe, else double-quoted,
+/// without escaping it a second time.
+pub(crate) fn quote_escaped(name: &str) -> String {
+    if !name.is_empty() && name.bytes().all(is_bare_byte) {
+        name.to_owned()
+    } else {
+        format!("\"{name}\"")
     }
-    format!("\"{}\"", escape_bytes(arg.as_bytes()))
 }
 
 /// Bytes as the inside of a double-quoted argument: text stays text, every other byte is `\xHH`.
@@ -50,12 +59,14 @@ pub fn escape_bytes(bytes: &[u8]) -> String {
                 '\t' => out.push_str("\\t"),
                 '\u{8}' => out.push_str("\\b"),
                 '\u{7}' => out.push_str("\\a"),
-                c if c < ' ' || c == '\u{7f}' => out.push_str(&format!("\\x{:02x}", c as u32)),
+                c if c < ' ' || c == '\u{7f}' => {
+                    let _ = write!(out, "\\x{:02x}", c as u32);
+                }
                 c => out.push(c),
             }
         }
         for byte in chunk.invalid() {
-            out.push_str(&format!("\\x{byte:02x}"));
+            let _ = write!(out, "\\x{byte:02x}");
         }
     }
     out
@@ -193,7 +204,7 @@ fn is_bare_byte(b: u8) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{escape_bytes, parse_line, quote_arg, unescape};
+    use super::{escape_bytes, is_comment, parse_line, quote_arg, quote_escaped, unescape};
 
     fn texts(line: &str) -> Vec<String> {
         super::words(&parse_line(line).unwrap())
@@ -244,6 +255,34 @@ mod tests {
             assert_eq!(unescape(&escape_bytes(bytes)), bytes);
         }
         assert_eq!(escape_bytes(&[0xff, b'a']), "\\xffa");
+    }
+
+    // A prefix typed in the narrow box that is not a valid escaped name must list its own folder:
+    // reading `a"b` as something else lists the wrong keys.
+    #[test]
+    fn text_that_is_not_an_escaped_name_stands_for_itself() {
+        for text in ["a\"b", "a\\", "two words\" x \"", ""] {
+            assert_eq!(unescape(text), text.as_bytes(), "{text:?}");
+        }
+    }
+
+    // A name escaped once and quoted must read back as the same bytes: quoting it through
+    // `quote_arg` escapes the backslashes again and opens another key.
+    #[test]
+    fn quote_escaped_does_not_escape_twice() {
+        for bytes in [&[0xff, 0xfe][..], b"a\"b\\c", b"user:1", b"two words", b""] {
+            let line = quote_escaped(&escape_bytes(bytes));
+            assert_eq!(parse_line(&line).unwrap(), [bytes], "{line}");
+        }
+    }
+
+    // Only a first non-blank `#` makes a comment: `PING # x` is a command with arguments.
+    #[test]
+    fn a_comment_starts_with_the_first_non_blank_hash() {
+        assert!(is_comment("# c"));
+        assert!(is_comment("  \t#"));
+        assert!(!is_comment("PING # x"));
+        assert!(!is_comment(""));
     }
 
     // A single-quoted argument is literal: escapes and double quotes inside it mean nothing, only \' counts.

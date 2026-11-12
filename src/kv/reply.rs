@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 
 use redis::Value;
 
-use crate::kv::command::quote_arg;
+use crate::kv::command::quote_escaped;
 use crate::model::result::{ColumnMeta, ResultSet};
 
 /// Columns of a flat field/value reply: `HGETALL`, `CONFIG GET`, a map.
@@ -39,9 +39,10 @@ pub fn shape(args: &[String], reply: &Value) -> ResultSet {
     }
 }
 
-/// The command that shows `key` on a tab, from the `TYPE` reply of that key.
+/// The command that shows `key` on a tab, from the `TYPE` reply of that key. `key` is the name the
+/// key tree shows, bytes written by `escape_bytes`.
 pub fn view_command(key: &str, kind: &str) -> String {
-    let key = quote_arg(key);
+    let key = quote_escaped(key);
     match kind.to_ascii_lowercase().as_str() {
         "string" => format!("GET {key}"),
         "hash" => format!("HGETALL {key}"),
@@ -819,5 +820,16 @@ mod tests {
     fn view_command_quotes_a_key_that_needs_it() {
         assert_eq!(view_command("user:42", "hash"), "HGETALL user:42");
         assert_eq!(view_command("two words", "string"), "GET \"two words\"");
+    }
+
+    // The tree hands over escaped names: a binary key must come back as its own bytes, or clicking
+    // it opens another key.
+    #[test]
+    fn view_command_reads_back_the_key_the_tree_showed() {
+        use crate::kv::command::escape_bytes;
+        for key in [&[0xff, 0xfe][..], b"a\"b\\c"] {
+            let line = view_command(&escape_bytes(key), "string");
+            assert_eq!(parse_line(&line).unwrap(), [b"GET".to_vec(), key.to_vec()]);
+        }
     }
 }

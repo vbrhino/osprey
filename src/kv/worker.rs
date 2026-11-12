@@ -456,13 +456,13 @@ fn execute(
             }
         };
         // Refused before a single byte of the command goes out: Redis has no backstop behind the gate.
-        let words = words(&args);
-        if guarded && let Err(refused) = check_read_only(&words) {
+        let texts = words(&args);
+        if guarded && let Err(refused) = check_read_only(&texts) {
             failed = Some(refused.to_string());
             break;
         }
 
-        let mut command = redis::cmd(&words[0]);
+        let mut command = redis::cmd(&texts[0]);
         for arg in &args[1..] {
             command.arg(arg);
         }
@@ -476,7 +476,7 @@ fn execute(
             }
         };
 
-        let set = shape(&words, &reply);
+        let set = shape(&texts, &reply);
         total_rows += set.row_count() as u64;
         if !uplink.send(Event::ResultStarted {
             query_id,
@@ -496,8 +496,8 @@ fn execute(
 
         // The server moved the session; the context event at the end of the query is what tells the
         // UI which database its next command runs in.
-        if words[0].eq_ignore_ascii_case("SELECT")
-            && let Some(db) = words.get(1).and_then(|arg| arg.parse::<i64>().ok())
+        if texts[0].eq_ignore_ascii_case("SELECT")
+            && let Some(db) = texts.get(1).and_then(|arg| arg.parse::<i64>().ok())
         {
             open.db = db;
         }
@@ -905,9 +905,23 @@ mod tests {
             usage_of(b"a", &reply("string", Some(8), 30)).unwrap().ttl,
             Some(30)
         );
+        assert_eq!(
+            usage_of(&[0xff], &reply("string", Some(8), 30))
+                .unwrap()
+                .key,
+            "\\xff",
+            "a binary key is shown escaped"
+        );
         assert_eq!(usage_of(b"a", &reply("none", None, -2)), None);
         assert_eq!(usage_of(b"a", &reply("string", None, 30)), None);
         assert_eq!(usage_of(b"a", &reply("string", Some(8), -2)), None);
+    }
+
+    // A folder named with MATCH metacharacters or binary bytes must match itself only: an unescaped
+    // `*` lists the neighbours, a byte mangled to text lists nothing.
+    #[test]
+    fn glob_escape_escapes_the_metacharacters_and_keeps_other_bytes() {
+        assert_eq!(glob_escape(b"a*?[]\\\xff:"), b"a\\*\\?\\[\\]\\\\\xff:");
     }
 
     // Shutdown has to leave the loop, or the thread and its connection outlive the window.
