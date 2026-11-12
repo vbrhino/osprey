@@ -14,6 +14,7 @@ use crate::db::worker::{self, WorkerHandle};
 use crate::es::worker::EsHandle;
 use crate::kv::worker::KvHandle;
 use crate::model::aggregate::Aggregate;
+use crate::model::export::ExportOptions;
 use crate::model::plan::parse_showplan;
 use crate::model::result::{CapacityError, ColumnMeta, ResultSet};
 use crate::store::ai::AiProvider;
@@ -303,6 +304,8 @@ pub struct App {
     filter_serial: u64,
     /// Where the app asks for the file an export writes to.
     dialog: export::Dialog,
+    /// The fidelity options the export menu sets, applied to every file written.
+    export_options: ExportOptions,
     /// Why a copy did not put the set on the clipboard.
     copy_error: Option<String>,
 }
@@ -468,6 +471,7 @@ impl App {
             aggregate_tx,
             aggregate_rx,
             dialog: export::Dialog::default(),
+            export_options: ExportOptions::default(),
             copy_error: None,
         };
         app.reload_profiles();
