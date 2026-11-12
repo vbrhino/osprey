@@ -195,7 +195,7 @@ impl App {
     }
     /// Which gate a run of `sql` goes through on `profile_id`, and the database that gate judged:
     /// the engine classifies its own script.
-    fn gate_for(&self, profile_id: i64, sql: &str) -> (Gate, String) {
+    pub(super) fn gate_for(&self, profile_id: i64, sql: &str) -> (Gate, String) {
         let kind = self.kind(profile_id);
         let read_only = self.read_only(profile_id);
         let override_on = self.override_on(profile_id);
@@ -378,18 +378,33 @@ impl App {
     /// database it runs in, and the tab on screen is the one its rows belong to. A tab of another
     /// connection gets the refusal in the status line and sends nothing.
     pub(super) fn send_run(&mut self, profile_id: i64, sql: String, allow_write: bool) {
-        if let Some(link) = self.link_mut(profile_id) {
+        self.start_run(profile_id, sql, allow_write, false);
+    }
+    /// [`App::send_run`], or with `refresh` the run of an auto-refresh: it leaves the query log and
+    /// the results area (open cell, widths, plan comparison) as they are, and spends no override.
+    pub(super) fn start_run(
+        &mut self,
+        profile_id: i64,
+        sql: String,
+        allow_write: bool,
+        refresh: bool,
+    ) {
+        if !refresh && let Some(link) = self.link_mut(profile_id) {
             link.override_on = false;
         }
         self.run_error = None;
         let Some(query_id) = self.start_query_in_tab(profile_id) else {
             return;
         };
-        self.record(profile_id, &sql);
+        if !refresh {
+            self.record(profile_id, &sql);
+        }
         if let Some(link) = self.link_mut(profile_id) {
             link.session_set.apply(&sql);
         }
-        self.clear_results();
+        if !refresh {
+            self.clear_results();
+        }
         self.query_sql = Some(sql.clone());
         let sent = if self.profile_search && self.kind(profile_id) == Kind::Elastic {
             with_profile(&sql)

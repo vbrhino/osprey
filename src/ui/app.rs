@@ -239,6 +239,8 @@ pub struct App {
     search_profile: Option<i64>,
     /// The everywhere search that is running, if any.
     everywhere: Option<everywhere::Run>,
+    /// The tabs that run their script again every so often, by tab id.
+    refreshes: refresh::Refreshes,
     /// Why the last definition was not shown: an object the catalog does not know, or the server
     /// refusing to read it.
     definition_error: Option<String>,
@@ -476,6 +478,7 @@ impl App {
             search_profile: None,
             everywhere: None,
             definition_error: None,
+            refreshes: refresh::Refreshes::new(),
             tab: ResultsTab::Set(0),
             results_of,
             widths: Vec::new(),
@@ -783,6 +786,7 @@ impl eframe::App for App {
         self.drain_sorts();
         self.drain_filters();
         self.drain_aggregates();
+        self.tick_refresh(ui.ctx());
         self.save_tabs_when_due();
         self.tick_health(ui.ctx());
 
@@ -844,6 +848,7 @@ mod panels;
 mod plan_ai;
 mod plan_compare;
 mod plan_file;
+mod refresh;
 mod run;
 mod schema_compare;
 mod script_pieces;
