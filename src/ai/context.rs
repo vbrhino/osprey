@@ -257,13 +257,25 @@ pub struct ContextInput<'a> {
     pub result: Option<&'a ResultSet>,
     /// Whether the user allowed result rows for this request.
     pub include_rows: bool,
+    /// Whether the provider may be told the name of the server.
+    pub share_server: bool,
+    /// Whether the provider may be given the text of the last error.
+    pub share_error: bool,
 }
 
-/// Rows only when `include_rows`, at most 50 of them cut at 200 characters per cell; tables are the
+/// The server name only when `share_server` and the last error only when `share_error`; rows only
+/// when `include_rows`, at most 50 of them cut at 200 characters per cell; tables are the
 /// catalog objects the SQL names, at most 30.
 pub fn build(input: &ContextInput<'_>) -> AiContext {
     AiContext {
-        database: input.database.cloned(),
+        database: input.database.map(|database| DbKey {
+            server_name: if input.share_server {
+                database.server_name.clone()
+            } else {
+                String::new()
+            },
+            database: database.database.clone(),
+        }),
         environment: input.environment,
         read_only: input.read_only,
         sql: input.sql.to_owned(),
@@ -273,6 +285,7 @@ pub fn build(input: &ContextInput<'_>) -> AiContext {
             .map(str::to_owned),
         last_error: input
             .last_error
+            .filter(|_| input.share_error)
             .filter(|text| !text.trim().is_empty())
             .map(str::to_owned),
         tables: named_tables(input.sql, input.catalog),
@@ -288,7 +301,9 @@ impl AiContext {
         if self.database.is_some() || self.environment.is_some() || self.read_only {
             section(&mut out, "Database");
             if let Some(database) = &self.database {
-                let _ = writeln!(out, "- server: {}", database.server_name);
+                if !database.server_name.is_empty() {
+                    let _ = writeln!(out, "- server: {}", database.server_name);
+                }
                 let _ = writeln!(out, "- database: {}", database.database);
             }
             if let Some(environment) = self.environment {
@@ -645,6 +660,8 @@ mod tests {
             catalog,
             result: None,
             include_rows: false,
+            share_server: true,
+            share_error: true,
         }
     }
 

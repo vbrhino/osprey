@@ -138,6 +138,16 @@ SELECT 0, "database", confirm_writes FROM db_settings WHERE server_name = '';
 DROP TABLE db_settings;
 ALTER TABLE db_settings_next RENAME TO db_settings;
 "#,
+    r#"
+ALTER TABLE ai_providers ADD COLUMN share_server INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE ai_providers ADD COLUMN share_error INTEGER NOT NULL DEFAULT 0;
+UPDATE ai_providers SET share_server = local, share_error = local;
+
+CREATE TABLE app_settings (
+    name  TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+"#,
 ];
 
 /// The local SQLite file holding profiles, query history and favorite tables.
@@ -358,7 +368,7 @@ mod tests {
             .conn()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("user_version");
-        assert_eq!(version, 5);
+        assert_eq!(version, 6);
     }
 
     // A migration that only runs on a fresh file, or a NOT NULL column without a default,
@@ -390,7 +400,7 @@ mod tests {
             .conn()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("user_version");
-        assert_eq!(version, 5);
+        assert_eq!(version, 6);
         assert_eq!(
             names(
                 store.conn(),
@@ -438,7 +448,7 @@ mod tests {
             .conn()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("user_version");
-        assert_eq!(version, 5);
+        assert_eq!(version, 6);
         let profiles = store.profiles().expect("profiles of the older build");
         assert_eq!(
             profiles
@@ -577,7 +587,7 @@ mod tests {
             .conn()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("user_version");
-        assert_eq!(version, 5);
+        assert_eq!(version, 6);
     }
 
     // A migration that renumbers profiles strands their keychain entries `profile-<id>`, and one

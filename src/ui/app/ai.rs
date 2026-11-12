@@ -67,7 +67,7 @@ impl App {
         let Some(provider) = self.permitted_provider(provider_id) else {
             return;
         };
-        let context = self.ai_context(include_rows);
+        let context = self.ai_context(include_rows, &provider);
         let prompt = prompt(&task, &context);
         self.start_ai_request(provider, prompt);
     }
@@ -132,7 +132,7 @@ impl App {
 
     /// The context of a plan: where it ran and whether that connection is read-only, nothing of the
     /// editor, the last error or the results.
-    pub(super) fn plan_context(&self) -> AiContext {
+    pub(super) fn plan_context(&self, provider: &AiProvider) -> AiContext {
         let link = self
             .links
             .iter()
@@ -147,6 +147,8 @@ impl App {
             catalog: &[],
             result: None,
             include_rows: false,
+            share_server: provider.share_server,
+            share_error: false,
         })
     }
 
@@ -171,10 +173,11 @@ impl App {
             .is_none_or(|profile| profile.ai_local_only)
     }
 
-    /// The context of the tab on screen: its SQL and the selection in it, why its last query
+    /// The context of the tab on screen for `provider`, which gets the server name and the error
+    /// text only when it is set to: its SQL and the selection in it, why its last query
     /// failed, its first result set, and the objects of the database its connection runs in that
     /// its SQL names.
-    fn ai_context(&mut self, include_rows: bool) -> AiContext {
+    fn ai_context(&mut self, include_rows: bool, provider: &AiProvider) -> AiContext {
         let link = self
             .links
             .iter()
@@ -199,6 +202,8 @@ impl App {
             catalog,
             result: tab.sets.first(),
             include_rows,
+            share_server: provider.share_server,
+            share_error: provider.share_error,
         })
     }
 
@@ -218,6 +223,9 @@ impl App {
                 Some(store.save_ai_provider(provider).map(|_| ()))
             }
             (Some(store), SettingsAction::Delete(id)) => Some(store.delete_ai_provider(*id)),
+            (Some(store), SettingsAction::HistoryRetention(days)) => {
+                Some(store.set_history_retention_days(*days))
+            }
             (None, _) => None,
         };
         self.reload_ai_providers();

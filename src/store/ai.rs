@@ -19,6 +19,10 @@ pub struct AiProvider {
     pub args: Vec<String>,
     /// Whether the command runs on this machine, so the prompt never leaves it.
     pub local: bool,
+    /// Whether the prompt names the server the session is on.
+    pub share_server: bool,
+    /// Whether the prompt carries the text of the last error.
+    pub share_error: bool,
     /// Whether the AI panel starts with this provider.
     pub is_default: bool,
 }
@@ -27,7 +31,7 @@ impl Store {
     /// The configured AI providers, by name.
     pub fn ai_providers(&self) -> Result<Vec<AiProvider>, StoreError> {
         let mut statement = self.conn().prepare(
-            "SELECT id, name, program, args, local, is_default \
+            "SELECT id, name, program, args, local, is_default, share_server, share_error \
              FROM ai_providers ORDER BY name",
         )?;
         let stored = statement
@@ -47,7 +51,8 @@ impl Store {
             Some(id) => {
                 let updated = transaction.execute(
                     "UPDATE ai_providers \
-                     SET name = ?, program = ?, args = ?, local = ?, is_default = ? \
+                     SET name = ?, program = ?, args = ?, local = ?, is_default = ?, \
+                     share_server = ?, share_error = ? \
                      WHERE id = ?",
                     params![
                         provider.name,
@@ -55,6 +60,8 @@ impl Store {
                         args,
                         provider.local,
                         provider.is_default,
+                        provider.share_server,
+                        provider.share_error,
                         id
                     ],
                 )?;
@@ -92,6 +99,8 @@ struct StoredProvider {
     args: String,
     local: bool,
     is_default: bool,
+    share_server: bool,
+    share_error: bool,
 }
 
 /// One provider row, however it was selected.
@@ -103,6 +112,8 @@ fn row_as_stored(row: &Row<'_>) -> rusqlite::Result<StoredProvider> {
         args: row.get(3)?,
         local: row.get(4)?,
         is_default: row.get(5)?,
+        share_server: row.get(6)?,
+        share_error: row.get(7)?,
     })
 }
 
@@ -122,6 +133,8 @@ impl StoredProvider {
             program: self.program.clone(),
             args,
             local: self.local,
+            share_server: self.share_server,
+            share_error: self.share_error,
             is_default: self.is_default,
         })
     }
@@ -134,13 +147,17 @@ fn insert_new(
     args: &str,
 ) -> Result<i64, StoreError> {
     transaction.execute(
-        "INSERT INTO ai_providers (name, program, args, local, is_default) VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO ai_providers \
+         (name, program, args, local, is_default, share_server, share_error) \
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
         params![
             provider.name,
             provider.program,
             args,
             provider.local,
-            provider.is_default
+            provider.is_default,
+            provider.share_server,
+            provider.share_error
         ],
     )?;
     Ok(transaction.last_insert_rowid())
@@ -158,6 +175,8 @@ mod tests {
             program: "claude".into(),
             args: Vec::new(),
             local: false,
+            share_server: false,
+            share_error: false,
             is_default: false,
         }
     }

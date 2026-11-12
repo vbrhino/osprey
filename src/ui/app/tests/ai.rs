@@ -8,6 +8,8 @@ fn provider(name: &str, program: &str, local: bool) -> AiProvider {
         program: program.to_owned(),
         args: vec!["-p".to_owned()],
         local,
+        share_server: false,
+        share_error: false,
         is_default: false,
     }
 }
