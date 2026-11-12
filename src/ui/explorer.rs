@@ -132,6 +132,14 @@ impl Explorer {
         Some(Command::Explore { request_id, node })
     }
 
+    /// The databases the tree has listed, in the order the server gave them.
+    pub fn databases(&self) -> Vec<String> {
+        match self.loaded.get(&Node::Databases) {
+            Some(Loaded::Ready(items)) => items.iter().map(|item| item.name.clone()).collect(),
+            _ => Vec::new(),
+        }
+    }
+
     /// Forgets every node and every pending request: the tree starts over with a new connection.
     pub fn reset(&mut self) {
         self.loaded.clear();

@@ -224,6 +224,14 @@ pub struct App {
     definition_id: u64,
     /// What the tab the last definition asked for is titled after.
     definition_title: Option<String>,
+    /// Id of the everywhere search the app last started.
+    search_id: u64,
+    /// The text the definition being asked for is opened at, from the everywhere search.
+    definition_find: Option<String>,
+    /// The connection the last everywhere search ran on: the one its hits are opened on.
+    search_profile: Option<i64>,
+    /// The everywhere search that is running, if any.
+    everywhere: Option<everywhere::Run>,
     /// Why the last definition was not shown: an object the catalog does not know, or the server
     /// refusing to read it.
     definition_error: Option<String>,
@@ -421,6 +429,10 @@ impl App {
             details_id: 0,
             definition_id: 0,
             definition_title: None,
+            search_id: 0,
+            definition_find: None,
+            search_profile: None,
+            everywhere: None,
             definition_error: None,
             tab: ResultsTab::Set(0),
             results_of,
@@ -562,6 +574,22 @@ impl App {
                 if request_id == self.definition_id {
                     self.definition_error = Some(message);
                 }
+                return;
+            }
+            Event::SearchHits {
+                request_id,
+                database,
+                hits,
+            } => {
+                self.search_answered(profile_id, request_id, database, Ok(hits));
+                return;
+            }
+            Event::SearchFailed {
+                request_id,
+                database,
+                message,
+            } => {
+                self.search_answered(profile_id, request_id, database, Err(message));
                 return;
             }
             Event::TableDetails {
@@ -914,7 +942,16 @@ impl App {
             return;
         }
         let ctx = ui.ctx();
-        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::P)) {
+        if ctx.input_mut(|input| {
+            input.consume_key(
+                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                egui::Key::F,
+            )
+        }) {
+            self.cancel_everywhere();
+            self.palette.open_everywhere();
+        } else if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::P)) {
+            self.cancel_everywhere();
             self.palette.open();
             let titles = self.diagnostic_titles();
             self.palette.set_diagnostics(titles);
@@ -946,6 +983,24 @@ impl App {
                 if let Some(database) = self.current_database() {
                     self.request_definition(profile_id, &database, &schema, &name);
                 }
+            }
+            PaletteAction::Search {
+                term,
+                all_databases,
+            } => self.start_everywhere(&term, all_databases),
+            PaletteAction::CancelSearch => self.cancel_everywhere(),
+            PaletteAction::OpenHit {
+                database,
+                schema,
+                name,
+                term,
+            } => {
+                let Some(profile_id) = self.search_profile else {
+                    return;
+                };
+                self.cancel_everywhere();
+                self.request_definition(profile_id, &database, &schema, &name);
+                self.definition_find = Some(term);
             }
             PaletteAction::InsertName(name) => self.insert_at_cursor(&name),
             PaletteAction::Diagnostic(title) => self.open_diagnostic(&title),
@@ -1170,6 +1225,7 @@ mod ai;
 mod connection;
 mod details;
 mod diag;
+mod everywhere;
 mod export;
 mod filter;
 mod health;

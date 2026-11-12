@@ -107,6 +107,8 @@ pub struct Editor {
     selection: Option<Range<usize>>,
     /// The cursor egui keeps for the buffer that was shown last no longer describes `text`.
     stale_cursor: bool,
+    /// Character index the cursor and the view move to on the next frame.
+    reveal: Option<usize>,
     /// The completion popup, while it is open.
     completion: Option<Completion>,
     /// What the empty buffer says, in the language of the engine the tab runs on.
@@ -122,6 +124,7 @@ impl Editor {
             text: String::new(),
             selection: None,
             stale_cursor: false,
+            reveal: None,
             completion: None,
             hint: HINT,
             explain: true,
@@ -143,6 +146,17 @@ impl Editor {
         self.selection = None;
         self.stale_cursor = true;
         self.completion = None;
+    }
+
+    /// Puts the cursor before character `index` of the buffer and scrolls it into view.
+    pub fn reveal(&mut self, index: usize) {
+        self.reveal = Some(index);
+    }
+
+    /// The character the next frame will reveal, if any.
+    #[cfg(test)]
+    pub(crate) fn revealing(&self) -> Option<usize> {
+        self.reveal
     }
 
     /// Show the editor and the buttons below its bar.
@@ -181,6 +195,21 @@ impl Editor {
             .desired_rows(12)
             .hint_text(self.hint)
             .show(ui);
+
+        if let Some(index) = self.reveal.take() {
+            let at = egui::text::CCursor::new(index);
+            let mut state = output.state.clone();
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::one(at)));
+            state.store(ui.ctx(), id);
+            let rect = output
+                .galley
+                .pos_from_cursor(at)
+                .translate(output.galley_pos.to_vec2());
+            ui.scroll_to_rect(rect, Some(egui::Align::Center));
+            ui.memory_mut(|memory| memory.request_focus(id));
+        }
 
         let cursor = output.cursor_range.map_or(0, |range| range.primary.index.0);
         let (typed_something, typed_word_char) = typed_chars(ui);
@@ -962,6 +991,31 @@ mod tests {
         let mut editor = Editor::new();
         let top = top_left(&mut editor, &ctx);
         focus_and_type(&mut editor, &ctx, &[], top, "SELECT * FROM dbo.orders");
+        let (asked, _) = show(
+            &mut editor,
+            &ctx,
+            &[],
+            [key(egui::Key::F12, egui::Modifiers::NONE)],
+        );
+        assert_eq!(
+            asked,
+            Some(EditorAction::GoToDefinition {
+                schema: Some("dbo".to_owned()),
+                name: "orders".to_owned()
+            })
+        );
+    }
+
+    // The cursor moves to the revealed character: left at the start of a loaded buffer, a definition
+    // opened from a search would not show where the text matched.
+    #[test]
+    fn reveal_puts_the_cursor_at_the_character() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new();
+        editor.set_text("SELECT * FROM dbo.orders".to_owned());
+        editor.reveal(14);
+        show(&mut editor, &ctx, &[], []);
+        show(&mut editor, &ctx, &[], []);
         let (asked, _) = show(
             &mut editor,
             &ctx,

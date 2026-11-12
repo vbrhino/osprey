@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use crate::conn::config::{ConnConfig, DbKey};
-use crate::db::catalog::{CatalogObject, Item, Node, TableDetails};
+use crate::db::catalog::{CatalogObject, Item, Node, SearchHit, TableDetails};
 use crate::engine::health::Health;
 use crate::model::result::{ColumnMeta, ResultSet};
 
@@ -60,6 +60,16 @@ pub enum Command {
         schema: String,
         /// The table itself.
         table: String,
+    },
+    /// Ask for every place a term occurs in the names, columns and definitions of one database,
+    /// answered under `request_id`.
+    Search {
+        /// Identifies this search so the UI can ignore the answers of a cancelled one.
+        request_id: u64,
+        /// The database to search, named the way the server names it.
+        database: String,
+        /// The text to look for, matched anywhere and without regard to case.
+        term: String,
     },
     /// Ask for every object and column of a database, for completion and quick search.
     LoadCatalog {
@@ -186,6 +196,24 @@ pub enum Event {
     TableDetailsFailed {
         /// Request this answers.
         request_id: u64,
+        /// Message to show the user.
+        message: String,
+    },
+    /// Where a term occurs in one database.
+    SearchHits {
+        /// Request this answers.
+        request_id: u64,
+        /// The database that was searched.
+        database: String,
+        /// The places the term was found, by schema and object.
+        hits: Vec<SearchHit>,
+    },
+    /// Searching one database failed.
+    SearchFailed {
+        /// Request this answers.
+        request_id: u64,
+        /// The database that could not be searched.
+        database: String,
         /// Message to show the user.
         message: String,
     },

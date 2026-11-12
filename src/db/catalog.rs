@@ -250,6 +250,107 @@ pub fn catalog_query(database: &str) -> String {
     )
 }
 
+/// Where a search term was found in an object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MatchIn {
+    /// The name of the object.
+    Name,
+    /// The name of one of its columns.
+    Column,
+    /// The text of its definition in `sys.sql_modules`.
+    Source,
+}
+
+/// One place a search term was found: an object of a database and where in it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchHit {
+    /// Database the object lives in.
+    pub database: String,
+    /// Schema the object lives in.
+    pub schema: String,
+    /// Name of the object.
+    pub object: String,
+    /// Which kind of object it is.
+    pub kind: ObjectKind,
+    /// Where the term was found.
+    pub matched: MatchIn,
+    /// The matching column for [`MatchIn::Column`]; empty otherwise.
+    pub column: String,
+}
+
+/// `term` as a `LIKE` pattern matching it anywhere, with `\` as the escape character.
+fn like_pattern(term: &str) -> String {
+    let mut pattern = String::with_capacity(term.len() + 2);
+    pattern.push('%');
+    for letter in term.chars() {
+        if matches!(letter, '%' | '_' | '[' | '\\') {
+            pattern.push('\\');
+        }
+        pattern.push(letter);
+    }
+    pattern.push('%');
+    pattern
+}
+
+/// One row per place `term` occurs in `database`: object name, column name and definition text of
+/// every kind the explorer lists (schema, object, `sys.objects` type code, where, column), and its
+/// parameter (`@P1`, the `LIKE` pattern).
+pub fn search_query(database: &str, term: &str) -> (String, Vec<String>) {
+    let db = quote_ident(database);
+    let codes = type_codes_in(&KINDS);
+    (
+        format!(
+            "SELECT s.name, o.name, o.type, N'name', CAST(NULL AS nvarchar(max)) \
+             FROM {db}.sys.objects o \
+             JOIN {db}.sys.schemas s ON s.schema_id = o.schema_id \
+             WHERE o.type IN ({codes}) AND o.name LIKE @P1 ESCAPE N'\\' \
+             UNION ALL \
+             SELECT s.name, o.name, o.type, N'column', c.name \
+             FROM {db}.sys.objects o \
+             JOIN {db}.sys.schemas s ON s.schema_id = o.schema_id \
+             JOIN {db}.sys.columns c ON c.object_id = o.object_id \
+             WHERE o.type IN ({codes}) AND c.name LIKE @P1 ESCAPE N'\\' \
+             UNION ALL \
+             SELECT s.name, o.name, o.type, N'source', CAST(NULL AS nvarchar(max)) \
+             FROM {db}.sys.objects o \
+             JOIN {db}.sys.schemas s ON s.schema_id = o.schema_id \
+             JOIN {db}.sys.sql_modules m ON m.object_id = o.object_id \
+             WHERE o.type IN ({codes}) AND m.definition LIKE @P1 ESCAPE N'\\' \
+             ORDER BY 1, 2, 4, 5"
+        ),
+        vec![like_pattern(term)],
+    )
+}
+
+/// Every place `term` occurs in `database` on `client`, ordered by schema and object.
+pub async fn search(
+    client: &mut Client<Compat<TcpStream>>,
+    database: &str,
+    term: &str,
+) -> Result<Vec<SearchHit>, String> {
+    let (sql, names) = search_query(database, term);
+    let rows = first_result(client, &sql, &names).await?;
+
+    rows.iter()
+        .map(|row| {
+            let code = required(row, 2)?.trim();
+            let matched = match required(row, 3)? {
+                "name" => MatchIn::Name,
+                "column" => MatchIn::Column,
+                _ => MatchIn::Source,
+            };
+            Ok(SearchHit {
+                database: database.to_owned(),
+                schema: required(row, 0)?.to_owned(),
+                object: required(row, 1)?.to_owned(),
+                kind: kind_for_code(code).ok_or_else(|| format!("unknown object type: {code}"))?,
+                matched,
+                column: text(row, 4)?,
+            })
+        })
+        .collect()
+}
+
 /// Runs the query of `node` on `client` and collects one [`Item`] per row (columns: name, detail);
 /// a failure of the driver or the server becomes its message.
 pub async fn children(
@@ -774,6 +875,18 @@ mod tests {
         assert_eq!(quote_ident("]x]"), "[]]x]]]");
         assert_eq!(quote_ident("plain"), "[plain]");
         assert_eq!(quote_ident(""), "[]");
+    }
+
+    // A `_`, `%` or `[` in the term is a wildcard to LIKE unless escaped, and the term must reach the
+    // server as a parameter, never inside the SQL text.
+    #[test]
+    fn search_escapes_wildcards_and_keeps_the_term_out_of_the_sql() {
+        let (sql, params) = search_query("Sales", "a_b%[c]\\'; drop");
+
+        assert_eq!(params, vec!["%a\\_b\\%\\[c]\\\\'; drop%".to_owned()]);
+        assert!(!sql.contains("drop"));
+        assert_eq!(sql.matches("[Sales].sys.objects").count(), 3);
+        assert!(sql.contains("m.definition LIKE @P1"));
     }
 
     // Without HAS_DBACCESS the tree offers databases the login cannot open, and expanding one fails.

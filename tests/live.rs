@@ -11,7 +11,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use mssql_ui::conn::config::ConnConfig;
-use mssql_ui::db::catalog::{CatalogObject, Item, Node, ObjectKind, TableDetails};
+use mssql_ui::db::catalog::{CatalogObject, Item, MatchIn, Node, ObjectKind, TableDetails};
 use mssql_ui::db::protocol::{Command, Event};
 use mssql_ui::db::worker::{WorkerHandle, spawn};
 use mssql_ui::diag;
@@ -1517,6 +1517,111 @@ fn catalog_and_definition_are_whole_under_session_rowcount_and_textsize() {
     assert!(
         definition_text(&event, 3).contains("FROM dbo.t"),
         "the source was cut short: {event:?}"
+    );
+}
+
+// A string inside a procedure body finds the procedure, a column name finds its table, and each
+// hit names its database and says where it matched: LIKE on the name alone misses the body.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn search_finds_a_string_inside_a_procedure_body() {
+    let worker = connected_worker();
+    create_live_database(&worker);
+    for sql in [
+        "IF OBJECT_ID('dbo.p_search') IS NOT NULL BEGIN DROP PROCEDURE dbo.p_search END",
+        "EXEC('CREATE PROCEDURE dbo.p_search AS SELECT ''zebra_marker_q'' AS x')",
+    ] {
+        let events = run_query(&worker, sql);
+        assert!(
+            matches!(events.last(), Some(Event::QueryDone { .. })),
+            "{sql}: {events:?}"
+        );
+    }
+
+    let search = |term: &str| {
+        worker
+            .commands
+            .send(Command::Search {
+                request_id: 9,
+                database: LIVE_DATABASE.to_owned(),
+                term: term.to_owned(),
+            })
+            .unwrap();
+        match worker.events.recv_timeout(QUERY_WITHIN).unwrap() {
+            Event::SearchHits {
+                request_id: 9,
+                database,
+                hits,
+            } => {
+                assert_eq!(database, LIVE_DATABASE);
+                hits
+            }
+            other => panic!("the search was not answered with hits: {other:?}"),
+        }
+    };
+
+    let hits = search("ZEBRA_marker_q");
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(
+        (
+            hits[0].schema.as_str(),
+            hits[0].object.as_str(),
+            hits[0].kind,
+            hits[0].matched
+        ),
+        ("dbo", "p_search", ObjectKind::Procedure, MatchIn::Source)
+    );
+    assert_eq!(hits[0].database, LIVE_DATABASE);
+
+    for sql in [
+        "IF OBJECT_ID('dbo.t_search_cols') IS NULL BEGIN CREATE TABLE dbo.t_search_cols (zq_col_marker int not null) END",
+        "IF OBJECT_ID('dbo.v_search') IS NOT NULL BEGIN DROP VIEW dbo.v_search END",
+        "EXEC('CREATE VIEW dbo.v_search AS SELECT 1 AS one /* zq_view_marker */')",
+        "IF OBJECT_ID('dbo.f_search') IS NOT NULL BEGIN DROP FUNCTION dbo.f_search END",
+        "EXEC('CREATE FUNCTION dbo.f_search() RETURNS TABLE AS RETURN (SELECT 1 AS one /* zq_func_marker */)')",
+    ] {
+        let events = run_query(&worker, sql);
+        assert!(
+            matches!(events.last(), Some(Event::QueryDone { .. })),
+            "{sql}: {events:?}"
+        );
+    }
+    let hits = search("zq_col_marker");
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(
+        (
+            hits[0].object.as_str(),
+            hits[0].kind,
+            hits[0].matched,
+            hits[0].column.as_str()
+        ),
+        (
+            "t_search_cols",
+            ObjectKind::Table,
+            MatchIn::Column,
+            "zq_col_marker"
+        )
+    );
+    let hits = search("zq_view_marker");
+    assert_eq!(
+        (hits[0].object.as_str(), hits[0].kind, hits[0].matched),
+        ("v_search", ObjectKind::View, MatchIn::Source)
+    );
+    let hits = search("zq_func_marker");
+    assert_eq!(
+        (hits[0].object.as_str(), hits[0].kind, hits[0].matched),
+        ("f_search", ObjectKind::Function, MatchIn::Source)
+    );
+
+    let hits = search("p_search");
+    assert!(
+        hits.iter()
+            .any(|hit| hit.object == "p_search" && hit.matched == MatchIn::Name),
+        "{hits:?}"
+    );
+    assert!(
+        search("p%search").is_empty(),
+        "a % in the term is no wildcard"
     );
 }
 
