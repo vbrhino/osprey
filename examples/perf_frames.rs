@@ -53,7 +53,7 @@ const BIG_CELL_BYTES: usize = 1_000_000;
 const KEYS: usize = 10_000;
 /// Tables in the schema of the object tree.
 const TABLES: usize = 10_000;
-/// Points the wide grid scrolls down per frame.
+/// Points the wide grid scrolls down, or right, per frame.
 const SCROLL_POINTS: f32 = 300.0;
 /// Rows the column widths are sampled from.
 const SAMPLE_ROWS: usize = 100;
@@ -99,9 +99,15 @@ struct Scenario {
 }
 
 /// Every scenario, in run order.
-const SCENARIOS: [Scenario; 7] = [
+const SCENARIOS: [Scenario; 8] = [
     Scenario {
         name: "grid_wide_scroll",
+        n: WIDE_ROWS,
+        frames: 60,
+        budget_ms: 8.0,
+    },
+    Scenario {
+        name: "grid_wide_hscroll",
         n: WIDE_ROWS,
         frames: 60,
         budget_ms: 8.0,
@@ -234,6 +240,7 @@ fn is_over(stats: &Stats, scenario: &Scenario) -> bool {
 fn run(scenario: &Scenario, frames: usize) -> Result<Vec<Duration>, Box<dyn Error>> {
     match scenario.name {
         "grid_wide_scroll" => grid_wide_scroll(scenario.n, WIDE_COLUMNS, frames),
+        "grid_wide_hscroll" => grid_wide_hscroll(scenario.n, WIDE_COLUMNS, frames),
         "grid_big_cells" => grid_big_cells(scenario.n, BIG_COLUMNS, BIG_CELL_BYTES, frames),
         "key_tree_10k" => key_tree(scenario.n, frames),
         "explorer_10k" => explorer(scenario.n, frames),
@@ -285,7 +292,7 @@ fn grid_wide_scroll(
     frames: usize,
 ) -> Result<Vec<Duration>, Box<dyn Error>> {
     let rs = wide_set(rows, columns)?;
-    let widths = column_widths(&rs, SAMPLE_ROWS, CHAR_WIDTH, MIN_WIDTH, MAX_WIDTH);
+    let mut widths = column_widths(&rs, SAMPLE_ROWS, CHAR_WIDTH, MIN_WIDTH, MAX_WIDTH);
     let view = GridView::default();
     let mut harness = Harness::builder().with_size(WINDOW).build_ui_state(
         |ui, scrolling: &mut bool| {
@@ -295,7 +302,7 @@ fn grid_wide_scroll(
                     egui::style::ScrollAnimation::none(),
                 );
             }
-            show_grid(ui, &rs, &widths, None, &view);
+            show_grid(ui, &rs, &mut widths, None, &view);
         },
         false,
     );
@@ -309,6 +316,43 @@ fn grid_wide_scroll(
     match first_row {
         Some(first) if first > frames => Ok(timings),
         other => Err(format!("the grid did not scroll: first row on screen is {other:?}").into()),
+    }
+}
+
+/// A grid of `rows` × `columns` short cells scrolled right [`SCROLL_POINTS`] per frame.
+/// Fails when the last frame still shows the first column: a grid that did not scroll is not the scenario.
+fn grid_wide_hscroll(
+    rows: usize,
+    columns: usize,
+    frames: usize,
+) -> Result<Vec<Duration>, Box<dyn Error>> {
+    let rs = wide_set(rows, columns)?;
+    let mut widths = column_widths(&rs, SAMPLE_ROWS, CHAR_WIDTH, MIN_WIDTH, MAX_WIDTH);
+    let view = GridView::default();
+    let mut harness = Harness::builder().with_size(WINDOW).build_ui_state(
+        |ui, scrolling: &mut bool| {
+            if *scrolling {
+                ui.scroll_with_delta_animation(
+                    egui::vec2(-SCROLL_POINTS, 0.0),
+                    egui::style::ScrollAnimation::none(),
+                );
+            }
+            show_grid(ui, &rs, &mut widths, None, &view);
+        },
+        false,
+    );
+    harness.step();
+    *harness.state_mut() = true;
+    let timings = time_frames(&mut harness, frames);
+    let first_column = painted(&harness)
+        .iter()
+        .filter_map(|(text, _)| text.strip_prefix('c')?.parse::<usize>().ok())
+        .min();
+    match first_column {
+        Some(first) if first > frames => Ok(timings),
+        other => {
+            Err(format!("the grid did not scroll: first column on screen is {other:?}").into())
+        }
     }
 }
 
@@ -329,10 +373,10 @@ fn grid_big_cells(
             true
         })?;
     }
-    let widths = column_widths(&rs, SAMPLE_ROWS, CHAR_WIDTH, MIN_WIDTH, MAX_WIDTH);
+    let mut widths = column_widths(&rs, SAMPLE_ROWS, CHAR_WIDTH, MIN_WIDTH, MAX_WIDTH);
     let view = GridView::default();
     let mut harness = Harness::builder().with_size(WINDOW).build_ui(|ui| {
-        show_grid(ui, &rs, &widths, None, &view);
+        show_grid(ui, &rs, &mut widths, None, &view);
     });
     harness.step();
     let timings = time_frames(&mut harness, frames);
@@ -885,6 +929,13 @@ mod tests {
         assert_eq!(timings.len(), 10);
     }
 
+    // a sideways scroll that never reaches the grid times the leftmost columns only, the cheap case.
+    #[test]
+    fn the_wide_grid_scenario_scrolls_right() {
+        let timings = grid_wide_hscroll(50, 200, 10).unwrap();
+        assert_eq!(timings.len(), 10);
+    }
+
     // an expand sequence that stops a branch short draws "loading…" and times an empty tree.
     #[test]
     fn the_object_tree_scenario_opens_down_to_the_tables() {
@@ -917,6 +968,7 @@ mod tests {
             table,
             [
                 ("grid_wide_scroll", 100_000, 60, 8.0),
+                ("grid_wide_hscroll", 100_000, 60, 8.0),
                 ("grid_big_cells", 50, 30, 16.0),
                 ("key_tree_10k", 10_000, 30, 4.0),
                 ("explorer_10k", 10_000, 30, 4.0),
