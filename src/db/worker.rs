@@ -286,10 +286,11 @@ async fn revive(slot: &mut Slot, connect_timeout: Duration, uplink: Uplink<'_>) 
         return Revived::Ready;
     };
     let database = context.map(|key| key.database);
-    let (mut reopened, server) = match reopen(config, database.as_deref(), connect_timeout).await {
-        Ok(reopened) => reopened,
-        Err(reason) => return Revived::Failed(reason),
-    };
+    let (mut reopened, server) =
+        match reopen(config, database.as_deref(), connect_timeout, uplink.cancel).await {
+            Ok(reopened) => reopened,
+            Err(reason) => return Revived::Failed(reason),
+        };
     if !uplink.send(Event::Connected { server }) {
         return Revived::Gone;
     }
@@ -303,15 +304,23 @@ async fn revive(slot: &mut Slot, connect_timeout: Duration, uplink: Uplink<'_>) 
 /// `message`, the failure of a fixed read on the open connection, after a look at whether that
 /// connection survived it. The reads of the catalog and the health report fail as text, which says
 /// nothing of the socket; a client whose socket broke would fail every later command, so one round
-/// trip asks, and a connection that did not answer it is marked lost.
-async fn checked(slot: &mut Slot, message: String) -> String {
+/// trip asks, and a connection that did not answer it is marked lost. A read the UI cancelled says
+/// nothing of the main connection, which it never touched.
+async fn checked(slot: &mut Slot, message: String, cancel: &AtomicBool) -> String {
+    if message == CANCELLED {
+        return message;
+    }
     let Some(mut connection) = slot.take() else {
         return message;
     };
-    match drain(&mut connection.client, ALIVE_QUERY).await {
+    match drain(&mut connection.client, ALIVE_QUERY, cancel).await {
         Err(error) if loses_connection(&error) => {
             slot.lose(connection);
             format!("{message}; {LOST}")
+        }
+        Err(QueryError::Cancelled) => {
+            slot.lose(connection);
+            format!("{message}; {CANCELLED}")
         }
         _ => {
             *slot = Slot::Open(Box::new(connection));
@@ -320,9 +329,30 @@ async fn checked(slot: &mut Slot, message: String) -> String {
     }
 }
 
+/// Runs a fixed read on the connection of the fixed reads, opened on first use and moved into the
+/// database the main connection is in, so reads that follow the current database see what the user
+/// sees. A set `cancel` flag ends the read, whatever it waits for, with the text the UI shows for a
+/// cancel; the half-read connection of the fixed reads is then left for the caller to drop.
+async fn read<T>(
+    connection: &mut Connection,
+    cancel: &AtomicBool,
+    fixed: impl AsyncFnOnce(&mut Client<Compat<TcpStream>>) -> Result<T, String>,
+) -> Result<T, String> {
+    let work = async {
+        let client = reader(connection, cancel).await?;
+        fixed(client).await
+    };
+    cancellable(work, cancel)
+        .await
+        .unwrap_or_else(|| Err(CANCELLED.to_owned()))
+}
+
 /// The connection of the fixed reads, opened on first use and moved into the database the main
-/// connection is in, so reads that follow the current database see what the user sees.
-async fn reader(connection: &mut Connection) -> Result<&mut Client<Compat<TcpStream>>, String> {
+/// connection is in.
+async fn reader<'a>(
+    connection: &'a mut Connection,
+    cancel: &AtomicBool,
+) -> Result<&'a mut Client<Compat<TcpStream>>, String> {
     if connection.reader.is_none() {
         let (client, _) = connect(&connection.config)
             .await
@@ -340,7 +370,7 @@ async fn reader(connection: &mut Connection) -> Result<&mut Client<Compat<TcpStr
         && reader.database.as_deref() != Some(database)
     {
         let batch = format!("USE {}", quote_ident(database));
-        drain(&mut reader.client, &batch)
+        drain(&mut reader.client, &batch, cancel)
             .await
             .map_err(|error| error.to_string())?;
         reader.database = Some(database.to_owned());
@@ -362,6 +392,7 @@ async fn reopen(
     config: ConnConfig,
     database: Option<&str>,
     connect_timeout: Duration,
+    cancel: &AtomicBool,
 ) -> Result<(Connection, String), String> {
     let (client, server) = match timeout(connect_timeout, connect(&config)).await {
         Ok(Ok(opened)) => opened,
@@ -375,7 +406,7 @@ async fn reopen(
         reader: None,
     };
     if let Some(database) = database {
-        let _ = use_database(&mut connection, database).await;
+        let _ = use_database(&mut connection, database, cancel).await;
     }
     Ok((connection, server))
 }
@@ -387,6 +418,8 @@ async fn handle(
     uplink: Uplink<'_>,
     connect_timeout: Duration,
 ) -> bool {
+    // A flag set for a command that already ended may not cancel this one.
+    uplink.cancel.store(false, Ordering::Relaxed);
     if reopens(&cmd) {
         match revive(slot, connect_timeout, uplink).await {
             Revived::Ready => {}
@@ -477,10 +510,10 @@ async fn handle(
                 message: "not connected".to_owned(),
             }),
             Some(connection) => {
-                let listed = match reader(connection).await {
-                    Ok(client) => catalog::children(client, &node).await,
-                    Err(message) => Err(message),
-                };
+                let listed = read(connection, uplink.cancel, async |client| {
+                    catalog::children(client, &node).await
+                })
+                .await;
                 forget_failed_reader(connection, &listed);
                 let answer = match listed {
                     Ok(items) => Event::Explored {
@@ -491,7 +524,7 @@ async fn handle(
                     Err(message) => Event::ExploreFailed {
                         request_id,
                         node,
-                        message: checked(slot, message).await,
+                        message: checked(slot, message, uplink.cancel).await,
                     },
                 };
                 uplink.send(answer)
@@ -502,27 +535,29 @@ async fn handle(
                 database,
                 message: "not connected".to_owned(),
             }),
-            Some(mut connection) => match use_database(&mut connection, &database).await {
-                Ok(()) => {
-                    let kept = report_context(&mut connection, uplink).await;
-                    *slot = Slot::Open(Box::new(connection));
-                    kept
+            Some(mut connection) => {
+                match use_database(&mut connection, &database, uplink.cancel).await {
+                    Ok(()) => {
+                        let kept = report_context(&mut connection, uplink).await;
+                        *slot = Slot::Open(Box::new(connection));
+                        kept
+                    }
+                    Err(error) if loses_connection(&error) => {
+                        slot.lose(connection);
+                        uplink.send(Event::UseFailed {
+                            database,
+                            message: format!("{error}; {LOST}"),
+                        })
+                    }
+                    Err(error) => {
+                        *slot = Slot::Open(Box::new(connection));
+                        uplink.send(Event::UseFailed {
+                            database,
+                            message: error.to_string(),
+                        })
+                    }
                 }
-                Err(error) if loses_connection(&error) => {
-                    slot.lose(connection);
-                    uplink.send(Event::UseFailed {
-                        database,
-                        message: format!("{error}; {LOST}"),
-                    })
-                }
-                Err(error) => {
-                    *slot = Slot::Open(Box::new(connection));
-                    uplink.send(Event::UseFailed {
-                        database,
-                        message: error.to_string(),
-                    })
-                }
-            },
+            }
         },
         // No context query after either of these: both read a database named in the command, with
         // every name in the query qualified to it, so the session never moves.
@@ -537,16 +572,16 @@ async fn handle(
                 message: "not connected".to_owned(),
             }),
             Some(connection) => {
-                let read = match reader(connection).await {
-                    Ok(client) => catalog::definition(client, &database, &schema, &object).await,
-                    Err(message) => Err(message),
-                };
+                let read = read(connection, uplink.cancel, async |client| {
+                    catalog::definition(client, &database, &schema, &object).await
+                })
+                .await;
                 forget_failed_reader(connection, &read);
                 let answer = match read {
                     Ok(text) => Event::Definition { request_id, text },
                     Err(message) => Event::DefinitionFailed {
                         request_id,
-                        message: checked(slot, message).await,
+                        message: checked(slot, message, uplink.cancel).await,
                     },
                 };
                 uplink.send(answer)
@@ -563,10 +598,10 @@ async fn handle(
                 message: "not connected".to_owned(),
             }),
             Some(connection) => {
-                let read = match reader(connection).await {
-                    Ok(client) => catalog::table_details(client, &database, &schema, &table).await,
-                    Err(message) => Err(message),
-                };
+                let read = read(connection, uplink.cancel, async |client| {
+                    catalog::table_details(client, &database, &schema, &table).await
+                })
+                .await;
                 forget_failed_reader(connection, &read);
                 let answer = match read {
                     Ok(details) => Event::TableDetails {
@@ -575,7 +610,7 @@ async fn handle(
                     },
                     Err(message) => Event::TableDetailsFailed {
                         request_id,
-                        message: checked(slot, message).await,
+                        message: checked(slot, message, uplink.cancel).await,
                     },
                 };
                 uplink.send(answer)
@@ -592,12 +627,10 @@ async fn handle(
                 message: "not connected".to_owned(),
             }),
             Some(connection) => {
-                let read = match reader(connection).await {
-                    Ok(client) => {
-                        catalog::script_subject(client, &database, &schema, &object).await
-                    }
-                    Err(message) => Err(message),
-                };
+                let read = read(connection, uplink.cancel, async |client| {
+                    catalog::script_subject(client, &database, &schema, &object).await
+                })
+                .await;
                 forget_failed_reader(connection, &read);
                 let answer = match read {
                     Ok(subject) => Event::ScriptSubject {
@@ -606,7 +639,7 @@ async fn handle(
                     },
                     Err(message) => Event::ScriptSubjectFailed {
                         request_id,
-                        message: checked(slot, message).await,
+                        message: checked(slot, message, uplink.cancel).await,
                     },
                 };
                 uplink.send(answer)
@@ -623,10 +656,10 @@ async fn handle(
                 message: "not connected".to_owned(),
             }),
             Some(connection) => {
-                let read = match reader(connection).await {
-                    Ok(client) => catalog::search(client, &database, &term).await,
-                    Err(message) => Err(message),
-                };
+                let read = read(connection, uplink.cancel, async |client| {
+                    catalog::search(client, &database, &term).await
+                })
+                .await;
                 forget_failed_reader(connection, &read);
                 uplink.send(match read {
                     Ok(hits) => Event::SearchHits {
@@ -637,7 +670,7 @@ async fn handle(
                     Err(message) => Event::SearchFailed {
                         request_id,
                         database,
-                        message: checked(slot, message).await,
+                        message: checked(slot, message, uplink.cancel).await,
                     },
                 })
             }
@@ -651,10 +684,10 @@ async fn handle(
                 message: "not connected".to_owned(),
             }),
             Some(connection) => {
-                let read = match reader(connection).await {
-                    Ok(client) => catalog::schema(client, &database).await,
-                    Err(message) => Err(message),
-                };
+                let read = read(connection, uplink.cancel, async |client| {
+                    catalog::schema(client, &database).await
+                })
+                .await;
                 forget_failed_reader(connection, &read);
                 uplink.send(match read {
                     Ok(objects) => Event::Schema {
@@ -663,7 +696,7 @@ async fn handle(
                     },
                     Err(message) => Event::SchemaFailed {
                         request_id,
-                        message: checked(slot, message).await,
+                        message: checked(slot, message, uplink.cancel).await,
                     },
                 })
             }
@@ -676,15 +709,15 @@ async fn handle(
                 message: "not connected".to_owned(),
             }),
             Some(connection) => {
-                let read = match reader(connection).await {
-                    Ok(client) => catalog::catalog(client, &database).await,
-                    Err(message) => Err(message),
-                };
+                let read = read(connection, uplink.cancel, async |client| {
+                    catalog::catalog(client, &database).await
+                })
+                .await;
                 forget_failed_reader(connection, &read);
                 match read {
                     Ok(objects) => uplink.send(Event::Catalog { database, objects }),
                     Err(message) => {
-                        let message = checked(slot, message).await;
+                        let message = checked(slot, message, uplink.cancel).await;
                         uplink.send(Event::UseFailed { database, message })
                     }
                 }
@@ -695,14 +728,16 @@ async fn handle(
             Slot::Closed => uplink.send(Event::HealthFailed("not connected".to_owned())),
             Slot::Lost { .. } => uplink.send(Event::HealthFailed(HEALTH_LOST.to_owned())),
             Slot::Open(connection) => {
-                let read = match reader(connection).await {
-                    Ok(client) => health::read(client).await,
-                    Err(message) => Err(message),
-                };
+                let read = read(connection, uplink.cancel, async |client| {
+                    health::read(client).await
+                })
+                .await;
                 forget_failed_reader(connection, &read);
                 uplink.send(match read {
                     Ok(health) => Event::Health(health),
-                    Err(message) => Event::HealthFailed(checked(slot, message).await),
+                    Err(message) => {
+                        Event::HealthFailed(checked(slot, message, uplink.cancel).await)
+                    }
                 })
             }
         },
@@ -801,15 +836,17 @@ fn unquoted(name: &str) -> &str {
 async fn use_database(
     connection: &mut Connection,
     database: &str,
-) -> Result<(), tiberius::error::Error> {
+    cancel: &AtomicBool,
+) -> Result<(), QueryError> {
     let batch = format!("USE {}", quote_ident(database));
-    drain(&mut connection.client, &batch).await
+    drain(&mut connection.client, &batch, cancel).await
 }
 
 /// Reopens the connection a cancel dropped, with the settings kept on it, and `USE`s back into the
 /// database the cancelled query ran in; false means the UI dropped its receiver. The cancelled query
-/// is reported once the connection is settled — the UI keeps the rows that came before the cancel —
-/// and what the UI is left with, a reopened connection or none, goes into `slot`.
+/// is reported at once — the UI keeps the rows that came before the cancel, and a server that does
+/// not answer cannot hold the cancel back — and what the UI is left with, a reopened connection or
+/// none, goes into `slot`.
 async fn reconnect_after_cancel(
     slot: &mut Slot,
     dropped: Connection,
@@ -823,7 +860,6 @@ async fn reconnect_after_cancel(
         config, context, ..
     } = dropped;
     let database = context.as_ref().map(|key| key.database.clone());
-    let reopened = reopen(config, database.as_deref(), connect_timeout).await;
 
     if !uplink.send(Event::QueryFailed {
         query_id,
@@ -831,6 +867,8 @@ async fn reconnect_after_cancel(
     }) {
         return false;
     }
+    uplink.cancel.store(false, Ordering::Relaxed);
+    let reopened = reopen(config, database.as_deref(), connect_timeout, uplink.cancel).await;
     let Ok((mut reopened, _)) = reopened else {
         return uplink.send(Event::Disconnected);
     };
@@ -845,7 +883,7 @@ async fn reconnect_after_cancel(
 /// dropped its receiver. A context query that fails says nothing: the database the server last
 /// named is still the one the queries ran in.
 async fn report_context(connection: &mut Connection, uplink: Uplink<'_>) -> bool {
-    let Ok(key) = context(&mut connection.client).await else {
+    let Ok(key) = context(&mut connection.client, uplink.cancel).await else {
         return true;
     };
     if connection.context.as_ref() == Some(&key) {
@@ -856,12 +894,14 @@ async fn report_context(connection: &mut Connection, uplink: Uplink<'_>) -> bool
 }
 
 /// The server and database this connection runs in, as the server names them.
-async fn context(client: &mut Client<Compat<TcpStream>>) -> Result<DbKey, String> {
-    let Some(row) = client
-        .simple_query(CONTEXT_QUERY)
+async fn context(
+    client: &mut Client<Compat<TcpStream>>,
+    cancel: &AtomicBool,
+) -> Result<DbKey, String> {
+    let stream = wait_for(client.simple_query(CONTEXT_QUERY), cancel)
         .await
-        .map_err(|error| error.to_string())?
-        .into_row()
+        .map_err(|error| error.to_string())?;
+    let Some(row) = wait_for(stream.into_row(), cancel)
         .await
         .map_err(|error| error.to_string())?
     else {
@@ -992,6 +1032,19 @@ async fn wait_for<T>(
     }
 }
 
+/// Waits for `work`, looking at `cancel` every [`CANCEL_POLL`]; `None` means the flag was set first
+/// and `work` is dropped. The future is re-polled, never restarted.
+async fn cancellable<T>(work: impl Future<Output = T>, cancel: &AtomicBool) -> Option<T> {
+    tokio::pin!(work);
+    loop {
+        match timeout(CANCEL_POLL, &mut work).await {
+            Ok(value) => return Some(value),
+            Err(_) if cancel.load(Ordering::Relaxed) => return None,
+            Err(_) => {}
+        }
+    }
+}
+
 /// Runs every batch of one script on an open connection, streaming its result sets as they arrive
 /// and collecting the plans the server reports for it. While `guarded`, the batches run inside the
 /// backstop transaction, which is closed again before the query is reported, so a write the gate
@@ -1013,9 +1066,15 @@ async fn execute(
     let mut cancelled = false;
     let mut lost = false;
 
-    if guarded && let Err(error) = drain(&mut connection.client, BEGIN_TRANSACTION).await {
-        lost = loses_connection(&error);
-        failed = Some(error.to_string());
+    if guarded {
+        match drain(&mut connection.client, BEGIN_TRANSACTION, uplink.cancel).await {
+            Ok(()) => {}
+            Err(QueryError::Cancelled) => cancelled = true,
+            Err(error) => {
+                lost = loses_connection(&error);
+                failed = Some(error.to_string());
+            }
+        }
     }
 
     // The plan request goes out as a batch of its own: the server answers it in the batch it is
@@ -1024,10 +1083,12 @@ async fn execute(
     let request = plans.request();
     let mut asked = false;
     if failed.is_none()
+        && !cancelled
         && let Some((on, _)) = request
     {
-        match drain(&mut connection.client, on).await {
+        match drain(&mut connection.client, on, uplink.cancel).await {
             Ok(()) => asked = true,
+            Err(QueryError::Cancelled) => cancelled = true,
             Err(error) => {
                 lost = loses_connection(&error);
                 failed = Some(error.to_string());
@@ -1035,7 +1096,7 @@ async fn execute(
         }
     }
 
-    if failed.is_none() {
+    if failed.is_none() && !cancelled {
         for batch in split_batches(&sql) {
             match run_batch(
                 &mut connection.client,
@@ -1054,7 +1115,7 @@ async fn execute(
                     cancelled = true;
                     break;
                 }
-                Err(QueryError::Driver(error)) if loses_connection(&error) => {
+                Err(error) if loses_connection(&error) => {
                     lost = true;
                     failed = Some(error.to_string());
                     break;
@@ -1077,15 +1138,20 @@ async fn execute(
         && !lost
         && asked
         && let Some((_, off)) = request
-        && let Err(error) = drain(&mut connection.client, off).await
     {
-        lost = loses_connection(&error);
-        failed = Some(match failed {
-            Some(message) => {
-                format!("{message}; the plan request could not be turned off: {error}")
+        match drain(&mut connection.client, off, uplink.cancel).await {
+            Ok(()) => {}
+            Err(QueryError::Cancelled) => cancelled = true,
+            Err(error) => {
+                lost = loses_connection(&error);
+                failed = Some(match failed {
+                    Some(message) => {
+                        format!("{message}; the plan request could not be turned off: {error}")
+                    }
+                    None => error.to_string(),
+                });
             }
-            None => error.to_string(),
-        });
+        }
     }
 
     // Also after a batch that failed with the transaction still open, and after a batch that never
@@ -1093,16 +1159,18 @@ async fn execute(
     // an open transaction, so it is told whatever else already went wrong. A cancelled query is not
     // asked to roll back, nor is a query whose connection is lost: its connection is already on its
     // way out.
-    if !cancelled
-        && !lost
-        && guarded
-        && let Err(error) = drain(&mut connection.client, ROLLBACK_TRANSACTION).await
-    {
-        lost = loses_connection(&error);
-        failed = Some(match failed {
-            Some(message) => format!("{message}; the rollback failed too: {error}"),
-            None => error.to_string(),
-        });
+    if !cancelled && !lost && guarded {
+        match drain(&mut connection.client, ROLLBACK_TRANSACTION, uplink.cancel).await {
+            Ok(()) => {}
+            Err(QueryError::Cancelled) => cancelled = true,
+            Err(error) => {
+                lost = loses_connection(&error);
+                failed = Some(match failed {
+                    Some(message) => format!("{message}; the rollback failed too: {error}"),
+                    None => error.to_string(),
+                });
+            }
+        }
     }
 
     if cancelled {
@@ -1147,23 +1215,26 @@ async fn execute(
 
 /// Whether a driver error leaves the client out of step with the server: the socket broke, or the
 /// server's answer could not be read. A server error, such as a failed statement, leaves it in step.
-fn loses_connection(error: &tiberius::error::Error) -> bool {
+fn loses_connection(error: &QueryError) -> bool {
     matches!(
         error,
-        tiberius::error::Error::Io { .. }
-            | tiberius::error::Error::Protocol(_)
-            | tiberius::error::Error::Tls(_)
+        QueryError::Driver(
+            tiberius::error::Error::Io { .. }
+                | tiberius::error::Error::Protocol(_)
+                | tiberius::error::Error::Tls(_)
+        )
     )
 }
 
 /// Runs a batch whose result the UI never sees, reading its stream to the end so the next query can
-/// be sent on the same connection.
+/// be sent on the same connection; a set `cancel` ends the wait.
 async fn drain(
     client: &mut Client<Compat<TcpStream>>,
     batch: &str,
-) -> Result<(), tiberius::error::Error> {
-    let mut stream = client.simple_query(batch).await?;
-    while stream.try_next().await?.is_some() {}
+    cancel: &AtomicBool,
+) -> Result<(), QueryError> {
+    let mut stream = wait_for(client.simple_query(batch), cancel).await?;
+    while wait_for(stream.try_next(), cancel).await?.is_some() {}
     Ok(())
 }
 
