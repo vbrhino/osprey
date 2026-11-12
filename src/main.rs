@@ -9,6 +9,8 @@ fn main() -> eframe::Result {
     install_crypto_provider();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Osprey")
+        // Wayland compositors (WSLg too) find the icon through `osprey.desktop` by this id.
+        .with_app_id("osprey")
         .with_inner_size([1200.0, 800.0]);
     match eframe::icon_data::from_png_bytes(ICON_PNG) {
         Ok(icon) => viewport = viewport.with_icon(icon),
