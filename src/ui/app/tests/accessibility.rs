@@ -56,6 +56,7 @@ fn dead_handle() -> WorkerHandle {
         commands,
         events: received,
         cancel: Arc::new(AtomicBool::new(false)),
+        allowance: Arc::new(AtomicU64::new(u64::MAX)),
     }
 }
 

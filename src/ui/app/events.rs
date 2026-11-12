@@ -184,6 +184,9 @@ impl App {
                 self.show_plans(profile_id, query_id, xml);
                 return;
             }
+            // The tab has nothing to show for a pause yet: the run stays busy until it is resumed
+            // or stopped.
+            Event::Paused { .. } => return,
             Event::Info { query_id, message } => {
                 self.note(profile_id, query_id, TabMessage::Info(message));
                 return;

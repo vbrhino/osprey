@@ -3,7 +3,7 @@
 //! source of an object, reporting which database the connection is in.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -17,7 +17,7 @@ use crate::conn::config::{ConnConfig, DbKey};
 use crate::db::catalog::{self, quote_ident};
 use crate::db::health;
 use crate::db::protocol::{Batcher, Command, Event};
-use crate::engine::{Handle, Uplink};
+use crate::engine::Uplink;
 use crate::model::cell::write_cell;
 use crate::model::result::{CapacityError, ColumnMeta};
 use crate::sql::batch::split_batches;
@@ -68,8 +68,17 @@ const CHUNK_ROWS: usize = 2_000;
 /// How long a chunk of fewer than [`CHUNK_ROWS`] rows may wait for more of them.
 const CHUNK_AGE: Duration = Duration::from_millis(50);
 
-/// The channels to the engine thread; see [`Handle`].
-pub type WorkerHandle = Handle<Command>;
+/// The channels to the DB thread, and the flags the UI steers the running query with.
+pub struct WorkerHandle {
+    /// Send requests to the DB thread here.
+    pub commands: Sender<Command>,
+    /// Read what happened on the DB thread from here.
+    pub events: Receiver<Event>,
+    /// Set by the UI; cancels the running query.
+    pub cancel: Arc<AtomicBool>,
+    /// Set by the UI; the rows a run may read before it pauses, `u64::MAX` for no limit.
+    pub allowance: Arc<AtomicU64>,
+}
 
 /// Starts the DB thread. `notify` is called after every event sent (UI passes ctx.request_repaint).
 pub fn spawn(notify: impl Fn() + Send + 'static) -> WorkerHandle {
@@ -85,11 +94,14 @@ fn spawn_with_connect_timeout(
     let (evt_tx, events) = std::sync::mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let handle_cancel = Arc::clone(&cancel);
-    std::thread::spawn(move || run(cmd_rx, evt_tx, cancel, notify, connect_timeout));
-    Handle {
+    let allowance = Arc::new(AtomicU64::new(u64::MAX));
+    let handle_allowance = Arc::clone(&allowance);
+    std::thread::spawn(move || run(cmd_rx, evt_tx, cancel, allowance, notify, connect_timeout));
+    WorkerHandle {
         commands,
         events,
         cancel: handle_cancel,
+        allowance: handle_allowance,
     }
 }
 
@@ -109,6 +121,7 @@ fn run(
     cmd_rx: Receiver<Command>,
     evt_tx: Sender<Event>,
     cancel: Arc<AtomicBool>,
+    allowance: Arc<AtomicU64>,
     notify: impl Fn() + Send + 'static,
     connect_timeout: Duration,
 ) {
@@ -138,7 +151,7 @@ fn run(
             notify: &notify,
             cancel: &cancel,
         };
-        if !runtime.block_on(handle(cmd, &mut slot, uplink, connect_timeout)) {
+        if !runtime.block_on(handle(cmd, &mut slot, uplink, connect_timeout, &allowance)) {
             break;
         }
     }
@@ -417,6 +430,7 @@ async fn handle(
     slot: &mut Slot,
     uplink: Uplink<'_>,
     connect_timeout: Duration,
+    allowance: &AtomicU64,
 ) -> bool {
     // A flag set for a command that already ended may not cancel this one.
     uplink.cancel.store(false, Ordering::Relaxed);
@@ -470,20 +484,17 @@ async fn handle(
             let guarded = slot
                 .open()
                 .is_some_and(|open| open.config.read_only && !allow_write);
-            query(
-                slot,
+            let script = Script {
                 query_id,
                 sql,
                 guarded,
-                if statistics {
+                plans: if statistics {
                     Plans::Statistics
                 } else {
                     Plans::None
                 },
-                connect_timeout,
-                uplink,
-            )
-            .await
+            };
+            query(slot, script, connect_timeout, allowance, uplink).await
         }
         // An estimated plan never reaches the server as a run, so the read-only gate has nothing to
         // refuse; its batches still go inside the backstop transaction. An actual plan is a run:
@@ -499,7 +510,13 @@ async fn handle(
             } else {
                 Plans::Estimated
             };
-            query(slot, query_id, sql, guarded, plans, connect_timeout, uplink).await
+            let script = Script {
+                query_id,
+                sql,
+                guarded,
+                plans,
+            };
+            query(slot, script, connect_timeout, allowance, uplink).await
         }
         // No context query after it: the explorer reads databases other than the current one, and
         // the UI would reload its history and favorites over a database nothing moved to.
@@ -749,18 +766,31 @@ async fn handle(
     }
 }
 
-/// Runs one script on the connection it takes out of its slot, gated and backstopped while
-/// `guarded`, and reports how it ended; false means the UI dropped its receiver. `plans` asks the
-/// server for the plan of the script, estimated or of a real run.
-async fn query(
-    slot: &mut Slot,
+/// One script to run: the query it reports under, its text, whether the gate and the backstop
+/// guard it, and which plans the server is asked for.
+struct Script {
     query_id: u64,
     sql: String,
     guarded: bool,
     plans: Plans,
+}
+
+/// Runs one script on the connection it takes out of its slot, gated and backstopped while
+/// `guarded`, and reports how it ended; false means the UI dropped its receiver. `plans` asks the
+/// server for the plan of the script, estimated or of a real run; the run pauses at `allowance`.
+async fn query(
+    slot: &mut Slot,
+    script: Script,
     connect_timeout: Duration,
+    allowance: &AtomicU64,
     uplink: Uplink<'_>,
 ) -> bool {
+    let Script {
+        query_id,
+        sql,
+        guarded,
+        plans,
+    } = script;
     // A flag set for a query that already ended, or for none at all, may not eat this one.
     uplink.cancel.store(false, Ordering::Relaxed);
     // The connection is held out of its slot for the length of its query: a cancel hands it to the
@@ -790,7 +820,7 @@ async fn query(
             message: refused,
         });
     }
-    match execute(&mut open, query_id, sql, guarded, plans, uplink).await {
+    match execute(&mut open, query_id, sql, guarded, plans, allowance, uplink).await {
         Ended::Gone => false,
         Ended::Reported => {
             let kept = report_context(&mut open, uplink).await;
@@ -1049,18 +1079,23 @@ async fn cancellable<T>(work: impl Future<Output = T>, cancel: &AtomicBool) -> O
 /// and collecting the plans the server reports for it. While `guarded`, the batches run inside the
 /// backstop transaction, which is closed again before the query is reported, so a write the gate
 /// missed is undone whatever the UI is told about it; the single-use override runs the same script
-/// with `guarded` off. A set cancel flag ends the query and costs the connection.
+/// with `guarded` off. A set cancel flag ends the query and costs the connection; the rows of all
+/// its batches together pause at `allowance`.
 async fn execute(
     connection: &mut Connection,
     query_id: u64,
     sql: String,
     guarded: bool,
     plans: Plans,
+    allowance: &AtomicU64,
     uplink: Uplink<'_>,
 ) -> Ended {
     let started = Instant::now();
-    let mut set_index = 0;
-    let mut total_rows = 0;
+    let mut progress = Progress {
+        set_index: 0,
+        rows: 0,
+        allowance,
+    };
     let mut collected = Collected::default();
     let mut failed: Option<String> = None;
     let mut cancelled = false;
@@ -1102,14 +1137,14 @@ async fn execute(
                 &mut connection.client,
                 &batch,
                 query_id,
-                &mut set_index,
+                &mut progress,
                 &mut collected,
                 plans,
                 uplink,
             )
             .await
             {
-                Ok(rows) => total_rows += rows,
+                Ok(()) => {}
                 Err(QueryError::Abandoned) => return Ended::Gone,
                 Err(QueryError::Cancelled) => {
                     cancelled = true;
@@ -1201,7 +1236,7 @@ async fn execute(
         None => Event::QueryDone {
             query_id,
             elapsed: started.elapsed(),
-            total_rows,
+            total_rows: progress.rows,
         },
     };
     if !uplink.send(ended) {
@@ -1261,23 +1296,22 @@ const MESSAGES_LIMIT: usize = 1 << 20;
 
 /// Streams one batch to the UI: what the server announces opens a set, its rows go out in chunks,
 /// and a set ends with its batch — the last chunk goes out even when the batch fails, and even when
-/// a cancel interrupts it. `set_index` numbers the sets across all batches; the result is the number
-/// of rows the batch read. For a query that asked for plans, a set the server sent a plan in is the
-/// exception: its XML is collected in `xml` for the `Plan` event, costing the query neither a set
-/// number nor a row.
+/// a cancel interrupts it. `progress` numbers the sets and counts the rows across all batches, and a
+/// row past its allowance waits in [`paused`] until the UI raises the allowance or cancels. For a
+/// query that asked for plans, a set the server sent a plan in is the exception: its XML is
+/// collected in `xml` for the `Plan` event, costing the query neither a set number nor a row.
 async fn run_batch(
     client: &mut Client<Compat<TcpStream>>,
     batch: &str,
     query_id: u64,
-    set_index: &mut usize,
+    progress: &mut Progress<'_>,
     collected: &mut Collected,
     plans: Plans,
     uplink: Uplink<'_>,
-) -> Result<u64, QueryError> {
+) -> Result<(), QueryError> {
     let mut stream = wait_for(client.simple_query(batch), uplink.cancel).await?;
     let mut open: Option<(usize, Batcher)> = None;
     let mut plan_set = false;
-    let mut rows = 0;
 
     let emit = |event| {
         if uplink.send(event) {
@@ -1303,7 +1337,7 @@ async fn run_batch(
 
     // Streaming in a block of its own: however it ends — stream end, server error, an oversized
     // result, a cancel — the flush below still ships what the open set holds.
-    let streamed: Result<u64, QueryError> = async {
+    let streamed: Result<(), QueryError> = async {
         while let Some(item) = wait_for(stream.try_next(), uplink.cancel).await? {
             match item {
                 QueryItem::Metadata(meta) => {
@@ -1316,11 +1350,14 @@ async fn run_batch(
                         plan_set = false;
                         emit(Event::ResultStarted {
                             query_id,
-                            set_index: *set_index,
+                            set_index: progress.set_index,
                             columns: columns.clone(),
                         })?;
-                        open = Some((*set_index, Batcher::new(columns, CHUNK_ROWS, CHUNK_AGE)));
-                        *set_index += 1;
+                        open = Some((
+                            progress.set_index,
+                            Batcher::new(columns, CHUNK_ROWS, CHUNK_AGE),
+                        ));
+                        progress.set_index += 1;
                     }
                 }
                 QueryItem::Row(row) if plan_set => {
@@ -1334,13 +1371,26 @@ async fn run_batch(
                 QueryItem::Row(row) => {
                     // The server always announces a set before its rows, so a row without one is a
                     // protocol break the driver reports as an error of its own.
+                    if open.is_none() {
+                        continue;
+                    }
+                    // Checked on the next row, not after the last allowed one: a result of exactly
+                    // the allowance ends without a pause.
+                    if progress.rows >= progress.allowance.load(Ordering::Relaxed) {
+                        flush(&mut open)?;
+                        emit(Event::Paused {
+                            query_id,
+                            rows: progress.rows,
+                        })?;
+                        paused(progress, uplink.cancel).await?;
+                    }
                     let Some((index, batcher)) = open.as_mut() else {
                         continue;
                     };
                     for (_, data) in row.cells() {
                         batcher.current().push_cell(|text| write_cell(data, text))?;
                     }
-                    rows += 1;
+                    progress.rows += 1;
                     if let Some(chunk) = batcher.row_done(Instant::now()) {
                         emit(Event::Rows {
                             query_id,
@@ -1372,13 +1422,35 @@ async fn run_batch(
                 }
             }
         }
-        Ok(rows)
+        Ok(())
     }
     .await;
 
     // A set ends with its batch: its last chunk goes out now, not when a later batch reports.
     flush(&mut open)?;
     streamed
+}
+
+/// Where a query is across its batches: the index the next set is announced under, the rows read
+/// so far, and the rows the UI allows it before it pauses.
+struct Progress<'a> {
+    set_index: usize,
+    rows: u64,
+    allowance: &'a AtomicU64,
+}
+
+/// Holds a query at its allowance, reading nothing so the server waits on the socket, until the UI
+/// raises the allowance past the rows read or cancels the query.
+async fn paused(progress: &Progress<'_>, cancel: &AtomicBool) -> Result<(), QueryError> {
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(QueryError::Cancelled);
+        }
+        if progress.allowance.load(Ordering::Relaxed) > progress.rows {
+            return Ok(());
+        }
+        tokio::time::sleep(CANCEL_POLL).await;
+    }
 }
 
 /// The T-SQL name of a column type, the vocabulary `value_kind` and the filter builder key on.

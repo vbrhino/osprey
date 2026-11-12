@@ -298,7 +298,7 @@ fn connection_arrived(ui: &egui::Ui, row: egui::Id, open: bool) -> bool {
 mod tests {
     use std::collections::{BTreeMap, HashMap};
     use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicU64};
     use std::sync::mpsc;
 
     use super::*;
@@ -348,6 +348,7 @@ mod tests {
                 commands,
                 events: received,
                 cancel: Arc::new(AtomicBool::new(false)),
+                allowance: Arc::new(AtomicU64::new(u64::MAX)),
             }),
             session: Session::default(),
             tree: Tree::new(Kind::Mssql),

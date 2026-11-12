@@ -16,7 +16,7 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -554,6 +554,7 @@ fn fake_app(profiles: usize) -> Result<(Harness<'static, App>, Fakes), Box<dyn E
             commands,
             events: received,
             cancel: Arc::new(AtomicBool::new(false)),
+            allowance: Arc::new(AtomicU64::new(u64::MAX)),
         }
     });
     let spawn_kv = Box::new(|| {
