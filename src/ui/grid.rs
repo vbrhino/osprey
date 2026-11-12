@@ -1043,6 +1043,29 @@ mod tests {
         assert!(!menu.texts().contains(&"Follow"));
     }
 
+    // an entry belongs to the columns of its key: shown in every column's menu it offers a jump
+    // from a cell that is no part of the key.
+    #[test]
+    fn a_link_stays_out_of_the_menu_of_a_column_outside_its_key() {
+        let rs = table(&["left", "right"], &[Some("one"), Some("uno")]);
+        let widths = vec![80.0, 80.0];
+        let links = [GridLink {
+            cols: vec![0],
+            label: "Follow".to_owned(),
+        }];
+        let view = GridView {
+            links: &links,
+            ..GridView::default()
+        };
+
+        let ctx = egui::Context::default();
+        let cell = frame_of(&ctx, &rs, &widths, None, &view, &[]).center("uno");
+        frame_of(&ctx, &rs, &widths, None, &view, &right_click_in(cell));
+        let menu = frame_of(&ctx, &rs, &widths, None, &view, &[]);
+        assert!(menu.texts().contains(&COPY_AS), "the menu is open");
+        assert!(!menu.texts().contains(&"Follow"));
+    }
+
     // the header menu names the column it was opened on: report another one and the filter chip
     // narrows a column the user never touched.
     #[test]

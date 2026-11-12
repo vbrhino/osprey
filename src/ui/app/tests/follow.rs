@@ -1,6 +1,8 @@
 use super::table_tabs::{click_in_results, results_at, right_click_in, table_tab};
 use super::*;
 use crate::db::catalog::{ForeignKey, TableDetails};
+use crate::sql::table_query::TableQuery;
+use crate::ui::app::follow::follows_of;
 use crate::ui::details_view::Details;
 
 /// The link label the menu of a cell on a table tab with `references` offers.
@@ -45,11 +47,15 @@ fn a_composite_key_opens_the_referenced_table_filtered_on_every_column() {
     let tab = app.tabs.active();
     assert_eq!(tab.title, "sales.Customer");
     let table = tab.table.as_ref().expect("a table tab");
+    let chips: Vec<_> = table
+        .filters
+        .iter()
+        .map(|f| (f.column.as_str(), f.value.as_str()))
+        .collect();
     assert_eq!(
-        table.filters.len(),
-        2,
-        "one chip per column of the key: {:?}",
-        table.filters
+        chips,
+        [("code", "ada"), ("site", "3")],
+        "one chip per column"
     );
     let sql = "SELECT TOP (1000) * FROM [reporting].[sales].[Customer] \
                WHERE [code] = N'ada' AND [site] = 3;";
@@ -103,4 +109,97 @@ fn following_again_replaces_the_chips_of_the_tab_it_reuses() {
         "the tab of the target is reused"
     );
     assert_eq!(app.tabs.active().table.as_ref().unwrap().filters.len(), 2);
+}
+
+// The key other tables have on this one is read in the other direction: swapped pairs filter the
+// child on the wrong column.
+#[test]
+fn a_referenced_column_opens_the_rows_that_point_at_it() {
+    let (mut app, sent, events) = app_on_test_channels();
+    table_tab(&mut app, &sent, &events);
+    app.tabs.active().details = Some(Details::Ready(Box::new(TableDetails {
+        referenced_by: vec![ForeignKey {
+            name: "fk_line_invoice".to_owned(),
+            table: "audit.Line".to_owned(),
+            pairs: vec![("qty".to_owned(), "invoice_qty".to_owned())],
+        }],
+        ..TableDetails::default()
+    })));
+    let ctx = egui::Context::default();
+
+    let cell = results_at(&mut app, &ctx, "3");
+    frame_of(|ui| app.show_results(ui), &ctx, right_click_in(cell));
+    click_in_results(&mut app, &ctx, "Referencing rows: audit.Line");
+
+    let tab = app.tabs.active();
+    assert_eq!(tab.title, "audit.Line");
+    let chips: Vec<_> = tab
+        .table
+        .as_ref()
+        .expect("a table tab")
+        .filters
+        .iter()
+        .map(|f| (f.column.as_str(), f.value.as_str()))
+        .collect();
+    assert_eq!(chips, [("invoice_qty", "3")]);
+    let sent_sql: Vec<_> = sent
+        .try_iter()
+        .filter_map(|command| match command {
+            Command::Execute { sql, .. } => Some(sql),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        sent_sql,
+        ["SELECT TOP (1000) * FROM [reporting].[audit].[Line] WHERE [invoice_qty] = 3;"]
+    );
+}
+
+// A key with a column the set lacks would filter the target on a value that is not there; names
+// match whatever their case, as the server does; two keys to one table stay told apart.
+#[test]
+fn entries_need_every_key_column_and_keep_apart_keys_to_one_table() {
+    let (mut app, sent, events) = app_on_test_channels();
+    table_tab(&mut app, &sent, &events);
+    let key = |name: &str, pairs: &[(&str, &str)]| ForeignKey {
+        name: name.to_owned(),
+        table: "sales.Customer".to_owned(),
+        pairs: pairs
+            .iter()
+            .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
+            .collect(),
+    };
+    let tab = app.tabs.active();
+    tab.details = Some(Details::Ready(Box::new(TableDetails {
+        references: vec![
+            key("fk_a", &[("NAAM", "code")]),
+            key("fk_b", &[("qty", "site")]),
+            key("fk_partial", &[("naam", "code"), ("missing", "site")]),
+        ],
+        ..TableDetails::default()
+    })));
+    let slot = ResultsTab::Set(0);
+
+    let follows = follows_of(tab, slot, &tab.sets[0]);
+    let labels: Vec<_> = follows.grid.iter().map(|l| l.label.as_str()).collect();
+    assert_eq!(
+        labels,
+        [
+            "Go to referenced row: sales.Customer",
+            "Go to referenced row: sales.Customer (fk_b)"
+        ]
+    );
+    assert_eq!(follows.grid[0].cols, [0]);
+    assert_eq!(follows.grid[1].cols, [1]);
+
+    assert!(
+        follows_of(tab, ResultsTab::Plan, &tab.sets[0])
+            .grid
+            .is_empty()
+    );
+    tab.table = None;
+    assert!(follows_of(tab, slot, &tab.sets[0]).grid.is_empty());
+    tab.table = Some(TableQuery::new("reporting", "dbo", "Invoice"));
+    tab.details = Some(Details::Loading(1));
+    assert!(follows_of(tab, slot, &tab.sets[0]).grid.is_empty());
 }

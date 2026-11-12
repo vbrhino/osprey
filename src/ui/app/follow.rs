@@ -109,6 +109,7 @@ impl App {
                 false,
             ));
         }
+        // `open_table` shows a tab that already browses the table with its old chips: they are replaced.
         let filters = query.filters.clone();
         self.tabs.open_table(profile_id, query);
         if let Some(opened) = self.tabs.active().table.as_mut() {

@@ -2932,6 +2932,7 @@ fn a_composite_key_across_schemas_leads_to_the_one_row_it_points_at() {
         "CREATE TABLE fk_b.nav_child (x int not null, y int not null, \
          FOREIGN KEY (x, y) REFERENCES fk_a.nav_parent (a, b))",
         "INSERT fk_a.nav_parent VALUES (1, 1, N'one-one'), (1, 2, N'one-two'), (2, 1, N'two-one')",
+        "INSERT fk_b.nav_child VALUES (1, 2), (1, 2), (2, 1)",
     ] {
         let events = run_query(&worker, sql);
         assert!(
@@ -2943,6 +2944,13 @@ fn a_composite_key_across_schemas_leads_to_the_one_row_it_points_at() {
     let child = table_details(&worker, 1, LIVE_DATABASE, "fk_b", "nav_child").unwrap();
     let key = &child.references[0];
     assert_eq!(key.table, "fk_a.nav_parent");
+    assert_eq!(
+        key.pairs,
+        [
+            ("x".to_owned(), "a".to_owned()),
+            ("y".to_owned(), "b".to_owned())
+        ]
+    );
     let (schema, table) = key.table.split_once('.').unwrap();
     let mut query = TableQuery::new(LIVE_DATABASE, schema, table);
     for ((_, there), value) in key.pairs.iter().zip(["1", "2"]) {
@@ -2960,7 +2968,28 @@ fn a_composite_key_across_schemas_leads_to_the_one_row_it_points_at() {
     assert_eq!(rows.cell(0, 2), Some("one-two"));
 
     let parent = table_details(&worker, 2, LIVE_DATABASE, "fk_a", "nav_parent").unwrap();
-    assert_eq!(parent.referenced_by[0].table, "fk_b.nav_child");
+    let back = &parent.referenced_by[0];
+    assert_eq!(back.table, "fk_b.nav_child");
+    assert_eq!(
+        back.pairs,
+        [
+            ("a".to_owned(), "x".to_owned()),
+            ("b".to_owned(), "y".to_owned())
+        ]
+    );
+    let (schema, table) = back.table.split_once('.').unwrap();
+    let mut reverse = TableQuery::new(LIVE_DATABASE, schema, table);
+    for ((_, there), value) in back.pairs.iter().zip(["1", "2"]) {
+        reverse
+            .filters
+            .push(Filter::on_value(there, "int", Some(value), false));
+    }
+    let events = run_query(&worker, &reverse.sql().unwrap());
+    assert_eq!(
+        chunk_of(&events, 0).row_count(),
+        2,
+        "two child rows point at the parent (1, 2)"
+    );
     run_query(&worker, "DROP TABLE fk_b.nav_child");
     run_query(&worker, "DROP TABLE fk_a.nav_parent");
 }
