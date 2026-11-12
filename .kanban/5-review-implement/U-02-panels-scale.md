@@ -42,3 +42,4 @@ As a user who starts the app small and then maximises it, I want the panels and 
 - 2026-11-12 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-12 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-12 09:38 kanban-flow: implement on sonnet
+- 2026-11-12 09:48 kanban-flow: facets accept after 3 round(s) on opus; merged; functional review: overseer
