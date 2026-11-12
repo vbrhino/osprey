@@ -13,7 +13,6 @@ use crate::kv::protocol::KvCommand;
 use crate::sql::table_query::Filter;
 use crate::store::profiles::{Environment, Profile};
 use crate::ui::run_gate::{ConfirmDialog, ConfirmKind, Gate, decide};
-use crate::ui::tabs::TabSource;
 
 use super::now_ms;
 use super::{App, Asked, Pending, Question, ResultsTab};
@@ -435,11 +434,10 @@ impl App {
     /// again, because sorting the rows the server already trimmed would lie about the rest. A tab
     /// with no table has no query to order and sends nothing.
     pub(super) fn sort_table_tab(&mut self, column: &str) {
-        let Some(mut table) = self.tabs.active().table().cloned() else {
+        let Some(table) = self.tabs.active().table_mut() else {
             return;
         };
         table.cycle_order(column);
-        self.tabs.active().source = TabSource::Table(table);
         self.run_table_query();
     }
     /// `Filter on column` in a header's menu: a chip for that column with its type's default

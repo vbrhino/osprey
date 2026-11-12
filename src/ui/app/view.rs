@@ -611,12 +611,13 @@ impl App {
             }
             Some(FilterBarAction::Clear) => {
                 let tab = self.tabs.active();
-                if let Some(table) = tab.table_mut() {
-                    table.filters.clear();
-                }
-                if let Some(query) = tab.index_mut() {
-                    query.filters.clear();
-                    query.search.clear();
+                match &mut tab.source {
+                    TabSource::Table(table) => table.filters.clear(),
+                    TabSource::Index(query) => {
+                        query.filters.clear();
+                        query.search.clear();
+                    }
+                    TabSource::Free | TabSource::Key(_) => {}
                 }
                 self.run_tab_query();
             }
