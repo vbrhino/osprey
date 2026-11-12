@@ -51,3 +51,4 @@ As a developer, I want PRINT output and row counts, so that I see what a script 
 - 2026-11-12 10:40 kanban-flow: STOPPED for the overseer: merge conflict
 - 2026-11-12 overseer: merge conflict; steered to merge build.
 - 2026-11-12 11:10 kanban-flow: implement on sonnet
+- 2026-11-12 11:14 kanban-flow: facets accept after 1 round(s) on sonnet; merged; functional review: overseer
