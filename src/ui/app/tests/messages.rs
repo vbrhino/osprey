@@ -99,3 +99,23 @@ fn messages_of_another_query_are_dropped() {
     assert!(app.tabs.active().messages.is_empty());
     assert_eq!(app.tab, ResultsTab::Set(0));
 }
+
+// statistics of a query that runs in a tab off screen must land in that tab without switching the
+// results view of the tab the user is looking at.
+#[test]
+fn statistics_of_a_tab_off_screen_leave_the_results_view_alone() {
+    let (mut app, _sent, events) = app_on_test_channels();
+    let query_id = connected_query(&mut app, "SELECT 1");
+    app.tabs.add();
+    events
+        .send(Event::Messages {
+            query_id,
+            lines: vec![ENGLISH.to_owned()],
+        })
+        .unwrap();
+    app.drain_events();
+    assert_eq!(app.tab, ResultsTab::Set(0));
+    assert!(app.tabs.active().messages.is_empty());
+    app.tabs.select(0);
+    assert_eq!(app.tabs.active().messages, vec![ENGLISH.to_owned()]);
+}

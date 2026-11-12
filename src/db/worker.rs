@@ -1743,4 +1743,18 @@ mod tests {
             assert!(!loses_connection(&kept), "{kept}");
         }
     }
+
+    // A flipped bound or a missing byte count lets a chatty query grow the messages without limit,
+    // or drops a message that still fits: up to the limit exactly is kept, past it is dropped, and
+    // a later message that fits again is kept.
+    #[test]
+    fn info_messages_stop_at_the_byte_limit() {
+        let mut collected = Collected::default();
+        let head = "x".repeat(MESSAGES_LIMIT - 10);
+        collected.push_message(&head);
+        collected.push_message("eleven char");
+        collected.push_message("ten chars!");
+        collected.push_message("y");
+        assert_eq!(collected.messages, vec![head, "ten chars!".to_owned()]);
+    }
 }
