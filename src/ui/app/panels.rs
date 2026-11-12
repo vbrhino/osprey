@@ -132,10 +132,10 @@ impl App {
     /// under, running the command that shows a key of the kind the server reported for it.
     pub(super) fn open_key_tab(&mut self, profile_id: i64, key: &str) {
         let kind = self
-            .key_kinds
-            .get(&profile_id)
-            .and_then(|kinds| kinds.get(key))
-            .map_or("", String::as_str);
+            .link_mut(profile_id)
+            .and_then(|link| link.tree.keys_mut())
+            .and_then(|keys| keys.kind_of(key))
+            .unwrap_or("");
         let command = view_command(key, kind);
         self.tabs.open_key(profile_id, key);
         self.tabs.active().editor.set_text(command.clone());

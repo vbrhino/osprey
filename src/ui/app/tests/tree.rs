@@ -327,13 +327,13 @@ fn a_table_opened_in_a_tree_runs_on_the_connection_it_hangs_under() {
     );
     app.tabs.select(0);
 
-    app.apply_tree_action(TreeAction::Explorer {
+    app.apply_tree_action(TreeAction::Tree {
         profile_id: 88,
-        action: ExplorerAction::OpenTable {
+        ask: TreeAsk::Objects(ExplorerAction::OpenTable {
             database: "shop".to_owned(),
             schema: "dbo".to_owned(),
             name: "orders".to_owned(),
-        },
+        }),
     });
 
     assert_eq!(
@@ -443,14 +443,14 @@ fn expanding_a_node_asks_the_connection_its_tree_hangs_under() {
     );
     app.tabs.select(0);
 
-    app.apply_tree_action(TreeAction::Explorer {
+    app.apply_tree_action(TreeAction::Tree {
         profile_id: 91,
-        action: ExplorerAction::Send(Command::Explore {
+        ask: TreeAsk::Objects(ExplorerAction::Send(Command::Explore {
             request_id: 7,
             node: Node::Schemas {
                 database: "reporting".to_owned(),
             },
-        }),
+        })),
     });
 
     let asked = |sent: &Receiver<Command>| {
@@ -490,9 +490,9 @@ fn a_select_from_a_tree_is_typed_into_a_tab_of_that_connection() {
     );
     let sql = "SELECT TOP (1000) * FROM [shop].[dbo].[orders]";
 
-    app.apply_tree_action(TreeAction::Explorer {
+    app.apply_tree_action(TreeAction::Tree {
         profile_id: 92,
-        action: ExplorerAction::InsertSql(sql.to_owned()),
+        ask: TreeAsk::Objects(ExplorerAction::InsertSql(sql.to_owned())),
     });
 
     assert_eq!(
@@ -521,13 +521,13 @@ fn a_definition_answer_opens_a_tab_of_the_connection_it_was_asked_for() {
         "reporting",
     );
 
-    app.apply_tree_action(TreeAction::Explorer {
+    app.apply_tree_action(TreeAction::Tree {
         profile_id: 94,
-        action: ExplorerAction::ScriptDefinition {
+        ask: TreeAsk::Objects(ExplorerAction::ScriptDefinition {
             database: "shop".to_owned(),
             schema: "dbo".to_owned(),
             name: "orders".to_owned(),
-        },
+        }),
     });
     let request_id = sent_shop
         .try_iter()
@@ -661,15 +661,15 @@ fn a_star_clicked_in_a_tree_belongs_to_that_connection() {
     );
     app.tabs.select(0);
 
-    app.apply_tree_action(TreeAction::Explorer {
+    app.apply_tree_action(TreeAction::Tree {
         profile_id: 101,
-        action: ExplorerAction::ToggleFavorite {
+        ask: TreeAsk::Objects(ExplorerAction::ToggleFavorite {
             database: "reporting".to_owned(),
             table: TableRef {
                 schema: "dbo".to_owned(),
                 name: "orders".to_owned(),
             },
-        },
+        }),
     });
 
     let starred = |app: &App, profile_id: i64| {
@@ -705,12 +705,12 @@ fn the_confirm_writes_switch_of_a_tree_belongs_to_that_connection() {
     );
     app.tabs.select(0);
 
-    app.apply_tree_action(TreeAction::Explorer {
+    app.apply_tree_action(TreeAction::Tree {
         profile_id: 103,
-        action: ExplorerAction::SetConfirmWrites {
+        ask: TreeAsk::Objects(ExplorerAction::SetConfirmWrites {
             database: "reporting".to_owned(),
             on: true,
-        },
+        }),
     });
 
     let confirmed = |app: &App, profile_id: i64| {

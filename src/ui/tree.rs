@@ -1,10 +1,33 @@
 //! The tree of one connection: exactly the one its engine browses its data in.
 
+use std::collections::BTreeMap;
+
 use crate::db::protocol::Event;
 use crate::engine::{Kind, TreeKind};
-use crate::ui::explorer::Explorer;
-use crate::ui::index_tree::IndexTree;
-use crate::ui::key_tree::KeyTree;
+use crate::store::favorites::TableRef;
+use crate::ui::explorer::{Explorer, ExplorerAction};
+use crate::ui::index_tree::{IndexTree, IndexTreeAction};
+use crate::ui::key_tree::{KeyTree, KeyTreeAction};
+
+/// What a frame of a tree reads from the app.
+pub struct TreeCtx<'a> {
+    /// The database queries of this connection run in, drawn bold in an object tree.
+    pub current_db: Option<&'a str>,
+    /// The starred tables per database.
+    pub favorites: &'a BTreeMap<String, Vec<TableRef>>,
+    /// Per database, whether writes need a confirmation.
+    pub confirm_writes: &'a BTreeMap<String, bool>,
+}
+
+/// What a tree asks the app to do, in the vocabulary of its own engine.
+pub enum TreeAsk {
+    /// Asked by the object tree.
+    Objects(ExplorerAction),
+    /// Asked by the key tree.
+    Keys(KeyTreeAction),
+    /// Asked by the index tree.
+    Indices(IndexTreeAction),
+}
 
 /// The tree a link holds.
 pub enum Tree {
@@ -41,6 +64,35 @@ impl Tree {
             Tree::Objects(tree) => tree.apply(ev),
             Tree::Keys(tree) => tree.apply(ev),
             Tree::Indices(tree) => tree.apply(ev),
+        }
+    }
+
+    /// The databases an object tree has listed; empty on an engine without them.
+    pub fn databases(&self) -> Vec<String> {
+        match self {
+            Tree::Objects(tree) => tree.databases(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Draws the tree and returns everything the user set off in this frame.
+    pub fn show(&mut self, ui: &mut egui::Ui, ctx: &TreeCtx) -> Vec<TreeAsk> {
+        match self {
+            Tree::Objects(tree) => tree
+                .show(ui, ctx.current_db, ctx.favorites, ctx.confirm_writes)
+                .into_iter()
+                .map(TreeAsk::Objects)
+                .collect(),
+            Tree::Keys(tree) => tree.show(ui).into_iter().map(TreeAsk::Keys).collect(),
+            Tree::Indices(tree) => {
+                let mut asks: Vec<TreeAsk> = tree
+                    .request()
+                    .map(|command| TreeAsk::Indices(IndexTreeAction::Send(command)))
+                    .into_iter()
+                    .collect();
+                asks.extend(tree.show(ui).into_iter().map(TreeAsk::Indices));
+                asks
+            }
         }
     }
 

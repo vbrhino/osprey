@@ -31,12 +31,15 @@ use crate::ui::conn_tree::TreeAction;
 use crate::ui::explorer::ExplorerAction;
 use crate::ui::history::HistoryAction;
 use crate::ui::icons;
+use crate::ui::index_tree::IndexTreeAction;
+use crate::ui::key_tree::KeyTreeAction;
 use crate::ui::link::{Backend, HealthPoll};
 use crate::ui::profiles::{environment_color, profile_color};
 use crate::ui::run_gate::ConfirmKind;
 use crate::ui::session::{Session, Status};
 use crate::ui::settings::SettingsAction;
 use crate::ui::tree::Tree;
+use crate::ui::tree::TreeAsk;
 
 /// How wide a character is taken to be while sampling; the grid only has to agree with itself.
 const CHAR_WIDTH: f32 = 8.0;
