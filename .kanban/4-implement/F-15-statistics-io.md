@@ -45,3 +45,4 @@ As a developer, I want logical reads and CPU per table after a run, so that tuni
 - 2026-11-12 overseer: block accepted (tiberius drops info/done/extra errors); depends on T-13 (vendored patch); back to implement.
 - 2026-11-12 10:24 kanban-flow: implement on sonnet
 - 2026-11-12 10:33 kanban-flow: STOPPED for the overseer: merge conflict
+- 2026-11-12 overseer: T-13 landed; signatures added to architecture (Messages); steered to merge build.
