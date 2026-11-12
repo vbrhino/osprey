@@ -1,12 +1,13 @@
 //! The decision in front of every run, and the dialog it can open.
 
 use crate::engine::Kind;
+use crate::sql::batch::split_batches;
 
 /// Reason of an override on a script the gate lets through anyway.
 const NO_WRITE: &str = "no write detected";
 
-/// Lines of the script the dialog shows before it cuts the rest off.
-const SHOWN_LINES: usize = 10;
+/// Height of the script area, so a long script scrolls instead of growing the dialog off screen.
+const SCRIPT_HEIGHT: f32 = 260.0;
 
 /// Question of the single-use override on a read-only connection.
 const OVERRIDE_TITLE: &str = "Run with writes allowed?";
@@ -95,15 +96,25 @@ fn title(kind: ConfirmKind) -> &'static str {
     }
 }
 
-/// The first `count` lines of `sql`, with `…` standing for the lines left out.
-fn shown_lines(sql: &str, count: usize) -> String {
-    let mut rest = sql.lines();
-    let mut text = rest.by_ref().take(count).collect::<Vec<_>>().join("\n");
-    if rest.next().is_some() {
-        text.push('\n');
-        text.push('…');
-    }
-    text
+/// How much the script holds, so the user sees the size of what they approve.
+fn counts(sql: &str) -> String {
+    let lines = sql.lines().count();
+    let batches = split_batches(sql).len();
+    format!(
+        "{lines} {}, {batches} {}",
+        plural(lines, "line"),
+        plural(batches, "batch")
+    )
+}
+
+/// `noun` in the plural unless `count` is one; every noun here takes an `es` or `s` on the same rule.
+fn plural(count: usize, noun: &str) -> String {
+    let suffix = match (count, noun) {
+        (1, _) => "",
+        (_, "batch") => "es",
+        _ => "s",
+    };
+    format!("{noun}{suffix}")
 }
 
 /// The dialog a `Gate::Confirm` opens: which database, what it does, and what runs.
@@ -152,11 +163,12 @@ impl ConfirmDialog {
         ui.label(format!("Database: {}", self.database));
         ui.label(&self.reason);
         ui.separator();
-        ui.label(
-            egui::RichText::new(shown_lines(&self.sql, SHOWN_LINES))
-                .monospace()
-                .small(),
-        );
+        ui.label(counts(&self.sql));
+        egui::ScrollArea::both()
+            .max_height(SCRIPT_HEIGHT)
+            .show(ui, |ui| {
+                ui.label(egui::RichText::new(&self.sql).monospace().small());
+            });
         ui.add_space(8.0);
         let mut answer = None;
         ui.horizontal(|ui| {
@@ -380,30 +392,31 @@ mod tests {
         }
     }
 
-    // A long script has to fit on the screen, and the cut has to land exactly at SHOWN_LINES: an
-    // unconditional `…`, or one line too few, hides the statement the user is approving.
+    // The user must see every statement they approve, not the first screen of it: a write on line
+    // 40 hides behind a cut-off, and the counts tell how big the script is.
     #[test]
-    fn dialog_cuts_the_script_at_ten_lines() {
-        for (lines, cut) in [(SHOWN_LINES + 2, true), (SHOWN_LINES, false)] {
-            let ctx = egui::Context::default();
-            let mut dialog = ConfirmDialog::new(
-                script(lines),
-                "Sales".to_owned(),
-                ConfirmKind::Write,
-                "UPDATE is not allowed".to_owned(),
-            );
-            let drawn = drawn_text(&shown(&ctx, &mut dialog))
-                .into_iter()
-                .find(|text| text.contains("SELECT 1\n"))
-                .expect("the drawn script");
-            let last = format!("SELECT {}", lines.min(SHOWN_LINES));
-            assert!(drawn.contains(&last), "{drawn}");
-            assert_eq!(drawn.ends_with('\u{2026}'), cut, "{drawn}");
-            if lines > SHOWN_LINES {
-                let first_cut = format!("SELECT {}", SHOWN_LINES + 1);
-                assert!(!drawn.contains(&first_cut), "{drawn}");
-            }
-        }
+    fn dialog_shows_the_whole_script_and_its_counts() {
+        let ctx = egui::Context::default();
+        let mut text = script(2);
+        text.push_str("\nUPDATE a SET x = 1\n");
+        text.push_str(&script(36));
+        text.push_str("\nGO\nDELETE FROM b");
+        let mut dialog = ConfirmDialog::new(
+            text,
+            "Sales".to_owned(),
+            ConfirmKind::Write,
+            "UPDATE is not allowed".to_owned(),
+        );
+        let drawn = drawn_text(&shown(&ctx, &mut dialog));
+        let body = drawn
+            .iter()
+            .find(|text| text.contains("UPDATE a SET x = 1"))
+            .expect("the drawn script");
+        assert!(body.contains("DELETE FROM b"), "{body}");
+        assert!(
+            drawn.iter().any(|text| text == "41 lines, 2 batches"),
+            "{drawn:?}"
+        );
     }
 
     /// One frame of the dialog: its answer, and the output a backend would consume.
