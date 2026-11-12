@@ -103,6 +103,10 @@ impl Session {
             | Event::DefinitionFailed { .. }
             | Event::TableDetails { .. }
             | Event::TableDetailsFailed { .. }
+            | Event::ScriptSubject { .. }
+            | Event::ScriptSubjectFailed { .. }
+            | Event::Schema { .. }
+            | Event::SchemaFailed { .. }
             | Event::SearchHits { .. }
             | Event::SearchFailed { .. }
             | Event::Catalog { .. }

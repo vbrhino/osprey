@@ -61,6 +61,17 @@ pub enum Command {
         /// The table itself.
         table: String,
     },
+    /// Ask for what a script of one object is generated from, answered under `request_id`.
+    ScriptSubject {
+        /// Identifies this request so the UI can match its answer to the script it asked for.
+        request_id: u64,
+        /// The database the object lives in, named the way the server names it.
+        database: String,
+        /// The schema of the object.
+        schema: String,
+        /// The object itself.
+        object: String,
+    },
     /// Ask for every place a term occurs in the names, columns and definitions of one database,
     /// answered under `request_id`.
     Search {
@@ -73,6 +84,14 @@ pub enum Command {
     },
     /// Ask for every object and column of a database, for completion and quick search.
     LoadCatalog {
+        /// The database to read, named the way the server names it.
+        database: String,
+    },
+    /// Ask for every object of a database with the text schema compare sets side by side, answered
+    /// under `request_id`.
+    ReadSchema {
+        /// Identifies this request so the UI can match its answer to the side that asked.
+        request_id: u64,
         /// The database to read, named the way the server names it.
         database: String,
     },

@@ -4,7 +4,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::model::copy_as::{CopyAs, copy_as};
-use crate::model::export::{Format, export};
+use crate::model::export::{ExportOptions, Format, export, export_with};
 use crate::model::result::ResultSet;
 use crate::sql::batch::split_batches;
 use crate::sql::lex::{Token, TokenKind, tokenize};
@@ -34,6 +34,18 @@ pub(super) const EXPORT_TABLE: &str = "[dbo].[export]";
 pub(super) fn menu_label(icon: &str, word: &str) -> String {
     format!("{icon} {word} {}", icons::CARET_DOWN)
 }
+
+/// Checkbox of the export menu that starts CSV and TSV files with a UTF-8 byte order mark.
+pub(super) const OPTION_BOM: &str = "UTF-8 BOM";
+
+/// Checkbox of the export menu that keeps a spreadsheet from running `=…` cells as formulas.
+pub(super) const OPTION_FORMULA_GUARD: &str = "Guard formulas";
+
+/// Checkbox of the export menu that writes numbers, bits and binary unquoted in JSON and INSERT.
+pub(super) const OPTION_TYPED: &str = "Typed JSON/INSERT";
+
+/// Label of the export menu's text box for the CSV and TSV text of NULL.
+pub(super) const OPTION_NULL_TOKEN: &str = "NULL as";
 
 /// Height of the cell viewer before the user drags it.
 const CELL_VIEWER_HEIGHT: f32 = 180.0;
@@ -93,6 +105,15 @@ impl App {
                     asked_export = Some(format);
                 }
             }
+            ui.separator();
+            let options = &mut self.export_options;
+            ui.checkbox(&mut options.bom, OPTION_BOM);
+            ui.checkbox(&mut options.formula_guard, OPTION_FORMULA_GUARD);
+            ui.checkbox(&mut options.typed, OPTION_TYPED);
+            ui.horizontal(|ui| {
+                ui.label(OPTION_NULL_TOKEN);
+                ui.add(egui::TextEdit::singleline(&mut options.null_token).desired_width(60.0));
+            });
         });
         ui.menu_button(menu_label(icons::COPY, COPY), |ui| {
             for format in Format::ALL {
@@ -143,6 +164,7 @@ impl App {
         let order =
             order_of(tab, self.sorted_slot, self.filtered.as_ref(), self.tab).map(<[u32]>::to_vec);
         let table = insert_table(self.query_sql.as_deref().unwrap_or_default());
+        let options = self.export_options.clone();
         let sender = self.export_tx.clone();
         let ctx = ctx.clone();
         self.export = Some(Export::Running);
@@ -152,6 +174,7 @@ impl App {
                 order.as_deref(),
                 format,
                 &table,
+                &options,
                 &path,
             ));
             ctx.request_repaint();
@@ -294,20 +317,21 @@ fn text_of(bytes: Vec<u8>) -> String {
         .unwrap_or_else(|not_utf8| String::from_utf8_lossy(not_utf8.as_bytes()).into_owned())
 }
 
-/// Writes `set` to `path` in `format`, in the row order `order` and naming `table` in an `INSERT`:
+/// Writes `set` to `path` in `format` with `options`, in the row order `order` and naming `table` in an `INSERT`:
 /// what the export thread reports back, over the display rows it wrote.
 fn export_outcome(
     set: &ResultSet,
     order: Option<&[u32]>,
     format: Format,
     table: &str,
+    options: &ExportOptions,
     path: &Path,
 ) -> Export {
     let rows = display_rows(set, order);
     let written = std::fs::File::create(path)
         .map(std::io::BufWriter::new)
         .and_then(|mut file| {
-            export(set, None, order, format, table, &mut file)?;
+            export_with(set, None, order, format, table, options, &mut file)?;
             file.flush()
         });
     match written {

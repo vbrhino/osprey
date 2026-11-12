@@ -3,9 +3,10 @@
 use std::time::Duration;
 
 use crate::conn::config::DbKey;
-use crate::db::catalog::{CatalogObject, Node, SearchHit, TableDetails};
+use crate::db::catalog::{CatalogObject, Node, SchemaObject, SearchHit, TableDetails};
 use crate::engine::health::Health;
 use crate::model::result::{ColumnMeta, ResultSet};
+use crate::sql::script_as::ScriptSubject;
 
 /// Something that happened on the DB thread.
 #[derive(Debug)]
@@ -117,6 +118,34 @@ pub enum Event {
     },
     /// Asking for the details of one table failed.
     TableDetailsFailed {
+        /// Request this answers.
+        request_id: u64,
+        /// Message to show the user.
+        message: String,
+    },
+    /// What a script of one object is generated from.
+    ScriptSubject {
+        /// Request this answers.
+        request_id: u64,
+        /// The columns and keys of the object, or its parameters.
+        subject: Box<ScriptSubject>,
+    },
+    /// Asking for what a script is generated from failed.
+    ScriptSubjectFailed {
+        /// Request this answers.
+        request_id: u64,
+        /// Message to show the user.
+        message: String,
+    },
+    /// Every object of one database, for schema compare.
+    Schema {
+        /// Request this answers.
+        request_id: u64,
+        /// The objects, ordered by schema and name.
+        objects: Vec<SchemaObject>,
+    },
+    /// Reading the objects of one database for schema compare failed.
+    SchemaFailed {
         /// Request this answers.
         request_id: u64,
         /// Message to show the user.

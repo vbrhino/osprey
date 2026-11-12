@@ -2,17 +2,12 @@
 
 use std::collections::HashMap;
 
-use crate::engine::Kind;
-use crate::es::protocol::EsCommand;
-use crate::kv::protocol::KvCommand;
 use crate::store::profiles::Profile;
-use crate::ui::explorer::ExplorerAction;
 use crate::ui::icons;
-use crate::ui::index_tree::IndexTreeAction;
-use crate::ui::key_tree::KeyTreeAction;
 use crate::ui::link::Link;
 use crate::ui::profiles::{grouped, profile_color};
 use crate::ui::theme;
+use crate::ui::tree::{TreeAsk, TreeCtx};
 use egui::collapsing_header::CollapsingState;
 
 /// Hint of the box that narrows the panel down to the profiles it names.
@@ -68,40 +63,12 @@ pub enum TreeAction {
     Duplicate(i64),
     /// Remove this profile.
     Delete(i64),
-    /// What the object tree of this profile's connection asked for.
-    Explorer {
-        /// The profile whose connection the object tree belongs to.
+    /// What the tree of this profile's connection asked for.
+    Tree {
+        /// The profile whose connection the tree belongs to.
         profile_id: i64,
         /// What its tree asked for.
-        action: ExplorerAction,
-    },
-    /// Show this key of this profile's Redis connection.
-    OpenKey {
-        /// The profile whose connection the key belongs to.
-        profile_id: i64,
-        /// The key to show.
-        key: String,
-    },
-    /// Show this index of this profile's Elasticsearch connection.
-    OpenIndex {
-        /// The profile whose connection the index belongs to.
-        profile_id: i64,
-        /// The index or alias to show.
-        index: String,
-    },
-    /// What the index tree of this profile's Elasticsearch connection asked its thread to do.
-    Es {
-        /// The profile whose connection the index tree belongs to.
-        profile_id: i64,
-        /// The command its thread should run.
-        command: EsCommand,
-    },
-    /// What the key tree of this profile's Redis connection asked its thread to do.
-    Kv {
-        /// The profile whose connection the key tree belongs to.
-        profile_id: i64,
-        /// The command its thread should run.
-        command: KvCommand,
+        ask: TreeAsk,
     },
 }
 
@@ -203,48 +170,21 @@ fn show_profile(
         };
         let width = ui.available_width();
         ui.allocate_ui(egui::vec2(width, TREE_HEIGHT), |ui| {
-            if link.kind() == Kind::Elastic {
-                actions.extend(link.indices.request().map(|command| TreeAction::Es {
-                    profile_id: id,
-                    command,
-                }));
-                let asked = link.indices.show(ui);
-                actions.extend(asked.into_iter().map(|action| match action {
-                    IndexTreeAction::Send(command) => TreeAction::Es {
-                        profile_id: id,
-                        command,
-                    },
-                    IndexTreeAction::Open(index) => TreeAction::OpenIndex {
-                        profile_id: id,
-                        index,
-                    },
-                }));
-                return;
-            }
-            if !link.kind().caps().catalog {
-                let asked = link.keys.show(ui);
-                actions.extend(asked.into_iter().map(|action| match action {
-                    KeyTreeAction::Send(command) => TreeAction::Kv {
-                        profile_id: id,
-                        command,
-                    },
-                    KeyTreeAction::Open(key) => TreeAction::OpenKey {
-                        profile_id: id,
-                        key,
-                    },
-                }));
-                return;
-            }
             let Link {
-                explorer,
+                tree,
                 favorites,
                 confirm_writes,
                 ..
             } = link;
-            let asked = explorer.show(ui, current_db(id).as_deref(), favorites, confirm_writes);
-            actions.extend(asked.into_iter().map(|action| TreeAction::Explorer {
+            let current = current_db(id);
+            let ctx = TreeCtx {
+                current_db: current.as_deref(),
+                favorites,
+                confirm_writes,
+            };
+            actions.extend(tree.show(ui, &ctx).into_iter().map(|ask| TreeAction::Tree {
                 profile_id: id,
-                action,
+                ask,
             }));
         });
     });
@@ -367,13 +307,12 @@ mod tests {
     use crate::db::protocol::Command;
     use crate::db::worker::WorkerHandle;
     use crate::store::profiles::{Environment, Kind};
-    use crate::ui::explorer::Explorer;
-    use crate::ui::index_tree::IndexTree;
-    use crate::ui::key_tree::KeyTree;
+    use crate::ui::explorer::ExplorerAction;
     use crate::ui::link::Backend;
     use crate::ui::link::HealthPoll;
     use crate::ui::profiles::environment_color;
     use crate::ui::session::Session;
+    use crate::ui::tree::Tree;
 
     /// A saved profile in `folder`, pointing at a server nobody is on.
     fn profile(id: i64, folder: &str, name: &str, environment: Environment) -> Profile {
@@ -411,9 +350,7 @@ mod tests {
                 cancel: Arc::new(AtomicBool::new(false)),
             }),
             session: Session::default(),
-            explorer: Explorer::new(),
-            keys: KeyTree::new(),
-            indices: IndexTree::new(),
+            tree: Tree::new(Kind::Mssql),
             favorites: BTreeMap::new(),
             confirm_writes: BTreeMap::new(),
             catalog: HashMap::new(),
@@ -508,9 +445,9 @@ mod tests {
             self.actions
                 .iter()
                 .filter_map(|action| match action {
-                    TreeAction::Explorer {
+                    TreeAction::Tree {
                         profile_id,
-                        action: ExplorerAction::Send(Command::Explore { node, .. }),
+                        ask: TreeAsk::Objects(ExplorerAction::Send(Command::Explore { node, .. })),
                     } => Some((*profile_id, node.clone())),
                     _ => None,
                 })

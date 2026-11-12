@@ -21,6 +21,17 @@ pub enum Kind {
     Elastic,
 }
 
+/// The tree an engine browses its data in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TreeKind {
+    /// Databases, schemas and objects.
+    Objects,
+    /// Keys grouped into folders.
+    Keys,
+    /// Indices and aliases with their fields.
+    Indices,
+}
+
 /// What an engine answers yes to: a cap that is off is a question the app never asks it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Caps {
@@ -88,6 +99,15 @@ impl Kind {
                 catalog: false,
                 table_tabs: false,
             },
+        }
+    }
+
+    /// The tree this engine browses its data in.
+    pub fn tree(self) -> TreeKind {
+        match self {
+            Kind::Mssql => TreeKind::Objects,
+            Kind::Redis => TreeKind::Keys,
+            Kind::Elastic => TreeKind::Indices,
         }
     }
 

@@ -6,6 +6,7 @@ use crate::conn::config::DbKey;
 use crate::db::catalog::CatalogObject;
 use crate::db::protocol::Command;
 use crate::kv::reply::view_command;
+use crate::sql::script_as::{ScriptAs, ScriptSubject, script};
 use crate::sql::table_query::TableQuery;
 use crate::store::db::StoreError;
 use crate::store::favorites::TableRef;
@@ -100,6 +101,12 @@ impl App {
                 schema,
                 name,
             } => self.request_definition(profile_id, &database, &schema, &name),
+            ExplorerAction::ScriptAs {
+                database,
+                schema,
+                name,
+                kind,
+            } => self.request_script(profile_id, &database, &schema, &name, kind),
             ExplorerAction::SetConfirmWrites { database, on } => {
                 self.set_confirm_writes(profile_id, &database, on);
             }
@@ -125,10 +132,10 @@ impl App {
     /// under, running the command that shows a key of the kind the server reported for it.
     pub(super) fn open_key_tab(&mut self, profile_id: i64, key: &str) {
         let kind = self
-            .key_kinds
-            .get(&profile_id)
-            .and_then(|kinds| kinds.get(key))
-            .map_or("", String::as_str);
+            .link_mut(profile_id)
+            .and_then(|link| link.tree.keys_mut())
+            .and_then(|keys| keys.kind_of(key))
+            .unwrap_or("");
         let command = view_command(key, kind);
         self.tabs.open_key(profile_id, key);
         self.tabs.active().editor.set_text(command.clone());
@@ -349,6 +356,61 @@ impl App {
                 object: object.to_owned(),
             },
         );
+    }
+    /// Asks for what the `kind` script of an object is generated from; the answer opens the
+    /// script in a new tab.
+    pub(super) fn request_script(
+        &mut self,
+        profile_id: i64,
+        database: &str,
+        schema: &str,
+        object: &str,
+        kind: ScriptAs,
+    ) {
+        self.definition_id += 1;
+        self.definition_error = None;
+        self.script_request = Some((kind, database.to_owned()));
+        self.send_to(
+            profile_id,
+            Command::ScriptSubject {
+                request_id: self.definition_id,
+                database: database.to_owned(),
+                schema: schema.to_owned(),
+                object: object.to_owned(),
+            },
+        );
+    }
+    /// Opens the script the app asked for in a new tab of `profile_id` titled after it, or shows why
+    /// the object cannot have it; an answer to a request since replaced is dropped.
+    pub(super) fn show_script(
+        &mut self,
+        profile_id: i64,
+        request_id: u64,
+        subject: Result<ScriptSubject, String>,
+    ) {
+        if request_id != self.definition_id {
+            return;
+        }
+        let Some((kind, database)) = self.script_request.take() else {
+            return;
+        };
+        let script = subject.and_then(|subject| {
+            let name = match &subject {
+                ScriptSubject::Table { name, .. } | ScriptSubject::Routine { name, .. } => name,
+            };
+            let title = format!("{} {name}", kind.label());
+            script(kind, &database, &subject).map(|text| (title, text))
+        });
+        match script {
+            Ok((title, text)) => {
+                self.definition_error = None;
+                self.tabs.add_for(Some(profile_id));
+                let tab = self.tabs.active();
+                tab.title = title;
+                tab.editor.set_text(text);
+            }
+            Err(message) => self.definition_error = Some(message),
+        }
     }
     /// Shows the source of an object in a new tab of `profile_id`, titled after it, leaving the
     /// buffer the user was typing where it was.

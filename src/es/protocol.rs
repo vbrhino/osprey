@@ -109,6 +109,13 @@ pub enum EsCommand {
         /// The index or alias whose fields to list.
         index: String,
     },
+    /// Ask for the details of one index or alias, answered as the result sets of query `query_id`.
+    IndexDetails {
+        /// Identifies this query so the UI can match its sets.
+        query_id: u64,
+        /// The index or alias to describe.
+        index: String,
+    },
     /// Ask for the health of the cluster, answered with `Health` or `HealthFailed`.
     Health,
     /// Forget the cluster.

@@ -1,25 +1,43 @@
-//! Performance suite for the widgets that scale with data: the result grid, the key tree and the object tree.
+//! Performance suite for the widgets that scale with data (the result grid, the key tree, the object tree)
+//! and for the whole app frame: five connections streaming, a million rows idle, a 5 000 character editor.
+//! The app scenarios run on fake database threads and an in-memory store: no network, no file.
 //!
 //! `cargo run --release --example perf_frames`. It reports and never gates: a scenario whose p95 frame
 //! time is over its budget is marked `over`, the exit code stays 0. `PERF_RUNS` sets the frames per
 //! scenario, `PERF_ONLY=<name>` runs one scenario, `PERF_OUT=<file>` also appends the JSON lines to that
 //! file. A frame is one `Harness::step`; no GPU renders it.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::env;
 use std::error::Error;
 use std::fs::OpenOptions;
 use std::io::Write;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use egui_kittest::Harness;
+use egui_kittest::kittest::{NodeT, Queryable};
+use mssql_ui::ai::runner::AiHandle;
+use mssql_ui::conn::config::ConnConfig;
 use mssql_ui::db::catalog::{Item, Node, ObjectKind};
 use mssql_ui::db::protocol::{Command, Event};
+use mssql_ui::db::worker::WorkerHandle;
+use mssql_ui::es::worker::EsHandle;
 use mssql_ui::kv::protocol::KvCommand;
+use mssql_ui::kv::worker::KvHandle;
 use mssql_ui::model::result::{ColumnMeta, ResultSet};
+use mssql_ui::store::db::Store;
+use mssql_ui::store::profiles::{Environment, Kind, Profile};
+use mssql_ui::store::secrets::SecretError;
+use mssql_ui::ui::app::{App, Keychain};
 use mssql_ui::ui::explorer::{Explorer, ExplorerAction};
 use mssql_ui::ui::grid::{GridView, column_widths, show_grid};
 use mssql_ui::ui::key_tree::{KeyTree, KeyTreeAction};
+use mssql_ui::ui::theme;
 
 /// Rows of the wide grid.
 const WIDE_ROWS: usize = 100_000;
@@ -53,6 +71,24 @@ const SCHEMA: &str = "dbo";
 const BRANCH: &str = "Tables";
 /// Text a big cell repeats.
 const FILLER: &str = "lorem ipsum dolor sit amet ";
+/// Connections that stream at once in `app_stream_5_links`.
+const LINKS: usize = 5;
+/// Rows each streaming connection delivers per frame.
+const CHUNK_ROWS: usize = 2_000;
+/// Columns of a streamed or loaded result set.
+const APP_COLUMNS: usize = 8;
+/// Rows of the loaded set of `app_idle_1m`.
+const IDLE_ROWS: usize = 1_000_000;
+/// Rows per chunk while `app_idle_1m` loads its set.
+const IDLE_CHUNK_ROWS: usize = 10_000;
+/// Characters in the editor of `editor_type_5k` before the first measured keystroke.
+const EDITOR_CHARS: usize = 5_000;
+/// The query every app scenario runs.
+const QUERY: &str = "select 1";
+/// A line of the editor text.
+const EDITOR_LINE: &str = "select a, b, c from dbo.orders where id = 1\n";
+/// The p95 budget of an app frame, in milliseconds.
+const APP_BUDGET_MS: f64 = 16.0;
 
 /// One scenario: its name, the rows or keys it draws, its frames and its p95 budget in milliseconds.
 struct Scenario {
@@ -63,7 +99,7 @@ struct Scenario {
 }
 
 /// Every scenario, in run order.
-const SCENARIOS: [Scenario; 4] = [
+const SCENARIOS: [Scenario; 7] = [
     Scenario {
         name: "grid_wide_scroll",
         n: WIDE_ROWS,
@@ -87,6 +123,24 @@ const SCENARIOS: [Scenario; 4] = [
         n: TABLES,
         frames: 30,
         budget_ms: 4.0,
+    },
+    Scenario {
+        name: "app_stream_5_links",
+        n: LINKS * CHUNK_ROWS,
+        frames: 60,
+        budget_ms: APP_BUDGET_MS,
+    },
+    Scenario {
+        name: "app_idle_1m",
+        n: IDLE_ROWS,
+        frames: 60,
+        budget_ms: APP_BUDGET_MS,
+    },
+    Scenario {
+        name: "editor_type_5k",
+        n: EDITOR_CHARS,
+        frames: 60,
+        budget_ms: APP_BUDGET_MS,
     },
 ];
 
@@ -183,6 +237,9 @@ fn run(scenario: &Scenario, frames: usize) -> Result<Vec<Duration>, Box<dyn Erro
         "grid_big_cells" => grid_big_cells(scenario.n, BIG_COLUMNS, BIG_CELL_BYTES, frames),
         "key_tree_10k" => key_tree(scenario.n, frames),
         "explorer_10k" => explorer(scenario.n, frames),
+        "app_stream_5_links" => app_stream(LINKS, CHUNK_ROWS, frames),
+        "app_idle_1m" => app_idle(scenario.n, frames),
+        "editor_type_5k" => editor_type(scenario.n, frames),
         other => Err(format!("no runner for scenario `{other}`").into()),
     }
 }
@@ -361,6 +418,324 @@ fn explorer(tables: usize, frames: usize) -> Result<Vec<Duration>, Box<dyn Error
         Ok(timings)
     } else {
         Err("the first table is not on screen".into())
+    }
+}
+
+/// One fake database thread: what the app sent it and where it answers.
+struct Fake {
+    commands: Receiver<Command>,
+    events: Sender<Event>,
+    query: Option<u64>,
+    started: bool,
+}
+
+/// The fake threads the app has started, in the order it started them.
+type Fakes = Rc<RefCell<Vec<Fake>>>;
+
+/// The keychain stand-in's read: no profile has a password.
+fn no_password(_: i64) -> Result<Option<String>, SecretError> {
+    Ok(None)
+}
+
+/// The keychain stand-in's write: nothing is stored.
+fn drop_password(_: i64, _: &str) -> Result<(), SecretError> {
+    Ok(())
+}
+
+/// The keychain stand-in's delete: nothing is stored.
+fn forget_password(_: i64) -> Result<(), SecretError> {
+    Ok(())
+}
+
+/// The name of profile `index`.
+fn link_name(index: usize) -> String {
+    format!("Link {index}")
+}
+
+/// The app on an in-memory store holding `profiles` SQL Server profiles, every connection it opens on
+/// a fake thread of `Fakes`. Nothing leaves the process.
+fn fake_app(profiles: usize) -> Result<(Harness<'static, App>, Fakes), Box<dyn Error>> {
+    let store = Store::open_in_memory()?;
+    for index in 0..profiles {
+        store.save_profile(&Profile {
+            id: None,
+            folder: String::new(),
+            name: link_name(index),
+            environment: Environment::Test,
+            ai_local_only: false,
+            cfg: ConnConfig {
+                host: "example.test".to_owned(),
+                port: 14999,
+                user: "sa".to_owned(),
+                ..ConnConfig::default()
+            },
+            kind: Kind::Mssql,
+            color: None,
+        })?;
+    }
+    let fakes = Fakes::default();
+    let started = Rc::clone(&fakes);
+    let spawn_worker = Box::new(move || {
+        let (commands, sent) = mpsc::channel();
+        let (events, received) = mpsc::channel();
+        started.borrow_mut().push(Fake {
+            commands: sent,
+            events,
+            query: None,
+            started: false,
+        });
+        WorkerHandle {
+            commands,
+            events: received,
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    });
+    let spawn_kv = Box::new(|| {
+        let (commands, _) = mpsc::channel();
+        let (_, events) = mpsc::channel();
+        KvHandle {
+            commands,
+            events,
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    });
+    let spawn_es = Box::new(|| {
+        let (commands, _) = mpsc::channel();
+        let (_, events) = mpsc::channel();
+        EsHandle {
+            commands,
+            events,
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    });
+    let (commands, _) = mpsc::channel();
+    let (_, events) = mpsc::channel();
+    let keychain = Keychain {
+        password: no_password,
+        set_password: drop_password,
+        delete_password: forget_password,
+    };
+    let harness = Harness::builder()
+        .with_size(WINDOW)
+        .with_context_setup(theme::install)
+        .build_eframe(move |_| {
+            App::with_spawners(
+                spawn_worker,
+                spawn_kv,
+                spawn_es,
+                AiHandle { commands, events },
+                Some(store),
+                keychain,
+            )
+        });
+    Ok((harness, fakes))
+}
+
+/// Answers what the app asked its fake threads. With a `chunk`, every thread that runs a query
+/// also delivers that chunk of rows.
+fn serve(fakes: &Fakes, chunk: Option<&ResultSet>) -> Result<(), Box<dyn Error>> {
+    for fake in fakes.borrow_mut().iter_mut() {
+        for command in fake.commands.try_iter() {
+            match command {
+                Command::Connect(_) => fake.events.send(Event::Connected {
+                    server: "fake".to_owned(),
+                })?,
+                Command::Execute { query_id, .. } => {
+                    fake.query = Some(query_id);
+                    fake.started = false;
+                }
+                _ => {}
+            }
+        }
+        let (Some(query_id), Some(chunk)) = (fake.query, chunk) else {
+            continue;
+        };
+        if !fake.started {
+            fake.started = true;
+            fake.events.send(Event::ResultStarted {
+                query_id,
+                set_index: 0,
+                columns: columns_meta(APP_COLUMNS),
+            })?;
+        }
+        fake.events.send(Event::Rows {
+            query_id,
+            set_index: 0,
+            rows: chunk.clone(),
+        })?;
+    }
+    Ok(())
+}
+
+/// Steps `harness` `frames` times, answering the fake threads before each step.
+fn drive(
+    harness: &mut Harness<'_, App>,
+    fakes: &Fakes,
+    frames: usize,
+) -> Result<(), Box<dyn Error>> {
+    for _ in 0..frames {
+        serve(fakes, None)?;
+        harness.step();
+    }
+    Ok(())
+}
+
+/// Clicks the widget labelled `label`, then lets the fake threads answer.
+fn click_label(
+    harness: &mut Harness<'_, App>,
+    fakes: &Fakes,
+    label: &str,
+) -> Result<(), Box<dyn Error>> {
+    harness
+        .query_by_label(label)
+        .ok_or_else(|| format!("`{label}` is not on screen"))?
+        .click();
+    drive(harness, fakes, 3)
+}
+
+/// Clicks into the query editor of the open tab and types `text` there.
+fn type_in_editor(
+    harness: &mut Harness<'_, App>,
+    fakes: &Fakes,
+    text: &str,
+) -> Result<(), Box<dyn Error>> {
+    harness
+        .query_by_role(egui::accesskit::Role::MultilineTextInput)
+        .ok_or("the window shows no editor")?
+        .click();
+    drive(harness, fakes, 2)?;
+    harness.event(egui::Event::Text(text.to_owned()));
+    drive(harness, fakes, 2)
+}
+
+/// Opens the connection of profile `index`, runs [`QUERY`] on it and checks that its fake thread, the last started, has it.
+fn open_and_run(
+    harness: &mut Harness<'_, App>,
+    fakes: &Fakes,
+    index: usize,
+) -> Result<(), Box<dyn Error>> {
+    click_label(harness, fakes, &link_name(index))?;
+    type_in_editor(harness, fakes, QUERY)?;
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    drive(harness, fakes, 3)?;
+    match fakes.borrow().last() {
+        Some(Fake { query: Some(_), .. }) => Ok(()),
+        _ => Err(format!("connection {index} was never asked to run the query").into()),
+    }
+}
+
+/// The text of the labels and values the last frame showed.
+fn visible(harness: &Harness<'_, App>) -> Vec<String> {
+    harness
+        .root()
+        .children_recursive()
+        .flat_map(|node| {
+            let node = node.accesskit_node();
+            [node.label(), node.value()]
+        })
+        .flatten()
+        .collect()
+}
+
+/// A chunk of `rows` rows of [`APP_COLUMNS`] short cells.
+fn app_chunk(rows: usize) -> Result<ResultSet, Box<dyn Error>> {
+    wide_set(rows, APP_COLUMNS)
+}
+
+/// `links` connections, each streaming a chunk of `chunk_rows` rows per frame into the whole app frame.
+/// Fails when a connection never ran its query or the status line shows no rows.
+fn app_stream(
+    links: usize,
+    chunk_rows: usize,
+    frames: usize,
+) -> Result<Vec<Duration>, Box<dyn Error>> {
+    let (mut harness, fakes) = fake_app(links)?;
+    harness.run_steps(3);
+    // Bottom row first: an open connection unfolds its tree under its row and pushes the rows below it out of the window.
+    for index in (0..links).rev() {
+        open_and_run(&mut harness, &fakes, index)?;
+    }
+    let chunk = app_chunk(chunk_rows)?;
+    let mut timings = Vec::with_capacity(frames);
+    for _ in 0..frames {
+        serve(&fakes, Some(&chunk))?;
+        let started = Instant::now();
+        harness.step();
+        timings.push(started.elapsed());
+    }
+    harness.step();
+    if visible(&harness)
+        .iter()
+        .any(|shown| shown.contains(&format!("{}", chunk_rows * frames)))
+    {
+        Ok(timings)
+    } else {
+        Err("the active tab shows none of the streamed rows".into())
+    }
+}
+
+/// One connection holding a finished set of `rows` rows, drawn `frames` times while nothing happens.
+/// Fails when the status line does not show the row count.
+fn app_idle(rows: usize, frames: usize) -> Result<Vec<Duration>, Box<dyn Error>> {
+    let (mut harness, fakes) = fake_app(1)?;
+    harness.run_steps(3);
+    open_and_run(&mut harness, &fakes, 0)?;
+    let chunk = app_chunk(IDLE_CHUNK_ROWS)?;
+    for _ in 0..rows.div_ceil(IDLE_CHUNK_ROWS) {
+        serve(&fakes, Some(&chunk))?;
+        harness.step();
+    }
+    let query_id = fakes
+        .borrow()
+        .first()
+        .and_then(|fake| fake.query)
+        .ok_or("the connection has no query")?;
+    fakes.borrow()[0].events.send(Event::QueryDone {
+        query_id,
+        elapsed: Duration::ZERO,
+        total_rows: rows as u64,
+    })?;
+    drive(&mut harness, &fakes, 3)?;
+    let timings = time_frames(&mut harness, frames);
+    if visible(&harness)
+        .iter()
+        .any(|shown| shown.contains(&rows.to_string()))
+    {
+        Ok(timings)
+    } else {
+        Err("the status line does not show the loaded rows".into())
+    }
+}
+
+/// An editor holding `chars` characters, one more typed per frame.
+/// Fails when the editor does not hold the typed text.
+fn editor_type(chars: usize, frames: usize) -> Result<Vec<Duration>, Box<dyn Error>> {
+    let (mut harness, fakes) = fake_app(0)?;
+    harness.run_steps(3);
+    let text = EDITOR_LINE.repeat(chars / EDITOR_LINE.len() + 1);
+    type_in_editor(&mut harness, &fakes, &text[..chars])?;
+    let timings = (0..frames)
+        .map(|_| {
+            harness.event(egui::Event::Text("x".to_owned()));
+            let started = Instant::now();
+            harness.step();
+            started.elapsed()
+        })
+        .collect();
+    let held: usize = harness
+        .query_by_role(egui::accesskit::Role::MultilineTextInput)
+        .map(|editor| {
+            editor
+                .children()
+                .filter_map(|row| row.accesskit_node().value())
+                .map(|run| run.chars().count())
+                .sum()
+        })
+        .unwrap_or_default();
+    if held >= chars + frames {
+        Ok(timings)
+    } else {
+        Err(format!("the editor holds {held} characters, not {chars}").into())
     }
 }
 
@@ -545,12 +920,36 @@ mod tests {
                 ("grid_big_cells", 50, 30, 16.0),
                 ("key_tree_10k", 10_000, 30, 4.0),
                 ("explorer_10k", 10_000, 30, 4.0),
+                ("app_stream_5_links", 10_000, 60, 16.0),
+                ("app_idle_1m", 1_000_000, 60, 16.0),
+                ("editor_type_5k", 5_000, 60, 16.0),
             ]
         );
         assert_eq!(
             (WIDE_COLUMNS, BIG_COLUMNS, BIG_CELL_BYTES),
             (200, 4, 1_000_000)
         );
+    }
+
+    // a connection that never runs its query streams nothing, and the frame times are those of an idle app.
+    #[test]
+    fn the_stream_scenario_streams_into_every_connection() {
+        let timings = app_stream(3, 50, 4).unwrap();
+        assert_eq!(timings.len(), 4);
+    }
+
+    // a set that never finishes loading leaves the idle frame a loading frame, not an idle one.
+    #[test]
+    fn the_idle_scenario_holds_the_whole_set() {
+        let timings = app_idle(20_000, 3).unwrap();
+        assert_eq!(timings.len(), 3);
+    }
+
+    // a keystroke that misses the editor times an app that nobody types into.
+    #[test]
+    fn the_editor_scenario_types_into_the_editor() {
+        let timings = editor_type(300, 3).unwrap();
+        assert_eq!(timings.len(), 3);
     }
 
     // a scenario that times an empty tree must fail, not report fast frames.

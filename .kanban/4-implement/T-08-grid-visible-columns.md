@@ -45,3 +45,6 @@ As a user of tables with hundreds of columns, I want scrolling under 8 ms per fr
 - 2026-11-12 00:50 kanban-flow: implement on opus
 - 2026-11-12 00:52 kanban-flow: STOPPED for the overseer: implement ended rc=3 (no report)
 - 2026-11-12 overseer: back to implement after the night run stopped (weekly usage limit at ~01:00 made workers end without a report).
+- 2026-11-12 09:19 kanban-flow: implement on opus
+- 2026-11-12 09:31 kanban-flow: STOPPED for the overseer: merge conflict
+- 2026-11-12 overseer: merge conflict with build; steered: merge build and keep both sides.

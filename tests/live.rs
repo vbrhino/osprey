@@ -17,6 +17,8 @@ use mssql_ui::db::worker::{WorkerHandle, spawn};
 use mssql_ui::diag;
 use mssql_ui::engine::Kind;
 use mssql_ui::model::result::{ColumnMeta, ResultSet};
+use mssql_ui::sql::script_as::{ScriptAs, ScriptSubject, script};
+use mssql_ui::sql::table_query::{Filter, TableQuery};
 
 /// How long the server may take for one query, and how long it is given to stay silent.
 const QUERY_WITHIN: Duration = Duration::from_secs(30);
@@ -2911,4 +2913,327 @@ fn a_composite_key_keeps_every_pair_and_a_login_without_database_state_still_get
     drop(limited);
     run_query(&worker, &format!("DROP USER [{DETAILS_LOGIN}]"));
     drop_scratch_login(&worker, DETAILS_LOGIN);
+}
+
+// Following a key across schemas: the details name the schema of the table at the other end, and
+// the query built from them finds exactly the row both columns of the composite key point at.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn a_composite_key_across_schemas_leads_to_the_one_row_it_points_at() {
+    let worker = connected_worker();
+    create_live_database(&worker);
+    for sql in [
+        "IF OBJECT_ID('fk_b.nav_child') IS NOT NULL BEGIN DROP TABLE fk_b.nav_child END",
+        "IF OBJECT_ID('fk_a.nav_parent') IS NOT NULL BEGIN DROP TABLE fk_a.nav_parent END",
+        "IF SCHEMA_ID('fk_a') IS NULL BEGIN EXEC('CREATE SCHEMA fk_a') END",
+        "IF SCHEMA_ID('fk_b') IS NULL BEGIN EXEC('CREATE SCHEMA fk_b') END",
+        "CREATE TABLE fk_a.nav_parent (a int not null, b int not null, label nvarchar(20) not null, \
+         PRIMARY KEY (a, b))",
+        "CREATE TABLE fk_b.nav_child (x int not null, y int not null, \
+         FOREIGN KEY (x, y) REFERENCES fk_a.nav_parent (a, b))",
+        "INSERT fk_a.nav_parent VALUES (1, 1, N'one-one'), (1, 2, N'one-two'), (2, 1, N'two-one')",
+        "INSERT fk_b.nav_child VALUES (1, 2), (1, 2), (2, 1)",
+    ] {
+        let events = run_query(&worker, sql);
+        assert!(
+            matches!(events.last(), Some(Event::QueryDone { .. })),
+            "could not prepare {sql}: {events:?}"
+        );
+    }
+
+    let child = table_details(&worker, 1, LIVE_DATABASE, "fk_b", "nav_child").unwrap();
+    let key = &child.references[0];
+    assert_eq!(key.table, "fk_a.nav_parent");
+    assert_eq!(
+        key.pairs,
+        [
+            ("x".to_owned(), "a".to_owned()),
+            ("y".to_owned(), "b".to_owned())
+        ]
+    );
+    let (schema, table) = key.table.split_once('.').unwrap();
+    let mut query = TableQuery::new(LIVE_DATABASE, schema, table);
+    for ((_, there), value) in key.pairs.iter().zip(["1", "2"]) {
+        query
+            .filters
+            .push(Filter::on_value(there, "int", Some(value), false));
+    }
+    let events = run_query(&worker, &query.sql().unwrap());
+    let rows = chunk_of(&events, 0);
+    assert_eq!(
+        rows.row_count(),
+        1,
+        "both columns of the key narrow the rows"
+    );
+    assert_eq!(rows.cell(0, 2), Some("one-two"));
+
+    let parent = table_details(&worker, 2, LIVE_DATABASE, "fk_a", "nav_parent").unwrap();
+    let back = &parent.referenced_by[0];
+    assert_eq!(back.table, "fk_b.nav_child");
+    assert_eq!(
+        back.pairs,
+        [
+            ("a".to_owned(), "x".to_owned()),
+            ("b".to_owned(), "y".to_owned())
+        ]
+    );
+    let (schema, table) = back.table.split_once('.').unwrap();
+    let mut reverse = TableQuery::new(LIVE_DATABASE, schema, table);
+    for ((_, there), value) in back.pairs.iter().zip(["1", "2"]) {
+        reverse
+            .filters
+            .push(Filter::on_value(there, "int", Some(value), false));
+    }
+    let events = run_query(&worker, &reverse.sql().unwrap());
+    assert_eq!(
+        chunk_of(&events, 0).row_count(),
+        2,
+        "two child rows point at the parent (1, 2)"
+    );
+    run_query(&worker, "DROP TABLE fk_b.nav_child");
+    run_query(&worker, "DROP TABLE fk_a.nav_parent");
+}
+
+/// The databases the script test builds a table in and recreates it in.
+const SCRIPT_SOURCE: &str = "mssql_ui_live_script_src";
+const SCRIPT_COPY: &str = "mssql_ui_live_script_copy";
+
+/// The script `kind` of `[schema].[name]` in `database`, generated from what the server declares.
+fn script_of(
+    worker: &WorkerHandle,
+    request_id: u64,
+    kind: ScriptAs,
+    database: &str,
+    name: &str,
+) -> String {
+    let subject = script_subject(worker, request_id, database, name);
+    script(kind, database, &subject).unwrap()
+}
+
+/// What a script of `[dbo].[name]` in `database` is generated from.
+fn script_subject(
+    worker: &WorkerHandle,
+    request_id: u64,
+    database: &str,
+    name: &str,
+) -> ScriptSubject {
+    worker
+        .commands
+        .send(Command::ScriptSubject {
+            request_id,
+            database: database.to_owned(),
+            schema: "dbo".to_owned(),
+            object: name.to_owned(),
+        })
+        .unwrap();
+    match worker.events.recv_timeout(QUERY_WITHIN).unwrap() {
+        Event::ScriptSubject {
+            request_id: id,
+            subject,
+        } => {
+            assert_eq!(id, request_id, "answered under another request id");
+            *subject
+        }
+        other => panic!("expected ScriptSubject, got {other:?}"),
+    }
+}
+
+// A CREATE script that loses the key, a default, a foreign key or the identity is not a recreation
+// of the table; running the generated script on an empty database must give back the same table.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn create_script_recreates_a_table_on_an_empty_database() {
+    let worker = connected_worker();
+    for database in [SCRIPT_SOURCE, SCRIPT_COPY] {
+        for sql in [
+            format!(
+                "IF DB_ID('{database}') IS NOT NULL BEGIN \
+                 ALTER DATABASE {database} SET SINGLE_USER WITH ROLLBACK IMMEDIATE; \
+                 DROP DATABASE {database} END"
+            ),
+            format!("CREATE DATABASE {database}"),
+        ] {
+            let events = run_query(&worker, &sql);
+            assert!(
+                matches!(events.last(), Some(Event::QueryDone { .. })),
+                "{sql}: {events:?}"
+            );
+        }
+    }
+    use_database(&worker, SCRIPT_SOURCE);
+    for sql in [
+        "CREATE TABLE dbo.script_customer (\
+           id int IDENTITY(5,2) NOT NULL, \
+           name nvarchar(40) NOT NULL CONSTRAINT DF_script_customer_name DEFAULT (N'anon'), \
+           CONSTRAINT PK_script_customer PRIMARY KEY CLUSTERED (id))",
+        "CREATE TABLE dbo.script_order (\
+           id int IDENTITY(1,1) NOT NULL, \
+           customer_id int NULL, \
+           qty int NOT NULL, \
+           price decimal(18,2) NOT NULL, \
+           fixed nchar(10) NULL, wide varchar(max) NULL, raw varbinary(16) NULL, tm time(3) NULL, \
+           total AS (qty * price) PERSISTED, \
+           created datetime2(3) NOT NULL CONSTRAINT DF_script_order_created DEFAULT (sysutcdatetime()), \
+           CONSTRAINT PK_script_order PRIMARY KEY NONCLUSTERED (id), \
+           CONSTRAINT FK_script_order_customer FOREIGN KEY (customer_id) \
+             REFERENCES dbo.script_customer (id) ON DELETE SET NULL)",
+        "CREATE TABLE dbo.script_pair (a int NOT NULL, b int NOT NULL, \
+           CONSTRAINT PK_script_pair PRIMARY KEY (a, b))",
+        "CREATE TABLE dbo.script_pair_child (a int NOT NULL, b int NOT NULL, \
+           CONSTRAINT FK_script_pair_child FOREIGN KEY (a, b) REFERENCES dbo.script_pair (a, b) \
+           ON UPDATE CASCADE)",
+        "EXEC('CREATE PROCEDURE dbo.script_place @customer_id int, @note nvarchar(max) = NULL, \
+           @order_id int OUTPUT AS SELECT 1')",
+    ] {
+        let events = run_query(&worker, sql);
+        assert!(
+            matches!(events.last(), Some(Event::QueryDone { .. })),
+            "{sql}: {events:?}"
+        );
+    }
+
+    let customer = script_of(
+        &worker,
+        1,
+        ScriptAs::Create,
+        SCRIPT_SOURCE,
+        "script_customer",
+    );
+    let order = script_of(&worker, 2, ScriptAs::Create, SCRIPT_SOURCE, "script_order");
+    let pair = script_of(&worker, 7, ScriptAs::Create, SCRIPT_SOURCE, "script_pair");
+    let child = script_of(
+        &worker,
+        8,
+        ScriptAs::Create,
+        SCRIPT_SOURCE,
+        "script_pair_child",
+    );
+    use_database(&worker, SCRIPT_COPY);
+    for sql in [&customer, &order, &pair, &child] {
+        let events = run_query(&worker, sql);
+        assert!(
+            matches!(events.last(), Some(Event::QueryDone { .. })),
+            "{sql}: {events:?}"
+        );
+    }
+    for (id, name) in [
+        (3, "script_customer"),
+        (4, "script_order"),
+        (9, "script_pair"),
+        (10, "script_pair_child"),
+    ] {
+        assert_eq!(
+            script_subject(&worker, id, SCRIPT_COPY, name),
+            script_subject(&worker, id + 10, SCRIPT_SOURCE, name),
+            "{name} came back different"
+        );
+    }
+
+    // The round trip alone would pass if both sides lost the same thing.
+    let ScriptSubject::Table {
+        columns,
+        primary_key,
+        ..
+    } = script_subject(&worker, 20, SCRIPT_SOURCE, "script_customer")
+    else {
+        panic!("a table");
+    };
+    assert_eq!(columns[0].identity, Some(("5".to_owned(), "2".to_owned())));
+    assert_eq!(
+        columns[1].default,
+        Some(("DF_script_customer_name".to_owned(), "(N'anon')".to_owned()))
+    );
+    assert_eq!(
+        primary_key.map(|key| key.kind),
+        Some("CLUSTERED".to_owned())
+    );
+    let ScriptSubject::Table {
+        columns,
+        foreign_keys,
+        ..
+    } = script_subject(&worker, 21, SCRIPT_SOURCE, "script_order")
+    else {
+        panic!("a table");
+    };
+    let types: Vec<&str> = columns[4..8].iter().map(|c| c.type_name.as_str()).collect();
+    assert_eq!(
+        types,
+        ["nchar(10)", "varchar(max)", "varbinary(16)", "time(3)"]
+    );
+    assert_eq!(foreign_keys[0].on_delete, "SET_NULL");
+
+    let insert = script_of(&worker, 5, ScriptAs::Insert, SCRIPT_SOURCE, "script_order");
+    assert!(
+        insert.contains("([customer_id], [qty], [price], [fixed]"),
+        "{insert}"
+    );
+    assert!(
+        !insert.contains("[id]") && !insert.contains("[total]"),
+        "{insert}"
+    );
+    assert!(
+        !insert.contains("<id,") && !insert.contains("<total,"),
+        "{insert}"
+    );
+    let exec = script_of(&worker, 6, ScriptAs::Exec, SCRIPT_SOURCE, "script_place");
+    for part in [
+        "@customer_id = NULL, -- int",
+        "@note = NULL, -- nvarchar(max)",
+        "@order_id = NULL OUTPUT; -- int, output",
+    ] {
+        assert!(exec.contains(part), "{part}: {exec}");
+    }
+
+    use_database(&worker, "master");
+    for database in [SCRIPT_SOURCE, SCRIPT_COPY] {
+        run_query(&worker, &format!("DROP DATABASE {database}"));
+    }
+}
+
+// Schema compare reads the source of a view and the column lines of a table in one query: a
+// STRING_AGG over 8 000 bytes fails unless cast to max, and a table must carry its column types.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn schema_read_returns_view_source_and_table_columns() {
+    let worker = connected_worker();
+    create_live_database(&worker);
+    create_live_view(&worker);
+    let wide: Vec<String> = (0..300)
+        .map(|n| format!("c_{n:03}_with_a_long_name_to_pass_8000_bytes int null"))
+        .collect();
+    for sql in [
+        "IF OBJECT_ID('dbo.wide') IS NOT NULL BEGIN DROP TABLE dbo.wide END".to_owned(),
+        format!("CREATE TABLE dbo.wide ({})", wide.join(", ")),
+    ] {
+        let events = run_query(&worker, &sql);
+        assert!(
+            matches!(events.last(), Some(Event::QueryDone { .. })),
+            "dbo.wide could not be prepared: {events:?}"
+        );
+    }
+
+    worker
+        .commands
+        .send(Command::ReadSchema {
+            request_id: 9,
+            database: LIVE_DATABASE.to_owned(),
+        })
+        .unwrap();
+    let event = worker.events.recv_timeout(QUERY_WITHIN).unwrap();
+
+    let Event::Schema {
+        request_id,
+        objects,
+    } = event
+    else {
+        panic!("the schema was not read: {event:?}");
+    };
+    assert_eq!(request_id, 9);
+    let find = |name: &str| objects.iter().find(|object| object.name == name).unwrap();
+    assert!(find("v").text.contains("FROM dbo.t"));
+    assert_eq!(
+        find("t").text,
+        "[id] INT NOT NULL\n[name] NVARCHAR(50) NULL"
+    );
+    assert_eq!(find("wide").text.lines().count(), 300);
 }

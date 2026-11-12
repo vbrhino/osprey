@@ -13,6 +13,7 @@ use std::io::Write;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
+use mssql_ui::db::catalog::{CatalogObject, Item, ObjectKind};
 use mssql_ui::db::protocol::Batcher;
 use mssql_ui::kv::reply::shape;
 use mssql_ui::model::cell::write_cell;
@@ -20,6 +21,7 @@ use mssql_ui::model::export::{Format, export};
 use mssql_ui::model::filter::filter_rows;
 use mssql_ui::model::result::{ColumnMeta, ResultSet};
 use mssql_ui::model::sort::{ValueKind, sort_order};
+use mssql_ui::ui::complete::complete;
 use redis::Value;
 use tiberius::ColumnData;
 
@@ -31,6 +33,12 @@ const COLUMNS: usize = 10;
 const MAX_ROWS: usize = 2_000;
 /// Age of a chunk's first row after which an incomplete chunk ships.
 const MAX_AGE: Duration = Duration::from_millis(50);
+/// Objects of the completion catalog.
+const CATALOG_OBJECTS: usize = 20_000;
+/// Columns per catalog object.
+const CATALOG_COLUMNS: usize = 12;
+/// Candidates the completion scenario asks for.
+const COMPLETE_LIMIT: usize = 50;
 /// Elements of the KV reply.
 const KV_ITEMS: usize = 100_000;
 /// Seed of the data generator.
@@ -65,57 +73,72 @@ const FILTER_NEEDLE: &str = "éa";
 /// Column the text sort uses.
 const TEXT_COL: usize = 5;
 
-/// One scenario: its name, the rows it handles and its budget in milliseconds.
+/// One scenario: its name, the rows it handles, its budget in milliseconds and the statistic held to it.
 struct Scenario {
     name: &'static str,
     n: usize,
     budget_ms: f64,
     big: bool,
+    gate_p95: bool,
 }
 
 /// Every scenario, in run order; `ingest_1m` first, because it builds the set the others reuse.
-const SCENARIOS: [Scenario; 7] = [
+const SCENARIOS: [Scenario; 8] = [
     Scenario {
         name: "ingest_1m",
         n: ROWS,
         budget_ms: 1_000.0,
         big: true,
+        gate_p95: false,
     },
     Scenario {
         name: "sort_number_1m",
         n: ROWS,
         budget_ms: 1_000.0,
         big: true,
+        gate_p95: false,
     },
     Scenario {
         name: "sort_text_1m",
         n: ROWS,
         budget_ms: 1_000.0,
         big: true,
+        gate_p95: false,
     },
     Scenario {
         name: "filter_text_1m",
         n: ROWS,
         budget_ms: 1_000.0,
         big: true,
+        gate_p95: false,
     },
     Scenario {
         name: "export_csv_1m",
         n: ROWS,
         budget_ms: 1_500.0,
         big: true,
+        gate_p95: false,
     },
     Scenario {
         name: "clone_set_1m",
         n: ROWS,
         budget_ms: 2.0,
         big: true,
+        gate_p95: false,
     },
     Scenario {
         name: "kv_shape_100k",
         n: KV_ITEMS,
         budget_ms: 100.0,
         big: false,
+        gate_p95: false,
+    },
+    Scenario {
+        name: "complete_20k",
+        n: CATALOG_OBJECTS,
+        budget_ms: 1.5,
+        big: false,
+        gate_p95: true,
     },
 ];
 
@@ -183,9 +206,14 @@ fn runs_for(scenario: &Scenario, runs_override: Option<usize>) -> usize {
     runs_override.unwrap_or(if scenario.big { BIG_RUNS } else { SMALL_RUNS })
 }
 
-/// Whether the median of `stats` exceeds the budget of `scenario`.
+/// Whether the gated statistic of `stats` (p95 or median) exceeds the budget of `scenario`.
 fn is_over(stats: &Stats, scenario: &Scenario) -> bool {
-    stats.median_ms > scenario.budget_ms
+    let gated = if scenario.gate_p95 {
+        stats.p95_ms
+    } else {
+        stats.median_ms
+    };
+    gated > scenario.budget_ms
 }
 
 /// Times `scenario` over `runs` runs; the 1M set is built once into `set` and reused by later scenarios.
@@ -208,6 +236,9 @@ fn run(
         );
         let (timings, _) = measure(runs, || Ok(shape(&args, &reply)))?;
         return Ok(summarize(timings));
+    }
+    if scenario.name == "complete_20k" {
+        return complete_20k(runs);
     }
     if set.is_none() {
         *set = Some(ingest(ROWS)?);
@@ -250,6 +281,42 @@ fn run(
         "clone_set_1m" => measure(runs, || Ok(rs.clone()))?.0,
         other => return Err(format!("no runner for scenario `{other}`").into()),
     };
+    Ok(summarize(timings))
+}
+
+/// Completion over a 20 000-object catalog: a keyword tail, a table tail and a column tail, each timed per call.
+fn complete_20k(runs: usize) -> Result<Stats, Box<dyn Error>> {
+    let columns: Vec<Item> = (0..CATALOG_COLUMNS)
+        .map(|i| Item {
+            name: format!("col_{i}"),
+            detail: "int".into(),
+        })
+        .collect();
+    let catalog: Vec<CatalogObject> = (0..CATALOG_OBJECTS)
+        .map(|i| CatalogObject {
+            schema: format!("s{}", i % 8),
+            name: format!("Obj_{i}"),
+            kind: ObjectKind::Table,
+            columns: columns.clone(),
+        })
+        .collect();
+    let tails = [
+        ("SEL", "SELECT"),
+        ("SELECT * FROM obj", "s0.Obj_0"),
+        ("SELECT * FROM Obj_7 o WHERE o.col", "col_0"),
+    ];
+    let mut timings = Vec::with_capacity(runs * tails.len());
+    for (tail, first) in tails {
+        let cursor = tail.chars().count();
+        for _ in 0..runs {
+            let started = Instant::now();
+            let (_, got) = black_box(complete(tail, cursor, &catalog, COMPLETE_LIMIT));
+            timings.push(started.elapsed());
+            if got.first().map(|c| c.label.as_str()) != Some(first) {
+                return Err(format!("completion of `{tail}` does not start at `{first}`").into());
+            }
+        }
+    }
     Ok(summarize(timings))
 }
 
@@ -507,5 +574,24 @@ mod tests {
             max_ms: 0.0,
         };
         assert!(is_over(&above, &SCENARIOS[6]));
+    }
+
+    // a p95 regression with a healthy median slips through when `complete_20k` is gated on the median.
+    #[test]
+    fn complete_20k_is_gated_on_p95() {
+        let scenario = &SCENARIOS[7];
+        assert_eq!(scenario.name, "complete_20k");
+        let slow_tail = Stats {
+            median_ms: 0.5,
+            p95_ms: 1.6,
+            max_ms: 2.0,
+        };
+        assert!(is_over(&slow_tail, scenario));
+        let fast_tail = Stats {
+            median_ms: 1.4,
+            p95_ms: 1.5,
+            max_ms: 3.0,
+        };
+        assert!(!is_over(&fast_tail, scenario));
     }
 }

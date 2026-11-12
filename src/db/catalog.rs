@@ -1,6 +1,9 @@
 //! The catalog queries: the children of a node in the object tree, the source of one object, and the
 //! completion catalog of a whole database.
 
+use crate::sql::script_as::{
+    ScriptColumn, ScriptForeignKey, ScriptKey, ScriptParameter, ScriptSubject,
+};
 use tiberius::{Client, Row, ToSql};
 use tokio::net::TcpStream;
 use tokio_util::compat::Compat;
@@ -511,6 +514,64 @@ fn required(row: &Row, column: usize) -> Result<&str, String> {
         .ok_or_else(|| format!("the catalog query found no value in column {column}"))
 }
 
+/// One object of a database as schema compare reads it: the source of a view, procedure or function,
+/// the lines of the columns of a table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SchemaObject {
+    /// Schema the object belongs to.
+    pub schema: String,
+    /// Name of the object as the server names it.
+    pub name: String,
+    /// Which kind of object this is.
+    pub kind: ObjectKind,
+    /// What is compared: the source of a module, one line per column (name, type, nullability) of a
+    /// table; empty for an object whose source the server does not keep.
+    pub text: String,
+}
+
+/// One row per object of `database` (schema, object, `sys.objects` type code, text) for every kind the
+/// explorer lists, ordered by schema and object.
+pub fn schema_query(database: &str) -> String {
+    let db = quote_ident(database);
+    let codes = type_codes_in(&KINDS);
+    format!(
+        "SELECT s.name, o.name, o.type, \
+         CASE WHEN o.type = 'U' THEN cols.lines ELSE m.definition END \
+         FROM {db}.sys.objects o \
+         JOIN {db}.sys.schemas s ON s.schema_id = o.schema_id \
+         LEFT JOIN {db}.sys.sql_modules m ON m.object_id = o.object_id \
+         OUTER APPLY (SELECT STRING_AGG(CAST(QUOTENAME(c.name) + N' ' \
+                      + UPPER({COLUMN_DETAIL}) AS nvarchar(max)), CHAR(10)) \
+                      WITHIN GROUP (ORDER BY c.column_id) AS lines \
+                      FROM {db}.sys.columns c \
+                      JOIN {db}.sys.types t ON t.user_type_id = c.user_type_id \
+                      WHERE c.object_id = o.object_id AND o.type = 'U') cols \
+         WHERE o.type IN ({codes}) \
+         ORDER BY s.name, o.name"
+    )
+}
+
+/// Every object of `database` on `client` with the text schema compare sets side by side.
+pub async fn schema(
+    client: &mut Client<Compat<TcpStream>>,
+    database: &str,
+) -> Result<Vec<SchemaObject>, String> {
+    let sql = schema_query(database);
+    let rows = first_result(client, &sql, &[]).await?;
+
+    rows.iter()
+        .map(|row| {
+            let code = required(row, 2)?.trim();
+            Ok(SchemaObject {
+                schema: required(row, 0)?.to_owned(),
+                name: required(row, 1)?.to_owned(),
+                kind: kind_for_code(code).ok_or_else(|| format!("unknown object type: {code}"))?,
+                text: text(row, 3)?,
+            })
+        })
+        .collect()
+}
+
 /// One column of a table as the details view lists it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DetailColumn {
@@ -851,6 +912,233 @@ fn fold_foreign_keys(rows: Vec<(String, String, String, String)>) -> Vec<Foreign
         }
     }
     keys
+}
+
+/// A type as a `CREATE TABLE` writes it, from the `sys.types` row `t` and the `sys.columns`-shaped
+/// row `c` (a column or a parameter): length, precision and scale included, nullability left out.
+fn type_expression(t: &str, c: &str) -> String {
+    format!(
+        "CAST({t}.name \
+        + CASE \
+            WHEN {t}.name IN ('char', 'varchar', 'binary', 'varbinary') THEN \
+                CASE WHEN {c}.max_length = -1 THEN '(max)' \
+                     ELSE '(' + CAST({c}.max_length AS varchar(11)) + ')' END \
+            WHEN {t}.name IN ('nchar', 'nvarchar') THEN \
+                CASE WHEN {c}.max_length = -1 THEN '(max)' \
+                     ELSE '(' + CAST({c}.max_length / 2 AS varchar(11)) + ')' END \
+            WHEN {t}.name IN ('decimal', 'numeric') THEN \
+                '(' + CAST({c}.precision AS varchar(11)) + ',' + CAST({c}.scale AS varchar(11)) + ')' \
+            WHEN {t}.name IN ('datetime2', 'time', 'datetimeoffset') THEN \
+                '(' + CAST({c}.scale AS varchar(11)) + ')' \
+            ELSE '' \
+        END AS nvarchar(max))"
+    )
+}
+
+/// The `sys.objects` type code of the object in `@P1`; no row for an unknown name.
+fn script_kind_query(database: &str) -> String {
+    let db = quote_ident(database);
+    format!("SELECT RTRIM(o.type) FROM {db}.sys.objects o WHERE o.object_id = OBJECT_ID(@P1)")
+}
+
+/// One row per column of the object in `@P1`, in declared order: name, type, nullable (`1` or `0`),
+/// identity seed and increment, computed expression, persisted flag, default constraint and its
+/// expression. A part the column does not have is NULL.
+fn script_columns_query(database: &str) -> String {
+    let db = quote_ident(database);
+    let type_name = type_expression("t", "c");
+    format!(
+        "SELECT c.name, {type_name}, CAST(c.is_nullable AS nvarchar(1)), \
+         CAST(ic.seed_value AS nvarchar(40)), CAST(ic.increment_value AS nvarchar(40)), \
+         cc.definition, CAST(cc.is_persisted AS nvarchar(1)), dc.name, dc.definition \
+         FROM {db}.sys.columns c \
+         JOIN {db}.sys.types t ON t.user_type_id = c.user_type_id \
+         LEFT JOIN {db}.sys.identity_columns ic \
+              ON ic.object_id = c.object_id AND ic.column_id = c.column_id \
+         LEFT JOIN {db}.sys.computed_columns cc \
+              ON cc.object_id = c.object_id AND cc.column_id = c.column_id \
+         LEFT JOIN {db}.sys.default_constraints dc \
+              ON dc.parent_object_id = c.object_id AND dc.parent_column_id = c.column_id \
+         WHERE c.object_id = OBJECT_ID(@P1) \
+         ORDER BY c.column_id"
+    )
+}
+
+/// One row per key column of the primary key of the object in `@P1`: constraint, index kind, column.
+fn script_primary_key_query(database: &str) -> String {
+    let db = quote_ident(database);
+    format!(
+        "SELECT i.name, i.type_desc, c.name \
+         FROM {db}.sys.indexes i \
+         JOIN {db}.sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id \
+         JOIN {db}.sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id \
+         WHERE i.object_id = OBJECT_ID(@P1) AND i.is_primary_key = 1 \
+         ORDER BY ic.key_ordinal"
+    )
+}
+
+/// One row per column pair of the foreign keys of the object in `@P1`: constraint, referenced schema,
+/// referenced table, column here, column there, delete action, update action.
+fn script_foreign_keys_query(database: &str) -> String {
+    let db = quote_ident(database);
+    format!(
+        "SELECT fk.name, os.name, o.name, hc.name, tc.name, \
+         fk.delete_referential_action_desc, fk.update_referential_action_desc \
+         FROM {db}.sys.foreign_keys fk \
+         JOIN {db}.sys.foreign_key_columns fkc ON fkc.constraint_object_id = fk.object_id \
+         JOIN {db}.sys.columns hc ON hc.object_id = fkc.parent_object_id \
+              AND hc.column_id = fkc.parent_column_id \
+         JOIN {db}.sys.columns tc ON tc.object_id = fkc.referenced_object_id \
+              AND tc.column_id = fkc.referenced_column_id \
+         JOIN {db}.sys.objects o ON o.object_id = fkc.referenced_object_id \
+         JOIN {db}.sys.schemas os ON os.schema_id = o.schema_id \
+         WHERE fkc.parent_object_id = OBJECT_ID(@P1) \
+         ORDER BY fk.name, fkc.constraint_column_id"
+    )
+}
+
+/// One row per parameter of the procedure in `@P1`, in declared order: name, type, output flag,
+/// default flag (each `1` or `0`).
+fn script_parameters_query(database: &str) -> String {
+    let db = quote_ident(database);
+    let type_name = type_expression("t", "p");
+    format!(
+        "SELECT p.name, {type_name}, CAST(p.is_output AS nvarchar(1)), \
+         CAST(p.has_default_value AS nvarchar(1)) \
+         FROM {db}.sys.parameters p \
+         JOIN {db}.sys.types t ON t.user_type_id = p.user_type_id \
+         WHERE p.object_id = OBJECT_ID(@P1) AND p.parameter_id > 0 \
+         ORDER BY p.parameter_id"
+    )
+}
+
+/// What a script of `[schema].[object]` is generated from, read from `client`: the columns and keys
+/// of a table or view, the parameters of a procedure. `not found` for an unknown name, `no script`
+/// for a kind of object no script covers.
+pub async fn script_subject(
+    client: &mut Client<Compat<TcpStream>>,
+    database: &str,
+    schema: &str,
+    object: &str,
+) -> Result<ScriptSubject, String> {
+    let name = vec![object_name(database, schema, object)];
+    let kind = first_result(client, &script_kind_query(database), &name).await?;
+    let code = kind
+        .first()
+        .map(|row| text(row, 0))
+        .transpose()?
+        .ok_or_else(|| format!("not found: {}", qualified(schema, object)))?;
+
+    match code.as_str() {
+        "U" | "V" => Ok(ScriptSubject::Table {
+            schema: schema.to_owned(),
+            name: object.to_owned(),
+            is_table: code == "U",
+            columns: script_columns(client, database, &name).await?,
+            primary_key: script_primary_key(client, database, &name).await?,
+            foreign_keys: script_foreign_keys(client, database, &name).await?,
+        }),
+        "P" | "PC" => {
+            let mut parameters = Vec::new();
+            for row in &first_result(client, &script_parameters_query(database), &name).await? {
+                parameters.push(ScriptParameter {
+                    name: text(row, 0)?,
+                    type_name: text(row, 1)?,
+                    output: text(row, 2)? == "1",
+                    has_default: text(row, 3)? == "1",
+                });
+            }
+            Ok(ScriptSubject::Routine {
+                schema: schema.to_owned(),
+                name: object.to_owned(),
+                parameters,
+            })
+        }
+        _ => Err(format!("no script: {}", qualified(schema, object))),
+    }
+}
+
+/// The columns of the object in `name`, with identity, computed expression and default.
+async fn script_columns(
+    client: &mut Client<Compat<TcpStream>>,
+    database: &str,
+    name: &[String],
+) -> Result<Vec<ScriptColumn>, String> {
+    let mut columns = Vec::new();
+    for row in &first_result(client, &script_columns_query(database), name).await? {
+        let identity = match text_opt(row, 3)? {
+            Some(seed) => Some((seed, text(row, 4)?)),
+            None => None,
+        };
+        let computed = match text_opt(row, 5)? {
+            Some(expression) => Some((expression, text(row, 6)? == "1")),
+            None => None,
+        };
+        let default = match text_opt(row, 7)? {
+            Some(constraint) => Some((constraint, text(row, 8)?)),
+            None => None,
+        };
+        columns.push(ScriptColumn {
+            name: text(row, 0)?,
+            type_name: text(row, 1)?,
+            nullable: text(row, 2)? == "1",
+            identity,
+            computed,
+            default,
+        });
+    }
+    Ok(columns)
+}
+
+/// The primary key of the object in `name`, when it has one.
+async fn script_primary_key(
+    client: &mut Client<Compat<TcpStream>>,
+    database: &str,
+    name: &[String],
+) -> Result<Option<ScriptKey>, String> {
+    let mut key: Option<ScriptKey> = None;
+    for row in &first_result(client, &script_primary_key_query(database), name).await? {
+        let column = text(row, 2)?;
+        match key.as_mut() {
+            Some(key) => key.columns.push(column),
+            None => {
+                key = Some(ScriptKey {
+                    name: text(row, 0)?,
+                    kind: text(row, 1)?,
+                    columns: vec![column],
+                });
+            }
+        }
+    }
+    Ok(key)
+}
+
+/// The foreign keys of the object in `name`, a composite key folded onto one value.
+async fn script_foreign_keys(
+    client: &mut Client<Compat<TcpStream>>,
+    database: &str,
+    name: &[String],
+) -> Result<Vec<ScriptForeignKey>, String> {
+    let mut keys: Vec<ScriptForeignKey> = Vec::new();
+    for row in &first_result(client, &script_foreign_keys_query(database), name).await? {
+        let (constraint, here, there) = (text(row, 0)?, text(row, 3)?, text(row, 4)?);
+        match keys.last_mut() {
+            Some(last) if last.name == constraint => {
+                last.columns.push(here);
+                last.ref_columns.push(there);
+            }
+            _ => keys.push(ScriptForeignKey {
+                name: constraint,
+                columns: vec![here],
+                ref_schema: text(row, 1)?,
+                ref_table: text(row, 2)?,
+                ref_columns: vec![there],
+                on_delete: text(row, 5)?,
+                on_update: text(row, 6)?,
+            }),
+        }
+    }
+    Ok(keys)
 }
 
 #[cfg(test)]

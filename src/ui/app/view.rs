@@ -17,13 +17,15 @@ use crate::ui::plan_view::show_plan;
 use crate::ui::profiles::profile_color;
 use crate::ui::run_gate::ConfirmKind;
 use crate::ui::session::Status;
-use crate::ui::tabs::Tab;
+use crate::ui::tabs::{Tab, TabSource};
 use crate::ui::theme;
 
+use super::follow::follows_of;
 use super::now_ms;
 use super::plan_ai::EXPLAIN_WITH_AI;
 use super::plan_file::OPEN_PLAN;
 use super::run::TAB_GONE;
+use super::schema_compare::COMPARE_SCHEMAS;
 use super::sort::{local_sort, order_of};
 use super::{App, Asked, ResultsTab, Side, link_id, set_of, slot_count, slot_index};
 
@@ -41,6 +43,92 @@ pub(super) const CONNECTIONS_WIDTH: f32 = 260.0;
 
 /// Width of the side panel before the user drags it.
 pub(super) const SIDE_WIDTH: f32 = 320.0;
+
+/// The panel salt, and the name the store keeps its folded state under, of the connections panel.
+pub(super) const CONNECTIONS_PANEL: &str = "connections";
+
+/// The panel salt, and the name the store keeps its folded state under, of the side panel.
+pub(super) const SIDE_PANEL: &str = "side";
+
+/// What the button that folds the connections panel away is called.
+pub(super) const HIDE_CONNECTIONS: &str = "Hide connections";
+
+/// What the button on the strip that brings the connections panel back is called.
+pub(super) const SHOW_CONNECTIONS: &str = "Show connections";
+
+/// What the button that folds the side panel away is called.
+pub(super) const HIDE_SIDE: &str = "Hide history and AI";
+
+/// What the button on the strip that brings the side panel back is called.
+pub(super) const SHOW_SIDE: &str = "Show history and AI";
+
+/// Width of the strip a folded panel leaves.
+const STRIP_WIDTH: f32 = 40.0;
+
+/// What the fraction of the window a panel takes is kept under between frames.
+const PANEL_FRACTION: &str = "panel fraction";
+
+/// A panel counts as dragged by hand when its width differs this many points from the one given.
+const PANEL_TOLERANCE: f32 = 0.5;
+
+/// A side panel's width as a fraction of the window, and the window width that fraction was last
+/// applied to.
+#[derive(Clone, Copy)]
+struct PanelFit {
+    /// Share of the window the panel takes.
+    fraction: f32,
+    /// Window width the panel was last given its width for.
+    window: f32,
+}
+
+/// Gives the side panel `salt` the share of the window it had before the window changed size: the
+/// share the user dragged it to, or `default` points of the first window. Returns what the panel is
+/// to be shown with; hand the result to [`remember_panel`] after the panel is drawn.
+fn fit_panel(ui: &egui::Ui, salt: &'static str, default: f32) -> PanelFit {
+    let window = ui.ctx().content_rect().width();
+    let key = ui.scope_id().with((PANEL_FRACTION, salt));
+    let fit = ui
+        .ctx()
+        .data(|data| data.get_temp::<PanelFit>(key))
+        .unwrap_or(PanelFit {
+            fraction: default / window.max(1.0),
+            window,
+        });
+    if (fit.window - window).abs() > PANEL_TOLERANCE {
+        let id = ui.scope_id().with(salt);
+        ui.ctx()
+            .data_mut(|data| data.remove::<egui::PanelState>(id));
+    }
+    PanelFit {
+        fraction: fit.fraction,
+        window,
+    }
+}
+
+/// Shows the slim strip of a folded panel with one button named `name`; says whether it was clicked.
+fn show_strip(ui: &mut egui::Ui, panel: egui::Panel, icon: &str, name: &str) -> bool {
+    panel
+        .resizable(false)
+        .exact_size(STRIP_WIDTH)
+        .show(ui, |ui| theme::icon_button(ui, icon, name).clicked())
+        .inner
+}
+
+/// Keeps the share of the window the panel `salt` ended up with, when the user dragged it.
+fn remember_panel(ui: &egui::Ui, salt: &'static str, fit: PanelFit, shown: f32) {
+    let dragging = ui.input(|input| input.pointer.primary_down());
+    let fraction = if dragging && (shown - fit.fraction * fit.window).abs() > PANEL_TOLERANCE {
+        shown / fit.window.max(1.0)
+    } else {
+        fit.fraction
+    };
+    ui.ctx().data_mut(|data| {
+        data.insert_temp(
+            ui.scope_id().with((PANEL_FRACTION, salt)),
+            PanelFit { fraction, ..fit },
+        );
+    });
+}
 
 /// Button in the connection bar that opens the AI provider settings window.
 pub(super) const SETTINGS: &str = icons::GEAR;
@@ -148,7 +236,7 @@ impl App {
         if !tab.plans.is_empty() {
             slots.push((ResultsTab::Plan, PLAN_TAB.to_owned()));
         }
-        if tab.table.is_some() {
+        if tab.table().is_some() || tab.index().is_some() {
             slots.push((ResultsTab::Details, DETAILS_TAB.to_owned()));
         }
         slots
@@ -184,6 +272,10 @@ impl App {
                 if ui.button(OPEN_PLAN).clicked() {
                     ui.close();
                     self.open_plan_dialog();
+                }
+                if ui.button(COMPARE_SCHEMAS).clicked() {
+                    ui.close();
+                    self.open_schema_compare();
                 }
             });
         });
@@ -224,11 +316,7 @@ impl App {
         let profile_id = link_id(link);
         let writes_confirmed = self.confirm_writes_on(profile_id);
         let has_databases = link.kind().caps().databases;
-        let databases: &[String] = self
-            .databases
-            .get(&profile_id)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
+        let databases = link.tree.databases();
         let read_only = profile.cfg.read_only;
         let production = profile.environment == Environment::Production;
         let name = profile_label(profile);
@@ -257,7 +345,7 @@ impl App {
                     }
                     if let Some(current) = database.as_deref() {
                         if has_databases {
-                            switched = database_picker(ui, current, databases);
+                            switched = database_picker(ui, current, &databases);
                         } else if !current.is_empty() {
                             ui.label(RichText::new(current).weak());
                         }
@@ -413,35 +501,111 @@ impl App {
                     .map(|context| (link_id(link), context.database.clone()))
             })
             .collect();
-        let actions = egui::Panel::left("connections")
-            .resizable(true)
-            .default_size(CONNECTIONS_WIDTH)
-            .show(ui, |ui| {
-                let Self {
-                    links,
-                    profiles,
-                    tree_filter,
-                    connect_error,
-                    ..
-                } = self;
-                conn_tree::show_tree(
-                    ui,
-                    profiles,
-                    links,
-                    tree_filter,
-                    connect_error,
-                    |profile_id| current.get(&profile_id).cloned(),
-                )
-            })
-            .inner;
-        for action in actions {
-            self.apply_tree_action(action);
+        self.toggle_panels_on_shortcut(ui);
+        if self.connections_folded {
+            if show_strip(
+                ui,
+                egui::Panel::left("connections strip"),
+                icons::CARET_RIGHT,
+                SHOW_CONNECTIONS,
+            ) {
+                self.set_folded(CONNECTIONS_PANEL, false);
+            }
+        } else {
+            let left = fit_panel(ui, CONNECTIONS_PANEL, CONNECTIONS_WIDTH);
+            let shown = egui::Panel::left(CONNECTIONS_PANEL)
+                .resizable(true)
+                .default_size(left.fraction * left.window)
+                .show(ui, |ui| {
+                    let fold = ui
+                        .with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                            theme::icon_button(ui, icons::CARET_LEFT, HIDE_CONNECTIONS).clicked()
+                        })
+                        .inner;
+                    let Self {
+                        links,
+                        profiles,
+                        tree_filter,
+                        connect_error,
+                        ..
+                    } = self;
+                    let actions = conn_tree::show_tree(
+                        ui,
+                        profiles,
+                        links,
+                        tree_filter,
+                        connect_error,
+                        |profile_id| current.get(&profile_id).cloned(),
+                    );
+                    (fold, actions)
+                });
+            remember_panel(ui, CONNECTIONS_PANEL, left, shown.response.rect.width());
+            let (fold, actions) = shown.inner;
+            if fold {
+                self.set_folded(CONNECTIONS_PANEL, true);
+            }
+            for action in actions {
+                self.apply_tree_action(action);
+            }
         }
 
-        egui::Panel::right("side")
-            .resizable(true)
-            .default_size(SIDE_WIDTH)
-            .show(ui, |ui| self.show_side_panel(ui));
+        if self.side_folded {
+            if show_strip(
+                ui,
+                egui::Panel::right("side strip"),
+                icons::CARET_LEFT,
+                SHOW_SIDE,
+            ) {
+                self.set_folded(SIDE_PANEL, false);
+            }
+        } else {
+            let right = fit_panel(ui, SIDE_PANEL, SIDE_WIDTH);
+            let shown = egui::Panel::right(SIDE_PANEL)
+                .resizable(true)
+                .default_size(right.fraction * right.window)
+                .show(ui, |ui| self.show_side_panel(ui));
+            remember_panel(ui, SIDE_PANEL, right, shown.response.rect.width());
+            if shown.inner {
+                self.set_folded(SIDE_PANEL, true);
+            }
+        }
+    }
+    /// Cmd/Ctrl+B folds or unfolds the connections panel, Cmd/Ctrl+Alt+B the side panel.
+    fn toggle_panels_on_shortcut(&mut self, ui: &egui::Ui) {
+        let (side, connections) = ui.input_mut(|input| {
+            // most specific first: `consume_shortcut` ignores an Alt it was not told about.
+            (
+                input.consume_shortcut(&egui::KeyboardShortcut::new(
+                    egui::Modifiers::COMMAND | egui::Modifiers::ALT,
+                    egui::Key::B,
+                )),
+                input.consume_shortcut(&egui::KeyboardShortcut::new(
+                    egui::Modifiers::COMMAND,
+                    egui::Key::B,
+                )),
+            )
+        });
+        if connections {
+            self.set_folded(CONNECTIONS_PANEL, !self.connections_folded);
+        }
+        if side {
+            self.set_folded(SIDE_PANEL, !self.side_folded);
+        }
+    }
+    /// Folds or unfolds the panel `name` and keeps the choice for the next start.
+    fn set_folded(&mut self, name: &str, folded: bool) {
+        if name == CONNECTIONS_PANEL {
+            self.connections_folded = folded;
+        } else {
+            self.side_folded = folded;
+        }
+        if let Some(Err(error)) = self
+            .store
+            .as_ref()
+            .map(|store| store.set_panel_collapsed(name, folded))
+        {
+            self.settings_error = Some(format!("panel state is not saved: {error}"));
+        }
     }
     /// Brings the query log to the connection of the tab on screen: another connection means its own
     /// log, and a tab whose connection is closed has none to show.
@@ -457,15 +621,22 @@ impl App {
             .and_then(|key| self.read_history(&key));
         self.set_history(loaded);
     }
-    /// The side panel: its two tabs and, under the one on screen, the query log or the AI panel.
-    pub(super) fn show_side_panel(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            for (tab, label) in [(Side::History, HISTORY_TAB), (Side::Ai, AI_TAB)] {
-                if ui.selectable_label(self.side == tab, label).clicked() {
-                    self.side = tab;
+    /// The side panel: its two tabs and, under the one on screen, the query log or the AI panel;
+    /// says whether the button that folds the panel away was clicked.
+    pub(super) fn show_side_panel(&mut self, ui: &mut egui::Ui) -> bool {
+        let fold = ui
+            .horizontal(|ui| {
+                for (tab, label) in [(Side::History, HISTORY_TAB), (Side::Ai, AI_TAB)] {
+                    if ui.selectable_label(self.side == tab, label).clicked() {
+                        self.side = tab;
+                    }
                 }
-            }
-        });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                    theme::icon_button(ui, icons::CARET_RIGHT, HIDE_SIDE).clicked()
+                })
+                .inner
+            })
+            .inner;
         match self.side {
             Side::History => {
                 if let Some(action) = self.history.show(ui, now_ms()) {
@@ -474,6 +645,7 @@ impl App {
             }
             Side::Ai => self.show_ai_panel(ui),
         }
+        fold
     }
     /// What the tab on screen gave: a tab per result set, a tab per set it pinned, and, when its
     /// query planned, a `Plan` tab; the export and copy menus, a pin for the set on screen, and
@@ -520,12 +692,20 @@ impl App {
             if slot == ResultsTab::Details && matches!(tab.details, Some(Details::Failed(_))) {
                 tab.details = None;
             }
+            if slot == ResultsTab::Details
+                && let (Some(profile_id), Some(query)) = (tab.profile_id, tab.index())
+            {
+                let index = query.index.clone();
+                self.index_details.retry_failed(profile_id, &index);
+            }
         }
-        if self.tab == ResultsTab::Details && self.tabs.active().table.is_none() {
+        let tab = self.tabs.active();
+        if self.tab == ResultsTab::Details && tab.table().is_none() && tab.index().is_none() {
             self.tab = ResultsTab::Set(0);
         }
         if self.tab == ResultsTab::Details {
             self.load_details();
+            self.load_index_details();
         }
         if let Some(index) = unpinned {
             self.tabs.active().pinned.remove(index);
@@ -561,6 +741,9 @@ impl App {
                     self.explain_plan_with_ai(&plan);
                 }
             }
+            ResultsTab::Details if self.tabs.active().index().is_some() => {
+                self.show_index_details(ui)
+            }
             ResultsTab::Details => match &self.tabs.active().details {
                 Some(Details::Ready(details)) => show_details(ui, details),
                 Some(Details::Failed(message)) => {
@@ -579,9 +762,9 @@ impl App {
     fn show_table_filter_bar(&mut self, ui: &mut egui::Ui) {
         let focus = self.filter_focus.take();
         let tab = self.tabs.active();
-        let asked = if let Some(table) = tab.table.as_mut() {
+        let asked = if let Some(table) = tab.table_mut() {
             show_filter_bar(ui, &mut table.filters, focus, None)
-        } else if let Some(query) = tab.index.as_mut() {
+        } else if let Some(query) = tab.index_mut() {
             show_filter_bar(ui, &mut query.filters, focus, Some(&mut query.search))
         } else {
             return;
@@ -591,12 +774,11 @@ impl App {
             Some(FilterBarAction::Apply) => self.run_tab_query(),
             Some(FilterBarAction::Remove(index)) => {
                 let tab = self.tabs.active();
-                if let Some(filters) = tab
-                    .table
-                    .as_mut()
-                    .map(|table| &mut table.filters)
-                    .or_else(|| tab.index.as_mut().map(|query| &mut query.filters))
-                    && index < filters.len()
+                if let Some(filters) = match &mut tab.source {
+                    TabSource::Table(table) => Some(&mut table.filters),
+                    TabSource::Index(query) => Some(&mut query.filters),
+                    TabSource::Free | TabSource::Key(_) => None,
+                } && index < filters.len()
                 {
                     filters.remove(index);
                 }
@@ -604,12 +786,13 @@ impl App {
             }
             Some(FilterBarAction::Clear) => {
                 let tab = self.tabs.active();
-                if let Some(table) = tab.table.as_mut() {
-                    table.filters.clear();
-                }
-                if let Some(query) = tab.index.as_mut() {
-                    query.filters.clear();
-                    query.search.clear();
+                match &mut tab.source {
+                    TabSource::Table(table) => table.filters.clear(),
+                    TabSource::Index(query) => {
+                        query.filters.clear();
+                        query.search.clear();
+                    }
+                    TabSource::Free | TabSource::Key(_) => {}
                 }
                 self.run_tab_query();
             }
@@ -621,6 +804,9 @@ impl App {
         let font_id = egui::TextStyle::Body.resolve(ui.style());
         let char_width = ui.fonts_mut(|fonts| fonts.glyph_width(&font_id, '0'));
         self.ensure_widths(slot, char_width);
+        if self.tabs.active().table().is_some() {
+            self.load_details();
+        }
         let index = slot_index(self.tabs.active(), slot);
         let slots = slot_count(self.tabs.active());
         self.cell.resize(slots, None);
@@ -648,10 +834,9 @@ impl App {
         let local = local_sort(tab, self.sorted_slot, slot)
             .map(|&(column, descending, _)| (column, descending));
         let sorted = local.or_else(|| {
-            tab.table
-                .as_ref()
+            tab.table()
                 .and_then(|table| table.order.as_ref())
-                .or_else(|| tab.index.as_ref().and_then(|query| query.order.as_ref()))
+                .or_else(|| tab.index().and_then(|query| query.order.as_ref()))
                 .and_then(|(column, descending)| {
                     set.columns()
                         .iter()
@@ -659,6 +844,7 @@ impl App {
                         .map(|column| (column, *descending))
                 })
         });
+        let follows = follows_of(tab, slot, set);
         let (cell, asked) = show_grid(
             ui,
             set,
@@ -667,8 +853,9 @@ impl App {
             &GridView {
                 order,
                 sorted,
-                filterable: tab.table.is_some() || tab.index.is_some(),
+                filterable: tab.table().is_some() || tab.index().is_some(),
                 extent: self.extent[index],
+                links: &follows.grid,
             },
         );
         self.cell[index] = cell;
@@ -682,7 +869,7 @@ impl App {
     /// holds, and the menus of a table or index tab add a filter chip.
     fn apply_grid_action(&mut self, ctx: &egui::Context, slot: ResultsTab, action: GridAction) {
         let tab = self.tabs.active();
-        let (table, index) = (tab.table.is_some(), tab.index.is_some());
+        let (table, index) = (tab.table().is_some(), tab.index().is_some());
         match action {
             GridAction::Sort(col) if table || index => {
                 if let Some((column, _)) = self.column_of(slot, col) {
@@ -711,6 +898,7 @@ impl App {
                 }
                 self.extent[index] = corner;
             }
+            GridAction::Follow { link, row } => self.follow_link(slot, link, row),
             GridAction::FilterValue { col, row, exclude } => {
                 if let Some((column, type_name, value)) = self.cell_of(slot, row, col) {
                     if index {
