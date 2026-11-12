@@ -37,7 +37,7 @@ pub(super) fn follows_of(tab: &Tab, slot: ResultsTab, set: &ResultSet) -> Follow
     let (ResultsTab::Set(_), Some(Details::Ready(details))) = (slot, &tab.details) else {
         return follows;
     };
-    if tab.table.is_none() {
+    if tab.table().is_none() {
         return follows;
     }
     for (keys, label) in [
@@ -89,7 +89,7 @@ impl App {
     pub(super) fn follow_link(&mut self, slot: ResultsTab, link: usize, row: usize) {
         let tab = self.tabs.active();
         let (Some(profile_id), Some(table), Some(set)) =
-            (tab.profile_id, tab.table.as_ref(), set_of(tab, slot))
+            (tab.profile_id, tab.table(), set_of(tab, slot))
         else {
             return;
         };
@@ -112,7 +112,7 @@ impl App {
         // `open_table` shows a tab that already browses the table with its old chips: they are replaced.
         let filters = query.filters.clone();
         self.tabs.open_table(profile_id, query);
-        if let Some(opened) = self.tabs.active().table.as_mut() {
+        if let Some(opened) = self.tabs.active().table_mut() {
             opened.filters = filters;
         }
         self.run_table_query();

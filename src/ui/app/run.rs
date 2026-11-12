@@ -419,7 +419,7 @@ impl App {
     /// a SELECT, so it goes through the same gate as typed SQL; a filter whose value the query will
     /// not take says so in the status line and sends nothing.
     pub(super) fn run_table_query(&mut self) {
-        let Some(table) = self.tabs.active().table.clone() else {
+        let Some(table) = self.tabs.active().table().cloned() else {
             return;
         };
         match table.sql() {
@@ -434,18 +434,17 @@ impl App {
     /// again, because sorting the rows the server already trimmed would lie about the rest. A tab
     /// with no table has no query to order and sends nothing.
     pub(super) fn sort_table_tab(&mut self, column: &str) {
-        let Some(mut table) = self.tabs.active().table.clone() else {
+        let Some(table) = self.tabs.active().table_mut() else {
             return;
         };
         table.cycle_order(column);
-        self.tabs.active().table = Some(table);
         self.run_table_query();
     }
     /// `Filter on column` in a header's menu: a chip for that column with its type's default
     /// operator, its value box taking the keyboard next frame. Nothing runs: an empty value filters
     /// on nothing.
     pub(super) fn add_column_filter(&mut self, column: &str, type_name: &str) {
-        let Some(table) = self.tabs.active().table.as_mut() else {
+        let Some(table) = self.tabs.active().table_mut() else {
             return;
         };
         table.filters.push(Filter::new(column, type_name));
@@ -460,7 +459,7 @@ impl App {
         value: Option<&str>,
         exclude: bool,
     ) {
-        let Some(table) = self.tabs.active().table.as_mut() else {
+        let Some(table) = self.tabs.active().table_mut() else {
             return;
         };
         table

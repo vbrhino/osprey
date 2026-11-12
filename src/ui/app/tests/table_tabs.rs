@@ -53,8 +53,7 @@ fn chips(app: &mut App) -> Vec<Filter> {
 fn table_of(app: &mut App) -> &mut TableQuery {
     app.tabs
         .active()
-        .table
-        .as_mut()
+        .table_mut()
         .expect("a tab browsing a table")
 }
 
@@ -167,8 +166,8 @@ fn a_clicked_table_name_opens_its_own_tab_and_runs_its_query() {
     let tab = app.tabs.active();
     assert_eq!(tab.title, "dbo.Invoice", "the tab is named for its table");
     assert_eq!(
-        tab.table,
-        Some(TableQuery::new("reporting", "dbo", "Invoice"))
+        tab.table(),
+        Some(&TableQuery::new("reporting", "dbo", "Invoice"))
     );
     assert_eq!(tab.editor.text, TABLE_SQL, "and shows the SQL it runs");
 }
@@ -343,7 +342,7 @@ fn typing_over_a_table_tabs_sql_takes_its_filter_bar_away() {
     app.tabs.active().editor.set_text("SELECT 1;".to_owned());
     let drawn = frame_of(|ui| app.show_results(ui), &ctx, Vec::new());
     assert!(
-        app.tabs.active().table.is_none(),
+        app.tabs.active().table().is_none(),
         "the tab stopped browsing"
     );
     assert!(!names(&drawn, "Apply"), "and shows no bar: {drawn:?}");

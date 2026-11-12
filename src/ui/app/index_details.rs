@@ -114,7 +114,7 @@ impl App {
     /// the app has them, is waiting for them or was told they failed.
     pub(super) fn load_index_details(&mut self) {
         let tab = self.tabs.active();
-        let (Some(profile_id), Some(query)) = (tab.profile_id, tab.index.as_ref()) else {
+        let (Some(profile_id), Some(query)) = (tab.profile_id, tab.index()) else {
             return;
         };
         let index = query.index.clone();
@@ -126,7 +126,7 @@ impl App {
     /// Draws the details of the index the active tab searches.
     pub(super) fn show_index_details(&mut self, ui: &mut egui::Ui) {
         let tab = self.tabs.active();
-        let (Some(profile_id), Some(query)) = (tab.profile_id, tab.index.as_ref()) else {
+        let (Some(profile_id), Some(query)) = (tab.profile_id, tab.index()) else {
             return;
         };
         match self.index_details.get(profile_id, &query.index) {

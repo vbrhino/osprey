@@ -73,8 +73,8 @@ fn sent_since(sent: &Receiver<EsCommand>) -> (Vec<String>, Vec<(u64, String)>) {
 fn search_of(app: &mut App) -> IndexQuery {
     app.tabs
         .active()
-        .index
-        .clone()
+        .index()
+        .cloned()
         .expect("a tab searching an index")
 }
 
@@ -190,8 +190,8 @@ fn enter_in_the_search_box_runs_the_typed_request_and_keeps_the_bar() {
     assert_eq!(app.tabs.active().editor.text, request(&expected));
     frame_of(|ui| app.show_results(ui), &ctx, Vec::new());
     assert_eq!(
-        app.tabs.active().index,
-        Some(expected),
+        app.tabs.active().index(),
+        Some(&expected),
         "the tab keeps its search"
     );
 }
@@ -449,7 +449,7 @@ fn clear_drops_the_chips_and_the_search_and_runs_the_bare_request() {
     let (mut app, sent, _events) = on_index_tab();
     let ctx = egui::Context::default();
     chip_typed(&mut app, &ctx, "customer_id", "42");
-    if let Some(query) = app.tabs.active().index.as_mut() {
+    if let Some(query) = app.tabs.active().index_mut() {
         query.search = "paid".to_owned();
     }
 

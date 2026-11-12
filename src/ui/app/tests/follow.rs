@@ -4,6 +4,7 @@ use crate::db::catalog::{ForeignKey, TableDetails};
 use crate::sql::table_query::TableQuery;
 use crate::ui::app::follow::follows_of;
 use crate::ui::details_view::Details;
+use crate::ui::tabs::TabSource;
 
 /// The link label the menu of a cell on a table tab with `references` offers.
 const GO_TO: &str = "Go to referenced row: sales.Customer";
@@ -46,7 +47,7 @@ fn a_composite_key_opens_the_referenced_table_filtered_on_every_column() {
 
     let tab = app.tabs.active();
     assert_eq!(tab.title, "sales.Customer");
-    let table = tab.table.as_ref().expect("a table tab");
+    let table = tab.table().expect("a table tab");
     let chips: Vec<_> = table
         .filters
         .iter()
@@ -108,7 +109,7 @@ fn following_again_replaces_the_chips_of_the_tab_it_reuses() {
         tabs,
         "the tab of the target is reused"
     );
-    assert_eq!(app.tabs.active().table.as_ref().unwrap().filters.len(), 2);
+    assert_eq!(app.tabs.active().table().unwrap().filters.len(), 2);
 }
 
 // The key other tables have on this one is read in the other direction: swapped pairs filter the
@@ -134,8 +135,7 @@ fn a_referenced_column_opens_the_rows_that_point_at_it() {
     let tab = app.tabs.active();
     assert_eq!(tab.title, "audit.Line");
     let chips: Vec<_> = tab
-        .table
-        .as_ref()
+        .table()
         .expect("a table tab")
         .filters
         .iter()
@@ -197,9 +197,9 @@ fn entries_need_every_key_column_and_keep_apart_keys_to_one_table() {
             .grid
             .is_empty()
     );
-    tab.table = None;
+    tab.source = TabSource::Free;
     assert!(follows_of(tab, slot, &tab.sets[0]).grid.is_empty());
-    tab.table = Some(TableQuery::new("reporting", "dbo", "Invoice"));
+    tab.source = TabSource::Table(TableQuery::new("reporting", "dbo", "Invoice"));
     tab.details = Some(Details::Loading(1));
     assert!(follows_of(tab, slot, &tab.sets[0]).grid.is_empty());
 }
