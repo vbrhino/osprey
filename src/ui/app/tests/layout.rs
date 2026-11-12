@@ -331,3 +331,36 @@ fn the_shortcuts_fold_one_panel_each_and_the_choice_is_stored() {
     assert!(!harness.state().app.connections_folded);
     assert!(harness.state().app.side_folded);
 }
+
+// a strip that only reacts on its caret hides the way back: a click in the middle of the strip, far
+// from the caret, must unfold the panel.
+#[test]
+fn a_click_in_the_middle_of_a_strip_unfolds_its_panel() {
+    for (hide, show, x) in [
+        (HIDE_CONNECTIONS, SHOW_CONNECTIONS, 14.0),
+        (HIDE_SIDE, SHOW_SIDE, 900.0 - 14.0),
+    ] {
+        let mut harness = harness(900.0);
+        harness.run_steps(4);
+        harness.get_by_label(hide).click();
+        harness.run_steps(4);
+        assert!(harness.query_by_label(show).is_some(), "{show} missing");
+
+        let point = egui::pos2(x, 400.0);
+        harness
+            .input_mut()
+            .events
+            .push(egui::Event::PointerMoved(point));
+        for pressed in [true, false] {
+            harness.input_mut().events.push(egui::Event::PointerButton {
+                pos: point,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        harness.run_steps(4);
+        assert!(harness.query_by_label(show).is_none(), "{show} still there");
+        assert!(harness.query_by_label(hide).is_some(), "{hide} missing");
+    }
+}

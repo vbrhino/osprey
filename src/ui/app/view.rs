@@ -66,7 +66,7 @@ pub(super) const HIDE_SIDE: &str = "Hide history and AI";
 pub(super) const SHOW_SIDE: &str = "Show history and AI";
 
 /// Width of the strip a folded panel leaves.
-const STRIP_WIDTH: f32 = 40.0;
+const STRIP_WIDTH: f32 = 28.0;
 
 /// What the fraction of the window a panel takes is kept under between frames.
 const PANEL_FRACTION: &str = "panel fraction";
@@ -108,12 +108,50 @@ fn fit_panel(ui: &egui::Ui, salt: &'static str, default: f32) -> PanelFit {
     }
 }
 
-/// Shows the slim strip of a folded panel with one button named `name`; says whether it was clicked.
-fn show_strip(ui: &mut egui::Ui, panel: egui::Panel, icon: &str, name: &str) -> bool {
+/// Shows the strip of a folded panel: the panel's `icon` over a `caret`, lit when hovered, one
+/// button named `name` over its whole height; says whether it was clicked.
+fn show_strip(ui: &mut egui::Ui, panel: egui::Panel, icon: &str, caret: &str, name: &str) -> bool {
+    let fill = ui.visuals().widgets.inactive.weak_bg_fill;
     panel
         .resizable(false)
         .exact_size(STRIP_WIDTH)
-        .show(ui, |ui| theme::icon_button(ui, icon, name).clicked())
+        .frame(egui::Frame::NONE.fill(fill))
+        .show(ui, |ui| {
+            let rect = ui.max_rect();
+            let response = ui
+                .interact(
+                    rect,
+                    ui.scope_id().with("strip button"),
+                    egui::Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(name);
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name)
+            });
+            let visuals = ui.style().interact(&response);
+            if response.hovered() {
+                ui.painter()
+                    .rect_filled(rect, 0.0, ui.visuals().widgets.hovered.bg_fill);
+            }
+            let font = egui::FontId::proportional(18.0);
+            let top = rect.center_top() + egui::vec2(0.0, 24.0);
+            ui.painter().text(
+                top,
+                egui::Align2::CENTER_CENTER,
+                icon,
+                font.clone(),
+                visuals.fg_stroke.color,
+            );
+            ui.painter().text(
+                top + egui::vec2(0.0, 28.0),
+                egui::Align2::CENTER_CENTER,
+                caret,
+                font,
+                visuals.fg_stroke.color,
+            );
+            response.clicked()
+        })
         .inner
 }
 
@@ -536,6 +574,7 @@ impl App {
             if show_strip(
                 ui,
                 egui::Panel::left("connections strip"),
+                icons::PLUGS,
                 icons::CARET_RIGHT,
                 SHOW_CONNECTIONS,
             ) {
@@ -583,6 +622,7 @@ impl App {
             if show_strip(
                 ui,
                 egui::Panel::right("side strip"),
+                icons::CLOCK_COUNTER_CLOCKWISE,
                 icons::CARET_LEFT,
                 SHOW_SIDE,
             ) {
