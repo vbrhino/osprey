@@ -139,11 +139,23 @@ fn show_row(ui: &mut egui::Ui, row: &Row, now_ms: i64) -> Option<HistoryAction> 
         }
 
         let response = ui
-            .add(egui::Label::new(&row.preview).sense(egui::Sense::click()))
-            .on_hover_ui(|ui| {
-                ui.set_max_width(HOVER_WIDTH);
-                ui.label(&row.entry.sql);
-            });
+            .with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.weak(relative_time(now_ms, row.entry.last_run));
+                ui.weak(format!("{}×", row.entry.run_count));
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(
+                        egui::Label::new(&row.preview)
+                            .truncate()
+                            .sense(egui::Sense::click()),
+                    )
+                    .on_hover_ui(|ui| {
+                        ui.set_max_width(HOVER_WIDTH);
+                        ui.label(&row.entry.sql);
+                    })
+                })
+                .inner
+            })
+            .inner;
         if response.double_clicked() {
             action = Some(HistoryAction::Run(row.entry.sql.clone()));
         } else if response.clicked() {
@@ -154,11 +166,6 @@ fn show_row(ui: &mut egui::Ui, row: &Row, now_ms: i64) -> Option<HistoryAction> 
                 action = Some(HistoryAction::Delete(row.entry.id));
                 ui.close();
             }
-        });
-
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.weak(relative_time(now_ms, row.entry.last_run));
-            ui.weak(format!("{}×", row.entry.run_count));
         });
     });
 
@@ -208,6 +215,48 @@ pub fn relative_time(now_ms: i64, then_ms: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui_kittest::kittest::Queryable;
+
+    fn long_entry() -> HistoryEntry {
+        HistoryEntry {
+            id: 1,
+            sql: format!("SELECT {}", "column_name, ".repeat(40)),
+            last_run: 0,
+            run_count: 7,
+            favorite: false,
+        }
+    }
+
+    // A preview added before the right-aligned labels takes the whole row and runs into the
+    // run count; a long query must end in … left of it, with the full SQL on hover.
+    #[test]
+    fn a_long_query_ends_left_of_the_run_count() {
+        let sql = long_entry().sql;
+        assert!(sql.chars().count() > 400);
+        let mut panel = HistoryPanel::new();
+        panel.set_entries(vec![long_entry()]);
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(300.0, 200.0))
+            .with_context_setup(crate::ui::theme::install)
+            .build_ui_state(
+                |ui, panel: &mut HistoryPanel| {
+                    panel.show(ui, 0);
+                },
+                panel,
+            );
+        harness.run_steps(2);
+
+        let count = harness.get_by_label("7×").rect();
+        let preview_rect = harness.get_by_label_contains("SELECT column_name").rect();
+        assert!(
+            preview_rect.right() <= count.left(),
+            "preview {preview_rect:?} overlaps count {count:?}"
+        );
+
+        harness.get_by_label_contains("SELECT column_name").hover();
+        harness.run_steps(15);
+        harness.get_by_label(&sql);
+    }
 
     // A preview built by replacing newlines, or without trimming, leaves a multi-line query showing
     // blank runs in the row, so the panel spends its rows on whitespace instead of SQL.

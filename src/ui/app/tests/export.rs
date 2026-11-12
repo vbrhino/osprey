@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use super::super::export::{CLOSE, COPY, COPY_MAX_ROWS, Dialog, EXPORT, Export, export_name};
 use super::*;
 use crate::model::copy_as::CopyAs;
-use crate::model::export::Format;
+use crate::model::export::{ExportOptions, Format};
 use crate::ui::icons;
 
 thread_local! {
@@ -324,6 +324,38 @@ fn an_export_writes_the_set_on_its_thread_and_names_the_file_in_the_status_line(
     let written = std::fs::read_to_string(&path).unwrap_or_default();
     let _ = std::fs::remove_file(&path);
     assert_eq!(written, SAMPLE_CSV, "the file holds the whole set");
+}
+
+// the menu's options must reach the file: an options struct the export thread never sees leaves
+// the checkboxes decorative. BOM, NULL token and formula guard all land in one written file.
+#[test]
+fn the_export_options_reach_the_written_file() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    let mut set = ResultSet::new(columns(2));
+    for value in [Some("=1+1"), None] {
+        set.push_cell(|text| match value {
+            Some(value) => {
+                text.push_str(value);
+                true
+            }
+            None => false,
+        })
+        .unwrap();
+    }
+    app.tabs.active().sets = vec![set];
+    app.export_options = ExportOptions {
+        null_token: "NULL".to_owned(),
+        bom: true,
+        formula_guard: true,
+        typed: false,
+    };
+    let path = temp_file("A-19-options.csv");
+
+    app.write_export(&egui::Context::default(), Format::Csv, path.clone());
+    await_export(&mut app, |export| matches!(export, Export::Done { .. }));
+    let written = std::fs::read(&path).unwrap_or_default();
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(written, b"\xEF\xBB\xBFc0,c1\r\n'=1+1,NULL\r\n");
 }
 
 // an export of the set the user is looking at, while the query returned several, has to take the

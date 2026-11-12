@@ -15,10 +15,12 @@ use ureq::http::{self, Response};
 use ureq::tls::TlsConfig;
 
 use crate::conn::config::DbKey;
-use crate::db::catalog::Item;
-use crate::db::protocol::Event;
+use crate::engine::event::Event;
+use crate::engine::event::Item;
 use crate::engine::health::Health;
+use crate::engine::{Handle, Uplink};
 use crate::es::console::{Method, parse_console};
+use crate::es::details::details_sets;
 use crate::es::health::assess;
 use crate::es::protocol::{EsCommand, EsConfig};
 use crate::es::readonly::check_read_only;
@@ -48,15 +50,8 @@ const CAT_INDICES: &str = "/_cat/indices?format=json&h=index,health,docs.count&s
 /// The index tree's list of aliases.
 const CAT_ALIASES: &str = "/_cat/aliases?format=json&h=alias,index&s=alias";
 
-/// The channels to the Elasticsearch thread; dropping `commands` ends it, dropping `events` at its next event.
-pub struct EsHandle {
-    /// Send requests to the Elasticsearch thread here.
-    pub commands: Sender<EsCommand>,
-    /// Read what happened on the Elasticsearch thread from here.
-    pub events: Receiver<Event>,
-    /// Set by the UI to ask the Elasticsearch thread to cancel the query it is running.
-    pub cancel: Arc<AtomicBool>,
-}
+/// The channels to the engine thread; see [`Handle`].
+pub type EsHandle = Handle<EsCommand>;
 
 /// Starts the Elasticsearch thread. `notify` is called after every event sent (UI passes ctx.request_repaint).
 pub fn spawn(notify: impl Fn() + Send + 'static) -> EsHandle {
@@ -65,7 +60,7 @@ pub fn spawn(notify: impl Fn() + Send + 'static) -> EsHandle {
     let cancel = Arc::new(AtomicBool::new(false));
     let handle_cancel = Arc::clone(&cancel);
     std::thread::spawn(move || run(cmd_rx, evt_tx, cancel, notify));
-    EsHandle {
+    Handle {
         commands,
         events,
         cancel: handle_cancel,
@@ -89,25 +84,6 @@ fn run(
         if !handle(cmd, &mut cluster, uplink) {
             break;
         }
-    }
-}
-
-/// The way back to the UI, and the flag it raises to stop the query the Elasticsearch thread is running.
-#[derive(Clone, Copy)]
-struct Uplink<'a> {
-    events: &'a Sender<Event>,
-    notify: &'a dyn Fn(),
-    cancel: &'a AtomicBool,
-}
-
-impl Uplink<'_> {
-    /// Sends one event, then wakes the UI; false when the UI dropped its receiver.
-    fn send(&self, event: Event) -> bool {
-        if self.events.send(event).is_err() {
-            return false;
-        }
-        (self.notify)();
-        true
     }
 }
 
@@ -178,6 +154,13 @@ fn handle(cmd: EsCommand, cluster: &mut Option<Cluster>, uplink: Uplink<'_>) -> 
             };
             uplink.send(listed(request_id, Some(index), answer))
         }
+        EsCommand::IndexDetails { query_id, index } => match cluster.as_ref() {
+            None => uplink.send(Event::QueryFailed {
+                query_id,
+                message: NOT_CONNECTED.to_owned(),
+            }),
+            Some(open) => index_details(open, query_id, &index, uplink),
+        },
         EsCommand::Health => uplink.send(match cluster.as_ref() {
             None => Event::HealthFailed(NOT_CONNECTED.to_owned()),
             Some(open) => match read_health(open) {
@@ -289,6 +272,53 @@ fn execute(
         }),
         Err(message) => uplink.send(Event::QueryFailed { query_id, message }),
     }
+}
+
+/// The four calls that describe `index`, shaped into the sets of query `query_id`. A call that
+/// fails leaves its figures `n/a`; only when all four fail is the first failure the answer. GETs
+/// only, so a read-only profile asks them freely.
+fn index_details(open: &Cluster, query_id: u64, index: &str, uplink: Uplink<'_>) -> bool {
+    let started = Instant::now();
+    let name = encode_index(index);
+    let call =
+        |path: String| send(open, http::Method::GET, &path, None).and_then(|a| success_json(&a));
+    let answers = [
+        format!("/{name}/_settings?flat_settings=true"),
+        format!("/{name}/_mapping"),
+        format!("/{name}/_alias"),
+        format!("/_cat/indices/{name}?format=json&bytes=b&h=docs.count,store.size"),
+    ]
+    .map(call);
+    if let [Err(message), Err(_), Err(_), Err(_)] = &answers {
+        return uplink.send(Event::QueryFailed {
+            query_id,
+            message: message.clone(),
+        });
+    }
+    let [settings, mapping, aliases, stats] = answers.map(|a| a.unwrap_or(Value::Null));
+    let mut total_rows = 0;
+    for (set_index, set) in details_sets(&settings, &mapping, &aliases, &stats)
+        .into_iter()
+        .enumerate()
+    {
+        total_rows += set.row_count() as u64;
+        if !uplink.send(Event::ResultStarted {
+            query_id,
+            set_index,
+            columns: set.columns().to_vec(),
+        }) || !uplink.send(Event::Rows {
+            query_id,
+            set_index,
+            rows: set,
+        }) {
+            return false;
+        }
+    }
+    uplink.send(Event::QueryDone {
+        query_id,
+        elapsed: started.elapsed(),
+        total_rows,
+    })
 }
 
 /// The three health calls, judged; a call that fails leaves its figures `n/a`, and only when all
@@ -1290,6 +1320,98 @@ mod tests {
                 .unwrap()
                 .starts_with("GET /orders/_mapping ")
         );
+    }
+
+    /// The sets and the end of the details query `query_id`, and the requests the cluster saw.
+    fn details_of(
+        answers: Vec<(u16, &str)>,
+        seen: &Receiver<String>,
+        worker: &EsHandle,
+    ) -> (Vec<Event>, Vec<String>) {
+        worker
+            .commands
+            .send(EsCommand::IndexDetails {
+                query_id: 4,
+                index: "orders".to_owned(),
+            })
+            .unwrap();
+        let events = events_until(worker, ended);
+        let requests = (0..answers.len())
+            .filter_map(|_| seen.recv_timeout(ANSWER_WITHIN).ok())
+            .collect();
+        (events, requests)
+    }
+
+    // One refused call (no privilege on `_cat`) must blank its own figures, not fail the details; all
+    // four calls are GETs, so a read-only profile asks them freely.
+    #[test]
+    fn index_details_blank_a_failed_call_and_send_only_gets() {
+        let answers = vec![
+            (
+                200,
+                r#"{"orders":{"settings":{"index.number_of_shards":"2"}}}"#,
+            ),
+            (
+                200,
+                r#"{"orders":{"mappings":{"properties":{"total":{"type":"double"}}}}}"#,
+            ),
+            (200, r#"{"orders":{"aliases":{}}}"#),
+            (
+                403,
+                r#"{"error":{"type":"security_exception","reason":"no"}}"#,
+            ),
+        ];
+        let (worker, seen) = connected(answers.clone());
+
+        let (events, requests) = details_of(answers, &seen, &worker);
+
+        assert!(matches!(
+            events.last(),
+            Some(Event::QueryDone { query_id: 4, .. })
+        ));
+        let sets: Vec<&crate::model::result::ResultSet> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Rows { rows, .. } => Some(rows),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sets.len(), 3);
+        assert_eq!(
+            sets[0].cell(1, 1),
+            Some("n/a"),
+            "store size of the failed call"
+        );
+        assert_eq!(
+            sets[0].cell(2, 1),
+            Some("2"),
+            "shards of a call that worked"
+        );
+        assert_eq!(sets[1].cell(0, 0), Some("total"));
+        assert_eq!(requests.len(), 4);
+        assert!(
+            requests.iter().all(|request| request.starts_with("GET /")),
+            "{requests:?}"
+        );
+    }
+
+    // When every call fails the details fail with the first message instead of showing a table of n/a.
+    #[test]
+    fn index_details_fail_when_every_call_fails() {
+        let refused = r#"{"error":{"type":"index_not_found_exception","reason":"no such index"}}"#;
+        let answers = vec![(404, refused); 4];
+        let (worker, seen) = connected(answers.clone());
+
+        let (events, _) = details_of(answers, &seen, &worker);
+
+        let Some(Event::QueryFailed {
+            query_id: 4,
+            message,
+        }) = events.last()
+        else {
+            panic!("expected QueryFailed: {events:?}");
+        };
+        assert_eq!(message, "index_not_found_exception: no such index");
     }
 
     // The index tree matches the answer to the node it opened: without a cluster the index it asked

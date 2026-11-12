@@ -33,6 +33,24 @@ Standards section. Idiomatic Rust: borrow instead of clone, no needless `String`
 - The change is on this branch: `git log --oneline -5`, `git diff main...HEAD`.
 - You may run `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test -q`.
 
+## This is a re-review (convergence rule)
+Your previous findings are below. Judge ONLY whether they are fixed, and whether the fix introduced a new defect.
+Do not raise new findings about code that did not change since then. Unfixed or newly broken = rework; otherwise accept.
+
+# F-02 review — code-guidelines (r2)
+
+fmt, clippy -D warnings and cargo test pass.
+
+r1 findings:
+- missing-indexes column assertion conditional — fixed: test now seeds a miss in a scratch database, retries, and asserts unconditionally (`mine.expect`, columns, create_index order).
+- over-wide comment above locks test — fixed: rewrapped.
+- PK `find(..) == None` chain — fixed: `find(..).expect("the primary key")` + `assert_eq!(unused, "0")`.
+
+New defects from the fixes: none. (tests/live.rs ~2917: one `format!` string literal exceeds 100 cols; rustfmt cannot wrap it; taste only.)
+
+VERDICT: accept
+
+
 ## Report
 Findings as a short list: file:line — problem — why it matters. Only actionable findings; no praise.
 Then one line exactly: `VERDICT: accept` or `VERDICT: rework` (rework only for real defects in this facet, not taste).

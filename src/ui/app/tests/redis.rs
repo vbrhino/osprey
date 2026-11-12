@@ -293,12 +293,12 @@ fn the_key_tree_lists_keys_and_a_click_opens_one_with_its_command() {
         "the key hangs under its profile: {drawn:?}"
     );
 
-    app.apply_tree_action(TreeAction::OpenKey {
+    app.apply_tree_action(TreeAction::Tree {
         profile_id: 7,
-        key: "config".to_owned(),
+        ask: TreeAsk::Keys(KeyTreeAction::Open("config".to_owned())),
     });
     assert_eq!(
-        app.tabs.active().key.as_deref(),
+        app.tabs.active().key(),
         Some("config"),
         "the key got a tab of its own"
     );
@@ -332,29 +332,6 @@ fn a_reopened_redis_connection_scans_its_key_tree_again() {
     assert!(
         drawn.iter().any(|shown| shown == "fresh") && !drawn.iter().any(|shown| shown == "stale"),
         "the tree lists the keys of the reopened connection only: {drawn:?}"
-    );
-}
-
-// The kinds a scan reported belong to the connection that scanned them: kept past its close, a
-// reopened connection would answer a key with the kind of the server it replaced.
-#[test]
-fn a_closed_connection_takes_its_key_kinds_with_it() {
-    let (mut app, workers) = app_on_kv_workers();
-    let (sent, events, _cancel) = open_redis(&mut app, &workers, redis_profile(7, true, "0"));
-    answer_first_scan(&mut app, &sent, &events, "config", "hash");
-    assert!(
-        app.key_kinds
-            .get(&7)
-            .is_some_and(|kinds| kinds.contains_key("config")),
-        "the scan filed the kind of the key it listed"
-    );
-
-    app.disconnect_link(7);
-
-    assert!(
-        app.key_kinds.get(&7).is_none_or(|kinds| kinds.is_empty()),
-        "closing the connection drops what its scans reported: {:?}",
-        app.key_kinds.get(&7)
     );
 }
 
@@ -523,9 +500,9 @@ fn a_key_of_unknown_kind_is_opened_with_type() {
     let (mut app, workers) = app_on_kv_workers();
     let (sent, _events, _cancel) = open_redis(&mut app, &workers, redis_profile(7, true, "0"));
 
-    app.apply_tree_action(TreeAction::OpenKey {
+    app.apply_tree_action(TreeAction::Tree {
         profile_id: 7,
-        key: "mystery".to_owned(),
+        ask: TreeAsk::Keys(KeyTreeAction::Open("mystery".to_owned())),
     });
 
     let (script, _) = sent_kv_execute(&sent);

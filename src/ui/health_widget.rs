@@ -40,7 +40,16 @@ pub fn show_health(ui: &mut Ui, health: Option<&Health>) -> Response {
             )
         }
     };
-    let response = theme::pill(ui, &text, color(level)).interact(Sense::click());
+    let pill = ui
+        .scope(|ui| {
+            let body = egui::TextStyle::Body.resolve(ui.style());
+            ui.style_mut()
+                .text_styles
+                .insert(egui::TextStyle::Small, body);
+            theme::pill(ui, &text, color(level))
+        })
+        .inner;
+    let response = pill.interact(Sense::click());
     response.widget_info(|| WidgetInfo::labeled(egui::Role::Button, true, label.clone()));
     if let Some(health) = health {
         Popup::menu(&response).show(|ui| {
@@ -109,5 +118,40 @@ mod tests {
         harness.get_by_label("3 d");
         harness.get_by_label("Log used");
         harness.get_by_label("96 %");
+    }
+
+    // A pill in the small style next to a bar of body-size labels reads as a stray footnote.
+    #[test]
+    fn pill_text_is_as_large_as_the_body_text() {
+        let health = sample();
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 200.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                ui.label("body");
+                show_health(ui, Some(&health));
+            },
+        );
+        let height = |wanted: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) if text.galley.text() == wanted => {
+                        Some(text.galley.job.sections[0].format.font_id.size)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{wanted} not drawn"))
+        };
+        assert_eq!(height("log 96 % used"), height("body"));
+        output.drop_without_applying_deltas();
     }
 }

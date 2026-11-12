@@ -10,7 +10,7 @@ impl App {
     /// forgets a failure, so the next frame asks again.
     pub(super) fn load_details(&mut self) {
         let tab = self.tabs.active();
-        let (Some(profile_id), Some(table)) = (tab.profile_id, tab.table.as_ref()) else {
+        let (Some(profile_id), Some(table)) = (tab.profile_id, tab.table()) else {
             return;
         };
         if matches!(

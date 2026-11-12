@@ -35,6 +35,20 @@ abstractions, traits, generics nobody needs) is a finding as much as a gap.
 - The change is on this branch: `git log --oneline -5`, `git diff main...HEAD`.
 - You may run `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test -q`.
 
+## This is a re-review (convergence rule)
+Your previous findings are below. Judge ONLY whether they are fixed, and whether the fix introduced a new defect.
+Do not raise new findings about code that did not change since then. Unfixed or newly broken = rework; otherwise accept.
+
+# F-02 review — architecture (r2)
+
+r1 had no actionable findings. Delta since r1 (`7ff84f9..4c269c5`): one unit test in `src/diag/mod.rs` (`the_bundled_waits_script_diffs_by_wait_type`) and `tests/live.rs` strengthened. No script, module, `Cargo.toml`, `lib.rs`/`mod.rs` or threading change; no new abstractions.
+
+Checked: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` clean, `cargo test -q` green (1090 passed, live tests ignored).
+
+Findings: none.
+
+VERDICT: accept
+
 ## Report
 Findings as a short list: file:line — problem — why it matters. Only actionable findings; no praise.
 Then one line exactly: `VERDICT: accept` or `VERDICT: rework` (rework only for real defects in this facet, not taste).
