@@ -1267,6 +1267,76 @@ mod tests {
         vec![hover(), key(key_pressed, egui::Modifiers::NONE)]
     }
 
+    // an off-by-one at either end leaves a partly visible edge column out and a blank strip on screen.
+    #[test]
+    fn visible_columns_include_the_partly_visible_edges() {
+        // three columns of 100 with 10 between: 0..100, 110..210, 220..320.
+        let lefts = column_lefts(&[100.0, 100.0, 100.0], 10.0);
+        assert_eq!(lefts, [0.0, 110.0, 220.0, 330.0]);
+        let view = |min, max| visible_columns(&lefts, egui::Rangef::new(min, max));
+        assert_eq!(view(0.0, 50.0), 0..1, "inside the first column");
+        assert_eq!(view(50.0, 150.0), 0..2, "partly visible at both edges");
+        assert_eq!(
+            view(110.0, 210.0),
+            1..2,
+            "starting and ending on a boundary"
+        );
+        assert_eq!(
+            view(110.0, 220.0),
+            1..2,
+            "ending where the next column starts"
+        );
+        assert_eq!(
+            view(105.0, 215.0),
+            0..2,
+            "a gap counts with the column before it"
+        );
+        assert_eq!(view(319.0, 400.0), 2..3, "one point of the last column");
+        assert_eq!(view(400.0, 500.0), 3..3, "past the last column");
+        assert_eq!(
+            visible_columns(&column_lefts(&[], 10.0), egui::Rangef::new(0.0, 100.0)),
+            0..0,
+            "no columns"
+        );
+        assert_eq!(
+            column_lefts(&[1.0], 0.0),
+            [0.0, MIN_COLUMN_WIDTH],
+            "a column narrower than the minimum takes the minimum"
+        );
+    }
+
+    /// Drags the right edge of the first column `dx` points sideways over three frames.
+    fn drag_first_edge(ctx: &egui::Context, rs: &ResultSet, widths: &mut [f32], dx: f32) {
+        let drawn = frame(ctx, rs, widths, None, &[]);
+        let pressed = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let from = egui::pos2(drawn.rules[0], drawn.center("c0").y);
+        let to = from + egui::vec2(dx, 0.0);
+        frame(
+            ctx,
+            rs,
+            widths,
+            None,
+            &[egui::Event::PointerMoved(from), pressed(from, true)],
+        );
+        frame(ctx, rs, widths, None, &[egui::Event::PointerMoved(to)]);
+        frame(ctx, rs, widths, None, &[pressed(to, false)]);
+    }
+
+    // an unclamped drag stores a width under the minimum, and the next drag wider seems stuck.
+    #[test]
+    fn a_drag_narrower_than_the_minimum_stops_at_the_minimum() {
+        let ctx = egui::Context::default();
+        let rs = wide(3);
+        let mut widths = vec![100.0; 3];
+        drag_first_edge(&ctx, &rs, &mut widths, -200.0);
+        assert_eq!(widths[0], MIN_COLUMN_WIDTH);
+    }
+
     // a width kept by the table per laid-out column is lost once the visible columns change.
     #[test]
     fn a_dragged_width_survives_scrolling_the_column_out_and_back() {
@@ -1277,30 +1347,7 @@ mod tests {
 
         let drawn = frame(&ctx, &rs, &mut widths, None, &[]);
         let gap = drawn.center("c1").x - drawn.center("c0").x;
-        let edge = drawn.rules[0];
-        let pressed = |pos, pressed| egui::Event::PointerButton {
-            pos,
-            pressed,
-            button: egui::PointerButton::Primary,
-            modifiers: egui::Modifiers::NONE,
-        };
-        let from = egui::pos2(edge, drawn.center("c0").y);
-        let to = from + egui::vec2(60.0, 0.0);
-        frame(
-            &ctx,
-            &rs,
-            &mut widths,
-            None,
-            &[egui::Event::PointerMoved(from), pressed(from, true)],
-        );
-        frame(
-            &ctx,
-            &rs,
-            &mut widths,
-            None,
-            &[egui::Event::PointerMoved(to)],
-        );
-        frame(&ctx, &rs, &mut widths, None, &[pressed(to, false)]);
+        drag_first_edge(&ctx, &rs, &mut widths, 60.0);
         assert_eq!(widths[0], 160.0, "the drag widened the first column");
 
         frame(
@@ -1349,10 +1396,11 @@ mod tests {
         let moved = frame(&ctx, &rs, &mut widths, start, &arrow(egui::Key::ArrowRight)).selected;
         assert_eq!(moved, Some(Selection { row: 0, col: 11 }));
         let after = settled(&ctx, &rs, &mut widths, moved);
-        let cell = after.center("v11");
+        let header = after.center("c11").x;
+        let right_edge = after.rules.iter().copied().find(|x| *x > header);
         assert!(
-            (0.0..1_200.0).contains(&(cell.x + 50.0)),
-            "the whole of column 11 is on screen, its cell is at {cell:?}"
+            right_edge.is_some_and(|x| x <= 1_200.0),
+            "the right edge of column 11 is on screen, its edge rule is at {right_edge:?}"
         );
     }
 }
