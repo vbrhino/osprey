@@ -43,6 +43,8 @@ pub enum EditorAction {
         /// The plan with the rows and timings of a run, rather than the estimate.
         actual: bool,
     },
+    /// Open the window that turns a pasted bind log into SQL.
+    PasteWithBinds,
     /// Show the definition of the object named at the cursor.
     GoToDefinition {
         /// Schema the identifier names; `None` lets the app pick the usual one.
@@ -51,6 +53,9 @@ pub enum EditorAction {
         name: String,
     },
 }
+
+/// Label of the button that opens the bind-log window.
+pub(crate) const PASTE_WITH_BINDS: &str = "Paste with binds";
 
 /// Shown in an empty editor.
 const HINT: &str = "SQL — Cmd/Ctrl+Enter or Run";
@@ -352,8 +357,10 @@ impl Editor {
             (
                 ui.button("Run").clicked(),
                 self.explain && ui.button("Explain").clicked(),
+                self.kind == Kind::Mssql && ui.button(PASTE_WITH_BINDS).clicked(),
             )
         });
+        let (run_clicked, explain_clicked, paste_clicked) = buttons.inner;
 
         let output = egui::TextEdit::multiline(&mut self.text)
             .id(id)
@@ -450,9 +457,12 @@ impl Editor {
             None => {}
         }
 
+        if paste_clicked {
+            return Some(EditorAction::PasteWithBinds);
+        }
         request(
             &keys,
-            buttons.inner,
+            (run_clicked, explain_clicked),
             &self.text,
             self.selection.as_ref(),
             cursor,
