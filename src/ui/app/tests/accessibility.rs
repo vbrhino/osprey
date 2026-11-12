@@ -71,10 +71,10 @@ fn app_with_every_button(cc: &mut eframe::CreationContext<'_>) -> App {
         .expect("a profile without a connection");
     let key = test_key("reporting");
     store
-        .record_query(&key, "SELECT 1", 1)
+        .record_query(&key, "SELECT 1", now_ms())
         .expect("a logged query");
     store
-        .record_query(&key, "SELECT 2", 2)
+        .record_query(&key, "SELECT 2", now_ms())
         .expect("a second logged query");
     let starred = store
         .history(&key, "", HISTORY_LIMIT)

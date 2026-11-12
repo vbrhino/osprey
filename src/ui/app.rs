@@ -321,10 +321,7 @@ impl App {
     /// Starts a DB thread for every connection the app opens, each asking the window for a repaint
     /// whenever it sends an event, and opens the store the profiles and history live in.
     pub fn new(cc: &CreationContext<'_>) -> Self {
-        let (store, mut store_error) = open_store(Store::open_default);
-        if let Some(Err(error)) = store.as_ref().map(|store| store.prune_history(now_ms())) {
-            store_error.get_or_insert(format!("the old history is not pruned: {error}"));
-        }
+        let (store, store_error) = open_store(Store::open_default);
         Self::start(&cc.egui_ctx, store, store_error, Keychain::default())
     }
 
@@ -404,6 +401,10 @@ impl App {
         let (sort_tx, sort_rx) = std::sync::mpsc::channel();
         let (filter_tx, filter_rx) = std::sync::mpsc::channel();
         let (aggregate_tx, aggregate_rx) = std::sync::mpsc::channel();
+        if let Some(store) = &store {
+            // Housekeeping: a store that cannot prune is still a usable store.
+            let _ = store.prune_history(now_ms());
+        }
         let (mut tabs, tabs_error) = open_tabs(store.as_ref());
         let (ai_providers, ai_error) = open_ai_providers(store.as_ref());
         let saved_tabs = tabs.saved();

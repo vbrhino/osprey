@@ -197,8 +197,27 @@ mod tests {
             .collect();
         assert_eq!(kept, ["starred", "fresh"]);
 
+        assert_eq!(store.prune_history(now).expect("prune"), 0);
+        store
+            .record_query(&db, "edge", now - 90 * DAY_MS)
+            .expect("edge");
+        assert_eq!(
+            store.prune_history(now).expect("prune"),
+            0,
+            "exactly 90 days stays"
+        );
+
+        store
+            .conn()
+            .execute(
+                "INSERT INTO app_settings (name, value) VALUES (?, 'x')",
+                [RETENTION_SETTING],
+            )
+            .expect("garbage");
+        assert_eq!(store.history_retention_days().expect("days"), 90);
+
         store.set_history_retention_days(7).expect("set");
-        assert_eq!(store.prune_history(now).expect("prune"), 1);
+        assert_eq!(store.prune_history(now).expect("prune"), 2);
         store.set_history_retention_days(0).expect("set");
         assert_eq!(store.prune_history(now + 5_000 * DAY_MS).expect("prune"), 0);
     }

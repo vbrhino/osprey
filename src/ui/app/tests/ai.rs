@@ -506,6 +506,119 @@ fn a_non_local_provider_prompt_carries_no_server_name_or_error_text_by_default()
     );
 }
 
+// each sharing flag opens exactly its own item: a swapped or hard-coded flag would leak the error
+// text when only the server name was allowed, or the reverse.
+#[test]
+fn each_sharing_flag_adds_only_its_own_item() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    let (ai_sent, _ai_events) = hold_ai(&mut app);
+    connect_to(&mut app, "example.test", "reporting");
+    let server_only = AiProvider {
+        share_server: true,
+        ..provider("server", "claude", false)
+    };
+    let error_only = AiProvider {
+        share_error: true,
+        ..provider("error", "claude", false)
+    };
+    seed_providers(&mut app, &[server_only, error_only]);
+    app.tabs.active().editor.set_text("SELCT 1".to_owned());
+    app.tabs.active().status = Status::Failed("Incorrect syntax near 'SELCT'.".to_owned());
+
+    app.apply_ai_action(ask(&app, "server"));
+    let prompt = sent_request(&ai_sent).1;
+    assert!(prompt.contains("example.test"), "the prompt holds {prompt}");
+    assert!(
+        !prompt.contains("Incorrect syntax"),
+        "the prompt holds {prompt}"
+    );
+
+    app.apply_ai_action(ask(&app, "error"));
+    let prompt = sent_request(&ai_sent).1;
+    assert!(
+        !prompt.contains("example.test"),
+        "the prompt holds {prompt}"
+    );
+    assert!(
+        prompt.contains("Incorrect syntax"),
+        "the prompt holds {prompt}"
+    );
+}
+
+// the plan prompt follows the provider's server rule and never carries an error, whatever the
+// provider is allowed: a plan prompt that ignored the rule leaks the server to a cloud model.
+#[test]
+fn the_plan_prompt_follows_the_server_flag_and_never_holds_the_error() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    connect_to(&mut app, "example.test", "reporting");
+    app.tabs.active().status = Status::Failed("Incorrect syntax near 'SELCT'.".to_owned());
+    let open = AiProvider {
+        share_server: true,
+        share_error: true,
+        ..provider("open", "claude", false)
+    };
+    seed_providers(&mut app, &[provider("closed", "claude", false), open]);
+
+    app.ai_providers.retain(|p| p.name == "closed");
+    app.explain_plan_with_ai(&scan_plan());
+    let closed = app.plan_prompt.take().expect("a prompt").text;
+    assert!(
+        !closed.contains("example.test"),
+        "the prompt holds {closed}"
+    );
+
+    app.reload_ai_providers();
+    app.ai_providers.retain(|p| p.name == "open");
+    app.explain_plan_with_ai(&scan_plan());
+    let text = app.plan_prompt.take().expect("a prompt").text;
+    assert!(text.contains("example.test"), "the prompt holds {text}");
+    assert!(
+        !text.contains("Incorrect syntax"),
+        "the prompt holds {text}"
+    );
+}
+
+// the retention chosen in the settings window has to reach the store, or the choice is gone at the
+// next start; and the start must prune with it, or the history grows for ever.
+#[test]
+fn the_retention_reaches_the_store_and_the_start_prunes_with_it() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    app.apply_settings_action(SettingsAction::HistoryRetention(7));
+    assert_eq!(store(&app).history_retention_days().expect("days"), 7);
+
+    let store = Store::open_in_memory().expect("store");
+    let key = DbKey {
+        server_name: "example.test".to_owned(),
+        database: "reporting".to_owned(),
+    };
+    store.record_query(&key, "SELECT 1", 1).expect("old entry");
+    store
+        .record_query(&key, "SELECT 2", now_ms())
+        .expect("new entry");
+    let mut harness = egui_kittest::Harness::builder().build_eframe(|cc| {
+        let keychain = Keychain {
+            password: |_| Ok(None),
+            set_password: |_, _| Ok(()),
+            delete_password: |_| Ok(()),
+        };
+        App::with_env(&cc.egui_ctx, store, keychain)
+    });
+    harness.run_steps(1);
+    let kept = harness
+        .state_mut()
+        .store
+        .as_ref()
+        .expect("store")
+        .history(&key, "", 10);
+    let kept: Vec<String> = kept.expect("history").into_iter().map(|e| e.sql).collect();
+    assert_eq!(kept, ["SELECT 2"]);
+    assert_eq!(
+        harness.state_mut().settings.history_retention_days,
+        90,
+        "the window starts from the stored retention"
+    );
+}
+
 // the error a request is told about belongs to the tab on screen: the last query of the session can
 // be another tab's, and pairing this buffer with that error sends `Fix error` at the wrong script.
 #[test]

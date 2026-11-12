@@ -551,6 +551,19 @@ mod tests {
         }
     }
 
+    // The mask belongs to `CONFIG GET`: a hash field named `password` is the user's data and keeps
+    // its value, and a nil parameter stays NULL instead of reading as a hidden secret.
+    #[test]
+    fn only_config_get_masks_and_a_nil_value_stays_null() {
+        let hash = Value::Array(vec![bulk("password"), bulk("hunter")]);
+        let set = shape(&args("HGETALL user:1"), &hash);
+        assert_eq!(rows(&set), [vec![Some("password"), Some("hunter")]]);
+
+        let nil = Value::Array(vec![bulk("requirepass"), Value::Nil]);
+        let set = shape(&args("CONFIG GET requirepass"), &nil);
+        assert_eq!(rows(&set), [vec![Some("requirepass"), None]]);
+    }
+
     // `WITHSCORES` is what makes a reply member/score, whatever case the argument is typed in.
     #[test]
     fn a_withscores_argument_reads_as_members_and_scores() {

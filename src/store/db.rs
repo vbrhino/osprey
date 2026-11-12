@@ -412,6 +412,39 @@ mod tests {
         );
     }
 
+    // Dropping the backfill makes an upgraded local provider silently stop getting the server name
+    // and the error text it always had.
+    #[test]
+    fn upgrading_keeps_sharing_for_local_providers_only() {
+        let file = TempPath::new("v5");
+        {
+            let other = Connection::open(file.path()).expect("older build opens");
+            for script in &MIGRATIONS[..5] {
+                other.execute_batch(script).expect("older migration");
+            }
+            other
+                .pragma_update(None, "user_version", 5u32)
+                .expect("older version");
+            other
+                .execute(
+                    "INSERT INTO ai_providers (name, program, args, local, is_default) \
+                     VALUES ('here', 'qwen', '[]', 1, 0), ('cloud', 'claude', '[]', 0, 0)",
+                    [],
+                )
+                .expect("providers of the older build");
+        }
+
+        let store = Store::open(file.path()).expect("open a version five store");
+
+        assert_eq!(
+            names(
+                store.conn(),
+                "SELECT name || '=' || share_server || share_error FROM ai_providers ORDER BY name"
+            ),
+            ["cloud=00", "here=11"]
+        );
+    }
+
     // A column added only to the fresh-file script, or a NOT NULL kind the older rows cannot get,
     // leaves a version two store unopenable or its profile and tab gone on the next start.
     #[test]

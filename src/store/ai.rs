@@ -210,6 +210,29 @@ mod tests {
             .expect("stored providers")
     }
 
+    // A flag column read from the wrong index, or left out of the INSERT or the UPDATE, turns a
+    // sharing choice into its opposite or loses it.
+    #[test]
+    fn the_sharing_flags_survive_an_insert_and_an_update() {
+        let store = Store::open_in_memory().expect("store");
+        let mut saved = AiProvider {
+            share_server: true,
+            share_error: false,
+            ..provider("a")
+        };
+        saved.id = Some(store.save_ai_provider(&saved).expect("insert"));
+        let flags = |store: &Store| {
+            let read = store.ai_providers().expect("providers");
+            (read[0].share_server, read[0].share_error)
+        };
+        assert_eq!(flags(&store), (true, false));
+
+        saved.share_server = false;
+        saved.share_error = true;
+        store.save_ai_provider(&saved).expect("update");
+        assert_eq!(flags(&store), (false, true));
+    }
+
     // Args joined into one string, or split on spaces, turn a path with a space or an argument with
     // a quote into several arguments, or into one the command cannot read back.
     #[test]

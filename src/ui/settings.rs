@@ -95,7 +95,10 @@ impl Settings {
             let days = egui::DragValue::new(&mut self.history_retention_days)
                 .suffix(" days")
                 .speed(1.0);
-            if ui.add(days).changed() {
+            let response = ui
+                .add(days)
+                .on_hover_text("0 keeps everything; starred entries are always kept");
+            if response.drag_stopped() || response.lost_focus() {
                 action = Some(SettingsAction::HistoryRetention(
                     self.history_retention_days,
                 ));
@@ -887,14 +890,16 @@ mod tests {
 
         press(&mut settings, &ctx, &mut open, "Ollama");
         press(&mut settings, &ctx, &mut open, "Local model");
+        press(&mut settings, &ctx, &mut open, "Tell it the server name");
+        press(&mut settings, &ctx, &mut open, "Send the last error text");
         press(&mut settings, &ctx, &mut open, "Default");
 
         assert_eq!(
             press(&mut settings, &ctx, &mut open, "Save"),
             Some(SettingsAction::Save(AiProvider {
                 local: true,
-                share_server: false,
-                share_error: false,
+                share_server: true,
+                share_error: true,
                 is_default: true,
                 ..saved
             }))

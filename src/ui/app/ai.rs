@@ -173,10 +173,9 @@ impl App {
             .is_none_or(|profile| profile.ai_local_only)
     }
 
-    /// The context of the tab on screen for `provider`, which gets the server name and the error
-    /// text only when it is set to: its SQL and the selection in it, why its last query
+    /// The context of the tab on screen: its SQL and the selection in it, why its last query
     /// failed, its first result set, and the objects of the database its connection runs in that
-    /// its SQL names.
+    /// its SQL names. `provider` decides whether the server name and the error text are in it.
     fn ai_context(&mut self, include_rows: bool, provider: &AiProvider) -> AiContext {
         let link = self
             .links
