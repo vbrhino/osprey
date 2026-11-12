@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [S-10]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -25,8 +25,8 @@ As a user of a protected profile, I want its rows never sent to a cloud AI provi
 
 ## Acceptance criteria
 
-- [ ] test: local-only profile, run, disconnect → non-local providers are not listed and a request through one is refused
-- [ ] test: a tab whose profile was deleted counts as local-only
+- [x] test: local-only profile, run, disconnect → non-local providers are not listed and a request through one is refused
+- [x] test: a tab whose profile was deleted counts as local-only
 
 ## Artifacts
 
@@ -45,3 +45,4 @@ As a user of a protected profile, I want its rows never sent to a cloud AI provi
 - 2026-11-12 overseer: merge conflict with build; steered: merge build and keep both sides.
 - 2026-11-12 09:58 kanban-flow: implement on sonnet
 - 2026-11-12 10:00 kanban-flow: facets accept after 1 round(s) on sonnet; merged; functional review: overseer
+- 2026-11-12 11:13 overseer: functional accept — verified 2026-11-12 on build 9ff393a: 1414 unit, live SQL 86 / Redis 30 / ES 13, UAT 13 green; perf suites within budget (editor_type_50k → U-05) → 6-done
