@@ -3,7 +3,7 @@ id: F-15
 title: STATISTICS IO/TIME summary
 type: build
 complexity: standard
-depends_on: [S-10]
+depends_on: [S-10, T-13]
 reviews:
   architecture: pending
   code-guidelines: pending
@@ -42,3 +42,4 @@ As a developer, I want logical reads and CPU per table after a run, so that tuni
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-12 00:09 kanban-flow: implement on sonnet
 - 2026-11-12 00:13 kanban-flow: STOPPED for the overseer: implement ended rc=4 (blocked)
+- 2026-11-12 overseer: block accepted (tiberius drops info/done/extra errors); depends on T-13 (vendored patch); back to implement.

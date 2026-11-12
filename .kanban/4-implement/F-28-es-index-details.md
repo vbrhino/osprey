@@ -41,3 +41,5 @@ As an Elasticsearch user, I want an index's settings, mapping, aliases and size 
 - 2026-11-11 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-12 00:29 kanban-flow: implement on sonnet
+- 2026-11-12 00:41 kanban-flow: STOPPED for the overseer: rework round 3 ended without a report
+- 2026-11-12 overseer: back to implement after the night run stopped (weekly usage limit at ~01:00 made workers end without a report).
