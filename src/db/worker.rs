@@ -1814,15 +1814,30 @@ mod tests {
             Error::Protocol("header: invalid packet type: 255".into()),
             Error::Tls("handshake".to_owned()),
         ] {
-            assert!(loses_connection(&lost), "{lost}");
+            let text = lost.to_string();
+            assert!(loses_connection(&QueryError::Driver(lost)), "{text}");
         }
         for kept in [
             Error::Conversion("not an int".into()),
             Error::Encoding("unknown collation".into()),
             Error::Utf16,
         ] {
-            assert!(!loses_connection(&kept), "{kept}");
+            let text = kept.to_string();
+            assert!(!loses_connection(&QueryError::Driver(kept)), "{text}");
         }
+    }
+
+    // A wait that only watches for its work to finish hangs on a server that never answers: a set
+    // flag has to end a wait on work that is never ready.
+    #[test]
+    fn a_set_cancel_flag_ends_a_wait_on_work_that_never_finishes() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let cancel = AtomicBool::new(true);
+        let ended = runtime.block_on(cancellable(std::future::pending::<()>(), &cancel));
+        assert!(ended.is_none());
     }
 
     // A flipped bound or a missing byte count lets a chatty query grow the messages without limit,
