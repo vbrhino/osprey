@@ -44,6 +44,62 @@ pub(super) const CONNECTIONS_WIDTH: f32 = 260.0;
 /// Width of the side panel before the user drags it.
 pub(super) const SIDE_WIDTH: f32 = 320.0;
 
+/// What the fraction of the window a panel takes is kept under between frames.
+const PANEL_FRACTION: &str = "panel fraction";
+
+/// A panel counts as dragged by hand when its width differs this many points from the one given.
+const PANEL_TOLERANCE: f32 = 0.5;
+
+/// A side panel's width as a fraction of the window, and the window width that fraction was last
+/// applied to.
+#[derive(Clone, Copy)]
+struct PanelFit {
+    /// Share of the window the panel takes.
+    fraction: f32,
+    /// Window width the panel was last given its width for.
+    window: f32,
+}
+
+/// Gives the side panel `salt` the share of the window it had before the window changed size: the
+/// share the user dragged it to, or `default` points of the first window. Returns what the panel is
+/// to be shown with; hand the result to [`remember_panel`] after the panel is drawn.
+fn fit_panel(ui: &egui::Ui, salt: &'static str, default: f32) -> PanelFit {
+    let window = ui.ctx().content_rect().width();
+    let key = ui.scope_id().with((PANEL_FRACTION, salt));
+    let fit = ui
+        .ctx()
+        .data(|data| data.get_temp::<PanelFit>(key))
+        .unwrap_or(PanelFit {
+            fraction: default / window.max(1.0),
+            window,
+        });
+    if (fit.window - window).abs() > PANEL_TOLERANCE {
+        let id = ui.scope_id().with(salt);
+        ui.ctx()
+            .data_mut(|data| data.remove::<egui::PanelState>(id));
+    }
+    PanelFit {
+        fraction: fit.fraction,
+        window,
+    }
+}
+
+/// Keeps the share of the window the panel `salt` ended up with, when the user dragged it.
+fn remember_panel(ui: &egui::Ui, salt: &'static str, fit: PanelFit, shown: f32) {
+    let dragging = ui.input(|input| input.pointer.primary_down());
+    let fraction = if dragging && (shown - fit.fraction * fit.window).abs() > PANEL_TOLERANCE {
+        shown / fit.window.max(1.0)
+    } else {
+        fit.fraction
+    };
+    ui.ctx().data_mut(|data| {
+        data.insert_temp(
+            ui.scope_id().with((PANEL_FRACTION, salt)),
+            PanelFit { fraction, ..fit },
+        );
+    });
+}
+
 /// Button in the connection bar that opens the AI provider settings window.
 pub(super) const SETTINGS: &str = icons::GEAR;
 
@@ -415,9 +471,10 @@ impl App {
                     .map(|context| (link_id(link), context.database.clone()))
             })
             .collect();
-        let actions = egui::Panel::left("connections")
+        let left = fit_panel(ui, "connections", CONNECTIONS_WIDTH);
+        let shown = egui::Panel::left("connections")
             .resizable(true)
-            .default_size(CONNECTIONS_WIDTH)
+            .default_size(left.fraction * left.window)
             .show(ui, |ui| {
                 let Self {
                     links,
@@ -434,16 +491,19 @@ impl App {
                     connect_error,
                     |profile_id| current.get(&profile_id).cloned(),
                 )
-            })
-            .inner;
+            });
+        remember_panel(ui, "connections", left, shown.response.rect.width());
+        let actions = shown.inner;
         for action in actions {
             self.apply_tree_action(action);
         }
 
-        egui::Panel::right("side")
+        let right = fit_panel(ui, "side", SIDE_WIDTH);
+        let shown = egui::Panel::right("side")
             .resizable(true)
-            .default_size(SIDE_WIDTH)
+            .default_size(right.fraction * right.window)
             .show(ui, |ui| self.show_side_panel(ui));
+        remember_panel(ui, "side", right, shown.response.rect.width());
     }
     /// Brings the query log to the connection of the tab on screen: another connection means its own
     /// log, and a tab whose connection is closed has none to show.

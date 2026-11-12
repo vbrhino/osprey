@@ -22,6 +22,12 @@ const DISPLAY_CHARS: usize = 256;
 /// What a caller that passes `None` keeps its selection in between frames.
 const SELECTION_ID: &str = "result grid selection";
 
+/// What the fit of a grid's column widths to its window is kept under between frames.
+const FIT_ID: &str = "result grid fit";
+
+/// A column counts as dragged by hand when it differs this many points from the width it was given.
+const DRAG_TOLERANCE: f32 = 1.0;
+
 /// The arrow keys that move the selection, with the step each one moves it by.
 const ARROW_KEYS: [(egui::Key, isize, isize); 4] = [
     (egui::Key::ArrowUp, -1, 0),
@@ -122,6 +128,31 @@ pub fn column_widths(
         .collect()
 }
 
+/// What the grid remembers about the widths it gave its columns, to tell a window that grew from a
+/// column the user dragged.
+#[derive(Clone, Default)]
+struct GridFit {
+    /// The sampled widths the caller passed: another set of widths is another result set.
+    base: Vec<f32>,
+    /// Widths given to the data columns last frame.
+    given: Vec<f32>,
+    /// Widths those columns had once last frame was laid out.
+    laid_out: Vec<f32>,
+    /// Whether the user dragged a column: from then on the grid keeps its widths.
+    dragged: bool,
+}
+
+/// The sampled `widths` stretched so that the grid fills `room` points; never narrower than sampled.
+fn stretched(widths: &[f32], room: f32) -> Vec<f32> {
+    let sum: f32 = widths.iter().sum();
+    let scale = if sum > 0.0 {
+        (room / sum).max(1.0)
+    } else {
+        1.0
+    };
+    widths.iter().map(|width| width * scale).collect()
+}
+
 /// Draws the grid; clicking a cell selects it, clicking a header asks to sort that column, and
 /// right-clicking a header or a cell offers filtering while [`GridView::filterable`] is on. Returns
 /// the selection after this frame and what the grid asks for.
@@ -186,6 +217,34 @@ pub fn show_grid(
     }
 
     let shift_held = ui.input(|input| input.modifiers.shift);
+    // columns nobody dragged fill the window: they are widened with it and given their width again.
+    let fit_id = ui.make_persistent_id(FIT_ID);
+    let mut fit = ui
+        .ctx()
+        .data(|data| data.get_temp::<GridFit>(fit_id))
+        .unwrap_or_default();
+    if fit.base != widths {
+        fit = GridFit {
+            base: widths.to_vec(),
+            ..GridFit::default()
+        };
+    }
+    fit.dragged |= fit.given.len() == fit.laid_out.len()
+        && fit
+            .given
+            .iter()
+            .zip(&fit.laid_out)
+            .any(|(given, seen)| (given - seen).abs() > DRAG_TOLERANCE);
+    let gaps = ui.spacing().item_spacing.x * cols as f32;
+    let room =
+        ui.available_width() - ROW_NUMBER_WIDTH - gaps - ui.spacing().scroll.allocated_width();
+    let shown = if fit.dragged {
+        fit.given.clone()
+    } else {
+        stretched(widths, room)
+    };
+    let refit = !fit.dragged && fit.given != shown;
+    let mut laid_out = Vec::with_capacity(cols);
     egui::ScrollArea::horizontal().show(ui, |ui| {
         let mut table = egui_extras::TableBuilder::new(ui)
             .striped(true)
@@ -196,7 +255,7 @@ pub fn show_grid(
         }
         table =
             table.column(egui_extras::Column::initial(ROW_NUMBER_WIDTH).at_least(MIN_COLUMN_WIDTH));
-        for width in widths {
+        for width in &shown {
             table = table.column(
                 egui_extras::Column::initial(*width)
                     .at_least(MIN_COLUMN_WIDTH)
@@ -204,6 +263,9 @@ pub fn show_grid(
             );
         }
 
+        if refit {
+            table.reset();
+        }
         let mut moved_cell = None;
         table
             .header(row_height, |mut header| {
@@ -227,7 +289,7 @@ pub fn show_grid(
                         None => RichText::new(column.name.as_str()).strong(),
                     };
                     let mut header_cell = None;
-                    header.col(|ui| {
+                    let (rect, _) = header.col(|ui| {
                         if !ui.is_rect_visible(ui.max_rect()) {
                             ui.allocate_space(ui.available_size());
                             return;
@@ -241,6 +303,7 @@ pub fn show_grid(
                             ),
                         );
                     });
+                    laid_out.push(rect.width());
                     // the button fills the header cell, so its response is the cell's: a click
                     // anywhere in the header sorts the column.
                     if let Some(response) = header_cell {
@@ -344,6 +407,9 @@ pub fn show_grid(
         }
     });
 
+    fit.given = shown;
+    fit.laid_out = laid_out;
+    ui.ctx().data_mut(|data| data.insert_temp(fit_id, fit));
     if selected.is_none() {
         ui.ctx()
             .data_mut(|data| data.insert_temp(state_id, selection));
