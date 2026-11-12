@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [A-12]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -25,8 +25,8 @@ As a user exporting to Excel or SQL, I want NULLs, encodings and types right, so
 
 ## Acceptance criteria
 
-- [ ] tests per option
-- [ ] existing export tests pass
+- [x] tests per option
+- [x] existing export tests pass
 
 ## Artifacts
 
@@ -41,3 +41,4 @@ As a user exporting to Excel or SQL, I want NULLs, encodings and types right, so
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-12 09:05 kanban-flow: implement on sonnet
 - 2026-11-12 09:10 kanban-flow: facets accept after 1 round(s) on sonnet; merged; functional review: overseer
+- 2026-11-12 11:13 overseer: functional accept — verified 2026-11-12 on build 9ff393a: 1414 unit, live SQL 86 / Redis 30 / ES 13, UAT 13 green; perf suites within budget (editor_type_50k → U-05) → 6-done
