@@ -6,10 +6,10 @@ complexity: hard
 tier: opus
 depends_on: []
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -28,9 +28,9 @@ As a user who runs SELECT * on a huge table, I want the app to stop reading at 1
 
 ## Acceptance criteria
 
-- [ ] live: with allowance 1000, a 50 000-row SELECT sends 1000 rows and `Paused { rows: 1000 }`, then nothing; raising the allowance to 2000 resumes and pauses at 2000; lifting it finishes with `QueryDone` and 50 000 rows in total
-- [ ] live: cancel while paused ends the query with the rows kept (`QueryFailed`/cancel status as today) and the connection runs the next query
-- [ ] rows already batched are flushed before `Paused`; the pause does not block the worker's other channels beyond this query
+- [x] live: with allowance 1000, a 50 000-row SELECT sends 1000 rows and `Paused { rows: 1000 }`, then nothing; raising the allowance to 2000 resumes and pauses at 2000; lifting it finishes with `QueryDone` and 50 000 rows in total
+- [x] live: cancel while paused ends the query with the rows kept (`QueryFailed`/cancel status as today) and the connection runs the next query
+- [x] rows already batched are flushed before `Paused`; the pause does not block the worker's other channels beyond this query
 
 ## Artifacts
 
@@ -45,3 +45,4 @@ As a user who runs SELECT * on a huge table, I want the app to stop reading at 1
 - 2026-11-12 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-12 15:56 kanban-flow: implement on opus
 - 2026-11-12 16:07 kanban-flow: facets accept after 2 round(s) on opus; merged; functional review: overseer
+- 2026-11-12 16:21 overseer: functional accept — verified 2026-11-12 16:20: 1457 unit, live SQL 105 (pause, load more, count) / Redis 30 / ES 13, UAT 13 → 6-done
