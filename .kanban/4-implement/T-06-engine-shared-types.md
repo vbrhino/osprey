@@ -42,3 +42,4 @@ As the developer, I want engines to depend on `engine::*`, not on the SQL module
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-12 00:50 kanban-flow: implement on sonnet
 - 2026-11-12 00:54 kanban-flow: STOPPED for the overseer: implement ended rc=3 (no report)
+- 2026-11-12 overseer: back to implement after the night run stopped (weekly usage limit at ~01:00 made workers end without a report).
