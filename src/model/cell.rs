@@ -395,6 +395,22 @@ mod tests {
         }
     }
 
+    // tiberius hands money over as f64 (wire integer / 10^4): its shortest form must keep all four
+    // decimals, not a 17-digit float tail.
+    #[test]
+    fn money_from_the_driver_prints_its_four_decimals() {
+        let cells = [
+            (123456789.1234, "123456789.1234"),
+            (0.0001, "0.0001"),
+            (-19.9999, "-19.9999"),
+        ];
+        for (money, expected) in cells {
+            let mut out = String::new();
+            assert!(write_cell(&ColumnData::F64(Some(money)), &mut out));
+            assert_eq!(out, expected);
+        }
+    }
+
     // A numeric at money's extreme keeps all four decimals: no detour through f64.
     #[test]
     fn numeric_at_money_maximum_is_exact() {
