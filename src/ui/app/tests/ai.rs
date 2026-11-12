@@ -223,7 +223,7 @@ fn a_tab_whose_profile_was_deleted_counts_as_local_only() {
     );
     let cloud = ask(&app, "cloud");
 
-    app.profiles.clear();
+    app.delete(STORED_PROFILE);
 
     let drawn = ai_frame(&mut app, &egui::Context::default());
     assert!(
@@ -234,6 +234,35 @@ fn a_tab_whose_profile_was_deleted_counts_as_local_only() {
     assert!(
         ai_sent.try_recv().is_err(),
         "a cloud provider is asked for a tab whose profile is gone"
+    );
+}
+
+// closing the connection is not the rule: a profile without it keeps its cloud providers after the
+// disconnect, and a tab that belongs to no profile at all is read as local-only.
+#[test]
+fn only_the_profile_decides_what_a_closed_or_unbound_tab_may_ask() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    connect_as(&mut app, Environment::Test, false, "reporting");
+    seed_providers(
+        &mut app,
+        &[
+            provider("here", "qwen", true),
+            provider("cloud", "claude", false),
+        ],
+    );
+
+    app.close_link(STORED_PROFILE);
+    let drawn = ai_frame(&mut app, &egui::Context::default());
+    assert!(
+        names(&drawn, "cloud"),
+        "a closed connection of a free profile loses its providers: {drawn:?}"
+    );
+
+    app.tabs.active().profile_id = None;
+    let drawn = ai_frame(&mut app, &egui::Context::default());
+    assert!(
+        !names(&drawn, "cloud"),
+        "a tab without a profile is offered a cloud provider: {drawn:?}"
     );
 }
 
