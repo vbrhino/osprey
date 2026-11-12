@@ -76,7 +76,7 @@ enum ResultsTab {
     Pinned(usize),
     /// The plans of the query the tab ran.
     Plan,
-    /// The details of the table the tab browses.
+    /// The details of the table or index the tab browses.
     Details,
 }
 
@@ -177,6 +177,8 @@ pub struct App {
     key_kinds: HashMap<i64, HashMap<String, String>>,
     /// The mapping types the app asked for to search an index tab.
     index_fields: search::IndexFields,
+    /// The details of the indices the app asked for, per connection.
+    index_details: index_details::IndexDetailsStore,
     /// Why the connection of a profile could not be opened, shown under its row in the tree.
     connect_error: HashMap<i64, String>,
     /// The query log of the connection the tab on screen belongs to.
@@ -400,6 +402,7 @@ impl App {
             databases: HashMap::new(),
             key_kinds: HashMap::new(),
             index_fields: search::IndexFields::default(),
+            index_details: index_details::IndexDetailsStore::default(),
             connect_error: HashMap::new(),
             history: HistoryPanel::new(),
             favorites_error: None,
@@ -512,6 +515,9 @@ impl App {
             return;
         }
         let event = self.explain_failure(profile_id, event);
+        let Some(event) = self.index_details.apply(profile_id, event) else {
+            return;
+        };
         // A connection that names itself is only ready to run once its session has taken that
         // answer, which happens below: the DB thread sends `Connected` and `ContextChanged` in one
         // go, so the run waiting for this connection is asked for after the session moved.
@@ -648,6 +654,7 @@ impl App {
                 self.databases.remove(&profile_id);
                 self.key_kinds.remove(&profile_id);
                 self.index_fields.forget(profile_id);
+                self.index_details.forget(profile_id);
                 self.request_databases(profile_id);
             }
             Event::Disconnected => {
@@ -1222,6 +1229,7 @@ mod everywhere;
 mod export;
 mod filter;
 mod health;
+mod index_details;
 mod panels;
 mod plan_ai;
 mod plan_compare;
