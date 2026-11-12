@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [F-15]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -25,9 +25,9 @@ As a developer, I want `sel<Tab>` to expand to a template, so that common querie
 
 ## Acceptance criteria
 
-- [ ] `sel<Tab>` inserts the template with the cursor on the first stop (tested)
-- [ ] a user snippet survives restart
-- [ ] no expansion inside a string or comment
+- [x] `sel<Tab>` inserts the template with the cursor on the first stop (tested)
+- [x] a user snippet survives restart
+- [x] no expansion inside a string or comment
 
 ## Artifacts
 
@@ -42,3 +42,4 @@ As a developer, I want `sel<Tab>` to expand to a template, so that common querie
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-12 10:36 kanban-flow: implement on sonnet
 - 2026-11-12 10:47 kanban-flow: facets accept after 2 round(s) on sonnet; merged; functional review: overseer
+- 2026-11-12 11:13 overseer: functional accept — verified 2026-11-12 on build 9ff393a: 1414 unit, live SQL 86 / Redis 30 / ES 13, UAT 13 green; perf suites within budget (editor_type_50k → U-05) → 6-done
