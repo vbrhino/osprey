@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: []
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -26,9 +26,9 @@ As a user who starts the app small and then maximises it, I want the panels and 
 
 ## Acceptance criteria
 
-- [ ] kittest: start at 900×600, resize to 1800×1000 → the left and right panels and the editor/grid area all grow (widths compared before/after)
-- [ ] a panel resized by hand keeps its new fraction after a window resize (test)
-- [ ] a grid opened at 900 px wide fills a 1800 px window after the resize, unless the user resized a column (test)
+- [x] kittest: start at 900×600, resize to 1800×1000 → the left and right panels and the editor/grid area all grow (widths compared before/after)
+- [x] a panel resized by hand keeps its new fraction after a window resize (test)
+- [x] a grid opened at 900 px wide fills a 1800 px window after the resize, unless the user resized a column (test)
 
 ## Artifacts
 
@@ -43,3 +43,4 @@ As a user who starts the app small and then maximises it, I want the panels and 
 - 2026-11-12 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-12 09:38 kanban-flow: implement on sonnet
 - 2026-11-12 09:48 kanban-flow: facets accept after 3 round(s) on opus; merged; functional review: overseer
+- 2026-11-12 11:13 overseer: functional accept — verified 2026-11-12 on build 9ff393a: 1414 unit, live SQL 86 / Redis 30 / ES 13, UAT 13 green; perf suites within budget (editor_type_50k → U-05) → 6-done
