@@ -20,6 +20,7 @@ use crate::ui::session::Status;
 use crate::ui::tabs::Tab;
 use crate::ui::theme;
 
+use super::follow::follows_of;
 use super::now_ms;
 use super::plan_ai::EXPLAIN_WITH_AI;
 use super::plan_file::OPEN_PLAN;
@@ -632,6 +633,9 @@ impl App {
         let font_id = egui::TextStyle::Body.resolve(ui.style());
         let char_width = ui.fonts_mut(|fonts| fonts.glyph_width(&font_id, '0'));
         self.ensure_widths(slot, char_width);
+        if self.tabs.active().table.is_some() {
+            self.load_details();
+        }
         let index = slot_index(self.tabs.active(), slot);
         let slots = slot_count(self.tabs.active());
         self.cell.resize(slots, None);
@@ -670,6 +674,7 @@ impl App {
                         .map(|column| (column, *descending))
                 })
         });
+        let follows = follows_of(tab, slot, set);
         let (cell, asked) = show_grid(
             ui,
             set,
@@ -680,6 +685,7 @@ impl App {
                 sorted,
                 filterable: tab.table.is_some() || tab.index.is_some(),
                 extent: self.extent[index],
+                links: &follows.grid,
             },
         );
         self.cell[index] = cell;
@@ -722,6 +728,7 @@ impl App {
                 }
                 self.extent[index] = corner;
             }
+            GridAction::Follow { link, row } => self.follow_link(slot, link, row),
             GridAction::FilterValue { col, row, exclude } => {
                 if let Some((column, type_name, value)) = self.cell_of(slot, row, col) {
                     if index {

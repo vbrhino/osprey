@@ -1250,6 +1250,7 @@ mod diag;
 mod everywhere;
 mod export;
 mod filter;
+mod follow;
 mod health;
 mod index_details;
 mod panels;

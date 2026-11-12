@@ -52,6 +52,15 @@ pub struct Selection {
     pub col: usize,
 }
 
+/// A cell-menu entry that follows the values of several columns of the row somewhere else.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GridLink {
+    /// The columns whose cells carry the link; the entry is in the menu of each of them.
+    pub cols: Vec<usize>,
+    /// The text of the menu entry.
+    pub label: String,
+}
+
 /// How a grid is drawn: in which row order, which column is sorted, and what its menus offer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GridView<'a> {
@@ -63,6 +72,8 @@ pub struct GridView<'a> {
     pub filterable: bool,
     /// The far corner of a block selected from the selected cell; `None` while one cell is selected.
     pub extent: Option<Selection>,
+    /// Entries the cell menus add; one shows only on a row where none of its cells is NULL.
+    pub links: &'a [GridLink],
 }
 
 /// What a click in the grid asks the caller to do.
@@ -78,6 +89,8 @@ pub enum GridAction {
         row: usize,
         exclude: bool,
     },
+    /// The menu entry `links[link]` was clicked on source row `row`.
+    Follow { link: usize, row: usize },
     /// An entry of the `Copy as` menu of a cell in column `col`.
     CopyAs { kind: CopyAs, col: usize },
     /// Shift-click or Shift+arrow moved the far corner of the selected block to this cell; `None`
@@ -298,6 +311,15 @@ pub fn show_grid(
                                         row: source,
                                         exclude: true,
                                     });
+                                    ui.close();
+                                }
+                            }
+                            for (link, entry) in view.links.iter().enumerate() {
+                                if entry.cols.contains(&col)
+                                    && entry.cols.iter().all(|&c| rs.cell(source, c).is_some())
+                                    && ui.button(&entry.label).clicked()
+                                {
+                                    asked = Some(GridAction::Follow { link, row: source });
                                     ui.close();
                                 }
                             }
