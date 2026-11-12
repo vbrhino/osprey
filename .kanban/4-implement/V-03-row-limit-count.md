@@ -40,3 +40,4 @@ As a user about to load a whole table, I want to know how many rows that is befo
 - 2026-11-12 `1-requirement` — from the owner's decisions of 2026-11-12 (row limit 100 000 with load more / load all after a count; keep the tiberius patch maintainable).
 - 2026-11-12 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-12 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
+- 2026-11-12 16:13 kanban-flow: implement on sonnet
