@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [A-05]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -26,8 +26,8 @@ As a user who typed `SET ROWCOUNT 2`, I want the object tree and completion to s
 
 ## Acceptance criteria
 
-- [ ] live: after `SET ROWCOUNT 2` the explorer lists every database
-- [ ] live: after `SET SHOWPLAN_XML ON` the explorer still lists, and the chip shows
+- [x] live: after `SET ROWCOUNT 2` the explorer lists every database
+- [x] live: after `SET SHOWPLAN_XML ON` the explorer still lists, and the chip shows
 
 ## Artifacts
 
@@ -42,3 +42,4 @@ As a user who typed `SET ROWCOUNT 2`, I want the object tree and completion to s
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-11 23:11 kanban-flow: implement on sonnet
 - 2026-11-11 23:23 kanban-flow: facets accept after 2 round(s) on sonnet; merged; functional review: overseer
+- 2026-11-12 11:13 overseer: functional accept — verified 2026-11-12 on build 9ff393a: 1414 unit, live SQL 86 / Redis 30 / ES 13, UAT 13 green; perf suites within budget (editor_type_50k → U-05) → 6-done
