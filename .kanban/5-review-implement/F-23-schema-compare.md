@@ -41,3 +41,4 @@ As a developer, I want to compare TST with ACC, so that I see which procs or col
 - 2026-11-11 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-12 09:24 kanban-flow: implement on sonnet
+- 2026-11-12 09:38 kanban-flow: facets accept after 2 round(s) on sonnet; merged; functional review: overseer
