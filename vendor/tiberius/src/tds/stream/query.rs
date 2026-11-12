@@ -1,4 +1,5 @@
 use crate::tds::stream::ReceivedToken;
+use crate::tds::codec::{TokenError, TokenInfo};
 use crate::{row::ColumnType, Column, Row};
 use futures_util::{
     ready,
@@ -114,8 +115,8 @@ impl<'a> QueryStream<'a> {
         }
     }
 
-    /// Moves the stream forward until having result metadata, stream end or an
-    /// error.
+    /// Moves the stream forward until having result metadata, a message, a row
+    /// count, stream end or an error.
     pub(crate) async fn forward_to_metadata(&mut self) -> crate::Result<()> {
         loop {
             let item = Pin::new(&mut self.token_stream)
@@ -126,6 +127,7 @@ impl<'a> QueryStream<'a> {
 
             match item {
                 Some(ReceivedToken::NewResultset(_)) => break,
+                Some(token) if surfaces(token) => break,
                 Some(_) => {
                     self.token_stream.try_next().await?;
                 }
@@ -140,7 +142,8 @@ impl<'a> QueryStream<'a> {
     /// one. If the stream is just created, or if the next item in the stream
     /// contains metadata, the metadata will be taken from the stream. Otherwise
     /// the columns will be returned from the cache and reflect on the current
-    /// result set.
+    /// result set. Messages and row counts before the next metadata are
+    /// dropped.
     ///
     /// # Example
     ///
@@ -246,7 +249,7 @@ impl<'a> QueryStream<'a> {
         let s = self.try_filter_map(|item| async {
             match item {
                 QueryItem::Row(row) => Ok(Some(row)),
-                QueryItem::Metadata(_) => Ok(None),
+                _ => Ok(None),
             }
         });
 
@@ -286,6 +289,7 @@ where
                 }
                 current = Some(Vec::new());
             }
+            QueryItem::Info(_) | QueryItem::RowCount(_) | QueryItem::Error(_) => (),
             QueryItem::Row(row) => {
                 // Rows are always preceded by their metadata in a well-formed
                 // stream, so `current` is normally `Some`. Be defensive and open
@@ -330,6 +334,12 @@ pub enum QueryItem {
     Row(Row),
     /// Information of the upcoming row data.
     Metadata(ResultMetadata),
+    /// An informational message, such as `PRINT` output.
+    Info(TokenInfo),
+    /// The rows a statement returned or affected.
+    RowCount(u64),
+    /// A server error; the stream still ends with the first one as its `Err`.
+    Error(TokenError),
 }
 
 impl QueryItem {
@@ -343,8 +353,8 @@ impl QueryItem {
     /// Returns a reference to the metadata, if the item is of a correct variant.
     pub fn as_metadata(&self) -> Option<&ResultMetadata> {
         match self {
-            QueryItem::Row(_) => None,
             QueryItem::Metadata(ref metadata) => Some(metadata),
+            _ => None,
         }
     }
 
@@ -352,15 +362,15 @@ impl QueryItem {
     pub fn as_row(&self) -> Option<&Row> {
         match self {
             QueryItem::Row(ref row) => Some(row),
-            QueryItem::Metadata(_) => None,
+            _ => None,
         }
     }
 
     /// Returns the metadata, if the item is of a correct variant.
     pub fn into_metadata(self) -> Option<ResultMetadata> {
         match self {
-            QueryItem::Row(_) => None,
             QueryItem::Metadata(metadata) => Some(metadata),
+            _ => None,
         }
     }
 
@@ -368,7 +378,7 @@ impl QueryItem {
     pub fn into_row(self) -> Option<Row> {
         match self {
             QueryItem::Row(row) => Some(row),
-            QueryItem::Metadata(_) => None,
+            _ => None,
         }
     }
 }
@@ -423,9 +433,28 @@ impl<'a> Stream for QueryStream<'a> {
 
                     Poll::Ready(Some(Ok(QueryItem::Row(row))))
                 }
+                ReceivedToken::Info(info) => Poll::Ready(Some(Ok(QueryItem::Info(info)))),
+                ReceivedToken::Error(error) => Poll::Ready(Some(Ok(QueryItem::Error(error)))),
+                ReceivedToken::Done(done)
+                | ReceivedToken::DoneInProc(done)
+                | ReceivedToken::DoneProc(done) => match done.row_count() {
+                    Some(rows) => Poll::Ready(Some(Ok(QueryItem::RowCount(rows)))),
+                    None => continue,
+                },
                 _ => continue,
             };
         }
+    }
+}
+
+/// Whether `poll_next` turns the token into a message or row count item.
+fn surfaces(token: &ReceivedToken) -> bool {
+    match token {
+        ReceivedToken::Info(_) | ReceivedToken::Error(_) => true,
+        ReceivedToken::Done(done)
+        | ReceivedToken::DoneInProc(done)
+        | ReceivedToken::DoneProc(done) => done.row_count().is_some(),
+        _ => false,
     }
 }
 

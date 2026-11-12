@@ -45,3 +45,6 @@ test = true
 
 [profile.release]
 debug = 1
+
+[patch.crates-io]
+tiberius = { path = "vendor/tiberius" }
