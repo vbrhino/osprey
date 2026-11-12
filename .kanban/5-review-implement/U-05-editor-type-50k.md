@@ -41,3 +41,4 @@ As a user with a huge script open, I want typing to stay instant, so that a big 
 - 2026-11-12 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-12 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-12 11:28 kanban-flow: implement on sonnet
+- 2026-11-12 11:37 kanban-flow: facets accept after 2 round(s) on sonnet; merged; functional review: overseer
