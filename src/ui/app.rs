@@ -267,6 +267,12 @@ pub struct App {
     schema_compare: crate::ui::schema_compare::SchemaCompare,
     /// The prompt that explains a plan, shown until the user sends or drops it.
     plan_prompt: Option<plan_ai::PlanPrompt>,
+    /// The script waiting for the values of its parameters.
+    param_prompt: Option<params::ParamPrompt>,
+    /// The window that takes a pasted bind log, while it is open.
+    binds_prompt: Option<params::BindsPrompt>,
+    /// The values typed for the parameters of each script, by script text.
+    param_memory: HashMap<String, HashMap<String, String>>,
     /// The script the result sets of the tab on screen came from; an `INSERT` export names its
     /// table after it.
     query_sql: Option<String>,
@@ -499,6 +505,9 @@ impl App {
             plan_compare: None,
             schema_compare: Default::default(),
             plan_prompt: None,
+            param_prompt: None,
+            binds_prompt: None,
+            param_memory: HashMap::new(),
             query_sql: None,
             cell: Vec::new(),
             filter_focus: None,
@@ -817,7 +826,8 @@ impl eframe::App for App {
         self.show_search(ui);
 
         match asked {
-            Some(EditorAction::Run(sql)) => self.run(sql),
+            Some(EditorAction::Run(sql)) => self.run_with_parameters(sql),
+            Some(EditorAction::PasteWithBinds) => self.open_binds_prompt(),
             Some(EditorAction::Explain { sql, actual }) => self.explain(sql, actual),
             Some(EditorAction::GoToDefinition { schema, name }) => {
                 self.go_to_definition(schema.as_deref(), &name);
@@ -828,6 +838,8 @@ impl eframe::App for App {
         self.show_settings(ui);
         self.show_schema_compare(ui.ctx());
         self.show_plan_prompt(ui.ctx());
+        self.show_param_prompt(ui.ctx());
+        self.show_binds_prompt(ui.ctx());
         self.show_profile_form(ui.ctx());
         self.show_delete_question(ui.ctx());
         self.show_password_prompt(ui.ctx());
@@ -857,6 +869,7 @@ mod health;
 mod index_details;
 mod messages;
 mod panels;
+mod params;
 mod plan_ai;
 mod plan_compare;
 mod plan_file;

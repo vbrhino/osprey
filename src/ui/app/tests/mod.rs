@@ -919,6 +919,7 @@ mod index_tabs;
 mod layout;
 mod messages;
 mod panels;
+mod params;
 mod plan;
 mod redis;
 mod refresh;
