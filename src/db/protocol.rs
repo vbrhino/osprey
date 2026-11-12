@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use crate::conn::config::{ConnConfig, DbKey};
-use crate::db::catalog::{CatalogObject, Item, Node, SearchHit, TableDetails};
+use crate::db::catalog::{CatalogObject, Item, Node, SchemaObject, SearchHit, TableDetails};
 use crate::engine::health::Health;
 use crate::model::result::{ColumnMeta, ResultSet};
 use crate::sql::script_as::ScriptSubject;
@@ -85,6 +85,14 @@ pub enum Command {
     },
     /// Ask for every object and column of a database, for completion and quick search.
     LoadCatalog {
+        /// The database to read, named the way the server names it.
+        database: String,
+    },
+    /// Ask for every object of a database with the text schema compare sets side by side, answered
+    /// under `request_id`.
+    ReadSchema {
+        /// Identifies this request so the UI can match its answer to the side that asked.
+        request_id: u64,
         /// The database to read, named the way the server names it.
         database: String,
     },
@@ -220,6 +228,20 @@ pub enum Event {
     },
     /// Asking for what a script is generated from failed.
     ScriptSubjectFailed {
+        /// Request this answers.
+        request_id: u64,
+        /// Message to show the user.
+        message: String,
+    },
+    /// Every object of one database, for schema compare.
+    Schema {
+        /// Request this answers.
+        request_id: u64,
+        /// The objects, ordered by schema and name.
+        objects: Vec<SchemaObject>,
+    },
+    /// Reading the objects of one database for schema compare failed.
+    SchemaFailed {
         /// Request this answers.
         request_id: u64,
         /// Message to show the user.

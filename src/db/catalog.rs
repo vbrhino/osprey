@@ -521,6 +521,64 @@ fn required(row: &Row, column: usize) -> Result<&str, String> {
         .ok_or_else(|| format!("the catalog query found no value in column {column}"))
 }
 
+/// One object of a database as schema compare reads it: the source of a view, procedure or function,
+/// the lines of the columns of a table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SchemaObject {
+    /// Schema the object belongs to.
+    pub schema: String,
+    /// Name of the object as the server names it.
+    pub name: String,
+    /// Which kind of object this is.
+    pub kind: ObjectKind,
+    /// What is compared: the source of a module, one line per column (name, type, nullability) of a
+    /// table; empty for an object whose source the server does not keep.
+    pub text: String,
+}
+
+/// One row per object of `database` (schema, object, `sys.objects` type code, text) for every kind the
+/// explorer lists, ordered by schema and object.
+pub fn schema_query(database: &str) -> String {
+    let db = quote_ident(database);
+    let codes = type_codes_in(&KINDS);
+    format!(
+        "SELECT s.name, o.name, o.type, \
+         CASE WHEN o.type = 'U' THEN cols.lines ELSE m.definition END \
+         FROM {db}.sys.objects o \
+         JOIN {db}.sys.schemas s ON s.schema_id = o.schema_id \
+         LEFT JOIN {db}.sys.sql_modules m ON m.object_id = o.object_id \
+         OUTER APPLY (SELECT STRING_AGG(CAST(QUOTENAME(c.name) + N' ' \
+                      + UPPER({COLUMN_DETAIL}) AS nvarchar(max)), CHAR(10)) \
+                      WITHIN GROUP (ORDER BY c.column_id) AS lines \
+                      FROM {db}.sys.columns c \
+                      JOIN {db}.sys.types t ON t.user_type_id = c.user_type_id \
+                      WHERE c.object_id = o.object_id AND o.type = 'U') cols \
+         WHERE o.type IN ({codes}) \
+         ORDER BY s.name, o.name"
+    )
+}
+
+/// Every object of `database` on `client` with the text schema compare sets side by side.
+pub async fn schema(
+    client: &mut Client<Compat<TcpStream>>,
+    database: &str,
+) -> Result<Vec<SchemaObject>, String> {
+    let sql = schema_query(database);
+    let rows = first_result(client, &sql, &[]).await?;
+
+    rows.iter()
+        .map(|row| {
+            let code = required(row, 2)?.trim();
+            Ok(SchemaObject {
+                schema: required(row, 0)?.to_owned(),
+                name: required(row, 1)?.to_owned(),
+                kind: kind_for_code(code).ok_or_else(|| format!("unknown object type: {code}"))?,
+                text: text(row, 3)?,
+            })
+        })
+        .collect()
+}
+
 /// One column of a table as the details view lists it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DetailColumn {
