@@ -21,6 +21,7 @@ use crate::ui::tabs::{Tab, TabSource};
 use crate::ui::theme;
 
 use super::follow::follows_of;
+use super::kill::kill_link;
 use super::now_ms;
 use super::plan_ai::EXPLAIN_WITH_AI;
 use super::plan_file::OPEN_PLAN;
@@ -450,6 +451,14 @@ impl App {
                             allow_write,
                         );
                     }
+                    Asked::Kill => {
+                        let allow_write = question.dialog.kind() == ConfirmKind::Override;
+                        self.send_kill(
+                            question.profile_id,
+                            question.dialog.sql().to_owned(),
+                            allow_write,
+                        );
+                    }
                     Asked::ActualPlan => {
                         self.send_explain(
                             question.profile_id,
@@ -846,7 +855,8 @@ impl App {
                         .map(|column| (column, *descending))
                 })
         });
-        let follows = follows_of(tab, slot, set);
+        let mut follows = follows_of(tab, slot, set);
+        follows.grid.extend(kill_link(set));
         let (cell, asked) = show_grid(
             ui,
             set,

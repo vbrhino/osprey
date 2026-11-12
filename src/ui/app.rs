@@ -91,6 +91,7 @@ enum ResultsTab {
 enum Asked {
     Run,
     ActualPlan,
+    Kill,
 }
 
 /// The question the run gate wants asked, what confirming it sends, and the connection and the tab
@@ -844,6 +845,7 @@ mod filter;
 mod follow;
 mod health;
 mod index_details;
+mod kill;
 mod panels;
 mod plan_ai;
 mod plan_compare;

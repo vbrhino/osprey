@@ -916,6 +916,7 @@ mod follow;
 mod gate;
 mod health;
 mod index_tabs;
+mod kill;
 mod layout;
 mod panels;
 mod plan;
