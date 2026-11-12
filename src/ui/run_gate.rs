@@ -2,6 +2,7 @@
 
 use crate::engine::Kind;
 use crate::sql::batch::split_batches;
+use crate::sql::lex::{TokenKind, tokenize};
 
 /// Reason of an override on a script the gate lets through anyway.
 const NO_WRITE: &str = "no write detected";
@@ -96,25 +97,27 @@ fn title(kind: ConfirmKind) -> &'static str {
     }
 }
 
-/// How much the script holds, so the user sees the size of what they approve.
+/// How much the script holds: its lines, the `GO` batches that run (`GO 3` counts three), and the
+/// `;`-separated statements in them. A batch the lexer cannot read adds no statements.
 fn counts(sql: &str) -> String {
-    let lines = sql.lines().count();
-    let batches = split_batches(sql).len();
+    let batches = split_batches(sql);
+    let statements: usize = batches.iter().map(|batch| statements_in(batch)).sum();
     format!(
-        "{lines} {}, {batches} {}",
-        plural(lines, "line"),
-        plural(batches, "batch")
+        "lines: {}, batches: {}, statements: {statements}",
+        sql.lines().count(),
+        batches.len()
     )
 }
 
-/// `noun` in the plural unless `count` is one; every noun here takes an `es` or `s` on the same rule.
-fn plural(count: usize, noun: &str) -> String {
-    let suffix = match (count, noun) {
-        (1, _) => "",
-        (_, "batch") => "es",
-        _ => "s",
+/// The non-empty `;`-separated runs of tokens in one batch.
+fn statements_in(batch: &str) -> usize {
+    let Ok(tokens) = tokenize(batch) else {
+        return 0;
     };
-    format!("{noun}{suffix}")
+    tokens
+        .split(|token| token.kind == TokenKind::Semicolon)
+        .filter(|statement| !statement.is_empty())
+        .count()
 }
 
 /// The dialog a `Gate::Confirm` opens: which database, what it does, and what runs.
@@ -123,12 +126,14 @@ pub struct ConfirmDialog {
     database: String,
     kind: ConfirmKind,
     reason: String,
+    counts: String,
 }
 
 impl ConfirmDialog {
     /// The dialog for one run that needs asking.
     pub fn new(sql: String, database: String, kind: ConfirmKind, reason: String) -> Self {
         Self {
+            counts: counts(&sql),
             sql,
             database,
             kind,
@@ -163,7 +168,7 @@ impl ConfirmDialog {
         ui.label(format!("Database: {}", self.database));
         ui.label(&self.reason);
         ui.separator();
-        ui.label(counts(&self.sql));
+        ui.label(&self.counts);
         egui::ScrollArea::both()
             .max_height(SCRIPT_HEIGHT)
             .show(ui, |ui| {
@@ -414,7 +419,29 @@ mod tests {
             .expect("the drawn script");
         assert!(body.contains("DELETE FROM b"), "{body}");
         assert!(
-            drawn.iter().any(|text| text == "41 lines, 2 batches"),
+            drawn
+                .iter()
+                .any(|text| text == "lines: 41, batches: 2, statements: 2"),
+            "{drawn:?}"
+        );
+    }
+
+    // The counts say what runs: a `GO 3` batch runs three times and `;` splits statements; counting
+    // the text once, or the empty segment after a trailing `;`, understates or inflates the script.
+    #[test]
+    fn counts_are_of_what_runs() {
+        let ctx = egui::Context::default();
+        let mut dialog = ConfirmDialog::new(
+            "SELECT 1; SELECT 2;\nGO 3".to_owned(),
+            "Sales".to_owned(),
+            ConfirmKind::Override,
+            NO_WRITE.to_owned(),
+        );
+        let drawn = drawn_text(&shown(&ctx, &mut dialog));
+        assert!(
+            drawn
+                .iter()
+                .any(|text| text == "lines: 2, batches: 3, statements: 6"),
             "{drawn:?}"
         );
     }
