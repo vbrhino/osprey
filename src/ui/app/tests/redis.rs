@@ -298,7 +298,7 @@ fn the_key_tree_lists_keys_and_a_click_opens_one_with_its_command() {
         ask: TreeAsk::Keys(KeyTreeAction::Open("config".to_owned())),
     });
     assert_eq!(
-        app.tabs.active().key.as_deref(),
+        app.tabs.active().key(),
         Some("config"),
         "the key got a tab of its own"
     );

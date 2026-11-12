@@ -206,8 +206,8 @@ fn the_index_tree_lists_indices_and_a_click_runs_the_search_of_one() {
         ask: TreeAsk::Indices(IndexTreeAction::Open("orders-2026".to_owned())),
     });
     assert_eq!(
-        app.tabs.active().index,
-        Some(crate::es::index_query::IndexQuery::new("orders-2026"))
+        app.tabs.active().index(),
+        Some(&crate::es::index_query::IndexQuery::new("orders-2026"))
     );
     let (script, allow_write) = sent_es_execute(&sent).expect("the search reached the thread");
     assert_eq!(

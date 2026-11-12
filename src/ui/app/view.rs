@@ -17,7 +17,7 @@ use crate::ui::plan_view::show_plan;
 use crate::ui::profiles::profile_color;
 use crate::ui::run_gate::ConfirmKind;
 use crate::ui::session::Status;
-use crate::ui::tabs::Tab;
+use crate::ui::tabs::{Tab, TabSource};
 use crate::ui::theme;
 
 use super::follow::follows_of;
@@ -149,7 +149,7 @@ impl App {
         if !tab.plans.is_empty() {
             slots.push((ResultsTab::Plan, PLAN_TAB.to_owned()));
         }
-        if tab.table.is_some() || tab.index.is_some() {
+        if tab.table().is_some() || tab.index().is_some() {
             slots.push((ResultsTab::Details, DETAILS_TAB.to_owned()));
         }
         slots
@@ -518,14 +518,14 @@ impl App {
                 tab.details = None;
             }
             if slot == ResultsTab::Details
-                && let (Some(profile_id), Some(query)) = (tab.profile_id, tab.index.as_ref())
+                && let (Some(profile_id), Some(query)) = (tab.profile_id, tab.index())
             {
                 let index = query.index.clone();
                 self.index_details.retry_failed(profile_id, &index);
             }
         }
         let tab = self.tabs.active();
-        if self.tab == ResultsTab::Details && tab.table.is_none() && tab.index.is_none() {
+        if self.tab == ResultsTab::Details && tab.table().is_none() && tab.index().is_none() {
             self.tab = ResultsTab::Set(0);
         }
         if self.tab == ResultsTab::Details {
@@ -566,7 +566,7 @@ impl App {
                     self.explain_plan_with_ai(&plan);
                 }
             }
-            ResultsTab::Details if self.tabs.active().index.is_some() => {
+            ResultsTab::Details if self.tabs.active().index().is_some() => {
                 self.show_index_details(ui)
             }
             ResultsTab::Details => match &self.tabs.active().details {
@@ -587,9 +587,9 @@ impl App {
     fn show_table_filter_bar(&mut self, ui: &mut egui::Ui) {
         let focus = self.filter_focus.take();
         let tab = self.tabs.active();
-        let asked = if let Some(table) = tab.table.as_mut() {
+        let asked = if let Some(table) = tab.table_mut() {
             show_filter_bar(ui, &mut table.filters, focus, None)
-        } else if let Some(query) = tab.index.as_mut() {
+        } else if let Some(query) = tab.index_mut() {
             show_filter_bar(ui, &mut query.filters, focus, Some(&mut query.search))
         } else {
             return;
@@ -599,12 +599,11 @@ impl App {
             Some(FilterBarAction::Apply) => self.run_tab_query(),
             Some(FilterBarAction::Remove(index)) => {
                 let tab = self.tabs.active();
-                if let Some(filters) = tab
-                    .table
-                    .as_mut()
-                    .map(|table| &mut table.filters)
-                    .or_else(|| tab.index.as_mut().map(|query| &mut query.filters))
-                    && index < filters.len()
+                if let Some(filters) = match &mut tab.source {
+                    TabSource::Table(table) => Some(&mut table.filters),
+                    TabSource::Index(query) => Some(&mut query.filters),
+                    TabSource::Free | TabSource::Key(_) => None,
+                } && index < filters.len()
                 {
                     filters.remove(index);
                 }
@@ -612,10 +611,10 @@ impl App {
             }
             Some(FilterBarAction::Clear) => {
                 let tab = self.tabs.active();
-                if let Some(table) = tab.table.as_mut() {
+                if let Some(table) = tab.table_mut() {
                     table.filters.clear();
                 }
-                if let Some(query) = tab.index.as_mut() {
+                if let Some(query) = tab.index_mut() {
                     query.filters.clear();
                     query.search.clear();
                 }
@@ -629,7 +628,7 @@ impl App {
         let font_id = egui::TextStyle::Body.resolve(ui.style());
         let char_width = ui.fonts_mut(|fonts| fonts.glyph_width(&font_id, '0'));
         self.ensure_widths(slot, char_width);
-        if self.tabs.active().table.is_some() {
+        if self.tabs.active().table().is_some() {
             self.load_details();
         }
         let index = slot_index(self.tabs.active(), slot);
@@ -659,10 +658,9 @@ impl App {
         let local = local_sort(tab, self.sorted_slot, slot)
             .map(|&(column, descending, _)| (column, descending));
         let sorted = local.or_else(|| {
-            tab.table
-                .as_ref()
+            tab.table()
                 .and_then(|table| table.order.as_ref())
-                .or_else(|| tab.index.as_ref().and_then(|query| query.order.as_ref()))
+                .or_else(|| tab.index().and_then(|query| query.order.as_ref()))
                 .and_then(|(column, descending)| {
                     set.columns()
                         .iter()
@@ -679,7 +677,7 @@ impl App {
             &GridView {
                 order,
                 sorted,
-                filterable: tab.table.is_some() || tab.index.is_some(),
+                filterable: tab.table().is_some() || tab.index().is_some(),
                 extent: self.extent[index],
                 links: &follows.grid,
             },
@@ -695,7 +693,7 @@ impl App {
     /// holds, and the menus of a table or index tab add a filter chip.
     fn apply_grid_action(&mut self, ctx: &egui::Context, slot: ResultsTab, action: GridAction) {
         let tab = self.tabs.active();
-        let (table, index) = (tab.table.is_some(), tab.index.is_some());
+        let (table, index) = (tab.table().is_some(), tab.index().is_some());
         match action {
             GridAction::Sort(col) if table || index => {
                 if let Some((column, _)) = self.column_of(slot, col) {
