@@ -41,3 +41,4 @@ As a Java developer, I want to paste a Hibernate query with its binds and run it
 - 2026-11-11 `1-requirement` — from the Fable reviews of 2026-11-11 (Z backlog advice; features graded ≥ 3.0 on five criteria).
 - 2026-11-11 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
+- 2026-11-12 10:47 kanban-flow: implement on sonnet
