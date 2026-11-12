@@ -20,7 +20,7 @@ use crate::ui::session::Status;
 use crate::ui::tabs::{Tab, TabSource};
 use crate::ui::theme;
 
-use super::follow::follows_of;
+use super::kill::grid_links;
 use super::messages::show_messages;
 use super::now_ms;
 use super::plan_ai::EXPLAIN_WITH_AI;
@@ -464,6 +464,14 @@ impl App {
                             allow_write,
                         );
                     }
+                    Asked::Kill => {
+                        let allow_write = question.dialog.kind() == ConfirmKind::Override;
+                        self.send_kill(
+                            question.profile_id,
+                            question.dialog.sql().to_owned(),
+                            allow_write,
+                        );
+                    }
                     Asked::ActualPlan => {
                         self.send_explain(
                             question.profile_id,
@@ -864,7 +872,7 @@ impl App {
                         .map(|column| (column, *descending))
                 })
         });
-        let follows = follows_of(tab, slot, set);
+        let links = grid_links(tab, slot, set);
         let (cell, asked) = show_grid(
             ui,
             set,
@@ -875,7 +883,7 @@ impl App {
                 sorted,
                 filterable: tab.table().is_some() || tab.index().is_some(),
                 extent: self.extent[index],
-                links: &follows.grid,
+                links: &links,
                 changed: if slot == ResultsTab::Set(0) {
                     self.refreshes.get(&tab.id).map_or(&[], Refresh::changed)
                 } else {
@@ -922,6 +930,9 @@ impl App {
                     self.extent.resize(index + 1, None);
                 }
                 self.extent[index] = corner;
+            }
+            GridAction::Follow { link, row } if self.is_kill_entry(slot, link) => {
+                self.kill_session(slot, row)
             }
             GridAction::Follow { link, row } => self.follow_link(slot, link, row),
             GridAction::FilterValue { col, row, exclude } => {

@@ -71,7 +71,7 @@ impl App {
     }
     /// The write override of the connection of `profile_id`, ticked in its editor bar for the next
     /// run on it.
-    fn override_on(&self, profile_id: i64) -> bool {
+    pub(super) fn override_on(&self, profile_id: i64) -> bool {
         self.link(profile_id).is_some_and(|link| link.override_on)
     }
     /// Whether the environment of `profile_id` is one where writes are asked about by default.
@@ -317,7 +317,7 @@ impl App {
     }
     /// Whether nothing can start on `profile_id` now: a question is open, or its connection has no
     /// server to run on.
-    fn blocked(&self, profile_id: i64) -> bool {
+    pub(super) fn blocked(&self, profile_id: i64) -> bool {
         self.confirm.is_some()
             || !self
                 .link(profile_id)
@@ -326,7 +326,7 @@ impl App {
     /// Whether a run or a plan request is refused because a query already runs on `profile_id`: the
     /// reason goes in the status line, and a request that may go through clears the reason of the
     /// last refusal.
-    fn refused_while_running(&mut self, profile_id: i64) -> bool {
+    pub(super) fn refused_while_running(&mut self, profile_id: i64) -> bool {
         if !self
             .link(profile_id)
             .is_some_and(|link| link.session.is_running())
@@ -340,7 +340,7 @@ impl App {
     /// Opens the question the gate wants asked, naming the database its script runs in, the
     /// connection it goes back to, the tab whose query it is, and what confirming it sends; the
     /// override is spent by the question it was ticked for.
-    fn ask(
+    pub(super) fn ask(
         &mut self,
         profile_id: i64,
         sql: String,
