@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [S-10]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -25,9 +25,9 @@ As the owner, I want the full app frame and the editor measured, so that streami
 
 ## Acceptance criteria
 
-- [ ] same JSON line format; no network and no store outside a temp dir
-- [ ] baseline line per scenario appended under `~/Agent/ce/mssql-ui/perf/`
-- [ ] any scenario over 16 ms p95 is reported (no fix here)
+- [x] same JSON line format; no network and no store outside a temp dir
+- [x] baseline line per scenario appended under `~/Agent/ce/mssql-ui/perf/`
+- [x] any scenario over 16 ms p95 is reported (no fix here)
 
 ## Artifacts
 
@@ -45,3 +45,4 @@ As the owner, I want the full app frame and the editor measured, so that streami
 - 2026-11-12 overseer: back to implement after the night run stopped (weekly usage limit at ~01:00 made workers end without a report).
 - 2026-11-12 09:24 kanban-flow: implement on sonnet
 - 2026-11-12 09:30 kanban-flow: facets accept after 1 round(s) on sonnet; merged; functional review: overseer
+- 2026-11-12 11:13 overseer: functional accept — verified 2026-11-12 on build 9ff393a: 1414 unit, live SQL 86 / Redis 30 / ES 13, UAT 13 green; perf suites within budget (editor_type_50k → U-05) → 6-done
