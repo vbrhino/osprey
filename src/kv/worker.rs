@@ -14,7 +14,7 @@ use crate::conn::config::DbKey;
 use crate::engine::event::Event;
 use crate::engine::event::Item;
 use crate::engine::{Handle, Uplink};
-use crate::kv::command::{is_comment, parse_line};
+use crate::kv::command::{escape_bytes, is_comment, parse_line, unescape, words};
 use crate::kv::health;
 use crate::kv::memory::{self, KeyUsage};
 use crate::kv::protocol::{KvCommand, KvConfig};
@@ -456,12 +456,13 @@ fn execute(
             }
         };
         // Refused before a single byte of the command goes out: Redis has no backstop behind the gate.
-        if guarded && let Err(refused) = check_read_only(&args) {
+        let texts = words(&args);
+        if guarded && let Err(refused) = check_read_only(&texts) {
             failed = Some(refused.to_string());
             break;
         }
 
-        let mut command = redis::cmd(args[0].as_str());
+        let mut command = redis::cmd(&texts[0]);
         for arg in &args[1..] {
             command.arg(arg);
         }
@@ -475,7 +476,7 @@ fn execute(
             }
         };
 
-        let set = shape(&args, &reply);
+        let set = shape(&texts, &reply);
         total_rows += set.row_count() as u64;
         if !uplink.send(Event::ResultStarted {
             query_id,
@@ -495,8 +496,8 @@ fn execute(
 
         // The server moved the session; the context event at the end of the query is what tells the
         // UI which database its next command runs in.
-        if args[0].eq_ignore_ascii_case("SELECT")
-            && let Some(db) = args.get(1).and_then(|arg| arg.parse::<i64>().ok())
+        if texts[0].eq_ignore_ascii_case("SELECT")
+            && let Some(db) = texts.get(1).and_then(|arg| arg.parse::<i64>().ok())
         {
             open.db = db;
         }
@@ -543,17 +544,18 @@ fn scan(
     prefix: &str,
     uplink: Uplink<'_>,
 ) -> Result<(Vec<Item>, bool), Failure> {
-    let pattern = format!("{}*", glob_escape(prefix));
-    let mut keys: Vec<String> = Vec::new();
+    let mut pattern = glob_escape(&unescape(prefix));
+    pattern.push(b'*');
+    let mut keys: Vec<Vec<u8>> = Vec::new();
     let mut cursor = 0;
     let complete = loop {
         if uplink.cancel.load(Ordering::Relaxed) {
             return Err(Failure::kept(CANCELLED.to_owned()));
         }
-        let (next, found): (u64, Vec<String>) = redis::cmd("SCAN")
+        let (next, found): (u64, Vec<Vec<u8>>) = redis::cmd("SCAN")
             .arg(cursor)
             .arg("MATCH")
-            .arg(&pattern)
+            .arg(pattern.as_slice())
             .arg("COUNT")
             .arg(SCAN_COUNT)
             .query(&mut open.con)
@@ -588,7 +590,10 @@ fn scan(
     Ok((
         keys.into_iter()
             .zip(kinds)
-            .map(|(name, detail)| Item { name, detail })
+            .map(|(key, detail)| Item {
+                name: escape_bytes(&key),
+                detail,
+            })
             .collect(),
         complete,
     ))
@@ -604,13 +609,13 @@ fn analyse(
 ) -> Result<Vec<ResultSet>, Failure> {
     let cancelled = || uplink.cancel.load(Ordering::Relaxed);
     let mut seen = HashSet::new();
-    let mut keys: Vec<String> = Vec::new();
+    let mut keys: Vec<Vec<u8>> = Vec::new();
     let mut cursor = 0;
     loop {
         if cancelled() {
             return Err(Failure::kept(CANCELLED.to_owned()));
         }
-        let (next, found): (u64, Vec<String>) = redis::cmd("SCAN")
+        let (next, found): (u64, Vec<Vec<u8>>) = redis::cmd("SCAN")
             .arg(cursor)
             .arg("COUNT")
             .arg(SCAN_COUNT)
@@ -652,7 +657,7 @@ fn analyse(
 }
 
 /// One key's `TYPE`, `MEMORY USAGE` and `TTL` replies; `None` for a key that expired meanwhile.
-fn usage_of(key: &str, replies: &[Value]) -> Option<KeyUsage> {
+fn usage_of(key: &[u8], replies: &[Value]) -> Option<KeyUsage> {
     let [kind, bytes, ttl] = replies else {
         return None;
     };
@@ -663,7 +668,7 @@ fn usage_of(key: &str, replies: &[Value]) -> Option<KeyUsage> {
         return None;
     }
     Some(KeyUsage {
-        key: key.to_owned(),
+        key: escape_bytes(key),
         kind,
         bytes,
         ttl: u64::try_from(ttl).ok(),
@@ -697,13 +702,13 @@ fn report_sets(query_id: u64, sets: Vec<ResultSet>, started: Instant, uplink: Up
 
 /// The glob characters of a `MATCH` pattern behind a backslash, so a folder of the key tree is
 /// matched as written: a folder named `user*:` must not list every folder starting with `user`.
-fn glob_escape(prefix: &str) -> String {
-    let mut out = String::with_capacity(prefix.len());
-    for ch in prefix.chars() {
-        if matches!(ch, '*' | '?' | '[' | ']' | '\\') {
-            out.push('\\');
+fn glob_escape(prefix: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(prefix.len());
+    for &byte in prefix {
+        if matches!(byte, b'*' | b'?' | b'[' | b']' | b'\\') {
+            out.push(b'\\');
         }
-        out.push(ch);
+        out.push(byte);
     }
     out
 }
@@ -891,18 +896,32 @@ mod tests {
                 Value::Int(ttl),
             ]
         };
-        let kept = usage_of("a", &reply("hash", Some(64), -1)).unwrap();
+        let kept = usage_of(b"a", &reply("hash", Some(64), -1)).unwrap();
         assert_eq!(
             (kept.kind.as_str(), kept.bytes, kept.ttl),
             ("hash", 64, None)
         );
         assert_eq!(
-            usage_of("a", &reply("string", Some(8), 30)).unwrap().ttl,
+            usage_of(b"a", &reply("string", Some(8), 30)).unwrap().ttl,
             Some(30)
         );
-        assert_eq!(usage_of("a", &reply("none", None, -2)), None);
-        assert_eq!(usage_of("a", &reply("string", None, 30)), None);
-        assert_eq!(usage_of("a", &reply("string", Some(8), -2)), None);
+        assert_eq!(
+            usage_of(&[0xff], &reply("string", Some(8), 30))
+                .unwrap()
+                .key,
+            "\\xff",
+            "a binary key is shown escaped"
+        );
+        assert_eq!(usage_of(b"a", &reply("none", None, -2)), None);
+        assert_eq!(usage_of(b"a", &reply("string", None, 30)), None);
+        assert_eq!(usage_of(b"a", &reply("string", Some(8), -2)), None);
+    }
+
+    // A folder named with MATCH metacharacters or binary bytes must match itself only: an unescaped
+    // `*` lists the neighbours, a byte mangled to text lists nothing.
+    #[test]
+    fn glob_escape_escapes_the_metacharacters_and_keeps_other_bytes() {
+        assert_eq!(glob_escape(b"a*?[]\\\xff:"), b"a\\*\\?\\[\\]\\\\\xff:");
     }
 
     // Shutdown has to leave the loop, or the thread and its connection outlive the window.
