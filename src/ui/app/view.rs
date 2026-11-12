@@ -20,8 +20,7 @@ use crate::ui::session::Status;
 use crate::ui::tabs::{Tab, TabSource};
 use crate::ui::theme;
 
-use super::follow::follows_of;
-use super::kill::kill_link;
+use super::kill::grid_links;
 use super::now_ms;
 use super::plan_ai::EXPLAIN_WITH_AI;
 use super::plan_file::OPEN_PLAN;
@@ -855,8 +854,7 @@ impl App {
                         .map(|column| (column, *descending))
                 })
         });
-        let mut follows = follows_of(tab, slot, set);
-        follows.grid.extend(kill_link(set));
+        let links = grid_links(tab, slot, set);
         let (cell, asked) = show_grid(
             ui,
             set,
@@ -867,7 +865,7 @@ impl App {
                 sorted,
                 filterable: tab.table().is_some() || tab.index().is_some(),
                 extent: self.extent[index],
-                links: &follows.grid,
+                links: &links,
                 changed: if slot == ResultsTab::Set(0) {
                     self.refreshes.get(&tab.id).map_or(&[], Refresh::changed)
                 } else {
@@ -914,6 +912,9 @@ impl App {
                     self.extent.resize(index + 1, None);
                 }
                 self.extent[index] = corner;
+            }
+            GridAction::Follow { link, row } if self.is_kill_entry(slot, link) => {
+                self.kill_session(slot, row)
             }
             GridAction::Follow { link, row } => self.follow_link(slot, link, row),
             GridAction::FilterValue { col, row, exclude } => {

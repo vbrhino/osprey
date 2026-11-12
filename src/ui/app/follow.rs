@@ -95,10 +95,6 @@ impl App {
         };
         let follows = follows_of(tab, slot, set);
         let Some(target) = follows.targets.get(link) else {
-            // The entry after the foreign keys is the kill entry of an Activity result.
-            if link == follows.targets.len() {
-                self.kill_session(slot, row);
-            }
             return;
         };
         let mut query = TableQuery::new(&table.database, &target.schema, &target.table);

@@ -5,7 +5,9 @@ use crate::engine::Kind;
 use crate::model::result::ResultSet;
 use crate::ui::grid::GridLink;
 use crate::ui::run_gate::ConfirmKind;
+use crate::ui::tabs::Tab;
 
+use super::follow::follows_of;
 use super::{App, Asked, ResultsTab, set_of};
 
 /// The cell-menu entry of a row of the Activity result.
@@ -38,6 +40,14 @@ pub(super) fn kill_link(set: &ResultSet) -> Option<GridLink> {
     })
 }
 
+/// The cell-menu entries of the set in `slot` of `tab`: the foreign-key entries of a table tab,
+/// then the kill entry of an Activity result.
+pub(super) fn grid_links(tab: &Tab, slot: ResultsTab, set: &ResultSet) -> Vec<GridLink> {
+    let mut links = follows_of(tab, slot, set).grid;
+    links.extend(kill_link(set));
+    links
+}
+
 /// A session of the Activity result as the question names it.
 struct Target {
     id: u32,
@@ -47,28 +57,34 @@ struct Target {
 
 /// The session on source `row` of `set`; `None` when the row carries no session id.
 fn target_of(set: &ResultSet, row: usize) -> Option<Target> {
-    let cell = |name: &str| {
-        column(set, name)
-            .and_then(|col| set.cell(row, col))
-            .map(str::to_owned)
-    };
+    let cell = |name: &str| column(set, name).and_then(|col| set.cell(row, col));
     let id = cell("session")?.trim().parse().ok()?;
     let own = cell("is_me").is_some_and(|me| me.trim() == "1");
-    let shown = |name: &str, missing: &str| cell(name).unwrap_or_else(|| missing.to_owned());
-    let statement: String = shown("statement_text", "(none running)")
+    let statement: String = cell("statement_text")
+        .unwrap_or("(none running)")
         .chars()
         .take(SHOWN_STATEMENT)
         .collect();
     let reason = format!(
         "Session {id} · login {} · host {} · open transactions {}\n{statement}",
-        shown("login", "?"),
-        shown("host", "?"),
-        shown("open_tx", "?"),
+        cell("login").unwrap_or("?"),
+        cell("host").unwrap_or("?"),
+        cell("open_tx").unwrap_or("?"),
     );
     Some(Target { id, own, reason })
 }
 
 impl App {
+    /// Whether entry `link` of the cell menu of the set in `slot` is `Kill session…`.
+    pub(super) fn is_kill_entry(&mut self, slot: ResultsTab, link: usize) -> bool {
+        let tab = self.tabs.active();
+        set_of(tab, slot).is_some_and(|set| {
+            grid_links(tab, slot, set)
+                .get(link)
+                .is_some_and(|entry| entry.label == KILL_SESSION)
+        })
+    }
+
     /// A click on `Kill session…` on source row `row` of the set in `slot`: asks first, naming the
     /// session, its login, host, open transactions and statement. The app's own session is
     /// refused, and so is a read-only connection without the single-use override.

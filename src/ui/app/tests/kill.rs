@@ -1,3 +1,4 @@
+use super::table_tabs::{click_in_results, results_at, right_click_in};
 use super::*;
 use crate::ui::app::kill::{KILL_NEEDS_OVERRIDE, OWN_SESSION};
 
@@ -79,6 +80,11 @@ fn the_override_unlocks_one_kill_after_a_question_naming_the_session() {
     assert!(!link_mut(&mut app).override_on, "the override is spent");
     confirm(&mut app);
     assert_eq!(sent_execute(&sent), ("KILL 53".to_owned(), true));
+    assert_eq!(
+        app.tabs.active().title,
+        "KILL 53",
+        "the kill has a tab of its own"
+    );
     finish_query(&mut app, &events);
     app.tabs.select(0);
     app.kill_session(ResultsTab::Set(0), 0);
@@ -122,4 +128,36 @@ fn a_permission_error_of_the_kill_is_shown_verbatim() {
     app.drain_events();
 
     assert!(status_says(&mut app, message));
+}
+
+// The entry has to work from the menu of a free-query tab, as the Activity tab is: a dispatch
+// that needs a table tab draws the entry and ignores the click. The question must name the
+// session's login, host, open transactions and statement.
+#[test]
+fn clicking_kill_in_the_session_menu_asks_about_that_session_in_a_query_tab() {
+    let (mut app, sent, _events) = app_on_test_channels();
+    connect_as(&mut app, Environment::Production, true, "master");
+    activity(&mut app);
+    link_mut(&mut app).override_on = true;
+    let ctx = egui::Context::default();
+
+    let cell = results_at(&mut app, &ctx, "53");
+    frame_of(|ui| app.show_results(ui), &ctx, right_click_in(cell));
+    frame_of(|ui| app.show_results(ui), &ctx, Vec::new());
+    click_in_results(&mut app, &ctx, "Kill session…");
+
+    assert!(app.confirm.is_some(), "the question is open");
+    assert!(no_run_sent(&sent));
+    let ctx = egui::Context::default();
+    frame_of(|ui| app.show_confirm(ui), &ctx, Vec::new());
+    let shown = texts(|ui| app.show_confirm(ui)).join("\n");
+    for named in [
+        "Session 53",
+        "ada",
+        "desk.example.test",
+        "open transactions 2",
+        "UPDATE t SET a = 1",
+    ] {
+        assert!(shown.contains(named), "the question names {named}: {shown}");
+    }
 }
