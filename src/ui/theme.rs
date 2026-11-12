@@ -561,4 +561,24 @@ mod tests {
             });
         harness.get_by_role_and_label(egui::Role::Label, "environment prod");
     }
+
+    // two tones drawn alike would make every colour assertion of the editor pass vacuously.
+    #[test]
+    fn every_tone_has_its_own_colour() {
+        let tones = [
+            Tone::Plain,
+            Tone::Keyword,
+            Tone::Str,
+            Tone::Number,
+            Tone::Comment,
+            Tone::Variable,
+            Tone::Ident,
+            Tone::Key,
+        ];
+        for (index, tone) in tones.iter().enumerate() {
+            for other in &tones[index + 1..] {
+                assert_ne!(tone_color(*tone), tone_color(*other), "{tone:?} {other:?}");
+            }
+        }
+    }
 }

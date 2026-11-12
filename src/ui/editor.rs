@@ -752,7 +752,13 @@ fn show_popup(ui: &egui::Ui, pos: egui::Pos2, candidates: &[Candidate], selected
 }
 
 /// The most bytes a bracket search reads before it gives up.
-const BRACKET_REACH: usize = 200_000;
+const BRACKET_REACH: usize = 20_000;
+
+/// Width of the wash of a bracket that ends its row, in points.
+const WRAPPED_BRACKET_WIDTH: f32 = 8.0;
+
+/// Corner radius of the bracket wash, in points.
+const WASH_RADIUS: f32 = 2.0;
 
 /// The brackets that pair up, as (open, close).
 const BRACKETS: [(u8, u8); 3] = [(b'(', b')'), (b'[', b']'), (b'{', b'}')];
@@ -937,12 +943,19 @@ fn is_word_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'#' | b'$' | b'@') || byte >= 0x80
 }
 
-/// The index of the first byte at or after `from` that is `\n` or `\r`, or the end.
-fn line_end(bytes: &[u8], from: usize) -> usize {
-    bytes[from..]
-        .iter()
-        .position(|&byte| byte == b'\n' || byte == b'\r')
-        .map_or(bytes.len(), |at| from + at)
+/// The index of the first byte at or after `from` that is one of `breaks`, or the end.
+fn line_end(bytes: &[u8], from: usize, breaks: &[u8]) -> usize {
+    run_end(bytes, from, |byte| !breaks.contains(&byte))
+}
+
+/// The index after the quoted run whose opening quote ends at `from`, where a backslash escapes the
+/// next byte; an unclosed run ends at `limit`.
+fn escaped_end(bytes: &[u8], from: usize, limit: usize, close: u8) -> usize {
+    let mut at = from;
+    while at < limit && bytes[at] != close {
+        at += if bytes[at] == b'\\' { 2 } else { 1 };
+    }
+    (at + 1).min(limit)
 }
 
 /// The index after the block comment whose `/*` ends at `from`, nested ones included; the end of
@@ -990,7 +1003,9 @@ fn run_end(bytes: &[u8], from: usize, accept: impl Fn(u8) -> bool) -> usize {
         .map_or(bytes.len(), |at| from + at)
 }
 
-/// The colour runs of a T-SQL script, tolerant of what is half typed.
+/// The colour runs of a T-SQL script, tolerant of what is half typed. `sql::lex::tokenize` cannot
+/// serve: it drops comments and fails on an unterminated string or comment, and highlighting needs
+/// both kept.
 fn sql_spans(text: &str) -> Vec<Span> {
     let bytes = text.as_bytes();
     let mut spans = Vec::new();
@@ -1000,7 +1015,7 @@ fn sql_spans(text: &str) -> Vec<Span> {
         let next = bytes.get(at + 1).copied();
         let tone = match bytes[at] {
             b'-' if next == Some(b'-') => {
-                at = line_end(bytes, at);
+                at = line_end(bytes, at, b"\n\r");
                 Tone::Comment
             }
             b'/' if next == Some(b'*') => {
@@ -1055,10 +1070,7 @@ fn sql_spans(text: &str) -> Vec<Span> {
 
 /// The index of the line break that ends the line starting at `from`, or the end of the buffer.
 fn newline_after(bytes: &[u8], from: usize) -> usize {
-    bytes[from..]
-        .iter()
-        .position(|&byte| byte == b'\n')
-        .map_or(bytes.len(), |at| from + at)
+    line_end(bytes, from, b"\n")
 }
 
 /// The colour runs of redis-cli lines: the command, quoted arguments and numbers.
@@ -1078,11 +1090,7 @@ fn redis_spans(text: &str) -> Vec<Span> {
             let start = at;
             let tone = match bytes[at] {
                 quote @ (b'"' | b'\'') => {
-                    at += 1;
-                    while at < end && bytes[at] != quote {
-                        at += if bytes[at] == b'\\' { 2 } else { 1 };
-                    }
-                    at = (at + 1).min(end);
+                    at = escaped_end(bytes, at + 1, end, quote);
                     Tone::Str
                 }
                 _ => {
@@ -1181,11 +1189,7 @@ fn json_spans(text: &str, from: usize, inside: bool, spans: &mut Vec<Span>) -> b
                 }
             },
             b'"' => {
-                at += 1;
-                while at < bytes.len() && bytes[at] != b'"' {
-                    at += if bytes[at] == b'\\' { 2 } else { 1 };
-                }
-                at = (at + 1).min(bytes.len());
+                at = escaped_end(bytes, at + 1, bytes.len(), b'"');
                 let key = text[at..].trim_start().starts_with(':');
                 spans.push((start..at, if key { Tone::Key } else { Tone::Str }));
             }
@@ -1216,6 +1220,13 @@ fn tone_at(spans: &[Span], at: usize) -> Tone {
         .map_or(Tone::Plain, |(_, tone)| *tone)
 }
 
+/// Whether `byte` is a bracket.
+fn is_bracket(byte: u8) -> bool {
+    BRACKETS
+        .iter()
+        .any(|&(open, close)| byte == open || byte == close)
+}
+
 /// The byte indices of the bracket next to the caret at byte `caret` and of the one it pairs with.
 /// The bracket before the caret wins over the one after it; brackets inside strings, quoted names
 /// and comments do not count.
@@ -1230,7 +1241,7 @@ fn matching_bracket(text: &str, spans: &[Span], caret: usize) -> Option<(usize, 
     [caret.checked_sub(1), Some(caret)]
         .into_iter()
         .flatten()
-        .filter(|&at| at < bytes.len() && counts(at))
+        .filter(|&at| at < bytes.len() && is_bracket(bytes[at]) && counts(at))
         .find_map(|at| {
             let (open, close) = *BRACKETS
                 .iter()
@@ -1244,10 +1255,11 @@ fn matching_bracket(text: &str, spans: &[Span], caret: usize) -> Option<(usize, 
             let mut depth = 0usize;
             let mut cursor = at;
             for _ in 0..BRACKET_REACH {
-                if counts(cursor) {
-                    if bytes[cursor] == same {
+                let byte = bytes[cursor];
+                if (byte == same || byte == other) && counts(cursor) {
+                    if byte == same {
                         depth += 1;
-                    } else if bytes[cursor] == other {
+                    } else {
                         depth -= 1;
                         if depth == 0 {
                             return Some((at, cursor));
@@ -1293,11 +1305,12 @@ fn paint_bracket_match(
         let right = if to.min.y == from.min.y {
             to.min.x
         } else {
-            from.min.x + 8.0
+            from.min.x + WRAPPED_BRACKET_WIDTH
         };
         let rect = egui::Rect::from_min_max(from.min, egui::pos2(right, from.max.y))
             .translate(output.galley_pos.to_vec2());
-        ui.painter().rect_filled(rect, 2.0, theme::bracket_fill());
+        ui.painter()
+            .rect_filled(rect, WASH_RADIUS, theme::bracket_fill());
     }
 }
 
@@ -2625,5 +2638,104 @@ mod tests {
     fn no_wash_without_a_pair() {
         assert!(washes(&cursor_at("select 1", 3)).is_empty());
         assert!(washes(&cursor_at("select (1", 7)).is_empty());
+    }
+
+    // the colours follow an edit and an engine switch: a layout kept from the previous text or engine would stay.
+    #[test]
+    fn colours_follow_the_text_and_the_engine() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new();
+        editor.set_text("select 1".to_owned());
+        show(&mut editor, &ctx, &[], []);
+        editor.set_text("-- select 1".to_owned());
+        let shapes = settle(&mut editor, &ctx, &[]);
+        assert_eq!(
+            color_of(&shapes, "select"),
+            Some(theme::tone_color(Tone::Comment))
+        );
+        editor.set_text("select 1".to_owned());
+        editor.set_engine(Kind::Redis);
+        let shapes = settle(&mut editor, &ctx, &[]);
+        assert_eq!(
+            color_of(&shapes, "1"),
+            Some(theme::tone_color(Tone::Number))
+        );
+        assert_eq!(
+            color_of(&shapes, "select"),
+            Some(theme::tone_color(Tone::Keyword))
+        );
+    }
+
+    // an unclosed block comment runs to the end, a nested one closes at the outer `*/` only.
+    #[test]
+    fn block_comments_nest_and_may_stay_open() {
+        let comment = Some(theme::tone_color(Tone::Comment));
+        let open = shown_text(Kind::Mssql, "select 1 /* never\nselect 2");
+        assert_eq!(color_of(&open, "select 2"), comment);
+        let nested = shown_text(Kind::Mssql, "/* a /* b */ select 1 */ select 2");
+        assert_eq!(color_of(&nested, "select 1"), comment);
+        assert_eq!(
+            color_of(&nested, "select 2"),
+            Some(theme::tone_color(Tone::Keyword))
+        );
+    }
+
+    // a `--` comment ends at its line, a doubled quote stays in the string, an escaped quote stays in a redis argument.
+    #[test]
+    fn quotes_and_line_comments_end_where_the_language_says() {
+        let sql = shown_text(Kind::Mssql, "-- a\nselect 'it''s' from t");
+        assert_eq!(
+            color_of(&sql, "'it''s'"),
+            Some(theme::tone_color(Tone::Str))
+        );
+        assert_eq!(
+            color_of(&sql, "from"),
+            Some(theme::tone_color(Tone::Keyword))
+        );
+        let redis = shown_text(Kind::Redis, "SET k \"a\\\" b\" 7");
+        assert_eq!(
+            color_of(&redis, "\"a\\\" b\""),
+            Some(theme::tone_color(Tone::Str))
+        );
+        assert_eq!(color_of(&redis, "7"), Some(theme::tone_color(Tone::Number)));
+    }
+
+    // a `"""` literal spans lines in the console: its braces are string text, and the line after it is JSON again.
+    #[test]
+    fn console_triple_quotes_span_lines() {
+        let text = "POST /i/_search\n{\"s\": \"\"\"a\n{b}\n\"\"\", \"n\": 3}";
+        let shapes = shown_text(Kind::Elastic, text);
+        assert_eq!(color_of(&shapes, "{b}"), Some(theme::tone_color(Tone::Str)));
+        assert_eq!(
+            color_of(&shapes, "3"),
+            Some(theme::tone_color(Tone::Number))
+        );
+    }
+
+    // the wash picks the bracket before the caret first, searches backwards from a closer, and pairs by depth.
+    #[test]
+    fn brackets_pair_by_depth_in_both_directions() {
+        let text = "(a(b)c)";
+        let pitch = {
+            let wash = washes(&cursor_at(text, 0));
+            (wash[1].0 - wash[0].0) / 6.0
+        };
+        let cases = [(0, 0, 6), (7, 0, 6), (5, 2, 4), (3, 2, 4)];
+        for (caret, first, second) in cases {
+            let wash = washes(&cursor_at(text, caret));
+            assert_eq!(wash.len(), 2, "caret {caret}: {wash:?}");
+            let steps = (wash[1].0 - wash[0].0) / pitch;
+            assert!(
+                (steps - (second - first) as f32).abs() < 0.1,
+                "caret {caret}: {wash:?}"
+            );
+        }
+    }
+
+    // a bracket in a comment or a quoted name is not a bracket.
+    #[test]
+    fn brackets_in_comments_and_names_do_not_pair() {
+        assert!(washes(&cursor_at("(1 -- )", 0)).is_empty());
+        assert!(washes(&cursor_at("select [a)] , (1", 15)).is_empty());
     }
 }
