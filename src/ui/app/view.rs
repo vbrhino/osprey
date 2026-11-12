@@ -755,7 +755,10 @@ impl App {
                     self.explain_plan_with_ai(&plan);
                 }
             }
-            ResultsTab::Messages => show_messages(ui, &self.tabs.active().messages),
+            ResultsTab::Messages => {
+                let tab = self.tabs.active();
+                show_messages(ui, &tab.messages, tab.statistics.as_ref())
+            }
             ResultsTab::Details if self.tabs.active().index().is_some() => {
                 self.show_index_details(ui)
             }

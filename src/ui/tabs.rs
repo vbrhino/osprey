@@ -57,6 +57,8 @@ pub struct Tab {
     pub plans: Vec<Plan>,
     /// Info messages the server sent for the query this tab ran.
     pub messages: Vec<String>,
+    /// The statistics summary the messages read as, when they are English statistics.
+    pub statistics: Option<crate::sql::statistics::StatsSummary>,
     /// Shares of result sets the user pinned: title and set, kept across runs.
     pub pinned: Vec<(String, Arc<ResultSet>)>,
     /// What this tab shows: a table, a key, an index search, or nothing but the typed SQL.
@@ -271,6 +273,7 @@ impl Tabs {
             status: Status::Idle,
             plans: Vec::new(),
             messages: Vec::new(),
+            statistics: None,
             pinned: Vec::new(),
             source: TabSource::Free,
             order: None,
@@ -361,6 +364,7 @@ impl Tabs {
         tab.sets.clear();
         tab.plans.clear();
         tab.messages.clear();
+        tab.statistics = None;
         tab.order = None;
         tab.status = Status::Running { rows: 0 };
         self.running.retain(|(owner, _, _)| *owner != profile_id);

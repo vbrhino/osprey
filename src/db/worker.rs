@@ -48,6 +48,10 @@ const ROLLBACK_TRANSACTION: &str = "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION";
 const SHOWPLAN_XML_ON: &str = "SET SHOWPLAN_XML ON";
 /// Takes the server back to running the batches it is sent.
 const SHOWPLAN_XML_OFF: &str = "SET SHOWPLAN_XML OFF";
+/// The batch that makes the server report reads and times as messages.
+const STATISTICS_IO_TIME_ON: &str = "SET STATISTICS IO, TIME ON";
+/// The batch that stops those messages.
+const STATISTICS_IO_TIME_OFF: &str = "SET STATISTICS IO, TIME OFF";
 /// Asks the server for the plan of every batch it runs, next to the rows of that run; a SELECT over
 /// no object is never planned, so it reports no plan for it.
 const STATISTICS_XML_ON: &str = "SET STATISTICS XML ON";
@@ -426,6 +430,7 @@ async fn handle(
             query_id,
             sql,
             allow_write,
+            statistics,
         } => {
             // The single-use override: for this command alone the gate and the backstop transaction
             // stay closed, whatever the connection itself allows.
@@ -437,7 +442,11 @@ async fn handle(
                 query_id,
                 sql,
                 guarded,
-                Plans::None,
+                if statistics {
+                    Plans::Statistics
+                } else {
+                    Plans::None
+                },
                 connect_timeout,
                 uplink,
             )
@@ -919,6 +928,8 @@ enum QueryError {
 enum Plans {
     /// A run: no plan is asked for.
     None,
+    /// A run with `STATISTICS IO, TIME` on: the messages go to the Messages tab, no plan is collected.
+    Statistics,
     /// The plan of a script the server compiles but never runs.
     Estimated,
     /// The plan of a run that really happens.
@@ -930,6 +941,7 @@ impl Plans {
     fn request(self) -> Option<(&'static str, &'static str)> {
         match self {
             Plans::None => None,
+            Plans::Statistics => Some((STATISTICS_IO_TIME_ON, STATISTICS_IO_TIME_OFF)),
             Plans::Estimated => Some((SHOWPLAN_XML_ON, SHOWPLAN_XML_OFF)),
             Plans::Actual => Some((STATISTICS_XML_ON, STATISTICS_XML_OFF)),
         }
@@ -942,7 +954,7 @@ impl Plans {
 
     /// Whether the plans the server reports are collected instead of streamed to the grid.
     fn collects(self) -> bool {
-        !matches!(self, Plans::None)
+        matches!(self, Plans::Estimated | Plans::Actual)
     }
 }
 
@@ -1440,6 +1452,7 @@ mod tests {
                 query_id: 7,
                 sql: "SELECT 1".to_owned(),
                 allow_write: false,
+                statistics: false,
             })
             .unwrap();
 
@@ -1461,6 +1474,7 @@ mod tests {
                 query_id: 1,
                 sql: "SELECT 1".to_owned(),
                 allow_write: false,
+                statistics: false,
             })
             .unwrap();
 
@@ -1615,6 +1629,7 @@ mod tests {
                 query_id: 1,
                 sql: String::new(),
                 allow_write: false,
+                statistics: false,
             },
             Command::LoadCatalog {
                 database: "tempdb".to_owned(),

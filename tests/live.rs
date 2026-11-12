@@ -398,6 +398,7 @@ fn send_query(worker: &WorkerHandle, sql: &str, allow_write: bool) {
             query_id: 1,
             sql: sql.to_owned(),
             allow_write,
+            statistics: false,
         })
         .unwrap();
 }
@@ -1823,6 +1824,7 @@ fn a_failed_connect_clears_the_connection_it_replaces() {
             query_id: 3,
             sql: "SELECT 1".to_owned(),
             allow_write: false,
+            statistics: false,
         })
         .unwrap();
     assert!(
@@ -4103,4 +4105,38 @@ fn every_row_of_deadlocks_carries_a_deadlock_report() {
             "{row:?}"
         );
     }
+}
+
+// A run that asks for statistics gets the server's IO lines as messages, and the next plain run on
+// the same connection gets none: the setting must not outlive its run.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn statistics_run_reports_messages_and_leaves_no_setting_behind() {
+    let worker = connected_worker();
+    worker
+        .commands
+        .send(Command::Execute {
+            query_id: 1,
+            sql: "SELECT COUNT(*) FROM sys.objects".to_owned(),
+            allow_write: false,
+            statistics: true,
+        })
+        .unwrap();
+    let events = collect(&worker, QUERY_WITHIN);
+    let lines = events
+        .iter()
+        .find_map(|event| match event {
+            Event::Messages { lines, .. } => Some(lines),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no Messages event: {events:?}"));
+    assert!(lines.iter().any(|line| line.contains("Execution Times")));
+
+    let plain = run_query(&worker, "SELECT COUNT(*) FROM sys.objects");
+    assert!(
+        plain
+            .iter()
+            .all(|event| !matches!(event, Event::Messages { .. })),
+        "{plain:?}"
+    );
 }

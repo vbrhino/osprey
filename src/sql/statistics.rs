@@ -75,11 +75,11 @@ fn table_io(message: &str) -> Option<TableIo> {
 /// The number that follows `label` in `text`.
 fn counter(text: &str, label: &str) -> Option<u64> {
     let start = text.find(label)? + label.len();
-    let digits = text[start..]
-        .chars()
-        .take_while(char::is_ascii_digit)
-        .collect::<String>();
-    digits.parse().ok()
+    let rest = &text[start..];
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    rest[..end].parse().ok()
 }
 
 /// `SQL Server Execution Times: CPU time = 0 ms, elapsed time = 1 ms.`
@@ -121,6 +121,26 @@ mod tests {
         assert_eq!(summary.logical_reads(), 12);
         assert_eq!(summary.physical_reads(), 1);
         assert_eq!((summary.cpu_ms, summary.elapsed_ms), (15, 20));
+    }
+
+    // Several statements report one time block each; the totals must add them, and an older server
+    // that leaves out the physical and read-ahead counters must still give a row.
+    #[test]
+    fn times_add_up_and_missing_counters_read_as_zero() {
+        let summary = parse_statistics(&lines(&[
+            "Table '#tmp'. Scan count 1, logical reads 3.",
+            "SQL Server Execution Times: CPU time = 5 ms,  elapsed time = 7 ms.",
+            "SQL Server Execution Times: CPU time = 2 ms,  elapsed time = 4 ms.",
+            "Table 'half'. Physical reads only.",
+        ]))
+        .expect("English");
+        assert_eq!(
+            summary.tables.len(),
+            1,
+            "a table line without counters is no row"
+        );
+        assert_eq!(summary.tables[0].physical_reads, 0);
+        assert_eq!((summary.cpu_ms, summary.elapsed_ms), (7, 11));
     }
 
     // A server in another language must leave the parser empty-handed so the raw text shows.

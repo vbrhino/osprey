@@ -1,22 +1,10 @@
-//! The info messages of a run: `SET STATISTICS IO, TIME` around a script, and the summary the
-//! messages it makes turn into.
+//! The info messages of a run and the statistics summary they turn into.
 
 use egui::RichText;
 
 use crate::sql::statistics::{StatsSummary, parse_statistics};
 
 use super::{App, ResultsTab};
-
-/// Sent before a script whose run asked for statistics.
-const STATISTICS_ON: &str = "SET STATISTICS IO, TIME ON\nGO\n";
-
-/// Sent after it, so the session does not keep the setting.
-const STATISTICS_OFF: &str = "\nGO\nSET STATISTICS IO, TIME OFF";
-
-/// `sql` with the statistics switched on before it and off after it.
-pub(super) fn with_statistics(sql: &str) -> String {
-    format!("{STATISTICS_ON}{sql}{STATISTICS_OFF}")
-}
 
 impl App {
     /// Files the info messages a query reported in the tab that ran it. Statistics the parser reads
@@ -27,7 +15,8 @@ impl App {
             return;
         };
         let on_screen = tab.id == active;
-        let parsed = parse_statistics(&lines).is_some();
+        tab.statistics = parse_statistics(&lines);
+        let parsed = tab.statistics.is_some();
         tab.messages = lines;
         if on_screen && parsed {
             self.tab = ResultsTab::Messages;
@@ -37,15 +26,19 @@ impl App {
 
 /// Draws the statistics summary of `lines` when they read as English statistics, then the raw
 /// messages.
-pub(super) fn show_messages(ui: &mut egui::Ui, lines: &[String]) {
+pub(super) fn show_messages(
+    ui: &mut egui::Ui,
+    lines: &[String],
+    statistics: Option<&StatsSummary>,
+) {
     let raw = |ui: &mut egui::Ui| {
         for line in lines {
             ui.label(RichText::new(line.trim()).monospace());
         }
     };
-    match parse_statistics(lines) {
+    match statistics {
         Some(summary) => {
-            show_summary(ui, &summary);
+            show_summary(ui, summary);
             ui.separator();
             ui.collapsing("Raw messages", raw);
         }
