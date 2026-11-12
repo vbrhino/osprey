@@ -5,10 +5,10 @@ type: build
 complexity: mechanical
 depends_on: [A-13]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -25,8 +25,8 @@ As a user confirming a write, I want to see every write in the script, so that I
 
 ## Acceptance criteria
 
-- [ ] test: a script with writes on lines 3 and 40 lists both
-- [ ] the counts are shown
+- [x] test: a script with writes on lines 3 and 40 lists both
+- [x] the counts are shown
 
 ## Artifacts
 
@@ -42,3 +42,4 @@ As a user confirming a write, I want to see every write in the script, so that I
 - 2026-11-12 11:14 kanban-flow: implement on sonnet
 - 2026-11-12 implement r3 — statement count dropped from the dialog: T-SQL needs no `;` between statements and the read-only gate has no statement splitter to reuse, so any count would understate what runs; dialog shows lines and batches.
 - 2026-11-12 11:19 kanban-flow: facets accept after 3 round(s) on opus; merged; functional review: overseer
+- 2026-11-12 11:43 overseer: functional accept — final verification 2026-11-12: 1441 unit, live SQL 99 / Redis 30 / ES 13, UAT 13, perf all within budget (editor_type_50k 79 → 3,1 ms); A-13 needed a flush-order follow-up → 6-done
