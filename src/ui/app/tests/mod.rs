@@ -917,6 +917,7 @@ mod gate;
 mod health;
 mod index_tabs;
 mod layout;
+mod messages;
 mod panels;
 mod plan;
 mod redis;

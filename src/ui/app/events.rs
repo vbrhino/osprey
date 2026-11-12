@@ -183,6 +183,10 @@ impl App {
                 self.show_plans(profile_id, query_id, xml);
                 return;
             }
+            Event::Messages { query_id, lines } => {
+                self.file_messages(profile_id, query_id, lines);
+                return;
+            }
             Event::ConnectFailed { ref message } => {
                 self.profile_error = Some(message.clone());
                 self.connect_error.insert(profile_id, message.clone());

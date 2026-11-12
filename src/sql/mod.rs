@@ -4,4 +4,5 @@ pub mod batch;
 pub mod lex;
 pub mod readonly;
 pub mod script_as;
+pub mod statistics;
 pub mod table_query;

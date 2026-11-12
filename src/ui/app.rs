@@ -82,6 +82,8 @@ enum ResultsTab {
     Pinned(usize),
     /// The plans of the query the tab ran.
     Plan,
+    /// The info messages of the query the tab ran, with the `STATISTICS` summary.
+    Messages,
     /// The details of the table or index the tab browses.
     Details,
 }
@@ -253,6 +255,8 @@ pub struct App {
     /// Bytes of cell text a set may hold before its query fails: `ARENA_LIMIT`, the largest arena
     /// the grid can read. A test sets a smaller one to reach that failure without filling 4 GiB.
     append_limit: usize,
+    /// Whether the next runs send `SET STATISTICS IO, TIME ON` with the script.
+    io_time: bool,
     /// Why a plan of the tab on screen could not be read.
     plan_error: Option<String>,
     /// The showplan documents behind the plans on screen, and the dialogs of the plan files.
@@ -483,6 +487,7 @@ impl App {
             results_of,
             widths: Vec::new(),
             append_limit: ARENA_LIMIT,
+            io_time: false,
             plan_error: None,
             plan_files: plan_file::PlanFiles::default(),
             plan_compare: None,
@@ -696,7 +701,7 @@ fn set_of(tab: &Tab, slot: ResultsTab) -> Option<&Arc<ResultSet>> {
     match slot {
         ResultsTab::Set(index) => tab.sets.get(index),
         ResultsTab::Pinned(index) => tab.pinned.get(index).map(|(_, set)| set),
-        ResultsTab::Plan | ResultsTab::Details => None,
+        ResultsTab::Plan | ResultsTab::Messages | ResultsTab::Details => None,
     }
 }
 
@@ -707,7 +712,7 @@ fn slot_index(tab: &Tab, slot: ResultsTab) -> usize {
     match slot {
         ResultsTab::Set(index) => index,
         ResultsTab::Pinned(index) => tab.sets.len() + index,
-        ResultsTab::Plan | ResultsTab::Details => 0,
+        ResultsTab::Plan | ResultsTab::Messages | ResultsTab::Details => 0,
     }
 }
 
@@ -844,6 +849,7 @@ mod filter;
 mod follow;
 mod health;
 mod index_details;
+mod messages;
 mod panels;
 mod plan_ai;
 mod plan_compare;

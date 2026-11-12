@@ -21,6 +21,7 @@ use crate::ui::tabs::{Tab, TabSource};
 use crate::ui::theme;
 
 use super::follow::follows_of;
+use super::messages::show_messages;
 use super::now_ms;
 use super::plan_ai::EXPLAIN_WITH_AI;
 use super::plan_file::OPEN_PLAN;
@@ -178,6 +179,12 @@ pub(super) const ANALYSE: &str = "Analyse";
 /// Tab of the results area that shows the execution plans of the query.
 pub(super) const PLAN_TAB: &str = "Plan";
 
+/// Tab of the results area that shows the info messages of the query.
+pub(super) const MESSAGES_TAB: &str = "Messages";
+
+/// Toggle in the editor bar that sends `SET STATISTICS IO, TIME ON` with the next runs.
+pub(super) const IO_TIME: &str = "IO/Time";
+
 /// Label of the tab that shows the details of a table.
 const DETAILS_TAB: &str = "Details";
 
@@ -236,6 +243,9 @@ impl App {
         }));
         if !tab.plans.is_empty() {
             slots.push((ResultsTab::Plan, PLAN_TAB.to_owned()));
+        }
+        if !tab.messages.is_empty() {
+            slots.push((ResultsTab::Messages, MESSAGES_TAB.to_owned()));
         }
         if tab.table().is_some() || tab.index().is_some() {
             slots.push((ResultsTab::Details, DETAILS_TAB.to_owned()));
@@ -409,10 +419,14 @@ impl App {
         let read_only = link.profile.cfg.read_only;
         let running = link.session.is_running();
         let elastic = link.kind() == Kind::Elastic;
-        if !read_only && !running && !elastic {
+        let mssql = link.kind() == Kind::Mssql;
+        if !read_only && !running && !elastic && !mssql {
             return;
         }
         ui.horizontal(|ui| {
+            if mssql {
+                ui.checkbox(&mut self.io_time, IO_TIME);
+            }
             if elastic {
                 ui.checkbox(&mut self.profile_search, PROFILE);
             }
@@ -742,6 +756,10 @@ impl App {
                 {
                     self.explain_plan_with_ai(&plan);
                 }
+            }
+            ResultsTab::Messages => {
+                let tab = self.tabs.active();
+                show_messages(ui, &tab.messages, tab.statistics.as_ref())
             }
             ResultsTab::Details if self.tabs.active().index().is_some() => {
                 self.show_index_details(ui)

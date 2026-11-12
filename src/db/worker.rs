@@ -48,6 +48,10 @@ const ROLLBACK_TRANSACTION: &str = "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION";
 const SHOWPLAN_XML_ON: &str = "SET SHOWPLAN_XML ON";
 /// Takes the server back to running the batches it is sent.
 const SHOWPLAN_XML_OFF: &str = "SET SHOWPLAN_XML OFF";
+/// The batch that makes the server report reads and times as messages.
+const STATISTICS_IO_TIME_ON: &str = "SET STATISTICS IO, TIME ON";
+/// The batch that stops those messages.
+const STATISTICS_IO_TIME_OFF: &str = "SET STATISTICS IO, TIME OFF";
 /// Asks the server for the plan of every batch it runs, next to the rows of that run; a SELECT over
 /// no object is never planned, so it reports no plan for it.
 const STATISTICS_XML_ON: &str = "SET STATISTICS XML ON";
@@ -426,6 +430,7 @@ async fn handle(
             query_id,
             sql,
             allow_write,
+            statistics,
         } => {
             // The single-use override: for this command alone the gate and the backstop transaction
             // stay closed, whatever the connection itself allows.
@@ -437,7 +442,11 @@ async fn handle(
                 query_id,
                 sql,
                 guarded,
-                Plans::None,
+                if statistics {
+                    Plans::Statistics
+                } else {
+                    Plans::None
+                },
                 connect_timeout,
                 uplink,
             )
@@ -919,6 +928,8 @@ enum QueryError {
 enum Plans {
     /// A run: no plan is asked for.
     None,
+    /// A run with `STATISTICS IO, TIME` on: the messages go to the Messages tab, no plan is collected.
+    Statistics,
     /// The plan of a script the server compiles but never runs.
     Estimated,
     /// The plan of a run that really happens.
@@ -930,6 +941,7 @@ impl Plans {
     fn request(self) -> Option<(&'static str, &'static str)> {
         match self {
             Plans::None => None,
+            Plans::Statistics => Some((STATISTICS_IO_TIME_ON, STATISTICS_IO_TIME_OFF)),
             Plans::Estimated => Some((SHOWPLAN_XML_ON, SHOWPLAN_XML_OFF)),
             Plans::Actual => Some((STATISTICS_XML_ON, STATISTICS_XML_OFF)),
         }
@@ -942,7 +954,7 @@ impl Plans {
 
     /// Whether the plans the server reports are collected instead of streamed to the grid.
     fn collects(self) -> bool {
-        !matches!(self, Plans::None)
+        matches!(self, Plans::Estimated | Plans::Actual)
     }
 }
 
@@ -996,7 +1008,7 @@ async fn execute(
     let started = Instant::now();
     let mut set_index = 0;
     let mut total_rows = 0;
-    let mut xml = Vec::new();
+    let mut collected = Collected::default();
     let mut failed: Option<String> = None;
     let mut cancelled = false;
     let mut lost = false;
@@ -1030,7 +1042,7 @@ async fn execute(
                 &batch,
                 query_id,
                 &mut set_index,
-                &mut xml,
+                &mut collected,
                 plans,
                 uplink,
             )
@@ -1100,7 +1112,16 @@ async fn execute(
     // of the batches that did come back: they are what the user asked for, and the failure of one
     // batch says nothing about the plan of the one before it. A script whose batches report no plan
     // at all — only DECLARE and SET — sends no Plan event, only its end event.
+    let Collected { xml, messages, .. } = collected;
     if !xml.is_empty() && !uplink.send(Event::Plan { query_id, xml }) {
+        return Ended::Gone;
+    }
+    if !messages.is_empty()
+        && !uplink.send(Event::Messages {
+            query_id,
+            lines: messages,
+        })
+    {
         return Ended::Gone;
     }
     let ended = match failed {
@@ -1146,6 +1167,27 @@ async fn drain(
     Ok(())
 }
 
+/// What a query gathers besides its rows: the showplan documents and the server's info messages.
+#[derive(Default)]
+struct Collected {
+    xml: Vec<String>,
+    messages: Vec<String>,
+    bytes: usize,
+}
+
+impl Collected {
+    /// Keeps one info message, up to `MESSAGES_LIMIT` bytes in all.
+    fn push_message(&mut self, text: &str) {
+        if self.bytes + text.len() <= MESSAGES_LIMIT {
+            self.bytes += text.len();
+            self.messages.push(text.to_owned());
+        }
+    }
+}
+
+/// The most bytes of info messages one query keeps.
+const MESSAGES_LIMIT: usize = 1 << 20;
+
 /// Streams one batch to the UI: what the server announces opens a set, its rows go out in chunks,
 /// and a set ends with its batch — the last chunk goes out even when the batch fails, and even when
 /// a cancel interrupts it. `set_index` numbers the sets across all batches; the result is the number
@@ -1157,7 +1199,7 @@ async fn run_batch(
     batch: &str,
     query_id: u64,
     set_index: &mut usize,
-    xml: &mut Vec<String>,
+    collected: &mut Collected,
     plans: Plans,
     uplink: Uplink<'_>,
 ) -> Result<u64, QueryError> {
@@ -1216,7 +1258,7 @@ async fn run_batch(
                     for (_, data) in row.cells() {
                         write_cell(data, &mut text);
                     }
-                    xml.push(text);
+                    collected.xml.push(text);
                 }
                 QueryItem::Row(row) => {
                     // The server always announces a set before its rows, so a row without one is a
@@ -1236,8 +1278,9 @@ async fn run_batch(
                         })?;
                     }
                 }
-                // The stream ends with the batch's first error; messages wait for a Messages tab.
-                QueryItem::Info(_) | QueryItem::RowCount(_) | QueryItem::Error(_) => {}
+                QueryItem::Info(info) => collected.push_message(info.message()),
+                // The stream ends with the batch's first error.
+                QueryItem::RowCount(_) | QueryItem::Error(_) => {}
             }
         }
         Ok(rows)
@@ -1409,6 +1452,7 @@ mod tests {
                 query_id: 7,
                 sql: "SELECT 1".to_owned(),
                 allow_write: false,
+                statistics: false,
             })
             .unwrap();
 
@@ -1430,6 +1474,7 @@ mod tests {
                 query_id: 1,
                 sql: "SELECT 1".to_owned(),
                 allow_write: false,
+                statistics: false,
             })
             .unwrap();
 
@@ -1584,6 +1629,7 @@ mod tests {
                 query_id: 1,
                 sql: String::new(),
                 allow_write: false,
+                statistics: false,
             },
             Command::LoadCatalog {
                 database: "tempdb".to_owned(),
@@ -1696,5 +1742,19 @@ mod tests {
         ] {
             assert!(!loses_connection(&kept), "{kept}");
         }
+    }
+
+    // A flipped bound or a missing byte count lets a chatty query grow the messages without limit,
+    // or drops a message that still fits: up to the limit exactly is kept, past it is dropped, and
+    // a later message that fits again is kept.
+    #[test]
+    fn info_messages_stop_at_the_byte_limit() {
+        let mut collected = Collected::default();
+        let head = "x".repeat(MESSAGES_LIMIT - 10);
+        collected.push_message(&head);
+        collected.push_message("eleven char");
+        collected.push_message("ten chars!");
+        collected.push_message("y");
+        assert_eq!(collected.messages, vec![head, "ten chars!".to_owned()]);
     }
 }
