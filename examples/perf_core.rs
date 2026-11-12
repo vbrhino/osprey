@@ -13,6 +13,7 @@ use std::io::Write;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
+use mssql_ui::db::catalog::{CatalogObject, Item, ObjectKind};
 use mssql_ui::db::protocol::Batcher;
 use mssql_ui::kv::reply::shape;
 use mssql_ui::model::cell::write_cell;
@@ -20,6 +21,7 @@ use mssql_ui::model::export::{Format, export};
 use mssql_ui::model::filter::filter_rows;
 use mssql_ui::model::result::{ColumnMeta, ResultSet};
 use mssql_ui::model::sort::{ValueKind, sort_order};
+use mssql_ui::ui::complete::complete;
 use redis::Value;
 use tiberius::ColumnData;
 
@@ -31,6 +33,10 @@ const COLUMNS: usize = 10;
 const MAX_ROWS: usize = 2_000;
 /// Age of a chunk's first row after which an incomplete chunk ships.
 const MAX_AGE: Duration = Duration::from_millis(50);
+/// Objects of the completion catalog.
+const CATALOG_OBJECTS: usize = 20_000;
+/// Columns per catalog object.
+const CATALOG_COLUMNS: usize = 12;
 /// Elements of the KV reply.
 const KV_ITEMS: usize = 100_000;
 /// Seed of the data generator.
@@ -74,7 +80,7 @@ struct Scenario {
 }
 
 /// Every scenario, in run order; `ingest_1m` first, because it builds the set the others reuse.
-const SCENARIOS: [Scenario; 7] = [
+const SCENARIOS: [Scenario; 8] = [
     Scenario {
         name: "ingest_1m",
         n: ROWS,
@@ -115,6 +121,12 @@ const SCENARIOS: [Scenario; 7] = [
         name: "kv_shape_100k",
         n: KV_ITEMS,
         budget_ms: 100.0,
+        big: false,
+    },
+    Scenario {
+        name: "complete_20k",
+        n: CATALOG_OBJECTS,
+        budget_ms: 1.5,
         big: false,
     },
 ];
@@ -209,6 +221,9 @@ fn run(
         let (timings, _) = measure(runs, || Ok(shape(&args, &reply)))?;
         return Ok(summarize(timings));
     }
+    if scenario.name == "complete_20k" {
+        return complete_20k(runs);
+    }
     if set.is_none() {
         *set = Some(ingest(ROWS)?);
     }
@@ -250,6 +265,44 @@ fn run(
         "clone_set_1m" => measure(runs, || Ok(rs.clone()))?.0,
         other => return Err(format!("no runner for scenario `{other}`").into()),
     };
+    Ok(summarize(timings))
+}
+
+/// Completion over a 20 000-object catalog: a keyword tail, a table tail and a column tail, each timed per call.
+fn complete_20k(runs: usize) -> Result<Stats, Box<dyn Error>> {
+    let columns: Vec<Item> = (0..CATALOG_COLUMNS)
+        .map(|i| Item {
+            name: format!("col_{i}"),
+            detail: "int".into(),
+        })
+        .collect();
+    let catalog: Vec<CatalogObject> = (0..CATALOG_OBJECTS)
+        .map(|i| CatalogObject {
+            schema: format!("s{}", i % 8),
+            name: format!("Obj_{i}"),
+            kind: ObjectKind::Table,
+            columns: columns.clone(),
+        })
+        .collect();
+    let tails = [
+        "SEL",
+        "SELECT * FROM obj",
+        "SELECT * FROM Obj_7 o WHERE o.col",
+    ];
+    let mut timings = Vec::with_capacity(runs * tails.len());
+    for tail in tails {
+        let cursor = tail.chars().count();
+        for _ in 0..runs {
+            let started = Instant::now();
+            let (_, got) = black_box(complete(tail, cursor, &catalog, 50));
+            timings.push(started.elapsed());
+            if got.is_empty() {
+                return Err(
+                    format!("completion of `{tail}` found nothing: it measures nothing").into(),
+                );
+            }
+        }
+    }
     Ok(summarize(timings))
 }
 
