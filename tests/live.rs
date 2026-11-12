@@ -3189,3 +3189,51 @@ fn create_script_recreates_a_table_on_an_empty_database() {
         run_query(&worker, &format!("DROP DATABASE {database}"));
     }
 }
+
+// Schema compare reads the source of a view and the column lines of a table in one query: a
+// STRING_AGG over 8 000 bytes fails unless cast to max, and a table must carry its column types.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn schema_read_returns_view_source_and_table_columns() {
+    let worker = connected_worker();
+    create_live_database(&worker);
+    create_live_view(&worker);
+    let wide: Vec<String> = (0..300)
+        .map(|n| format!("c_{n:03}_with_a_long_name_to_pass_8000_bytes int null"))
+        .collect();
+    for sql in [
+        "IF OBJECT_ID('dbo.wide') IS NOT NULL BEGIN DROP TABLE dbo.wide END".to_owned(),
+        format!("CREATE TABLE dbo.wide ({})", wide.join(", ")),
+    ] {
+        let events = run_query(&worker, &sql);
+        assert!(
+            matches!(events.last(), Some(Event::QueryDone { .. })),
+            "dbo.wide could not be prepared: {events:?}"
+        );
+    }
+
+    worker
+        .commands
+        .send(Command::ReadSchema {
+            request_id: 9,
+            database: LIVE_DATABASE.to_owned(),
+        })
+        .unwrap();
+    let event = worker.events.recv_timeout(QUERY_WITHIN).unwrap();
+
+    let Event::Schema {
+        request_id,
+        objects,
+    } = event
+    else {
+        panic!("the schema was not read: {event:?}");
+    };
+    assert_eq!(request_id, 9);
+    let find = |name: &str| objects.iter().find(|object| object.name == name).unwrap();
+    assert!(find("v").text.contains("FROM dbo.t"));
+    assert_eq!(
+        find("t").text,
+        "[id] INT NOT NULL\n[name] NVARCHAR(50) NULL"
+    );
+    assert_eq!(find("wide").text.lines().count(), 300);
+}

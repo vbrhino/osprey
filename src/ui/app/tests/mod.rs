@@ -919,6 +919,7 @@ mod panels;
 mod plan;
 mod redis;
 mod run;
+mod schema_compare;
 mod sort;
 mod table_tabs;
 mod tabs;
