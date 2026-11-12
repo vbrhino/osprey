@@ -1036,6 +1036,11 @@ mod tests {
         let started = chrono::Local::now().format("%H:%M").to_string();
 
         tabs.pin(1);
+        let tab = tabs.active();
+        assert!(
+            Arc::ptr_eq(&tab.sets[1], &tab.pinned[0].1),
+            "the pinned set is the live set, shared"
+        );
         tabs.start(PROFILE, 5);
         let ended = chrono::Local::now().format("%H:%M").to_string();
 

@@ -599,10 +599,16 @@ fn rows_arriving_during_an_export_stay_out_of_the_file() {
     let (mut app, _sent, _events) = app_on_test_channels();
     app.tabs.active().sets = vec![sample_set()];
     let path = temp_file("T-12-arriving.csv");
+    let before = Arc::clone(&app.tabs.active().sets[0]);
 
     app.write_export(&egui::Context::default(), Format::Csv, path.clone());
     let arriving = chunk(2, 3, "late");
     set_at(app.tabs.active(), 0).append(arriving).unwrap();
+    assert!(
+        !Arc::ptr_eq(&app.tabs.active().sets[0], &before),
+        "appending to a shared set copies it"
+    );
+    assert_eq!(before.row_count(), 2, "the shared set kept its rows");
     await_export(&mut app, |export| matches!(export, Export::Done { .. }));
 
     let written = std::fs::read_to_string(&path).unwrap_or_default();
@@ -616,4 +622,20 @@ fn rows_arriving_during_an_export_stay_out_of_the_file() {
         5,
         "the live set grew"
     );
+}
+
+// a pinned set that grows with the live set it was pinned from shows rows the user never pinned:
+// appending to a shared set must copy it first.
+#[test]
+fn rows_appended_to_a_pinned_set_stay_out_of_the_pin() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    app.tabs.active().sets = vec![sample_set()];
+    app.tabs.pin(0);
+
+    set_at(app.tabs.active(), 0)
+        .append(chunk(2, 3, "late"))
+        .unwrap();
+
+    assert_eq!(app.tabs.active().pinned[0].1.row_count(), 2);
+    assert_eq!(app.tabs.active().sets[0].row_count(), 5);
 }

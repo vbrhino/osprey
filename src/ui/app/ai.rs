@@ -197,7 +197,7 @@ impl App {
             selection: selected.map(|(from, to)| chars_between(&tab.editor.text, from, to)),
             last_error: failure(&tab.status),
             catalog,
-            result: tab.sets.first().map(|set| &**set),
+            result: tab.sets.first().map(std::sync::Arc::as_ref),
             include_rows,
         })
     }
