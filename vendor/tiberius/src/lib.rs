@@ -3,7 +3,7 @@
 //!
 //! Vendored by mssql-ui with one patch over 0.13.0: [`QueryStream`] yields
 //! [`QueryItem::Info`] (INFO tokens, e.g. `PRINT`), [`QueryItem::RowCount`]
-//! (DONE, DONEINPROC and DONEPROC with `DONE_COUNT`) and [`QueryItem::Error`]
+//! (DONE and DONEINPROC with `DONE_COUNT`) and [`QueryItem::Error`]
 //! (every ERROR token) in stream order, instead of skipping them; the stream
 //! still ends with the first error as its `Err`. [`TokenInfo`] gains getters
 //! and is exported with `TokenError` from the crate root.

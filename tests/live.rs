@@ -3272,6 +3272,20 @@ fn a_batch_streams_its_messages_rows_and_counts_in_order() {
     );
 }
 
+// Catches a driver that drops the counts a procedure reports through DONEINPROC, or counts its
+// statements twice through the DONEPROC that ends it.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn a_procedure_reports_each_count_once() {
+    let items = stream_items(
+        "CREATE TABLE #counted (n int); INSERT INTO #counted VALUES (1), (2), (3); \
+         EXEC('CREATE PROCEDURE #bump AS UPDATE #counted SET n = n + 1;');",
+        "EXEC #bump;",
+    );
+
+    assert_eq!(items, ["count 3", "end"]);
+}
+
 // Catches a driver that keeps only the first error of a batch.
 #[test]
 #[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]

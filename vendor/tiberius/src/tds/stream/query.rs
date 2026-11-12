@@ -1,5 +1,5 @@
-use crate::tds::stream::ReceivedToken;
 use crate::tds::codec::{TokenError, TokenInfo};
+use crate::tds::stream::ReceivedToken;
 use crate::{row::ColumnType, Column, Row};
 use futures_util::{
     ready,
@@ -435,12 +435,12 @@ impl<'a> Stream for QueryStream<'a> {
                 }
                 ReceivedToken::Info(info) => Poll::Ready(Some(Ok(QueryItem::Info(info)))),
                 ReceivedToken::Error(error) => Poll::Ready(Some(Ok(QueryItem::Error(error)))),
-                ReceivedToken::Done(done)
-                | ReceivedToken::DoneInProc(done)
-                | ReceivedToken::DoneProc(done) => match done.row_count() {
-                    Some(rows) => Poll::Ready(Some(Ok(QueryItem::RowCount(rows)))),
-                    None => continue,
-                },
+                ReceivedToken::Done(done) | ReceivedToken::DoneInProc(done) => {
+                    match done.row_count() {
+                        Some(rows) => Poll::Ready(Some(Ok(QueryItem::RowCount(rows)))),
+                        None => continue,
+                    }
+                }
                 _ => continue,
             };
         }
@@ -451,9 +451,7 @@ impl<'a> Stream for QueryStream<'a> {
 fn surfaces(token: &ReceivedToken) -> bool {
     match token {
         ReceivedToken::Info(_) | ReceivedToken::Error(_) => true,
-        ReceivedToken::Done(done)
-        | ReceivedToken::DoneInProc(done)
-        | ReceivedToken::DoneProc(done) => done.row_count().is_some(),
+        ReceivedToken::Done(done) | ReceivedToken::DoneInProc(done) => done.row_count().is_some(),
         _ => false,
     }
 }
