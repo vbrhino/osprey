@@ -241,7 +241,7 @@ fn a_redis_write_on_a_confirming_database_asks() {
     let (mut app, workers) = app_on_kv_workers();
     let (sent, _events, _cancel) = open_redis(&mut app, &workers, redis_profile(7, false, "0"));
     store(&app)
-        .set_confirm_writes(&redis_key("0"), true)
+        .set_confirm_writes(7, "0", true)
         .expect("confirm writes on");
     app.load_confirm_writes(7, &redis_key("0"));
 
@@ -266,7 +266,7 @@ fn a_redis_read_on_a_confirming_database_runs_without_asking() {
     let (mut app, workers) = app_on_kv_workers();
     let (sent, _events, _cancel) = open_redis(&mut app, &workers, redis_profile(7, false, "0"));
     store(&app)
-        .set_confirm_writes(&redis_key("0"), true)
+        .set_confirm_writes(7, "0", true)
         .expect("confirm writes on");
     app.load_confirm_writes(7, &redis_key("0"));
 

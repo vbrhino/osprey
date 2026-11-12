@@ -818,7 +818,7 @@ fn store_that_takes_no_settings(store: &Store) {
     store
         .conn()
         .execute(
-            "CREATE TABLE db_settings (server_name TEXT NOT NULL, \"database\" TEXT NOT NULL, \
+            "CREATE TABLE db_settings (profile_id INTEGER NOT NULL, \"database\" TEXT NOT NULL, \
                  confirm_writes INTEGER NOT NULL CHECK (confirm_writes = 42))",
             [],
         )

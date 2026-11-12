@@ -20,6 +20,12 @@ pub(super) fn database_pieces(script: &str, context: &str) -> Vec<(String, Strin
                 flush(&mut pieces, &database, &mut piece);
                 database = target;
                 index += 2;
+                if tokens
+                    .get(index)
+                    .is_some_and(|next| next.kind == TokenKind::Semicolon)
+                {
+                    index += 1;
+                }
                 continue;
             }
             piece.push(tokens[index].text);

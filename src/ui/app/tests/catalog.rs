@@ -667,12 +667,14 @@ fn the_tree_writes_confirm_writes_for_the_database_it_names() {
     );
 
     assert_eq!(
-        store(&app).confirm_writes(&test_key("reporting")).unwrap(),
+        store(&app)
+            .confirm_writes(APP_PROFILE, "reporting")
+            .unwrap(),
         Some(true),
         "the database the tree named has the setting"
     );
     assert_eq!(
-        store(&app).confirm_writes(&test_key("master")).unwrap(),
+        store(&app).confirm_writes(APP_PROFILE, "master").unwrap(),
         None,
         "the database queries run in keeps its own"
     );
@@ -694,7 +696,9 @@ fn the_tree_writes_confirm_writes_for_the_database_it_names() {
         },
     );
     assert_eq!(
-        store(&app).confirm_writes(&test_key("reporting")).unwrap(),
+        store(&app)
+            .confirm_writes(APP_PROFILE, "reporting")
+            .unwrap(),
         Some(false),
         "the same entry turns it over again"
     );
@@ -723,7 +727,7 @@ fn the_tree_writes_confirm_writes_for_the_database_it_names() {
 fn the_tree_shows_the_stored_confirm_writes_of_every_database() {
     let (mut app, sent, events) = app_on_test_channels();
     store(&app)
-        .set_confirm_writes(&test_key("reporting"), true)
+        .set_confirm_writes(APP_PROFILE, "reporting", true)
         .unwrap();
     events
         .send(Event::Connected {
@@ -806,12 +810,14 @@ fn a_tree_database_menu_turns_confirm_writes_of_its_database() {
     frame_of(|ui| app.show_panels(ui), &ctx, click_in(entry));
 
     assert_eq!(
-        store(&app).confirm_writes(&test_key("reporting")).unwrap(),
+        store(&app)
+            .confirm_writes(APP_PROFILE, "reporting")
+            .unwrap(),
         Some(true),
         "the database whose menu was opened, not the one queries run in"
     );
     assert_eq!(
-        store(&app).confirm_writes(&test_key("master")).unwrap(),
+        store(&app).confirm_writes(APP_PROFILE, "master").unwrap(),
         None
     );
     assert!(!app.confirm_writes_on(APP_PROFILE), "the bar stays off");
@@ -822,7 +828,9 @@ fn a_tree_database_menu_turns_confirm_writes_of_its_database() {
     frame_of(|ui| app.show_panels(ui), &ctx, click_in(entry));
 
     assert_eq!(
-        store(&app).confirm_writes(&test_key("reporting")).unwrap(),
+        store(&app)
+            .confirm_writes(APP_PROFILE, "reporting")
+            .unwrap(),
         Some(false),
         "the menu opened on a checked entry turns it off"
     );
