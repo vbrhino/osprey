@@ -48,3 +48,4 @@ As a developer or DBA, I want the usual SQL Server health queries bundled, so th
 - 2026-11-12 09:03 kanban-flow: STOPPED for the overseer: merge conflict
 - 2026-11-12 overseer: merge conflict with build; steered: merge build and keep both sides.
 - 2026-11-12 09:58 kanban-flow: implement on sonnet
+- 2026-11-12 10:02 kanban-flow: facets accept after 1 round(s) on sonnet; merged; functional review: overseer
