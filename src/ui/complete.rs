@@ -43,12 +43,7 @@ pub fn complete(
     };
     let tokens = statement(&scanned);
     let typed = &text[word.start..word.end];
-    let needle: Vec<char> = typed
-        .strip_prefix(['[', '"'])
-        .unwrap_or(typed)
-        .chars()
-        .map(fold)
-        .collect();
+    let needle = Needle::new(typed.strip_prefix(['[', '"']).unwrap_or(typed));
     let (references, table_list) = scan_tables(tokens);
     let mut matches: Vec<(u8, Match<'_>)> = Vec::new();
     match trigger(tokens, &references, table_list, catalog) {
@@ -59,13 +54,13 @@ pub fn complete(
         }
         Some(Trigger::Objects(schema)) => {
             let qualified = schema.is_none();
-            objects_in(catalog, schema, qualified, &needle, &mut matches);
+            objects_in(catalog, schema, qualified, &needle, limit, &mut matches);
         }
         None => {
             for object in statement_objects(&references, catalog) {
                 columns_of(object, &needle, &mut matches);
             }
-            objects_in(catalog, None, true, &needle, &mut matches);
+            objects_in(catalog, None, true, &needle, limit, &mut matches);
             for keyword in KEYWORDS {
                 push(Match::Keyword(keyword), keyword, &needle, &mut matches);
             }
@@ -354,7 +349,7 @@ fn reference_at<'a>(tokens: &[Token<'a>], index: usize) -> Option<(Reference<'a>
 }
 
 /// Columns of `object`, in column order.
-fn columns_of<'a>(object: &'a CatalogObject, needle: &[char], matches: &mut Vec<(u8, Match<'a>)>) {
+fn columns_of<'a>(object: &'a CatalogObject, needle: &Needle, matches: &mut Vec<(u8, Match<'a>)>) {
     for column in &object.columns {
         push(
             Match::Column {
@@ -369,35 +364,46 @@ fn columns_of<'a>(object: &'a CatalogObject, needle: &[char], matches: &mut Vec<
 }
 
 /// Tables and views of `catalog`, of one schema only when `schema` says which; `qualified` decides the insert.
+/// Stops once `limit` prefix matches are in `matches`: the sort puts those first, in scan order.
 fn objects_in<'a>(
     catalog: &'a [CatalogObject],
     schema: Option<&str>,
     qualified: bool,
-    needle: &[char],
+    needle: &Needle,
+    limit: usize,
     matches: &mut Vec<(u8, Match<'a>)>,
 ) {
+    let mut prefixes = matches.iter().filter(|(class, _)| *class == 0).count();
+    let mut label = String::new();
     for object in catalog.iter().filter(|object| is_object_kind(object.kind)) {
+        if prefixes >= limit {
+            break;
+        }
         if schema.is_some_and(|schema| !object.schema.eq_ignore_ascii_case(schema)) {
             continue;
         }
-        if let Some(class) = object_class(object, needle) {
+        if let Some(class) = object_class(object, needle, &mut label) {
+            prefixes += usize::from(class == 0);
             matches.push((class, Match::Object { object, qualified }));
         }
     }
 }
 
-/// The best filter class for an object: its name, or the `schema.name` the popup shows for it.
-fn object_class(object: &CatalogObject, needle: &[char]) -> Option<u8> {
+/// The best filter class for an object: its name, or the `schema.name` the popup shows for it, built in `label`.
+fn object_class(object: &CatalogObject, needle: &Needle, label: &mut String) -> Option<u8> {
     let name = match_class(&object.name, needle);
     if name == Some(0) {
         return Some(0);
     }
-    let label = format!("{}.{}", object.schema, object.name);
-    match_class(&label, needle).or(name)
+    label.clear();
+    label.push_str(&object.schema);
+    label.push('.');
+    label.push_str(&object.name);
+    match_class(label, needle).or(name)
 }
 
 /// Keep `matched` when its `name` passes the filter, tagged prefix (0) or substring (1).
-fn push<'a>(matched: Match<'a>, name: &str, needle: &[char], matches: &mut Vec<(u8, Match<'a>)>) {
+fn push<'a>(matched: Match<'a>, name: &str, needle: &Needle, matches: &mut Vec<(u8, Match<'a>)>) {
     if let Some(class) = match_class(name, needle) {
         matches.push((class, matched));
     }
@@ -465,15 +471,58 @@ fn is_comma(token: &Token<'_>) -> bool {
     token.kind == TokenKind::Punct && token.text == ","
 }
 
+/// The filter text, folded for case-insensitive comparison.
+struct Needle {
+    chars: Vec<char>,
+    /// The lowercase bytes, where the filter is all ASCII.
+    ascii: Option<Vec<u8>>,
+}
+
+impl Needle {
+    fn new(typed: &str) -> Self {
+        Needle {
+            chars: typed.chars().map(fold).collect(),
+            ascii: typed.is_ascii().then(|| {
+                typed
+                    .bytes()
+                    .map(|byte| byte.to_ascii_lowercase())
+                    .collect()
+            }),
+        }
+    }
+}
+
 /// 0 when the filter is a case-insensitive prefix of `name`, 1 when it is a substring, none when neither.
-fn match_class(name: &str, needle: &[char]) -> Option<u8> {
-    if needle.is_empty() || matches_at(name, 0, needle) {
+fn match_class(name: &str, needle: &Needle) -> Option<u8> {
+    if let Some(bytes) = needle.ascii.as_deref().filter(|_| name.is_ascii()) {
+        return ascii_class(name.as_bytes(), bytes);
+    }
+    if needle.chars.is_empty() || matches_at(name, 0, &needle.chars) {
         return Some(0);
     }
     name.char_indices()
         .skip(1)
-        .find(|(index, _)| matches_at(name, *index, needle))
+        .find(|(index, _)| matches_at(name, *index, &needle.chars))
         .map(|_| 1)
+}
+
+/// [`match_class`] over ASCII bytes, `needle` already lowercase.
+fn ascii_class(name: &[u8], needle: &[u8]) -> Option<u8> {
+    let Some((&first, rest)) = needle.split_first() else {
+        return Some(0);
+    };
+    let last = name.len().checked_sub(needle.len())?;
+    let at = |start: usize| {
+        name[start].eq_ignore_ascii_case(&first)
+            && name[start + 1..start + needle.len()]
+                .iter()
+                .zip(rest)
+                .all(|(got, want)| got.to_ascii_lowercase() == *want)
+    };
+    if at(0) {
+        return Some(0);
+    }
+    (1..=last).any(at).then_some(1)
 }
 
 /// Whether the characters of `needle` follow `name` from byte `index`, compared case-insensitively.
@@ -486,6 +535,9 @@ fn matches_at(name: &str, index: usize, needle: &[char]) -> bool {
 
 /// The character lowercased for case-insensitive comparison.
 fn fold(ch: char) -> char {
+    if ch.is_ascii() {
+        return ch.to_ascii_lowercase();
+    }
     ch.to_lowercase().next().unwrap_or(ch)
 }
 
@@ -1085,6 +1137,82 @@ mod tests {
                 "[a]]b].[c] @{cursor}"
             );
         }
+    }
+
+    // stopping the scan at `limit` prefix matches must keep the scan order of the prefixes, and where fewer
+    // prefixes exist the substring and `schema.name` matches must still follow them.
+    #[test]
+    fn the_limit_keeps_prefixes_in_scan_order_and_still_reaches_later_matches() {
+        let tables: Vec<CatalogObject> = ["Ab_1", "x_ab", "ab_2", "ab_3"]
+            .iter()
+            .map(|name| object("dbo", name, ObjectKind::Table, &[]))
+            .collect();
+        let sql = "SELECT * FROM ab";
+        let labels = |limit| -> Vec<String> {
+            complete(sql, sql.chars().count(), &tables, limit)
+                .1
+                .into_iter()
+                .map(|c| c.label)
+                .collect()
+        };
+        assert_eq!(labels(2), ["dbo.Ab_1", "dbo.ab_2"]);
+        assert_eq!(labels(4), ["dbo.Ab_1", "dbo.ab_2", "dbo.ab_3", "dbo.x_ab"]);
+    }
+
+    // the schema-qualified label counts as a prefix toward `limit`, a skipped schema does not, and class-0
+    // columns already matched are counted before the objects are scanned.
+    #[test]
+    fn the_limit_counts_label_prefixes_and_earlier_column_prefixes() {
+        let tables = vec![
+            object("hr", "x_sales", ObjectKind::Table, &[]),
+            object("sales", "lines", ObjectKind::Table, &[]),
+            object("sales", "sal_b", ObjectKind::Table, &[]),
+        ];
+        let labels = |sql: &str, limit| -> Vec<String> {
+            complete(sql, sql.chars().count(), &tables, limit)
+                .1
+                .into_iter()
+                .map(|c| c.label)
+                .collect()
+        };
+        assert_eq!(
+            labels("SELECT * FROM sal", 2),
+            ["sales.lines", "sales.sal_b"]
+        );
+        assert_eq!(
+            labels("SELECT * FROM sales.", 3),
+            ["sales.lines", "sales.sal_b"]
+        );
+        let with_column = vec![
+            object("dbo", "t", ObjectKind::Table, &[("sal_c", "int")]),
+            object("dbo", "sal_t", ObjectKind::Table, &[]),
+        ];
+        let sql = "SELECT * FROM t WHERE sal";
+        let got = complete(sql, sql.chars().count(), &with_column, 1).1;
+        assert_eq!(got[0].label, "sal_c");
+    }
+
+    // an upper-case filter against a lower-case name, a filter longer than the name, and non-ASCII names or
+    // filters (which take the char path) all match as before.
+    #[test]
+    fn ascii_and_non_ascii_names_and_filters_match_without_case() {
+        let tables: Vec<CatalogObject> = ["ab_2", "Ünder_ab", "café", "ÉCOLE"]
+            .iter()
+            .map(|name| object("dbo", name, ObjectKind::Table, &[]))
+            .collect();
+        let labels = |filter: &str| -> Vec<String> {
+            let sql = format!("SELECT * FROM {filter}");
+            complete(&sql, sql.chars().count(), &tables, 10)
+                .1
+                .into_iter()
+                .filter(|c| c.detail == "table")
+                .map(|c| c.label)
+                .collect()
+        };
+        assert_eq!(labels("AB"), ["dbo.ab_2", "dbo.Ünder_ab"]);
+        assert_eq!(labels("caf"), ["dbo.café"]);
+        assert_eq!(labels("é"), ["dbo.ÉCOLE", "dbo.café"]);
+        assert_eq!(labels("ab_2x"), Vec::<String>::new());
     }
 
     // 1 000 objects of 20 columns each stay under 2 ms, also where the columns of the statement and the
