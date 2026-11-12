@@ -18,6 +18,7 @@ use mssql_ui::diag;
 use mssql_ui::engine::Kind;
 use mssql_ui::model::result::{ColumnMeta, ResultSet};
 use mssql_ui::sql::script_as::{ScriptAs, ScriptSubject, script};
+use mssql_ui::sql::table_query::{Filter, TableQuery};
 
 /// How long the server may take for one query, and how long it is given to stay silent.
 const QUERY_WITHIN: Duration = Duration::from_secs(30);
@@ -2912,6 +2913,56 @@ fn a_composite_key_keeps_every_pair_and_a_login_without_database_state_still_get
     drop(limited);
     run_query(&worker, &format!("DROP USER [{DETAILS_LOGIN}]"));
     drop_scratch_login(&worker, DETAILS_LOGIN);
+}
+
+// Following a key across schemas: the details name the schema of the table at the other end, and
+// the query built from them finds exactly the row both columns of the composite key point at.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn a_composite_key_across_schemas_leads_to_the_one_row_it_points_at() {
+    let worker = connected_worker();
+    create_live_database(&worker);
+    for sql in [
+        "IF OBJECT_ID('fk_b.nav_child') IS NOT NULL BEGIN DROP TABLE fk_b.nav_child END",
+        "IF OBJECT_ID('fk_a.nav_parent') IS NOT NULL BEGIN DROP TABLE fk_a.nav_parent END",
+        "IF SCHEMA_ID('fk_a') IS NULL BEGIN EXEC('CREATE SCHEMA fk_a') END",
+        "IF SCHEMA_ID('fk_b') IS NULL BEGIN EXEC('CREATE SCHEMA fk_b') END",
+        "CREATE TABLE fk_a.nav_parent (a int not null, b int not null, label nvarchar(20) not null, \
+         PRIMARY KEY (a, b))",
+        "CREATE TABLE fk_b.nav_child (x int not null, y int not null, \
+         FOREIGN KEY (x, y) REFERENCES fk_a.nav_parent (a, b))",
+        "INSERT fk_a.nav_parent VALUES (1, 1, N'one-one'), (1, 2, N'one-two'), (2, 1, N'two-one')",
+    ] {
+        let events = run_query(&worker, sql);
+        assert!(
+            matches!(events.last(), Some(Event::QueryDone { .. })),
+            "could not prepare {sql}: {events:?}"
+        );
+    }
+
+    let child = table_details(&worker, 1, LIVE_DATABASE, "fk_b", "nav_child").unwrap();
+    let key = &child.references[0];
+    assert_eq!(key.table, "fk_a.nav_parent");
+    let (schema, table) = key.table.split_once('.').unwrap();
+    let mut query = TableQuery::new(LIVE_DATABASE, schema, table);
+    for ((_, there), value) in key.pairs.iter().zip(["1", "2"]) {
+        query
+            .filters
+            .push(Filter::on_value(there, "int", Some(value), false));
+    }
+    let events = run_query(&worker, &query.sql().unwrap());
+    let rows = chunk_of(&events, 0);
+    assert_eq!(
+        rows.row_count(),
+        1,
+        "both columns of the key narrow the rows"
+    );
+    assert_eq!(rows.cell(0, 2), Some("one-two"));
+
+    let parent = table_details(&worker, 2, LIVE_DATABASE, "fk_a", "nav_parent").unwrap();
+    assert_eq!(parent.referenced_by[0].table, "fk_b.nav_child");
+    run_query(&worker, "DROP TABLE fk_b.nav_child");
+    run_query(&worker, "DROP TABLE fk_a.nav_parent");
 }
 
 /// The databases the script test builds a table in and recreates it in.

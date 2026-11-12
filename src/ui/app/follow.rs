@@ -102,9 +102,12 @@ impl App {
             let (Some(value), Some(column)) = (set.cell(row, *col), set.columns().get(*col)) else {
                 return;
             };
-            query
-                .filters
-                .push(Filter::on_value(there, &column.type_name, Some(value), false));
+            query.filters.push(Filter::on_value(
+                there,
+                &column.type_name,
+                Some(value),
+                false,
+            ));
         }
         let filters = query.filters.clone();
         self.tabs.open_table(profile_id, query);

@@ -911,6 +911,7 @@ mod env;
 mod es;
 mod export;
 mod filter;
+mod follow;
 mod gate;
 mod health;
 mod index_tabs;

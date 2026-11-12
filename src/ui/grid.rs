@@ -1003,6 +1003,46 @@ mod tests {
         }
     }
 
+    // a key with a NULL in one of its columns points at no row: the entry belongs only to rows
+    // whose every cell of the key has a value.
+    #[test]
+    fn a_link_shows_on_a_row_only_while_none_of_its_cells_is_null() {
+        let rs = table(
+            &["left", "right"],
+            &[Some("one"), Some("uno"), Some("two"), None],
+        );
+        let widths = vec![80.0, 80.0];
+        let links = [GridLink {
+            cols: vec![0, 1],
+            label: "Follow".to_owned(),
+        }];
+        let view = GridView {
+            links: &links,
+            ..GridView::default()
+        };
+
+        let ctx = egui::Context::default();
+        let cell = frame_of(&ctx, &rs, &widths, None, &view, &[]).center("one");
+        frame_of(&ctx, &rs, &widths, None, &view, &right_click_in(cell));
+        let menu = frame_of(&ctx, &rs, &widths, None, &view, &[]);
+        let asked = frame_of(
+            &ctx,
+            &rs,
+            &widths,
+            None,
+            &view,
+            &click_in(menu.center("Follow")),
+        );
+        assert_eq!(asked.asked, Some(GridAction::Follow { link: 0, row: 0 }));
+
+        let ctx = egui::Context::default();
+        let cell = frame_of(&ctx, &rs, &widths, None, &view, &[]).center("two");
+        frame_of(&ctx, &rs, &widths, None, &view, &right_click_in(cell));
+        let menu = frame_of(&ctx, &rs, &widths, None, &view, &[]);
+        assert!(menu.texts().contains(&COPY_AS), "the menu is open");
+        assert!(!menu.texts().contains(&"Follow"));
+    }
+
     // the header menu names the column it was opened on: report another one and the filter chip
     // narrows a column the user never touched.
     #[test]
