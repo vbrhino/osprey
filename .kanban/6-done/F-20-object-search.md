@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [F-19]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -25,9 +25,9 @@ As a developer, I want to find every proc, view or column that mentions a word, 
 
 ## Acceptance criteria
 
-- [ ] a string inside a proc body finds the proc (live test)
-- [ ] results stream per database; cancel stops the rest
-- [ ] each match shows database.schema.object and kind
+- [x] a string inside a proc body finds the proc (live test)
+- [x] results stream per database; cancel stops the rest
+- [x] each match shows database.schema.object and kind
 
 ## Artifacts
 
@@ -42,3 +42,4 @@ As a developer, I want to find every proc, view or column that mentions a word, 
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-12 00:22 kanban-flow: implement on sonnet
 - 2026-11-12 00:35 kanban-flow: facets accept after 3 round(s) on opus; merged; functional review: overseer
+- 2026-11-12 11:13 overseer: functional accept — verified 2026-11-12 on build 9ff393a: 1414 unit, live SQL 86 / Redis 30 / ES 13, UAT 13 green; perf suites within budget (editor_type_50k → U-05) → 6-done
