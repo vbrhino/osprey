@@ -1,7 +1,8 @@
 //! The harness every scenario drives: the app on a temporary store and a keychain stand-in.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -117,6 +118,31 @@ impl Drop for TempDir {
     }
 }
 
+/// The directory the screenshots and the step log of a run go to.
+fn uat_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/uat")
+}
+
+/// Appends one JSON line to `target/uat/steps.jsonl`, the log `examples/uat_report.rs` reads.
+fn log_line(line: &serde_json::Value) {
+    let dir = uat_dir();
+    std::fs::create_dir_all(&dir).expect("the uat directory");
+    let mut log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("steps.jsonl"))
+        .expect("the step log");
+    writeln!(log, "{line}").expect("a written log line");
+}
+
+/// `file` relative to the uat directory, with forward slashes.
+fn relative(file: &Path) -> String {
+    file.strip_prefix(uat_dir())
+        .unwrap_or(file)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
 /// One scenario: the app in a test window, its screenshots, and the store it runs on.
 pub struct Uat {
     harness: Harness<'static, App>,
@@ -151,6 +177,7 @@ impl Uat {
             _store_dir: store_dir,
         };
         uat.harness.run_steps(3);
+        log_line(&serde_json::json!({ "scenario": scenario, "start": true }));
         uat
     }
 
@@ -414,15 +441,27 @@ impl Uat {
             .collect()
     }
 
-    /// Renders the window to `target/uat/<scenario>/<nn>-<step>.png`.
+    /// Renders the window to `target/uat/<scenario>/<nn>-<step>.png` and logs the step.
     pub fn shot(&mut self, step: &str) {
         self.shots += 1;
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target/uat")
-            .join(&self.scenario);
+        let dir = uat_dir().join(&self.scenario);
         std::fs::create_dir_all(&dir).expect("the screenshot directory");
         let path = dir.join(format!("{:02}-{step}.png", self.shots));
         let image = self.harness.render().expect("a rendered window");
         image.save(&path).expect("a saved screenshot");
+        log_line(&serde_json::json!({
+            "scenario": self.scenario,
+            "step": step,
+            "file": relative(&path),
+        }));
+    }
+}
+
+impl Drop for Uat {
+    fn drop(&mut self) {
+        log_line(&serde_json::json!({
+            "scenario": self.scenario,
+            "passed": !std::thread::panicking(),
+        }));
     }
 }
