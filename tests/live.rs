@@ -1199,6 +1199,73 @@ fn the_write_override_changes_nothing_on_a_normal_connection() {
     );
 }
 
+/// The messages the worker forwarded for query 1, in order, as `info text`, `rows n` and `error text`.
+fn messages_of(events: &[Event]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Info { message, .. } => Some(format!("info {message}")),
+            Event::StatementDone { rows, .. } => Some(format!("rows {rows}")),
+            Event::BatchError { message, .. } => Some(format!("error {message}")),
+            _ => None,
+        })
+        .collect()
+}
+
+// Catches a worker that forwards rows only: a PRINT never reaches the Messages tab.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn a_print_reaches_the_ui_next_to_the_rows() {
+    let worker = connected_worker();
+
+    let events = run_query(&worker, "PRINT 'hello'; SELECT 1 AS one");
+
+    assert_eq!(messages_of(&events), ["info hello", "rows 1"]);
+    assert!(
+        matches!(events.last(), Some(Event::QueryDone { .. })),
+        "{events:?}"
+    );
+}
+
+// Catches a worker that drops the DONE counts of a write run under the override: the UI shows 0 rows.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn an_update_under_the_override_reports_its_rows_affected() {
+    let worker = read_only_worker();
+
+    let events = run_overridden(
+        &worker,
+        "CREATE TABLE #counted (n int); INSERT INTO #counted VALUES (1), (2), (3); \
+         UPDATE #counted SET n = n + 1;",
+    );
+
+    assert_eq!(messages_of(&events), ["rows 3", "rows 3"]);
+}
+
+// Catches a worker that reports only the first error of a batch.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn every_error_of_a_batch_reaches_the_ui() {
+    let worker = connected_worker();
+
+    let events = run_query(
+        &worker,
+        "RAISERROR('first', 16, 1); RAISERROR('second', 16, 1);",
+    );
+
+    let errors = messages_of(&events);
+    assert_eq!(errors.len(), 2, "{events:?}");
+    assert!(
+        errors[0].contains("first") && errors[1].contains("second"),
+        "{errors:?}"
+    );
+    assert!(
+        matches!(events.last(), Some(Event::QueryFailed { message, .. })
+        if message.contains("first")),
+        "{events:?}"
+    );
+}
+
 // A cancel has to reach a query that is still waiting for its first row, and the connection it drops
 // has to come back in the database that query ran in: without the reconnect every later query answers
 // "not connected", and without the USE it runs in the login's default database.

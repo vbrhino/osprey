@@ -4,6 +4,8 @@ use egui::RichText;
 
 use crate::sql::statistics::{StatsSummary, parse_statistics};
 
+use crate::ui::tabs::TabMessage;
+
 use super::{App, ResultsTab};
 
 impl App {
@@ -17,7 +19,6 @@ impl App {
         let on_screen = tab.id == active;
         tab.statistics = parse_statistics(&lines);
         let parsed = tab.statistics.is_some();
-        tab.messages = lines;
         if on_screen && parsed {
             self.tab = ResultsTab::Messages;
         }
@@ -28,12 +29,22 @@ impl App {
 /// messages.
 pub(super) fn show_messages(
     ui: &mut egui::Ui,
-    lines: &[String],
+    messages: &[TabMessage],
     statistics: Option<&StatsSummary>,
 ) {
     let raw = |ui: &mut egui::Ui| {
-        for line in lines {
-            ui.label(RichText::new(line.trim()).monospace());
+        for message in messages {
+            match message {
+                TabMessage::Info(text) => {
+                    ui.label(RichText::new(text.trim()).monospace());
+                }
+                TabMessage::RowsAffected(rows) => {
+                    ui.label(format!("{rows} rows affected"));
+                }
+                TabMessage::Error(text) => {
+                    ui.colored_label(ui.visuals().error_fg_color, text);
+                }
+            }
         }
     };
     match statistics {

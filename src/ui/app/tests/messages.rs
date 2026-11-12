@@ -11,6 +11,23 @@ fn executed(sent: &Receiver<Command>) -> (String, bool) {
     (sql, statistics)
 }
 
+/// Sends what the worker sends for a query that said `text`: the message itself, then the lines of
+/// the query for the statistics summary.
+fn say(events: &Sender<Event>, query_id: u64, text: &str) {
+    events
+        .send(Event::Info {
+            query_id,
+            message: text.to_owned(),
+        })
+        .unwrap();
+    events
+        .send(Event::Messages {
+            query_id,
+            lines: vec![text.to_owned()],
+        })
+        .unwrap();
+}
+
 const ENGLISH: &str = "Table 'T'. Scan count 1, logical reads 8, physical reads 0.";
 
 // a toggle that is off must send no statistics request, and one that is on must ask for them
@@ -44,25 +61,19 @@ fn english_statistics_select_the_tab_and_other_languages_keep_the_raw_text() {
             .all(|shown| !shown.contains("Messages")),
         "no messages: no tab"
     );
-    events
-        .send(Event::Messages {
-            query_id,
-            lines: vec!["Tabelle 'T'. Scananzahl 1, logische Lesevorgänge 8.".to_owned()],
-        })
-        .unwrap();
+    say(
+        &events,
+        query_id,
+        "Tabelle 'T'. Scananzahl 1, logische Lesevorgänge 8.",
+    );
     app.drain_events();
     assert_eq!(app.tabs.active().messages.len(), 1, "raw text is kept");
     assert_eq!(app.tab, ResultsTab::Set(0));
 
-    events
-        .send(Event::Messages {
-            query_id,
-            lines: vec![ENGLISH.to_owned()],
-        })
-        .unwrap();
+    say(&events, query_id, ENGLISH);
     app.drain_events();
     assert_eq!(app.tab, ResultsTab::Messages);
-    assert_eq!(app.tabs.active().messages, vec![ENGLISH.to_owned()]);
+    assert_eq!(app.tabs.active().messages.len(), 2, "both lines stay");
 }
 
 // a second run must not show the statistics of the first.
@@ -70,12 +81,7 @@ fn english_statistics_select_the_tab_and_other_languages_keep_the_raw_text() {
 fn a_new_run_clears_the_messages() {
     let (mut app, _sent, events) = app_on_test_channels();
     let query_id = connected_query(&mut app, "SELECT 1");
-    events
-        .send(Event::Messages {
-            query_id,
-            lines: vec![ENGLISH.to_owned()],
-        })
-        .unwrap();
+    say(&events, query_id, ENGLISH);
     app.drain_events();
     assert!(!app.tabs.active().messages.is_empty());
 
@@ -89,12 +95,7 @@ fn a_new_run_clears_the_messages() {
 fn messages_of_another_query_are_dropped() {
     let (mut app, _sent, events) = app_on_test_channels();
     let query_id = connected_query(&mut app, "SELECT 1");
-    events
-        .send(Event::Messages {
-            query_id: query_id + 7,
-            lines: vec![ENGLISH.to_owned()],
-        })
-        .unwrap();
+    say(&events, query_id + 7, ENGLISH);
     app.drain_events();
     assert!(app.tabs.active().messages.is_empty());
     assert_eq!(app.tab, ResultsTab::Set(0));
@@ -107,15 +108,13 @@ fn statistics_of_a_tab_off_screen_leave_the_results_view_alone() {
     let (mut app, _sent, events) = app_on_test_channels();
     let query_id = connected_query(&mut app, "SELECT 1");
     app.tabs.add();
-    events
-        .send(Event::Messages {
-            query_id,
-            lines: vec![ENGLISH.to_owned()],
-        })
-        .unwrap();
+    say(&events, query_id, ENGLISH);
     app.drain_events();
     assert_eq!(app.tab, ResultsTab::Set(0));
     assert!(app.tabs.active().messages.is_empty());
     app.tabs.select(0);
-    assert_eq!(app.tabs.active().messages, vec![ENGLISH.to_owned()]);
+    assert_eq!(
+        app.tabs.active().messages,
+        vec![TabMessage::Info(ENGLISH.to_owned())]
+    );
 }

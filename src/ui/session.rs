@@ -99,6 +99,9 @@ impl Session {
             | Event::ExploreFailed { .. }
             | Event::UseFailed { .. }
             | Event::Plan { .. }
+            | Event::Info { .. }
+            | Event::StatementDone { .. }
+            | Event::BatchError { .. }
             | Event::Messages { .. }
             | Event::Definition { .. }
             | Event::DefinitionFailed { .. }

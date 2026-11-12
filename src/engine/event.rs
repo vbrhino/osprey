@@ -52,6 +52,27 @@ pub enum Event {
         /// Rows of all its result sets.
         total_rows: u64,
     },
+    /// A message the server sent besides rows: PRINT, RAISERROR below severity 11, statistics lines.
+    Info {
+        /// Query the message belongs to.
+        query_id: u64,
+        /// The message text.
+        message: String,
+    },
+    /// A statement of the query finished and reported how many rows it touched.
+    StatementDone {
+        /// Query the statement belongs to.
+        query_id: u64,
+        /// Rows the statement touched.
+        rows: u64,
+    },
+    /// The server reported an error in a batch; the first one also fails the query.
+    BatchError {
+        /// Query the error belongs to.
+        query_id: u64,
+        /// The error as the user reads it.
+        message: String,
+    },
     /// The query failed.
     QueryFailed {
         /// Query that failed.
