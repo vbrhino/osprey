@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [F-04]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -25,9 +25,9 @@ As a Redis user, I want the biggest keys and namespaces, so that I find what eat
 
 ## Acceptance criteria
 
-- [ ] states sample size and that totals are extrapolated
-- [ ] cancel stops scanning; never `KEYS *`
-- [ ] the largest key of a test set ranks first (live test)
+- [x] states sample size and that totals are extrapolated
+- [x] cancel stops scanning; never `KEYS *`
+- [x] the largest key of a test set ranks first (live test)
 
 ## Artifacts
 
@@ -42,3 +42,4 @@ As a Redis user, I want the biggest keys and namespaces, so that I find what eat
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-12 00:13 kanban-flow: implement on sonnet
 - 2026-11-12 00:22 kanban-flow: facets accept after 2 round(s) on sonnet; merged; functional review: overseer
+- 2026-11-12 11:13 overseer: functional accept — verified 2026-11-12 on build 9ff393a: 1414 unit, live SQL 86 / Redis 30 / ES 13, UAT 13 green; perf suites within budget (editor_type_50k → U-05) → 6-done
