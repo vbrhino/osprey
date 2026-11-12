@@ -677,9 +677,7 @@ fn a_write_after_use_is_judged_on_the_database_it_switched_to() {
 /// Whether the open question names `database` as the one its script runs in.
 fn question_names(app: &mut App, database: &str) -> bool {
     let wanted = format!("Database: {database}");
-    texts(|ui| app.show_confirm(ui))
-        .iter()
-        .any(|shown| *shown == wanted)
+    texts(|ui| app.show_confirm(ui)).contains(&wanted)
 }
 
 // Defaulting to off for a database nobody has seen lets a write to an unvisited prod database run
