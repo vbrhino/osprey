@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [V-01]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -27,9 +27,9 @@ As a user, I want to see that a result was paused and load more or all with one 
 
 ## Acceptance criteria
 
-- [ ] test with a fake handle: `Paused` shows the bar with the formatted count; Load more raises the allowance by the limit; Stop raises cancel and the status reads `stopped at N rows`
-- [ ] limit 0 starts with no allowance (unlimited); the setting survives a restart (store test)
-- [ ] the export dialog notes `exports the N loaded rows` while paused (test)
+- [x] test with a fake handle: `Paused` shows the bar with the formatted count; Load more raises the allowance by the limit; Stop raises cancel and the status reads `stopped at N rows`
+- [x] limit 0 starts with no allowance (unlimited); the setting survives a restart (store test)
+- [x] the export dialog notes `exports the N loaded rows` while paused (test)
 
 ## Artifacts
 
@@ -44,3 +44,4 @@ As a user, I want to see that a result was paused and load more or all with one 
 - 2026-11-12 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-12 16:07 kanban-flow: implement on sonnet
 - 2026-11-12 16:13 kanban-flow: facets accept after 2 round(s) on sonnet; merged; functional review: overseer
+- 2026-11-12 16:21 overseer: functional accept — verified 2026-11-12 16:20: 1457 unit, live SQL 105 (pause, load more, count) / Redis 30 / ES 13, UAT 13 → 6-done
