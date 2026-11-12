@@ -1487,6 +1487,216 @@ fn a_stale_cancel_flag_does_not_stop_the_next_query() {
     assert_eq!(chunk_of(&events, 0).cell(0, 0), Some("1"));
 }
 
+/// 50 000 rows, streamed faster than the worker's cancel poll.
+const FIFTY_THOUSAND_ROWS: &str =
+    "SELECT TOP 50000 a.object_id FROM sys.all_objects a CROSS JOIN sys.all_objects b";
+
+/// Collects events until the running query pauses, and returns them with the `Paused` last.
+fn collect_until_paused(worker: &WorkerHandle) -> Vec<Event> {
+    let mut events = Vec::new();
+    loop {
+        let event = worker.events.recv_timeout(QUERY_WITHIN).unwrap();
+        assert!(
+            !matches!(event, Event::QueryDone { .. } | Event::QueryFailed { .. }),
+            "the query ended instead of pausing: {event:?}"
+        );
+        let paused = matches!(event, Event::Paused { .. });
+        events.push(event);
+        if paused {
+            return events;
+        }
+    }
+}
+
+/// The rows the `Rows` events of `events` carry together.
+fn rows_in(events: &[Event]) -> usize {
+    chunks(events).iter().map(|(_, rows)| rows).sum()
+}
+
+// A query that reads past its allowance, or one that never resumes, fills memory or hangs the tab:
+// it pauses at exactly the allowance with every row it read on screen, reads on to a raised
+// allowance, and runs to its end once the allowance is lifted.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn a_query_pauses_at_its_allowance_and_resumes_when_it_grows() {
+    let worker = connected_worker();
+    worker.allowance.store(1_000, Ordering::Relaxed);
+
+    send_query(&worker, FIFTY_THOUSAND_ROWS, false);
+    let first = collect_until_paused(&worker);
+    assert_eq!(
+        rows_in(&first),
+        1_000,
+        "rows held back or read past the pause"
+    );
+    assert!(
+        matches!(
+            first.last(),
+            Some(Event::Paused {
+                query_id: 1,
+                rows: 1_000
+            })
+        ),
+        "{:?}",
+        first.last()
+    );
+    assert!(
+        matches!(
+            worker.events.recv_timeout(SILENCE),
+            Err(RecvTimeoutError::Timeout)
+        ),
+        "a paused query kept sending"
+    );
+
+    worker.allowance.store(2_000, Ordering::Relaxed);
+    let second = collect_until_paused(&worker);
+    assert_eq!(rows_in(&second), 1_000);
+    assert!(
+        matches!(second.last(), Some(Event::Paused { rows: 2_000, .. })),
+        "{:?}",
+        second.last()
+    );
+
+    worker.allowance.store(u64::MAX, Ordering::Relaxed);
+    let rest = collect(&worker, QUERY_WITHIN);
+    assert!(
+        matches!(
+            rest.last(),
+            Some(Event::QueryDone {
+                total_rows: 50_000,
+                ..
+            })
+        ),
+        "{:?}",
+        rest.last()
+    );
+    assert_eq!(rows_in(&first) + rows_in(&second) + rows_in(&rest), 50_000);
+}
+
+// Stop on a paused run must end it like any cancel and leave a connection that runs the next query:
+// a pause that ignored the flag, or a socket left half-read, leaves the link busy for good.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn a_cancel_while_paused_ends_the_query_and_the_connection_runs_the_next() {
+    let worker = connected_worker();
+    worker.allowance.store(1_000, Ordering::Relaxed);
+
+    send_query(&worker, FIFTY_THOUSAND_ROWS, false);
+    let mut events = collect_until_paused(&worker);
+    let started = Instant::now();
+    worker.cancel.store(true, Ordering::Relaxed);
+    events.extend(collect(&worker, QUERY_WITHIN));
+
+    assert!(
+        matches!(events.last(), Some(Event::QueryFailed { message, .. }) if message == "cancelled"),
+        "{events:?}"
+    );
+    assert!(
+        started.elapsed() < CANCEL_WITHIN,
+        "the pause held the cancel back"
+    );
+    assert_eq!(
+        rows_in(&events),
+        1_000,
+        "the rows read before the pause are gone"
+    );
+
+    worker.allowance.store(u64::MAX, Ordering::Relaxed);
+    let next = run_query(&worker, "SELECT 1 AS one");
+    assert!(
+        matches!(next.last(), Some(Event::QueryDone { .. })),
+        "{next:?}"
+    );
+    assert_eq!(chunk_of(&next, 0).cell(0, 0), Some("1"));
+}
+
+// A pause after the last allowed row, not on the row past it, hangs a result of exactly the
+// allowance in `Paused` instead of ending it.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn a_result_of_exactly_the_allowance_ends_without_a_pause() {
+    let worker = connected_worker();
+    worker.allowance.store(1_000, Ordering::Relaxed);
+
+    let events = run_query(
+        &worker,
+        "SELECT TOP 1000 a.object_id FROM sys.all_objects a CROSS JOIN sys.all_objects b",
+    );
+
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, Event::Paused { .. })),
+        "{events:?}"
+    );
+    assert!(
+        matches!(
+            events.last(),
+            Some(Event::QueryDone {
+                total_rows: 1_000,
+                ..
+            })
+        ),
+        "{:?}",
+        events.last()
+    );
+}
+
+// A counter per set or per batch lets a script of several statements read the allowance once for
+// each of them: the run pauses on the rows of all its sets and batches together.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn the_allowance_counts_the_rows_of_every_set_and_batch_of_the_run() {
+    let worker = connected_worker();
+    worker.allowance.store(1_000, Ordering::Relaxed);
+    let select = "SELECT TOP 400 a.object_id FROM sys.all_objects a CROSS JOIN sys.all_objects b";
+
+    send_query(
+        &worker,
+        &format!("{select};\n{select};\nGO\n{select}"),
+        false,
+    );
+    let paused = collect_until_paused(&worker);
+    assert_eq!(chunks(&paused), [(0, 400), (1, 400), (2, 200)]);
+    assert!(
+        matches!(paused.last(), Some(Event::Paused { rows: 1_000, .. })),
+        "{:?}",
+        paused.last()
+    );
+
+    worker.allowance.store(u64::MAX, Ordering::Relaxed);
+    let rest = collect(&worker, QUERY_WITHIN);
+    assert!(
+        matches!(
+            rest.last(),
+            Some(Event::QueryDone {
+                total_rows: 1_200,
+                ..
+            })
+        ),
+        "{:?}",
+        rest.last()
+    );
+}
+
+// The plan an actual run reports comes as a row after the data rows: counted against the allowance,
+// it pauses a run that read no more rows than it was allowed.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn the_plan_of_an_actual_run_does_not_count_against_the_allowance() {
+    let worker = connected_worker();
+    worker.allowance.store(5, Ordering::Relaxed);
+
+    let events = run_plan(&worker, "SELECT TOP 5 name FROM sys.objects", true);
+
+    assert_eq!(sequence(&events), ["started(0)", "rows(0)", "plan", "done"]);
+    assert!(
+        matches!(events.last(), Some(Event::QueryDone { total_rows: 5, .. })),
+        "{:?}",
+        events.last()
+    );
+}
+
 // A cancel whose connection cannot reopen still ends the query for the UI, and then tells him the
 // connection is gone: the order is the one his status bar and his Run button follow.
 #[test]

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -169,6 +169,7 @@ fn queued_spawner(workers: &Workers) -> Box<dyn FnMut() -> WorkerHandle> {
             commands,
             events: received,
             cancel: Arc::new(AtomicBool::new(false)),
+            allowance: Arc::new(AtomicU64::new(u64::MAX)),
         }
     })
 }
@@ -342,6 +343,7 @@ fn dead_spawner() -> Box<dyn FnMut() -> WorkerHandle> {
             commands,
             events: received,
             cancel: Arc::new(AtomicBool::new(false)),
+            allowance: Arc::new(AtomicU64::new(u64::MAX)),
         }
     })
 }

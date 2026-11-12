@@ -52,6 +52,13 @@ pub enum Event {
         /// Rows of all its result sets.
         total_rows: u64,
     },
+    /// The query reached its row allowance and stops reading until the allowance grows or it is cancelled.
+    Paused {
+        /// Query that paused.
+        query_id: u64,
+        /// Rows of all its result sets so far.
+        rows: u64,
+    },
     /// A message the server sent besides rows: PRINT, RAISERROR below severity 11, statistics lines.
     Info {
         /// Query the message belongs to.
