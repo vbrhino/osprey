@@ -6,10 +6,10 @@ complexity: hard
 tier: opus
 depends_on: []
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -27,10 +27,10 @@ As a developer, I want PRINT output, row counts and every error of a batch, so t
 
 ## Acceptance criteria
 
-- [ ] a live test on 14330 (`tests/live.rs`): `PRINT 'hello'; SELECT 1; UPDATE ... ` on a temp table yields the info message, the row, and the done count, in order
-- [ ] two errors in one batch are both reported
-- [ ] the diff against upstream 0.13.0 is small and listed (report `git diff --stat` of the vendor dir against the pristine copy)
-- [ ] all existing tests green
+- [x] a live test on 14330 (`tests/live.rs`): `PRINT 'hello'; SELECT 1; UPDATE ... ` on a temp table yields the info message, the row, and the done count, in order
+- [x] two errors in one batch are both reported
+- [x] the diff against upstream 0.13.0 is small and listed (report `git diff --stat` of the vendor dir against the pristine copy)
+- [x] all existing tests green
 
 ## Artifacts
 
@@ -48,3 +48,4 @@ As a developer, I want PRINT output, row counts and every error of a batch, so t
 - 2026-11-12 overseer: merge conflict with build; steered: merge build and keep both sides.
 - 2026-11-12 10:20 kanban-flow: implement on opus
 - 2026-11-12 10:23 kanban-flow: facets accept after 1 round(s) on opus; merged; functional review: overseer
+- 2026-11-12 11:13 overseer: functional accept — verified 2026-11-12 on build 9ff393a: 1414 unit, live SQL 86 / Redis 30 / ES 13, UAT 13 green; perf suites within budget (editor_type_50k → U-05) → 6-done
