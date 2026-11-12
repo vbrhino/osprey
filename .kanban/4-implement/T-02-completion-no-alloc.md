@@ -44,3 +44,4 @@ As a user with a 20 000-object catalog, I want completion to answer in about a m
 - 2026-11-12 00:41 kanban-flow: implement on sonnet
 - 2026-11-12 00:46 kanban-flow: STOPPED for the overseer: implement ended rc=3 (no report)
 - 2026-11-12 overseer: back to implement after the night run stopped (weekly usage limit at ~01:00 made workers end without a report).
+- 2026-11-12 09:09 kanban-flow: implement on sonnet
