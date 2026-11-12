@@ -321,6 +321,20 @@ impl App {
         Self::start(ctx, Some(store), None, keychain)
     }
 
+    /// The app on handles the caller spawns, with no thread, network or file of its own: what the
+    /// performance suite measures a frame of.
+    #[doc(hidden)]
+    pub fn with_spawners(
+        spawn_worker: Box<dyn FnMut() -> WorkerHandle>,
+        spawn_kv: Box<dyn FnMut() -> KvHandle>,
+        spawn_es: Box<dyn FnMut() -> EsHandle>,
+        ai: AiHandle,
+        store: Option<Store>,
+        keychain: Keychain,
+    ) -> Self {
+        Self::with_worker(spawn_worker, spawn_kv, spawn_es, ai, store, None, keychain)
+    }
+
     /// Installs the theme and starts the AI thread; every connection the app opens later gets its
     /// own thread, asking `ctx` for a repaint.
     fn start(
