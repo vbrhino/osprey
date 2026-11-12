@@ -848,10 +848,8 @@ fn editor_scroll(lines: usize, frames: usize) -> Result<Vec<Duration>, Box<dyn E
     }
 }
 
-/// A highlighted script of `lines` lines with one character typed per frame, so every frame lexes and
-/// lays out the whole buffer again; a frame is the layout and the tessellation, accessibility off.
-/// A `TextEdit` takes one galley of the whole buffer, so egui's layout of it, not the lexer, sets the
-/// cost of a keystroke and this scenario reports `over` at 50 000 lines.
+/// A highlighted script of `lines` lines with one character typed per frame, so every frame lexes
+/// and lays out the line it touches; a frame is the layout and the tessellation, accessibility off.
 /// Fails when the script does not hold the typed characters.
 fn editor_type_script(lines: usize, frames: usize) -> Result<Vec<Duration>, Box<dyn Error>> {
     let ctx = egui::Context::default();

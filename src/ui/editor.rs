@@ -372,28 +372,26 @@ impl Editor {
         let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, wrap_width: f32| {
             let pixels_per_point = ui.pixels_per_point();
             let text = text.as_str();
-            let fresh = laid_out.take().filter(|held| {
-                held.kind == kind && held.text == text && held.pixels_per_point == pixels_per_point
-            });
-            let held = match fresh {
-                Some(held) if held.wrap_width == wrap_width => held,
-                other => {
-                    let (text, spans) = other.map_or_else(
-                        || (text.to_owned(), highlight(kind, text)),
-                        |held| (held.text, held.spans),
-                    );
-                    let galley = ui.fonts_mut(|fonts| {
-                        fonts.layout_job(colored_job(&text, &spans, &font, wrap_width))
-                    });
-                    LaidOut {
+            let held = match laid_out.take() {
+                Some(held)
+                    if held.kind == kind
+                        && held.text == text
+                        && held.pixels_per_point == pixels_per_point
+                        && held.wrap_width == wrap_width =>
+                {
+                    held
+                }
+                other => ui.fonts_mut(|fonts| {
+                    lay_out(
+                        fonts,
+                        other,
                         kind,
                         text,
-                        pixels_per_point,
+                        &font,
                         wrap_width,
-                        spans,
-                        galley,
-                    }
-                }
+                        pixels_per_point,
+                    )
+                }),
             };
             let galley = Arc::clone(&held.galley);
             *laid_out = Some(held);
@@ -773,7 +771,151 @@ struct LaidOut {
     pixels_per_point: f32,
     wrap_width: f32,
     spans: Vec<Span>,
+    paragraphs: Vec<Paragraph>,
     galley: Arc<egui::Galley>,
+}
+
+/// The layout of one line of the buffer, from the byte where it starts.
+struct Paragraph {
+    start: usize,
+    galley: Arc<egui::Galley>,
+}
+
+/// What an edit changed in the buffer: the bytes both texts share at the front and at the back.
+struct Edit {
+    /// Bytes both texts share at the front.
+    start: usize,
+    /// Where the unshared bytes of the new text end.
+    new_end: usize,
+    /// New length minus old length.
+    delta: isize,
+}
+
+impl Edit {
+    /// The edit that turns `old` into `new`.
+    fn between(old: &str, new: &str) -> Self {
+        let (old, new_bytes) = (old.as_bytes(), new.as_bytes());
+        let mut start = old
+            .iter()
+            .zip(new_bytes)
+            .take_while(|(left, right)| left == right)
+            .count();
+        while !new.is_char_boundary(start) {
+            start -= 1;
+        }
+        let room = old.len().min(new_bytes.len()) - start;
+        let shared_back = old
+            .iter()
+            .rev()
+            .zip(new_bytes.iter().rev())
+            .take(room)
+            .take_while(|(left, right)| left == right)
+            .count();
+        Self {
+            start,
+            new_end: new_bytes.len() - shared_back,
+            delta: new_bytes.len() as isize - old.len() as isize,
+        }
+    }
+}
+
+/// The colouring and layout of `text`, reusing what `held` still holds right: only the lines the
+/// edit touched, and those whose colour it changed, are lexed and laid out again.
+fn lay_out(
+    fonts: &mut egui::epaint::FontsView<'_>,
+    held: Option<LaidOut>,
+    kind: Kind,
+    text: &str,
+    font: &egui::FontId,
+    wrap_width: f32,
+    pixels_per_point: f32,
+) -> LaidOut {
+    let held = held.filter(|held| held.kind == kind && held.pixels_per_point == pixels_per_point);
+    let (spans, dirty, previous) = match held {
+        Some(held) if held.wrap_width == wrap_width => {
+            let edit = Edit::between(&held.text, text);
+            let (spans, dirty) = if kind == Kind::Mssql {
+                sql_respan(text, &held.spans, &edit)
+            } else {
+                (highlight(kind, text), 0..text.len())
+            };
+            (spans, dirty, Some((held.paragraphs, edit.delta)))
+        }
+        Some(held) if held.text == text => (held.spans, 0..text.len(), None),
+        _ => (highlight(kind, text), 0..text.len(), None),
+    };
+    let mut paragraphs = Vec::new();
+    let mut old_next = None;
+    let mut start = 0;
+    while start < text.len() {
+        let mut end = text[start..].find('\n').map_or(text.len(), |at| start + at);
+        if end + 1 == text.len() && text.ends_with('\n') {
+            end += 1;
+        }
+        let old = previous.as_ref().and_then(|(old, delta)| {
+            let (found, wanted) = if end < dirty.start {
+                (old.get(paragraphs.len()), start)
+            } else if start >= dirty.end {
+                let wanted = start.checked_add_signed(-*delta)?;
+                let at = old_next.unwrap_or_else(|| old.partition_point(|p| p.start < wanted));
+                old_next = Some(at + 1);
+                (old.get(at), wanted)
+            } else {
+                return None;
+            };
+            found.filter(|found| found.start == wanted)
+        });
+        let galley = old.map_or_else(
+            || {
+                let first = spans.partition_point(|(range, _)| range.end <= start);
+                let last = spans.partition_point(|(range, _)| range.start < end);
+                fonts.layout_job(colored_job(
+                    &text[start..end],
+                    &spans[first..last.max(first)],
+                    start,
+                    font,
+                    wrap_width,
+                ))
+            },
+            |old| Arc::clone(&old.galley),
+        );
+        paragraphs.push(Paragraph { start, galley });
+        start = end + 1;
+    }
+    let galley = if paragraphs.is_empty() {
+        fonts.layout_job(colored_job(text, &spans, 0, font, wrap_width))
+    } else {
+        let mut job = egui::text::LayoutJob {
+            text: text.to_owned(),
+            ..Default::default()
+        };
+        // the rows carry the colours; one section keeps egui from painting the galley as empty.
+        job.sections.push(egui::text::LayoutSection {
+            leading_space: 0.0,
+            byte_range: egui::text::ByteIndex(0)..egui::text::ByteIndex(text.len()),
+            format: egui::TextFormat::simple(font.clone(), theme::tone_color(Tone::Plain)),
+        });
+        job.wrap.max_width = if wrap_width.is_finite() {
+            wrap_width.round()
+        } else {
+            wrap_width
+        };
+        let galleys: Vec<_> = paragraphs.iter().map(|p| Arc::clone(&p.galley)).collect();
+        Arc::new(egui::Galley::concat(
+            Arc::new(job),
+            &galleys,
+            pixels_per_point,
+        ))
+    };
+    LaidOut {
+        kind,
+        text: text.to_owned(),
+        pixels_per_point,
+        wrap_width,
+        spans,
+        paragraphs,
+        galley,
+    }
 }
 
 /// T-SQL words drawn as keywords.
@@ -907,10 +1049,12 @@ fn highlight(kind: Kind, text: &str) -> Vec<Span> {
     }
 }
 
-/// The layout of `text` with every span in its colour and everything between in the plain one.
+/// The layout of `text`, which starts at byte `base` of the buffer, with every one of the `spans`
+/// that touch it in its colour and everything between in the plain one.
 fn colored_job(
     text: &str,
     spans: &[Span],
+    base: usize,
     font: &egui::FontId,
     wrap_width: f32,
 ) -> egui::text::LayoutJob {
@@ -930,11 +1074,20 @@ fn colored_job(
     };
     let mut end = 0;
     for (range, tone) in spans {
-        section(end..range.start, Tone::Plain);
-        section(range.clone(), *tone);
-        end = range.end;
+        let from = range.start.saturating_sub(base);
+        let to = range.end.saturating_sub(base).min(text.len());
+        section(end..from, Tone::Plain);
+        section(from..to, *tone);
+        end = to;
     }
     section(end..text.len(), Tone::Plain);
+    if text.is_empty() {
+        job.sections.push(egui::text::LayoutSection {
+            leading_space: 0.0,
+            byte_range: egui::text::ByteIndex(0)..egui::text::ByteIndex(0),
+            format: egui::TextFormat::simple(font.clone(), theme::tone_color(Tone::Plain)),
+        });
+    }
     job
 }
 
@@ -1007,10 +1160,70 @@ fn run_end(bytes: &[u8], from: usize, accept: impl Fn(u8) -> bool) -> usize {
 /// serve: it drops comments and fails on an unterminated string or comment, and highlighting needs
 /// both kept.
 fn sql_spans(text: &str) -> Vec<Span> {
-    let bytes = text.as_bytes();
     let mut spans = Vec::new();
-    let mut at = 0;
+    sql_spans_from(text, 0, &mut spans, |_| false);
+    spans
+}
+
+/// The start of the line that holds byte `at`.
+fn start_of_line(bytes: &[u8], at: usize) -> usize {
+    bytes[..at]
+        .iter()
+        .rposition(|&byte| byte == b'\n')
+        .map_or(0, |newline| newline + 1)
+}
+
+/// The colour runs of a T-SQL script after `edit`, given those of the script before it, and the
+/// byte range of the new text that was lexed again. Lexing restarts at the start of the first line
+/// the edit touches, or of the run that reaches into it, and stops at the first line start behind
+/// the edit that no old run straddles: from there on, text and runs are the old ones, shifted.
+fn sql_respan(text: &str, old: &[Span], edit: &Edit) -> (Vec<Span>, Range<usize>) {
+    let bytes = text.as_bytes();
+    let mut from = start_of_line(bytes, edit.start);
+    let mut kept = old.partition_point(|(range, _)| range.end <= from);
+    while let Some((range, _)) = old.get(kept).filter(|(range, _)| range.start < from) {
+        from = start_of_line(bytes, range.start);
+        kept = old.partition_point(|(range, _)| range.end <= from);
+    }
+    let mut spans = old[..kept].to_vec();
+    let straddled = |at: usize| {
+        at.checked_add_signed(-edit.delta).is_none_or(|before| {
+            let next = old.partition_point(|(range, _)| range.end <= before);
+            old.get(next).is_some_and(|(range, _)| range.start < before)
+        })
+    };
+    let synced = sql_spans_from(text, from, &mut spans, |at| {
+        at > edit.new_end && bytes[at - 1] == b'\n' && !straddled(at)
+    });
+    let Some(synced) = synced else {
+        return (spans, from..text.len());
+    };
+    let before = synced.saturating_add_signed(-edit.delta);
+    let tail = old.partition_point(|(range, _)| range.start < before);
+    spans.extend(old[tail..].iter().map(|(range, tone)| {
+        (
+            range.start.saturating_add_signed(edit.delta)
+                ..range.end.saturating_add_signed(edit.delta),
+            *tone,
+        )
+    }));
+    (spans, from..synced)
+}
+
+/// Lexes `text` from byte `from`, which is outside any run, into `spans`, until `stop` holds at the
+/// start of a token; returns where it stopped, or `None` at the end of the text.
+fn sql_spans_from(
+    text: &str,
+    from: usize,
+    spans: &mut Vec<Span>,
+    stop: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut at = from;
     while at < bytes.len() {
+        if stop(at) {
+            return Some(at);
+        }
         let start = at;
         let next = bytes.get(at + 1).copied();
         let tone = match bytes[at] {
@@ -1065,7 +1278,7 @@ fn sql_spans(text: &str) -> Vec<Span> {
             spans.push((start..at, tone));
         }
     }
-    spans
+    None
 }
 
 /// The index of the line break that ends the line starting at `from`, or the end of the buffer.
@@ -2496,18 +2709,22 @@ mod tests {
         settle(&mut editor, &ctx, &[])
     }
 
-    /// The colour the last occurrence of `needle` is drawn in.
+    /// The colour the last occurrence of `needle` is drawn in, read off the glyph mesh.
     fn color_of(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<egui::Color32> {
         shapes.iter().find_map(|clipped| match &clipped.shape {
             egui::Shape::Text(shape) => {
-                let at = shape.galley.job.text.rfind(needle)?;
-                shape
-                    .galley
-                    .job
-                    .sections
-                    .iter()
-                    .find(|section| section.byte_range.contains(&egui::text::ByteIndex(at)))
-                    .map(|section| section.format.color)
+                let text = &shape.galley.job.text;
+                let mut chars = text[..text.rfind(needle)?].chars().count();
+                shape.galley.rows.iter().find_map(|placed| {
+                    let row = &placed.row;
+                    let held = row.glyphs.len() + usize::from(placed.ends_with_newline);
+                    if chars >= held {
+                        chars -= held;
+                        return None;
+                    }
+                    let vertex = row.glyphs.get(chars)?.first_vertex as usize;
+                    row.visuals.mesh.vertices.get(vertex).map(|v| v.color)
+                })
             }
             _ => None,
         })
@@ -2527,6 +2744,42 @@ mod tests {
         );
         assert_eq!(
             color_of(&shapes, "1"),
+            Some(theme::tone_color(Tone::Number))
+        );
+    }
+
+    // an edit that opens or closes a block comment recolours the lines below it as a fresh
+    // highlight of the same text would, though only the lines around the edit are lexed again.
+    #[test]
+    fn typing_a_block_comment_open_or_closed_recolours_the_lines_below() {
+        let text = format!("select 1\n{}select 2\n", "select foo\n".repeat(300));
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new();
+        editor.set_text(text);
+        let top = top_left(&mut editor, &ctx);
+        show(&mut editor, &ctx, &[], click(top + egui::vec2(8.0, 30.0)));
+        let comment = theme::tone_color(Tone::Comment);
+        let number = theme::tone_color(Tone::Number);
+        for key in ["/", "*"] {
+            show(&mut editor, &ctx, &[], typed(key));
+            settle(&mut editor, &ctx, &[]);
+        }
+        let shapes = settle(&mut editor, &ctx, &[]);
+        assert_eq!(color_of(&shapes, "foo"), Some(comment));
+        assert_eq!(color_of(&shapes, "2"), Some(comment));
+        assert_eq!(color_of(&shapes, "1"), Some(comment));
+        for key in ["*", "/"] {
+            show(&mut editor, &ctx, &[], typed(key));
+            settle(&mut editor, &ctx, &[]);
+        }
+        let shapes = settle(&mut editor, &ctx, &[]);
+        assert_eq!(color_of(&shapes, "1"), Some(number));
+        assert_eq!(
+            color_of(&shapes, "foo"),
+            Some(theme::tone_color(Tone::Plain))
+        );
+        assert_eq!(
+            color_of(&shapes, "2"),
             Some(theme::tone_color(Tone::Number))
         );
     }
@@ -2737,5 +2990,125 @@ mod tests {
     fn brackets_in_comments_and_names_do_not_pair() {
         assert!(washes(&cursor_at("(1 -- )", 0)).is_empty());
         assert!(washes(&cursor_at("select [a)] , (1", 15)).is_empty());
+    }
+
+    // the incremental lexer after any edit gives the runs a fresh lex of the new text gives:
+    // shifted tails after inserted and deleted newlines, strings and comments opened and closed,
+    // edits at both ends and behind multi-byte characters.
+    #[test]
+    fn relexing_after_an_edit_equals_lexing_the_new_text() {
+        let pairs = [
+            ("select 1\nselect 2\n", "select 1\nselect 22\n"),
+            ("select 1\nselect 2\n", "select 1select 2\n"),
+            ("select 1\nselect 2\n", "select 1\n\nselect 2\n"),
+            ("select 1\nselect 2\n", "/*select 1\nselect 2\n"),
+            ("/*select 1\nselect 2\n*/ go", "/select 1\nselect 2\n*/ go"),
+            ("a 'x\ny' b\nselect 1", "a 'x\ny b\nselect 1"),
+            ("a 'x\ny b\nselect 1", "a 'x\ny' b\nselect 1"),
+            ("select 1 -- c\nselect 2", "select 1 - c\nselect 2"),
+            ("select 1 - c\nselect 2", "select 1 -- c\nselect 2"),
+            ("é select 1\nfrom t", "é select 1\nfrom ét"),
+            ("select 1", "select 1 from t"),
+            ("select 1 from t", "select 1"),
+            ("aaa", "aaaa"),
+            ("", "select 1"),
+            ("select 1", ""),
+            ("select 1\n", "select 1\n"),
+        ];
+        for (old, new) in pairs {
+            let (spans, _) = sql_respan(new, &sql_spans(old), &Edit::between(old, new));
+            assert_eq!(spans, sql_spans(new), "{old:?} -> {new:?}");
+        }
+    }
+
+    // the edit holds exactly the unshared middle: a wrong back overlap or a start inside a
+    // multi-byte character would shift every run after it.
+    #[test]
+    fn an_edit_is_the_unshared_middle_of_both_texts() {
+        let edit = Edit::between("aaa", "aaaa");
+        assert_eq!((edit.start, edit.new_end, edit.delta), (3, 4, 1));
+        let edit = Edit::between("abcd", "abd");
+        assert_eq!((edit.start, edit.new_end, edit.delta), (2, 2, -1));
+        let edit = Edit::between("aéb", "aèb");
+        assert_eq!((edit.start, edit.new_end, edit.delta), (1, 3, 0));
+        let edit = Edit::between("same", "same");
+        assert_eq!((edit.start, edit.new_end, edit.delta), (4, 4, 0));
+    }
+
+    fn laid(ctx: &egui::Context, held: Option<LaidOut>, text: &str, wrap_width: f32) -> LaidOut {
+        let font = egui::FontId::monospace(14.0);
+        ctx.fonts_mut(|fonts| lay_out(fonts, held, Kind::Mssql, text, &font, wrap_width, 1.0))
+    }
+
+    fn fonts_ready() -> egui::Context {
+        let ctx = egui::Context::default();
+        ctx.run_ui(egui::RawInput::default(), |_| {})
+            .textures_delta
+            .clear();
+        ctx
+    }
+
+    // an edit lays out again only the line it touches: the lines around it keep their galley, also
+    // when the edit moved them by inserting or deleting characters or a line break.
+    #[test]
+    fn an_edit_keeps_the_galleys_of_the_lines_around_it() {
+        let ctx = fonts_ready();
+        let first = laid(&ctx, None, "select 1\nselect 2\nselect 3\n", f32::INFINITY);
+        let (above, below) = (
+            Arc::clone(&first.paragraphs[0].galley),
+            Arc::clone(&first.paragraphs[2].galley),
+        );
+        let touched = Arc::clone(&first.paragraphs[1].galley);
+        let second = laid(
+            &ctx,
+            Some(first),
+            "select 1\nselect 22\nselect 3\n",
+            f32::INFINITY,
+        );
+        assert!(Arc::ptr_eq(&second.paragraphs[0].galley, &above));
+        assert!(!Arc::ptr_eq(&second.paragraphs[1].galley, &touched));
+        assert!(Arc::ptr_eq(&second.paragraphs[2].galley, &below));
+        let third = laid(&ctx, Some(second), "select 1\nselect 3\n", f32::INFINITY);
+        assert!(Arc::ptr_eq(&third.paragraphs[0].galley, &above));
+        assert!(Arc::ptr_eq(&third.paragraphs[1].galley, &below));
+    }
+
+    // the joined galley has the rows, the size and the cursor places a direct layout of the whole
+    // text has: wrapped lines, a trailing line break and an empty buffer included.
+    #[test]
+    fn the_joined_galley_equals_a_direct_layout() {
+        let ctx = fonts_ready();
+        let font = egui::FontId::monospace(14.0);
+        for (text, wrap) in [
+            ("select aaaa bbbb cccc dddd\nselect 2\n\nx", 80.0),
+            ("select 1\nselect 2\n", f32::INFINITY),
+            ("one line", f32::INFINITY),
+            ("", f32::INFINITY),
+        ] {
+            let joined = laid(&ctx, None, text, wrap).galley;
+            let direct = ctx.fonts_mut(|fonts| {
+                fonts.layout_job(colored_job(text, &sql_spans(text), 0, &font, wrap))
+            });
+            assert_eq!(joined.rows.len(), direct.rows.len(), "{text:?}");
+            assert_eq!(joined.rect, direct.rect, "{text:?}");
+            let end = egui::text::CCursor::new(text.chars().count());
+            assert_eq!(
+                joined.pos_from_cursor(end),
+                direct.pos_from_cursor(end),
+                "{text:?}"
+            );
+        }
+    }
+
+    // a new wrap width lays every line out again, and the other engines highlight in full.
+    #[test]
+    fn a_new_wrap_width_lays_out_every_line_again() {
+        let ctx = fonts_ready();
+        let text = "select aaaa bbbb cccc dddd\nselect 2\n";
+        let wide = laid(&ctx, None, text, f32::INFINITY);
+        let kept = Arc::clone(&wide.paragraphs[1].galley);
+        let narrow = laid(&ctx, Some(wide), text, 80.0);
+        assert!(!Arc::ptr_eq(&narrow.paragraphs[1].galley, &kept));
+        assert!(narrow.galley.rows.len() > 2);
     }
 }
