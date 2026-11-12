@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: []
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -25,9 +25,9 @@ As a user with a huge script open, I want typing to stay instant, so that a big 
 
 ## Acceptance criteria
 
-- [ ] `editor_type_50k` in `examples/perf_frames.rs` p95 ≤ 16 ms (today 79 ms)
-- [ ] `editor_type_5k` and `editor_scroll_50k` stay within budget
-- [ ] highlighting stays correct after an edit that opens or closes a block comment (test)
+- [x] `editor_type_50k` in `examples/perf_frames.rs` p95 ≤ 16 ms (today 79 ms)
+- [x] `editor_type_5k` and `editor_scroll_50k` stay within budget
+- [x] highlighting stays correct after an edit that opens or closes a block comment (test)
 
 ## Artifacts
 
@@ -42,3 +42,4 @@ As a user with a huge script open, I want typing to stay instant, so that a big 
 - 2026-11-12 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-12 11:28 kanban-flow: implement on sonnet
 - 2026-11-12 11:37 kanban-flow: facets accept after 2 round(s) on sonnet; merged; functional review: overseer
+- 2026-11-12 11:43 overseer: functional accept — final verification 2026-11-12: 1441 unit, live SQL 99 / Redis 30 / ES 13, UAT 13, perf all within budget (editor_type_50k 79 → 3,1 ms); A-13 needed a flush-order follow-up → 6-done
