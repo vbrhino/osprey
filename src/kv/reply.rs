@@ -63,10 +63,10 @@ fn one_value_row(value: &Value) -> ResultSet {
 /// An array reply: pairs for HGETALL/CONFIG GET/WITHSCORES, stream rows for XRANGE, else a list.
 fn array_set(args: &[String], items: &[Value]) -> ResultSet {
     if has_arg(args, "WITHSCORES") {
-        return pairs_set(MEMBER_SCORE, items);
+        return pairs_set(args, MEMBER_SCORE, items);
     }
     if arg_is(args, 0, "HGETALL") || (arg_is(args, 0, "CONFIG") && arg_is(args, 1, "GET")) {
-        return pairs_set(FIELD_VALUE, items);
+        return pairs_set(args, FIELD_VALUE, items);
     }
     if arg_is(args, 0, "SLOWLOG") && arg_is(args, 1, "GET") {
         return slowlog_set(items);
@@ -78,13 +78,44 @@ fn array_set(args: &[String], items: &[Value]) -> ResultSet {
 }
 
 /// Two-cell rows out of a flat array; a trailing field without a value gets a NULL value.
-fn pairs_set(spec: [(&str, &str); 2], items: &[Value]) -> ResultSet {
+fn pairs_set(args: &[String], spec: [(&str, &str); 2], items: &[Value]) -> ResultSet {
     let mut set = ResultSet::new(columns(&spec));
     for pair in items.chunks(2) {
         push_cell(&mut set, Some(&pair[0]));
-        push_cell(&mut set, pair.get(1));
+        push_value_cell(&mut set, args, Some(&pair[0]), pair.get(1));
     }
     set
+}
+
+/// The value cell of a field: `***` for a `CONFIG GET` secret, else the value.
+fn push_value_cell(
+    set: &mut ResultSet,
+    args: &[String],
+    field: Option<&Value>,
+    value: Option<&Value>,
+) {
+    if is_config_get(args)
+        && value.is_some_and(|value| *value != Value::Nil)
+        && field.is_some_and(is_secret_field)
+    {
+        let _ = set.push_cell(|out| {
+            out.push_str("***");
+            true
+        });
+    } else {
+        push_cell(set, value);
+    }
+}
+
+/// Whether `args` is `CONFIG GET`.
+fn is_config_get(args: &[String]) -> bool {
+    arg_is(args, 0, "CONFIG") && arg_is(args, 1, "GET")
+}
+
+/// Whether a config parameter holds a secret: `requirepass`, `masterauth`, anything with `password`.
+fn is_secret_field(field: &Value) -> bool {
+    let name = text_of(field).to_ascii_lowercase();
+    name == "requirepass" || name == "masterauth" || name.contains("password")
 }
 
 /// A map reply is pairs whatever the command was; `WITHSCORES` still decides the column names.
@@ -97,7 +128,7 @@ fn map_set(args: &[String], pairs: &[(Value, Value)]) -> ResultSet {
     let mut set = ResultSet::new(columns(&spec));
     for (key, value) in pairs {
         push_cell(&mut set, Some(key));
-        push_cell(&mut set, Some(value));
+        push_value_cell(&mut set, args, Some(key), Some(value));
     }
     set
 }
@@ -491,6 +522,33 @@ mod tests {
         let set = shape(&args("CONFIG GET maxmemory"), &reply);
         assert_eq!(names(&set), ["field", "value"]);
         assert_eq!(rows(&set), [vec![Some("maxmemory"), Some("0")]]);
+    }
+
+    // A password in the grid is a password on a screen share: every secret parameter reads `***`, in
+    // an array reply and in a RESP3 map, while a plain parameter keeps its value.
+    #[test]
+    fn config_get_masks_secret_parameters() {
+        let pairs = [
+            ("requirepass", "secret"),
+            ("MasterAuth", "secret"),
+            ("tls-key-file-password", "secret"),
+            ("maxmemory", "0"),
+        ];
+        let array = Value::Array(pairs.iter().flat_map(|(k, v)| [bulk(k), bulk(v)]).collect());
+        let map = Value::Map(pairs.iter().map(|(k, v)| (bulk(k), bulk(v))).collect());
+        for reply in [array, map] {
+            let set = shape(&args("CONFIG GET *"), &reply);
+            assert_eq!(
+                rows(&set),
+                [
+                    vec![Some("requirepass"), Some("***")],
+                    vec![Some("MasterAuth"), Some("***")],
+                    vec![Some("tls-key-file-password"), Some("***")],
+                    vec![Some("maxmemory"), Some("0")],
+                ],
+                "{reply:?}"
+            );
+        }
     }
 
     // `WITHSCORES` is what makes a reply member/score, whatever case the argument is typed in.
