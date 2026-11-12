@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: []
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -25,8 +25,8 @@ As a user of a read-only connection, I want loops, waits and escapes refused too
 
 ## Acceptance criteria
 
-- [ ] refused with a test each: `WAITFOR`, `WHILE`, `GOTO`, `RAISERROR`, `THROW`, `ADD SIGNATURE`, `OPEN`, `REVERT`, `REPEATABLEREAD`, `READCOMMITTEDLOCK`, `QUERYTRACEON`, `EXEC sp_help.evil_proc`, `EXEC sp_tables.dbo.evil`, `SET DEADLOCK_PRIORITY HIGH`
-- [ ] every existing allowed case still passes; bundled diagnostic scripts (if present) still pass
+- [x] refused with a test each: `WAITFOR`, `WHILE`, `GOTO`, `RAISERROR`, `THROW`, `ADD SIGNATURE`, `OPEN`, `REVERT`, `REPEATABLEREAD`, `READCOMMITTEDLOCK`, `QUERYTRACEON`, `EXEC sp_help.evil_proc`, `EXEC sp_tables.dbo.evil`, `SET DEADLOCK_PRIORITY HIGH`
+- [x] every existing allowed case still passes; bundled diagnostic scripts (if present) still pass
 
 ## Artifacts
 
@@ -41,3 +41,4 @@ As a user of a read-only connection, I want loops, waits and escapes refused too
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-11 22:40 kanban-flow: implement on sonnet
 - 2026-11-11 22:43 kanban-flow: facets accept after 1 round(s) on sonnet; merged; functional review: overseer
+- 2026-11-12 11:13 overseer: functional accept — verified 2026-11-12 on build 9ff393a: 1414 unit, live SQL 86 / Redis 30 / ES 13, UAT 13 green; perf suites within budget (editor_type_50k → U-05) → 6-done
