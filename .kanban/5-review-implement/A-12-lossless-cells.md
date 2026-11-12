@@ -46,3 +46,4 @@ As a user who exports money and binary data, I want exact values, so that export
 - 2026-11-11 22:50 kanban-flow: STOPPED for the overseer: implement ended rc=4 (blocked)
 - 2026-11-12 overseer: block accepted; money criterion narrowed (tiberius decodes money to f64); back to implement.
 - 2026-11-12 09:01 kanban-flow: implement on sonnet
+- 2026-11-12 09:05 kanban-flow: facets accept after 2 round(s) on sonnet; merged; functional review: overseer
