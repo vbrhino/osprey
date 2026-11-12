@@ -1,6 +1,7 @@
 //! The AI provider settings window: the configured commands, the form that edits one, save and delete.
 
 use crate::store::ai::AiProvider;
+use crate::store::history::DEFAULT_RETENTION_DAYS;
 use crate::ui::icons;
 
 /// Width of the text fields in the provider form.
@@ -20,6 +21,8 @@ pub enum SettingsAction {
     Save(AiProvider),
     /// Remove the provider with this id.
     Delete(i64),
+    /// Keep the history this many days; 0 keeps all of it.
+    HistoryRetention(u32),
 }
 
 /// The provider being edited: `command` is the one line the user types, program and args come from it.
@@ -47,6 +50,8 @@ impl Form {
 pub struct Settings {
     /// Whether the connection bar polls and shows the server health.
     pub server_health: bool,
+    /// Days a history entry is kept after it last ran; 0 keeps all.
+    pub history_retention_days: u32,
     providers: Vec<AiProvider>,
     form: Option<Form>,
 }
@@ -56,6 +61,7 @@ impl Settings {
     pub fn new(providers: Vec<AiProvider>) -> Self {
         Self {
             server_health: true,
+            history_retention_days: DEFAULT_RETENTION_DAYS,
             providers,
             form: None,
         }
@@ -84,10 +90,24 @@ impl Settings {
     fn draw(&mut self, ui: &mut egui::Ui) -> Option<SettingsAction> {
         let mut action = None;
         ui.checkbox(&mut self.server_health, "Server health");
+        ui.horizontal(|ui| {
+            ui.label("Keep history for");
+            let days = egui::DragValue::new(&mut self.history_retention_days)
+                .suffix(" days")
+                .speed(1.0);
+            let response = ui
+                .add(days)
+                .on_hover_text("0 keeps everything; starred entries are always kept");
+            if response.drag_stopped() || response.lost_focus() {
+                action = Some(SettingsAction::HistoryRetention(
+                    self.history_retention_days,
+                ));
+            }
+        });
         ui.separator();
         ui.columns(2, |columns| {
             self.show_list(&mut columns[0]);
-            action = self.show_form(&mut columns[1]);
+            action = self.show_form(&mut columns[1]).or(action.take());
         });
         action
     }
@@ -174,6 +194,12 @@ impl Settings {
                 ui.end_row();
 
                 ui.checkbox(&mut form.provider.local, "Local model");
+                ui.end_row();
+
+                ui.checkbox(&mut form.provider.share_server, "Tell it the server name");
+                ui.end_row();
+
+                ui.checkbox(&mut form.provider.share_error, "Send the last error text");
                 ui.end_row();
 
                 ui.checkbox(&mut form.provider.is_default, "Default");
@@ -323,6 +349,8 @@ fn untitled(first: bool) -> AiProvider {
         program: String::new(),
         args: Vec::new(),
         local: false,
+        share_server: false,
+        share_error: false,
         is_default: first,
     }
 }
@@ -369,6 +397,8 @@ fn commit(form: &Form) -> Result<AiProvider, String> {
         program,
         args,
         local: form.provider.local,
+        share_server: form.provider.share_server,
+        share_error: form.provider.share_error,
         is_default: form.provider.is_default,
     })
 }
@@ -392,6 +422,8 @@ mod tests {
             program: program.into(),
             args: args.iter().map(|arg| (*arg).to_owned()).collect(),
             local,
+            share_server: false,
+            share_error: false,
             is_default,
         }
     }
@@ -662,6 +694,8 @@ mod tests {
                 program: "ollama".into(),
                 args: vec!["run".into(), "qwen3".into()],
                 local: true,
+                share_server: false,
+                share_error: false,
                 is_default: false,
             }))
         );
@@ -856,12 +890,16 @@ mod tests {
 
         press(&mut settings, &ctx, &mut open, "Ollama");
         press(&mut settings, &ctx, &mut open, "Local model");
+        press(&mut settings, &ctx, &mut open, "Tell it the server name");
+        press(&mut settings, &ctx, &mut open, "Send the last error text");
         press(&mut settings, &ctx, &mut open, "Default");
 
         assert_eq!(
             press(&mut settings, &ctx, &mut open, "Save"),
             Some(SettingsAction::Save(AiProvider {
                 local: true,
+                share_server: true,
+                share_error: true,
                 is_default: true,
                 ..saved
             }))

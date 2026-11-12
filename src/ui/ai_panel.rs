@@ -343,6 +343,8 @@ mod tests {
             program: "claude".to_owned(),
             args: vec!["-p".to_owned()],
             local: !is_default,
+            share_server: false,
+            share_error: false,
             is_default,
         }
     }

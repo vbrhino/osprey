@@ -442,6 +442,8 @@ mod tests {
             program: program.to_owned(),
             args: args.iter().map(|arg| (*arg).to_owned()).collect(),
             local: true,
+            share_server: false,
+            share_error: false,
             is_default: false,
         }
     }

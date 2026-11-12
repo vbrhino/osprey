@@ -46,7 +46,7 @@ impl App {
         };
         let task = Task::Ask(format!("{EXPLAIN_PLAN}\n\n{}", plan_summary(plan)));
         self.plan_prompt = Some(PlanPrompt {
-            text: prompt(&task, &self.plan_context()),
+            text: prompt(&task, &self.plan_context(&provider)),
             provider_id,
             provider_name: provider.name,
             local: provider.local,

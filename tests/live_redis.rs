@@ -543,6 +543,15 @@ fn get_and_hgetall_come_back_as_their_own_tables() {
     clear(&worker, &[key, hash]);
 }
 
+// A password the server holds never reaches the grid, also on a read-only profile.
+#[test]
+#[ignore]
+fn config_get_requirepass_is_masked() {
+    let guarded = connected(|cfg| cfg.read_only = true);
+    let shown = outline(&run(&guarded, "CONFIG GET requirepass", false));
+    assert_eq!(shown[1], "rows 0 requirepass,***", "{shown:?}");
+}
+
 // The bundled diagnostics run on a read-only profile as they are: header comments included, the
 // slow-log threshold behind the entries as a second set, one row per client and per command.
 #[test]

@@ -22,6 +22,7 @@ use crate::sql::script_as::ScriptAs;
 use crate::store::ai::AiProvider;
 use crate::store::db::{Store, StoreError};
 use crate::store::favorites::TableRef;
+use crate::store::history::DEFAULT_RETENTION_DAYS;
 use crate::store::profiles::Profile;
 use crate::store::secrets::{self, SecretError};
 use crate::store::tabs::SavedTab;
@@ -401,6 +402,10 @@ impl App {
         let (sort_tx, sort_rx) = std::sync::mpsc::channel();
         let (filter_tx, filter_rx) = std::sync::mpsc::channel();
         let (aggregate_tx, aggregate_rx) = std::sync::mpsc::channel();
+        if let Some(store) = &store {
+            // Housekeeping: a store that cannot prune is still a usable store.
+            let _ = store.prune_history(now_ms());
+        }
         let (mut tabs, tabs_error) = open_tabs(store.as_ref());
         let (ai_providers, ai_error) = open_ai_providers(store.as_ref());
         let saved_tabs = tabs.saved();
@@ -411,6 +416,11 @@ impl App {
                 .unwrap_or(false)
         };
         let (connections_folded, side_folded) = (folded(CONNECTIONS_PANEL), folded(SIDE_PANEL));
+        let mut settings = Settings::new(ai_providers.clone());
+        settings.history_retention_days = store
+            .as_ref()
+            .and_then(|store| store.history_retention_days().ok())
+            .unwrap_or(DEFAULT_RETENTION_DAYS);
         let results_of = tabs.active().id;
         let mut app = Self {
             links: Vec::new(),
@@ -445,10 +455,10 @@ impl App {
             active: None,
             shown: None,
             ai_panel: AiPanel::new(),
-            ai_providers: ai_providers.clone(),
+            ai_providers,
             ai_error,
             ai_request_id: 0,
-            settings: Settings::new(ai_providers),
+            settings,
             settings_open: false,
             side: Side::default(),
             connections_folded,

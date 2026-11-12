@@ -1,9 +1,18 @@
 //! What has run in a database: when, how often, and which entries are favorites.
 
-use rusqlite::{Row, params};
+use rusqlite::{OptionalExtension, Row, params};
 
 use crate::conn::config::DbKey;
 use crate::store::db::{Store, StoreError};
+
+/// Days of history kept when the user set no retention.
+pub const DEFAULT_RETENTION_DAYS: u32 = 90;
+
+/// The `app_settings` name of the retention.
+const RETENTION_SETTING: &str = "history_retention_days";
+
+/// Milliseconds in a day.
+const DAY_MS: i64 = 86_400_000;
 
 /// One query in the history of one database.
 #[derive(Clone, Debug, PartialEq)]
@@ -75,6 +84,45 @@ impl Store {
         Ok(())
     }
 
+    /// Days a history entry is kept after it last ran; 0 keeps everything.
+    pub fn history_retention_days(&self) -> Result<u32, StoreError> {
+        let stored = self
+            .conn()
+            .query_row(
+                "SELECT value FROM app_settings WHERE name = ?",
+                [RETENTION_SETTING],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(stored
+            .and_then(|text| text.parse().ok())
+            .unwrap_or(DEFAULT_RETENTION_DAYS))
+    }
+
+    /// Stores how many days a history entry is kept; 0 keeps everything.
+    pub fn set_history_retention_days(&self, days: u32) -> Result<(), StoreError> {
+        self.conn().execute(
+            "INSERT INTO app_settings (name, value) VALUES (?, ?) \
+             ON CONFLICT (name) DO UPDATE SET value = excluded.value",
+            params![RETENTION_SETTING, days.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Deletes the entries that last ran more than the retention before `now_ms` and returns how
+    /// many went; starred entries stay.
+    pub fn prune_history(&self, now_ms: i64) -> Result<usize, StoreError> {
+        let days = self.history_retention_days()?;
+        if days == 0 {
+            return Ok(0);
+        }
+        let cutoff = now_ms.saturating_sub(i64::from(days).saturating_mul(DAY_MS));
+        Ok(self.conn().execute(
+            "DELETE FROM history WHERE favorite = 0 AND last_run < ?",
+            [cutoff],
+        )?)
+    }
+
     /// Removes one history entry; an id that is no longer in the store is Ok.
     pub fn delete_history(&self, id: i64) -> Result<(), StoreError> {
         self.conn()
@@ -118,6 +166,60 @@ mod tests {
             server_name: server_name.into(),
             database: database.into(),
         }
+    }
+
+    // Old entries keep the history from growing for ever; a starred one is kept on purpose, and a
+    // retention of 0 is "keep all".
+    #[test]
+    fn entries_older_than_the_retention_are_pruned() {
+        let store = Store::open_in_memory().expect("store");
+        let db = key("srv", "db");
+        let now = 1_000 * DAY_MS;
+        store
+            .record_query(&db, "old", now - 91 * DAY_MS)
+            .expect("old");
+        store
+            .record_query(&db, "starred", now - 200 * DAY_MS)
+            .expect("starred");
+        store
+            .record_query(&db, "fresh", now - 89 * DAY_MS)
+            .expect("fresh");
+        let starred = store.history(&db, "starred", 1).expect("history")[0].id;
+        store.set_history_favorite(starred, true).expect("star");
+
+        assert_eq!(store.history_retention_days().expect("days"), 90);
+        assert_eq!(store.prune_history(now).expect("prune"), 1);
+        let kept: Vec<String> = store
+            .history(&db, "", 10)
+            .expect("history")
+            .into_iter()
+            .map(|e| e.sql)
+            .collect();
+        assert_eq!(kept, ["starred", "fresh"]);
+
+        assert_eq!(store.prune_history(now).expect("prune"), 0);
+        store
+            .record_query(&db, "edge", now - 90 * DAY_MS)
+            .expect("edge");
+        assert_eq!(
+            store.prune_history(now).expect("prune"),
+            0,
+            "exactly 90 days stays"
+        );
+
+        store
+            .conn()
+            .execute(
+                "INSERT INTO app_settings (name, value) VALUES (?, 'x')",
+                [RETENTION_SETTING],
+            )
+            .expect("garbage");
+        assert_eq!(store.history_retention_days().expect("days"), 90);
+
+        store.set_history_retention_days(7).expect("set");
+        assert_eq!(store.prune_history(now).expect("prune"), 2);
+        store.set_history_retention_days(0).expect("set");
+        assert_eq!(store.prune_history(now + 5_000 * DAY_MS).expect("prune"), 0);
     }
 
     /// The history of `key` as one line per entry: `sql|last_run|run_count|favorite`.
