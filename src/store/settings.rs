@@ -257,7 +257,9 @@ mod tests {
             store
                 .set_snippets(&[first.clone(), second.clone()])
                 .expect("save two");
-            store.set_snippets(&[second.clone()]).expect("save one");
+            store
+                .set_snippets(std::slice::from_ref(&second))
+                .expect("save one");
         }
 
         let reopened = Store::open(&path).expect("reopen");

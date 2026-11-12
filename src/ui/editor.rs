@@ -421,14 +421,11 @@ impl Editor {
             Some(candidate) if selected < snippet_count => {
                 Some(self.expand(snippet_range, &candidate.insert))
             }
-            Some(candidate) => {
-                self.stops.clear();
-                Some(apply_candidate(
-                    &mut self.text,
-                    range.clone(),
-                    &candidate.insert,
-                ))
-            }
+            Some(candidate) => Some(apply_candidate(
+                &mut self.text,
+                range.clone(),
+                &candidate.insert,
+            )),
             None if keys.snippet => caret.and_then(|caret| self.tab(caret)),
             None => None,
         };
@@ -1643,5 +1640,132 @@ mod tests {
             [enter(egui::Modifiers::NONE)],
         );
         assert_eq!(editor.text, "SELECT * FROM orders WHERE note = 1\n");
+    }
+
+    fn tab() -> [egui::Event; 1] {
+        [key(egui::Key::Tab, egui::Modifiers::NONE)]
+    }
+
+    /// A frame with the popup off after typing `text`: Esc closes it.
+    fn type_and_dismiss(editor: &mut Editor, ctx: &egui::Context, text: &str) {
+        let top = top_left(editor, ctx);
+        focus_and_type(editor, ctx, &[], top, text);
+        show(
+            editor,
+            ctx,
+            &[],
+            [key(egui::Key::Escape, egui::Modifiers::NONE)],
+        );
+        settle(editor, ctx, &[]);
+    }
+
+    // The expansion must leave the cursor on the first stop and not behind the template, and the
+    // next Tab must find the second stop where the text typed at the first one pushed it.
+    #[test]
+    fn sel_tab_expands_to_the_template_with_the_cursor_on_the_first_stop() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new();
+        let top = top_left(&mut editor, &ctx);
+        focus_and_type(&mut editor, &ctx, &[], top, "sel");
+
+        show(&mut editor, &ctx, &[], tab());
+        settle(&mut editor, &ctx, &[]);
+        assert_eq!(editor.text, "SELECT \nFROM \nWHERE ");
+        assert_eq!(editor.selection, Some(7..7));
+
+        show(&mut editor, &ctx, &[], typed("1"));
+        show(&mut editor, &ctx, &[], tab());
+        settle(&mut editor, &ctx, &[]);
+        assert_eq!(editor.selection, Some(14..14));
+    }
+
+    // With the popup closed Tab still expands; a popup-only expansion leaves the Esc user with a tab.
+    #[test]
+    fn tab_expands_an_abbreviation_when_the_popup_is_closed() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new();
+        type_and_dismiss(&mut editor, &ctx, "del");
+
+        show(&mut editor, &ctx, &[], tab());
+        assert_eq!(editor.text, "DELETE FROM \nWHERE ");
+    }
+
+    // A word in a string or a comment is data: expanding it rewrites what the user typed as text.
+    #[test]
+    fn tab_does_not_expand_inside_a_string_or_comment() {
+        for text in [
+            "SELECT 'sel",
+            "SELECT \"sel",
+            "-- sel",
+            "/* sel",
+            "SELECT [sel",
+        ] {
+            let ctx = egui::Context::default();
+            let mut editor = Editor::new();
+            type_and_dismiss(&mut editor, &ctx, text);
+
+            show(&mut editor, &ctx, &[], tab());
+            assert!(!editor.text.contains("FROM"), "{text}: {}", editor.text);
+        }
+    }
+
+    // Quotes that closed again, and a comment that ended with its line, must not keep the editor
+    // from expanding the next word.
+    #[test]
+    fn tab_expands_after_a_closed_string_and_a_finished_comment() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new();
+        let top = top_left(&mut editor, &ctx);
+        focus_and_type(
+            &mut editor,
+            &ctx,
+            &[],
+            top,
+            "/* 'c */ SELECT 'it''s' AS a; -- note",
+        );
+        show(&mut editor, &ctx, &[], [enter(egui::Modifiers::SHIFT)]);
+        show(&mut editor, &ctx, &[], typed("upd"));
+        show(
+            &mut editor,
+            &ctx,
+            &[],
+            [key(egui::Key::Escape, egui::Modifiers::NONE)],
+        );
+        settle(&mut editor, &ctx, &[]);
+
+        show(&mut editor, &ctx, &[], tab());
+        assert!(
+            editor.text.ends_with("UPDATE \nSET \nWHERE "),
+            "{}",
+            editor.text
+        );
+    }
+
+    // A user snippet that does not shadow a built-in of the same abbreviation is never reached.
+    #[test]
+    fn a_user_snippet_replaces_the_built_in_of_the_same_abbreviation() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new();
+        editor.set_snippets(Arc::new(vec![Snippet {
+            engine: Kind::Mssql,
+            abbreviation: "SEL".to_owned(),
+            template: "SELECT TOP 1 $0".to_owned(),
+        }]));
+        type_and_dismiss(&mut editor, &ctx, "sel");
+
+        show(&mut editor, &ctx, &[], tab());
+        assert_eq!(editor.text, "SELECT TOP 1 ");
+    }
+
+    // A snippet of one engine in the editor of another expands SQL into a Redis script.
+    #[test]
+    fn a_snippet_expands_only_in_an_editor_of_its_engine() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new();
+        editor.set_engine(Kind::Redis);
+        type_and_dismiss(&mut editor, &ctx, "sel");
+
+        show(&mut editor, &ctx, &[], tab());
+        assert!(!editor.text.contains("FROM"), "{}", editor.text);
     }
 }
