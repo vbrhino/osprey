@@ -947,7 +947,8 @@ mod tests {
         let ctx = egui::Context::default();
         let rs = table(&["left", "right"], &[Some("1"), Some("2")]);
         let mut widths = vec![120.0, 120.0];
-        let header = frame_of(&ctx, &rs, &mut widths, None, &GridView::default(), &[]).center("right");
+        let header =
+            frame_of(&ctx, &rs, &mut widths, None, &GridView::default(), &[]).center("right");
 
         let asked = frame_of(
             &ctx,
