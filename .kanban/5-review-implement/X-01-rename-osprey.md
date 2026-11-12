@@ -1,0 +1,2 @@
+- 2026-11-12 18:38 kanban-flow: implement on sonnet
+- 2026-11-12 18:44 kanban-flow: facets accept after 3 round(s) on opus; merged; functional review: overseer
