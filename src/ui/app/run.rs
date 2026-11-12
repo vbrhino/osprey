@@ -378,6 +378,7 @@ impl App {
         self.run_error = Some(TAB_OF_ANOTHER_CONNECTION.to_owned());
         None
     }
+
     /// Gives the SQL run that starts on `profile_id` the allowance of the row limit.
     fn start_allowance(&self, profile_id: i64) {
         if let Some(Backend::Sql(handle)) = self.link(profile_id).map(|link| &link.backend) {

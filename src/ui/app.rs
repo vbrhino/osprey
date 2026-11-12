@@ -1,6 +1,6 @@
 //! The application window: the panes, the connections it keeps open, and the threads behind them.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -262,7 +262,7 @@ pub struct App {
     /// the grid can read. A test sets a smaller one to reach that failure without filling 4 GiB.
     append_limit: usize,
     /// The runs held at their row allowance, by profile id.
-    paused: std::collections::BTreeMap<i64, paused::Pause>,
+    paused: BTreeMap<i64, paused::Pause>,
     /// Whether the next runs send `SET STATISTICS IO, TIME ON` with the script.
     io_time: bool,
     /// Why a plan of the tab on screen could not be read.
@@ -511,7 +511,7 @@ impl App {
             results_of,
             widths: Vec::new(),
             append_limit: ARENA_LIMIT,
-            paused: std::collections::BTreeMap::new(),
+            paused: BTreeMap::new(),
             io_time: false,
             plan_error: None,
             plan_files: plan_file::PlanFiles::default(),

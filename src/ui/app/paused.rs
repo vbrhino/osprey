@@ -32,6 +32,15 @@ pub(super) struct Pause {
     stopped: bool,
 }
 
+/// What the user pressed on the paused bar.
+enum BarAction {
+    More,
+    AskAll,
+    Back,
+    ConfirmAll,
+    Stop,
+}
+
 /// The allowance a run starts with: the row limit, or none for a limit of 0.
 pub(super) fn starting_allowance(limit: u64) -> u64 {
     if limit == 0 { u64::MAX } else { limit }
@@ -54,10 +63,7 @@ impl App {
     /// Notes that the run `query_id` of `profile_id` waits at `rows`; a pause of a run the session
     /// no longer follows is dropped.
     pub(super) fn run_paused(&mut self, profile_id: i64, query_id: u64, rows: u64) {
-        let current = self
-            .link(profile_id)
-            .is_some_and(|link| link.session.query_id == query_id && link.session.is_running());
-        if current {
+        if self.follows(profile_id, query_id) {
             self.paused.insert(
                 profile_id,
                 Pause {
@@ -73,11 +79,13 @@ impl App {
     /// The pause of the run `profile_id` is on now; None once that run has ended or been replaced.
     fn pause_of(&self, profile_id: i64) -> Option<&Pause> {
         let pause = self.paused.get(&profile_id)?;
+        self.follows(profile_id, pause.query_id).then_some(pause)
+    }
+
+    /// Whether the session of `profile_id` is still running `query_id`.
+    fn follows(&self, profile_id: i64, query_id: u64) -> bool {
         self.link(profile_id)
-            .is_some_and(|link| {
-                link.session.query_id == pause.query_id && link.session.is_running()
-            })
-            .then_some(pause)
+            .is_some_and(|link| link.session.query_id == query_id && link.session.is_running())
     }
 
     /// Rows loaded so far by the paused run of the tab on screen; None when it is not paused.
@@ -126,33 +134,47 @@ impl App {
         let asking = self
             .pause_of(profile_id)
             .is_some_and(|pause| pause.asking_all);
-        let (mut more, mut all, mut stop, mut yes, mut no) = (false, false, false, false, false);
+        let mut chosen = None;
         ui.horizontal(|ui| {
             ui.label(format!("Paused at {} rows —", format_count(rows)));
             if asking {
                 ui.label(LOAD_ALL_ASK);
-                yes = ui.button(YES).clicked();
-                no = ui.button(NO).clicked();
-            } else {
-                if limit > 0 {
-                    more = ui
-                        .button(format!("Load {} more", format_count(limit)))
-                        .clicked();
+                if ui.button(YES).clicked() {
+                    chosen = Some(BarAction::ConfirmAll);
                 }
-                all = ui.button(LOAD_ALL).clicked();
-                stop = ui.button(STOP).clicked();
+                if ui.button(NO).clicked() {
+                    chosen = Some(BarAction::Back);
+                }
+            } else {
+                if limit > 0
+                    && ui
+                        .button(format!("Load {} more", format_count(limit)))
+                        .clicked()
+                {
+                    chosen = Some(BarAction::More);
+                }
+                if ui.button(LOAD_ALL).clicked() {
+                    chosen = Some(BarAction::AskAll);
+                }
+                if ui.button(STOP).clicked() {
+                    chosen = Some(BarAction::Stop);
+                }
             }
         });
-        if more {
-            self.load_more(profile_id, limit);
-        } else if all || no {
-            if let Some(pause) = self.paused.get_mut(&profile_id) {
-                pause.asking_all = all;
-            }
-        } else if yes {
-            self.load_all(profile_id);
-        } else if stop {
-            self.stop_paused(profile_id);
+        match chosen {
+            Some(BarAction::More) => self.load_more(profile_id, limit),
+            Some(BarAction::AskAll) => self.ask_all(profile_id, true),
+            Some(BarAction::Back) => self.ask_all(profile_id, false),
+            Some(BarAction::ConfirmAll) => self.load_all(profile_id),
+            Some(BarAction::Stop) => self.stop_paused(profile_id),
+            None => {}
+        }
+    }
+
+    /// Shows or hides the question that lifts the allowance.
+    fn ask_all(&mut self, profile_id: i64, asking: bool) {
+        if let Some(pause) = self.paused.get_mut(&profile_id) {
+            pause.asking_all = asking;
         }
     }
 
