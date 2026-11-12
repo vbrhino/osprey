@@ -73,12 +73,13 @@ const FILTER_NEEDLE: &str = "éa";
 /// Column the text sort uses.
 const TEXT_COL: usize = 5;
 
-/// One scenario: its name, the rows it handles and its budget in milliseconds.
+/// One scenario: its name, the rows it handles, its budget in milliseconds and the statistic held to it.
 struct Scenario {
     name: &'static str,
     n: usize,
     budget_ms: f64,
     big: bool,
+    gate_p95: bool,
 }
 
 /// Every scenario, in run order; `ingest_1m` first, because it builds the set the others reuse.
@@ -88,48 +89,56 @@ const SCENARIOS: [Scenario; 8] = [
         n: ROWS,
         budget_ms: 1_000.0,
         big: true,
+        gate_p95: false,
     },
     Scenario {
         name: "sort_number_1m",
         n: ROWS,
         budget_ms: 1_000.0,
         big: true,
+        gate_p95: false,
     },
     Scenario {
         name: "sort_text_1m",
         n: ROWS,
         budget_ms: 1_000.0,
         big: true,
+        gate_p95: false,
     },
     Scenario {
         name: "filter_text_1m",
         n: ROWS,
         budget_ms: 1_000.0,
         big: true,
+        gate_p95: false,
     },
     Scenario {
         name: "export_csv_1m",
         n: ROWS,
         budget_ms: 1_500.0,
         big: true,
+        gate_p95: false,
     },
     Scenario {
         name: "clone_set_1m",
         n: ROWS,
         budget_ms: 2.0,
         big: true,
+        gate_p95: false,
     },
     Scenario {
         name: "kv_shape_100k",
         n: KV_ITEMS,
         budget_ms: 100.0,
         big: false,
+        gate_p95: false,
     },
     Scenario {
         name: "complete_20k",
         n: CATALOG_OBJECTS,
         budget_ms: 1.5,
         big: false,
+        gate_p95: true,
     },
 ];
 
@@ -197,9 +206,14 @@ fn runs_for(scenario: &Scenario, runs_override: Option<usize>) -> usize {
     runs_override.unwrap_or(if scenario.big { BIG_RUNS } else { SMALL_RUNS })
 }
 
-/// Whether the median of `stats` exceeds the budget of `scenario`.
+/// Whether the gated statistic of `stats` (p95 or median) exceeds the budget of `scenario`.
 fn is_over(stats: &Stats, scenario: &Scenario) -> bool {
-    stats.median_ms > scenario.budget_ms
+    let gated = if scenario.gate_p95 {
+        stats.p95_ms
+    } else {
+        stats.median_ms
+    };
+    gated > scenario.budget_ms
 }
 
 /// Times `scenario` over `runs` runs; the 1M set is built once into `set` and reused by later scenarios.
@@ -560,5 +574,24 @@ mod tests {
             max_ms: 0.0,
         };
         assert!(is_over(&above, &SCENARIOS[6]));
+    }
+
+    // a p95 regression with a healthy median slips through when `complete_20k` is gated on the median.
+    #[test]
+    fn complete_20k_is_gated_on_p95() {
+        let scenario = &SCENARIOS[7];
+        assert_eq!(scenario.name, "complete_20k");
+        let slow_tail = Stats {
+            median_ms: 0.5,
+            p95_ms: 1.6,
+            max_ms: 2.0,
+        };
+        assert!(is_over(&slow_tail, scenario));
+        let fast_tail = Stats {
+            median_ms: 1.4,
+            p95_ms: 1.5,
+            max_ms: 3.0,
+        };
+        assert!(!is_over(&fast_tail, scenario));
     }
 }
