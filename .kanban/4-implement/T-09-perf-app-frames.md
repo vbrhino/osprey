@@ -43,3 +43,4 @@ As the owner, I want the full app frame and the editor measured, so that streami
 - 2026-11-12 00:52 kanban-flow: implement on sonnet
 - 2026-11-12 00:57 kanban-flow: STOPPED for the overseer: implement ended rc=3 (no report)
 - 2026-11-12 overseer: back to implement after the night run stopped (weekly usage limit at ~01:00 made workers end without a report).
+- 2026-11-12 09:24 kanban-flow: implement on sonnet
