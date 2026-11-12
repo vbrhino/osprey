@@ -224,11 +224,7 @@ impl App {
         let profile_id = link_id(link);
         let writes_confirmed = self.confirm_writes_on(profile_id);
         let has_databases = link.kind().caps().databases;
-        let databases: &[String] = self
-            .databases
-            .get(&profile_id)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
+        let databases = link.tree.databases();
         let read_only = profile.cfg.read_only;
         let production = profile.environment == Environment::Production;
         let name = profile_label(profile);
@@ -257,7 +253,7 @@ impl App {
                     }
                     if let Some(current) = database.as_deref() {
                         if has_databases {
-                            switched = database_picker(ui, current, databases);
+                            switched = database_picker(ui, current, &databases);
                         } else if !current.is_empty() {
                             ui.label(RichText::new(current).weak());
                         }

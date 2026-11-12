@@ -86,9 +86,9 @@ fn request(query: &IndexQuery) -> String {
 /// A connected app on the index tab of [`INDEX`]: its mapping answered, its first search answered
 /// with [`hits`], and everything it sent taken off the channel.
 fn index_tab(app: &mut App, sent: &Receiver<EsCommand>, events: &Sender<Event>) {
-    app.apply_tree_action(TreeAction::OpenIndex {
+    app.apply_tree_action(TreeAction::Tree {
         profile_id: PROFILE,
-        index: INDEX.to_owned(),
+        ask: TreeAsk::Indices(IndexTreeAction::Open(INDEX.to_owned())),
     });
     let (_, fields) = sent_since(sent);
     let [(request_id, _)] = fields.as_slice() else {
@@ -119,9 +119,9 @@ fn mapping_items() -> Vec<Item> {
 
 /// A click on [`INDEX`] in the tree.
 fn open_index(app: &mut App) {
-    app.apply_tree_action(TreeAction::OpenIndex {
+    app.apply_tree_action(TreeAction::Tree {
         profile_id: PROFILE,
-        index: INDEX.to_owned(),
+        ask: TreeAsk::Indices(IndexTreeAction::Open(INDEX.to_owned())),
     });
 }
 
@@ -149,9 +149,9 @@ fn chip_typed(app: &mut App, ctx: &egui::Context, field: &str, value: &str) {
 fn opening_an_index_asks_its_mapping_once() {
     let (mut app, sent, _events) = on_index_tab();
 
-    app.apply_tree_action(TreeAction::OpenIndex {
+    app.apply_tree_action(TreeAction::Tree {
         profile_id: PROFILE,
-        index: INDEX.to_owned(),
+        ask: TreeAsk::Indices(IndexTreeAction::Open(INDEX.to_owned())),
     });
 
     let (scripts, fields) = sent_since(&sent);

@@ -13,11 +13,14 @@ use crate::kv::protocol::KvCommand;
 use crate::store::db::Store;
 use crate::store::profiles::{Environment, Kind, Profile};
 use crate::ui::conn_tree::TreeAction;
+use crate::ui::index_tree::IndexTreeAction;
+use crate::ui::key_tree::KeyTreeAction;
 use crate::ui::link::{Backend, HealthPoll, Link, Unsupported};
 use crate::ui::password_prompt::{PasswordPrompt, PromptAction};
 use crate::ui::profiles::{FormAction, ProfileForm};
 use crate::ui::session::{Session, Status};
 use crate::ui::tree::Tree;
+use crate::ui::tree::TreeAsk;
 
 use super::{NO_PROFILE, link_id};
 
@@ -230,8 +233,6 @@ impl App {
         if let Some(index) = self.link_index(profile_id) {
             self.links.remove(index);
         }
-        self.databases.remove(&profile_id);
-        self.key_kinds.remove(&profile_id);
         self.tabs.disconnected(profile_id);
         self.drop_question_of(profile_id);
         // What the window says about this connection describes a server the user is no longer on.
@@ -502,23 +503,17 @@ impl App {
                 }
             }
             TreeAction::Delete(id) => self.deleting = Some(id),
-            TreeAction::Explorer { profile_id, action } => {
-                self.apply_explorer_action(profile_id, action);
-            }
-            TreeAction::OpenKey { profile_id, key } => {
-                self.open_key_tab(profile_id, &key);
-            }
-            TreeAction::OpenIndex { profile_id, index } => {
-                self.open_index_tab(profile_id, &index);
-            }
-            TreeAction::Kv {
-                profile_id,
-                command,
-            } => self.send_kv(profile_id, command),
-            TreeAction::Es {
-                profile_id,
-                command,
-            } => self.send_es(profile_id, command),
+            TreeAction::Tree { profile_id, ask } => match ask {
+                TreeAsk::Objects(action) => self.apply_explorer_action(profile_id, action),
+                TreeAsk::Keys(KeyTreeAction::Send(command)) => self.send_kv(profile_id, command),
+                TreeAsk::Keys(KeyTreeAction::Open(key)) => self.open_key_tab(profile_id, &key),
+                TreeAsk::Indices(IndexTreeAction::Send(command)) => {
+                    self.send_es(profile_id, command);
+                }
+                TreeAsk::Indices(IndexTreeAction::Open(index)) => {
+                    self.open_index_tab(profile_id, &index);
+                }
+            },
         }
     }
     /// The form the tree opened for New, Edit or Duplicate; what it saves goes to the store and its

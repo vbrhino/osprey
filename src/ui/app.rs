@@ -8,7 +8,7 @@ use eframe::CreationContext;
 
 use crate::ai::runner::{self, AiCommand, AiHandle};
 use crate::conn::config::DbKey;
-use crate::db::catalog::{CatalogObject, Item, Node};
+use crate::db::catalog::{CatalogObject, Node};
 use crate::db::protocol::Event;
 use crate::db::worker::{self, WorkerHandle};
 use crate::es::worker::EsHandle;
@@ -172,11 +172,6 @@ pub struct App {
     deleting: Option<i64>,
     /// The filter box of the connections tree, kept by the app so it survives the frames.
     tree_filter: String,
-    /// The databases each open connection listed, for the selector in its bar.
-    databases: HashMap<i64, Vec<String>>,
-    /// The type each open Redis connection reported for its keys, as the key tree showed them: what
-    /// a click on a key turns into the command that shows that kind of key.
-    key_kinds: HashMap<i64, HashMap<String, String>>,
     /// The mapping types the app asked for to search an index tab.
     index_fields: search::IndexFields,
     /// The details of the indices the app asked for, per connection.
@@ -405,8 +400,6 @@ impl App {
             session_passwords: HashMap::new(),
             deleting: None,
             tree_filter: String::new(),
-            databases: HashMap::new(),
-            key_kinds: HashMap::new(),
             index_fields: search::IndexFields::default(),
             index_details: index_details::IndexDetailsStore::default(),
             connect_error: HashMap::new(),
@@ -543,10 +536,6 @@ impl App {
                     .link_mut(profile_id)
                     .is_some_and(|link| link.tree.apply(&event))
                 {
-                    self.databases.insert(
-                        profile_id,
-                        items.iter().map(|item| item.name.clone()).collect(),
-                    );
                     self.show_confirm_writes_of(profile_id, items);
                     return;
                 }
@@ -671,8 +660,6 @@ impl App {
                     link.session_set = SessionSet::default();
                     link.tree.reset();
                 }
-                self.databases.remove(&profile_id);
-                self.key_kinds.remove(&profile_id);
                 self.index_fields.forget(profile_id);
                 self.index_details.forget(profile_id);
                 self.request_databases(profile_id);
@@ -746,12 +733,8 @@ impl App {
                 }
                 self.finish_tab(profile_id, query_id, Status::Failed(message.clone()));
             }
-            // A scan answer belongs to the key tree of its own connection; the kinds a scan
-            // carries are what a click on a key turns into the command for that kind of key.
+            // A scan answer belongs to the key tree of its own connection.
             Event::KeysScanned { .. } | Event::ScanFailed { .. } => {
-                if let Event::KeysScanned { keys, .. } = &event {
-                    self.note_key_kinds(profile_id, keys);
-                }
                 if let Some(link) = self.link_mut(profile_id) {
                     link.tree.apply(&event);
                 }
@@ -781,15 +764,6 @@ impl App {
         }
         if names_itself {
             self.run_pending();
-        }
-    }
-
-    /// Files the type of every key a scan answer brought back under the connection it was read
-    /// from, so a click on one of those keys can ask for it the way its kind is read.
-    fn note_key_kinds(&mut self, profile_id: i64, keys: &[Item]) {
-        let kinds = self.key_kinds.entry(profile_id).or_default();
-        for key in keys {
-            kinds.insert(key.name.clone(), key.detail.clone());
         }
     }
 

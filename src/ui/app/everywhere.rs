@@ -30,10 +30,7 @@ impl App {
             return;
         };
         let mut pending: VecDeque<String> = match self.link_mut(profile_id) {
-            Some(link) if all_databases => link
-                .tree
-                .explorer_mut()
-                .map_or_else(VecDeque::new, |explorer| explorer.databases().into()),
+            Some(link) if all_databases => link.tree.databases().into(),
             _ => VecDeque::new(),
         };
         let listed = !pending.is_empty();

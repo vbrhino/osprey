@@ -201,9 +201,9 @@ fn the_index_tree_lists_indices_and_a_click_runs_the_search_of_one() {
         "the index hangs under its profile: {drawn:?}"
     );
 
-    app.apply_tree_action(TreeAction::OpenIndex {
+    app.apply_tree_action(TreeAction::Tree {
         profile_id: 31,
-        index: "orders-2026".to_owned(),
+        ask: TreeAsk::Indices(IndexTreeAction::Open("orders-2026".to_owned())),
     });
     assert_eq!(
         app.tabs.active().index,
@@ -224,9 +224,11 @@ fn a_tree_command_goes_to_the_thread_of_its_own_profile() {
     let (first, _events, _cancel) = open_es(&mut app, &workers, es_profile(31, true));
     let (second, _events, _cancel) = open_es(&mut app, &workers, es_profile(32, true));
 
-    app.apply_tree_action(TreeAction::Es {
+    app.apply_tree_action(TreeAction::Tree {
         profile_id: 31,
-        command: EsCommand::ListIndices { request_id: 9 },
+        ask: TreeAsk::Indices(IndexTreeAction::Send(EsCommand::ListIndices {
+            request_id: 9,
+        })),
     });
 
     assert!(matches!(
@@ -281,9 +283,9 @@ fn a_listing_failure_reaches_the_tree_of_its_own_connection() {
 fn a_second_click_on_an_index_reruns_its_tab() {
     let (mut app, workers) = app_on_es_workers();
     let (sent, events, _cancel) = open_es(&mut app, &workers, es_profile(31, true));
-    let click = || TreeAction::OpenIndex {
+    let click = || TreeAction::Tree {
         profile_id: 31,
-        index: "orders".to_owned(),
+        ask: TreeAsk::Indices(IndexTreeAction::Open("orders".to_owned())),
     };
     app.apply_tree_action(click());
     assert!(sent_es_execute(&sent).is_some());
@@ -375,7 +377,6 @@ fn a_new_connection_resets_the_index_tree() {
 fn the_es_bar_names_the_default_index_without_a_database_picker() {
     let (mut app, workers) = app_on_es_workers();
     open_es(&mut app, &workers, es_profile(31, false));
-    app.databases.insert(31, vec!["other".to_owned()]);
 
     let ctx = egui::Context::default();
     let output = ctx.run_ui(window_input(Vec::new()), |ui| app.show_connection(ui));
