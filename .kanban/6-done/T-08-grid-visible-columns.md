@@ -6,10 +6,10 @@ complexity: hard
 tier: opus
 depends_on: [S-04]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -26,10 +26,10 @@ As a user of tables with hundreds of columns, I want scrolling under 8 ms per fr
 
 ## Acceptance criteria
 
-- [ ] `grid_wide_scroll` p95 ≤ 8 ms at 200 columns; new `grid_wide_hscroll` ≤ 8 ms
-- [ ] a test drags a column wider, scrolls it out and back, and finds the width kept
-- [ ] arrow key to an off-screen column scrolls it into view (tested)
-- [ ] UAT stays green
+- [x] `grid_wide_scroll` p95 ≤ 8 ms at 200 columns; new `grid_wide_hscroll` ≤ 8 ms
+- [x] a test drags a column wider, scrolls it out and back, and finds the width kept
+- [x] arrow key to an off-screen column scrolls it into view (tested)
+- [x] UAT stays green
 
 ## Artifacts
 
@@ -50,3 +50,4 @@ As a user of tables with hundreds of columns, I want scrolling under 8 ms per fr
 - 2026-11-12 overseer: merge conflict with build; steered: merge build and keep both sides.
 - 2026-11-12 10:05 kanban-flow: implement on opus
 - 2026-11-12 10:10 kanban-flow: facets accept after 1 round(s) on opus; merged; functional review: overseer
+- 2026-11-12 11:13 overseer: functional accept — verified 2026-11-12 on build 9ff393a: 1414 unit, live SQL 86 / Redis 30 / ES 13, UAT 13 green; perf suites within budget (editor_type_50k → U-05) → 6-done
