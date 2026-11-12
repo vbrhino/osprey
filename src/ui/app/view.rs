@@ -25,6 +25,7 @@ use super::now_ms;
 use super::plan_ai::EXPLAIN_WITH_AI;
 use super::plan_file::OPEN_PLAN;
 use super::run::TAB_GONE;
+use super::schema_compare::COMPARE_SCHEMAS;
 use super::sort::{local_sort, order_of};
 use super::{App, Asked, ResultsTab, Side, link_id, set_of, slot_count, slot_index};
 
@@ -185,6 +186,10 @@ impl App {
                 if ui.button(OPEN_PLAN).clicked() {
                     ui.close();
                     self.open_plan_dialog();
+                }
+                if ui.button(COMPARE_SCHEMAS).clicked() {
+                    ui.close();
+                    self.open_schema_compare();
                 }
             });
         });

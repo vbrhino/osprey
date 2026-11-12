@@ -22,6 +22,7 @@ pub mod password_prompt;
 pub mod plan_view;
 pub mod profiles;
 pub mod run_gate;
+pub mod schema_compare;
 pub mod session;
 pub mod settings;
 pub mod tabs;
