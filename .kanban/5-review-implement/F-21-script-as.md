@@ -44,3 +44,4 @@ As a developer, I want templates for an object, so that I write DML and EXEC cal
 - 2026-11-12 00:41 kanban-flow: STOPPED for the overseer: implement ended rc=3 (no report)
 - 2026-11-12 overseer: back to implement after the night run stopped (weekly usage limit at ~01:00 made workers end without a report).
 - 2026-11-12 09:02 kanban-flow: implement on sonnet
+- 2026-11-12 09:15 kanban-flow: facets accept after 2 round(s) on sonnet; merged; functional review: overseer
