@@ -5,10 +5,10 @@ type: build
 complexity: mechanical
 depends_on: []
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -25,9 +25,9 @@ As a user who folded a panel away, I want an obvious way back, so that I never h
 
 ## Acceptance criteria
 
-- [ ] the UAT screenshot `folded_panels_leave_a_strip_that_brings_them_back/02-both-folded.png` shows both strips with their icons clearly
-- [ ] a click in the middle of a strip (not on the caret) unfolds the panel (kittest)
-- [ ] the strips keep their accessible names `Show connections` / `Show history and AI`
+- [x] the UAT screenshot `folded_panels_leave_a_strip_that_brings_them_back/02-both-folded.png` shows both strips with their icons clearly
+- [x] a click in the middle of a strip (not on the caret) unfolds the panel (kittest)
+- [x] the strips keep their accessible names `Show connections` / `Show history and AI`
 
 ## Artifacts
 
@@ -42,3 +42,4 @@ As a user who folded a panel away, I want an obvious way back, so that I never h
 - 2026-11-12 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-12 11:28 kanban-flow: implement on sonnet
 - 2026-11-12 11:30 kanban-flow: facets accept after 1 round(s) on sonnet; merged; functional review: overseer
+- 2026-11-12 11:43 overseer: functional accept — final verification 2026-11-12: 1441 unit, live SQL 99 / Redis 30 / ES 13, UAT 13, perf all within budget (editor_type_50k 79 → 3,1 ms); A-13 needed a flush-order follow-up → 6-done
