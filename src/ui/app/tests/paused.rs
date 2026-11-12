@@ -1,5 +1,5 @@
 use super::super::export::EXPORT;
-use super::super::paused::{LOAD_ALL, LOAD_ALL_ASK, STOP, YES};
+use super::super::paused::{LOAD_ALL, LOAD_ALL_ASK, NO, STOP, YES};
 use super::*;
 
 /// The allowance the fake worker of the test app's connection holds.
@@ -17,10 +17,22 @@ fn cancel_raised(app: &App) -> bool {
 
 /// An app whose run with a row limit of 100 000 paused at its allowance.
 fn paused_app() -> (App, Sender<Event>, u64) {
+    paused_app_on("SELECT * FROM big")
+}
+
+/// [`paused_app`] running `sql`, whose count the fake counter answers with 150 000 rows and
+/// records.
+fn paused_app_on(sql: &str) -> (App, Sender<Event>, u64) {
     let (mut app, _sent, events) = app_on_test_channels();
     connect_as(&mut app, Environment::Local, false, "reporting");
     app.settings.row_limit = 100_000;
-    let query_id = connected_query(&mut app, "SELECT * FROM big");
+    app.count_rows = Box::new(|_cfg, query, _ctx| {
+        let (answer, receiver) = mpsc::channel();
+        answer.send(Ok(150_000)).unwrap();
+        COUNTED.with(|counted| counted.borrow_mut().push(query));
+        receiver
+    });
+    let query_id = connected_query(&mut app, sql);
     events
         .send(Event::Paused {
             query_id,
@@ -29,6 +41,11 @@ fn paused_app() -> (App, Sender<Event>, u64) {
         .unwrap();
     app.drain_events();
     (app, events, query_id)
+}
+
+thread_local! {
+    /// The queries the fake counter was asked to run on this test's thread.
+    static COUNTED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Clicks the button drawn as `wanted` in the results area.
@@ -112,10 +129,59 @@ fn load_all_lifts_the_allowance_only_after_the_confirm() {
 
     click(&mut app, LOAD_ALL);
     assert_eq!(allowance(&app), 100_000, "asked, not yet lifted");
-    assert!(texts(|ui| app.show_results(ui)).contains(&LOAD_ALL_ASK.to_owned()));
+    assert!(
+        texts(|ui| app.show_results(ui))
+            .iter()
+            .any(|text| text.ends_with("Load all?"))
+    );
 
     click(&mut app, YES);
     assert_eq!(allowance(&app), u64::MAX);
+}
+
+// The user decides on the size: the question must carry the total and what is still to come, and
+// must wait for the count instead of asking blind.
+#[test]
+fn load_all_asks_with_the_counted_total_and_the_rows_still_to_come() {
+    let (mut app, _events, _id) = paused_app_on("SELECT * FROM big ORDER BY id");
+
+    click(&mut app, LOAD_ALL);
+    let drawn = texts(|ui| app.show_results(ui));
+
+    assert!(
+        drawn.contains(&"About 150 000 rows (50 000 more). Load all?".to_owned()),
+        "{drawn:?}"
+    );
+    COUNTED.with(|counted| {
+        assert_eq!(
+            counted.borrow().as_slice(),
+            ["SELECT COUNT_BIG(*) FROM (SELECT * FROM big) AS q"]
+        );
+    });
+}
+
+// A script that cannot be counted must still ask, and must not open a second connection for it.
+#[test]
+fn load_all_of_a_script_that_cannot_be_counted_asks_without_counting() {
+    COUNTED.with(|counted| counted.borrow_mut().clear());
+    let (mut app, _events, _id) = paused_app_on("EXEC big_report");
+
+    click(&mut app, LOAD_ALL);
+
+    assert!(texts(|ui| app.show_results(ui)).contains(&LOAD_ALL_ASK.to_owned()));
+    COUNTED.with(|counted| assert!(counted.borrow().is_empty()));
+}
+
+// No must leave the run paused at its allowance, with the bar back to its buttons.
+#[test]
+fn no_keeps_the_pause() {
+    let (mut app, _events, _id) = paused_app();
+
+    click(&mut app, LOAD_ALL);
+    click(&mut app, NO);
+
+    assert_eq!(allowance(&app), 100_000);
+    assert!(texts(|ui| app.show_results(ui)).contains(&LOAD_ALL.to_owned()));
 }
 
 // The export writes what is loaded: a menu that is silent about it lets the user think the whole

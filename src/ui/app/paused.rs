@@ -1,9 +1,13 @@
 //! A run held at its row allowance: the bar that offers more rows, all of them, or a stop.
 
 use std::sync::atomic::Ordering;
+use std::sync::mpsc::{Receiver, TryRecvError};
 
+use crate::conn::config::ConnConfig;
 use crate::db::protocol::Event;
+use crate::sql::count::count_query;
 use crate::ui::link::Backend;
+use crate::ui::run_gate::Gate;
 
 use super::App;
 use super::run_on::STOPPED;
@@ -16,6 +20,14 @@ pub(super) const STOP: &str = "Stop";
 
 /// Question the paused bar asks before it lifts the allowance.
 pub(super) const LOAD_ALL_ASK: &str = "The total is unknown. Load all?";
+
+/// What the bar says while the rows are being counted.
+pub(super) const COUNTING: &str = "Counting rows…";
+
+/// Starts a count: the connection settings, the `COUNT_BIG` query and the window to repaint when the
+/// answer is in.
+pub(super) type CountRows =
+    Box<dyn Fn(ConnConfig, String, egui::Context) -> Receiver<Result<u64, String>>>;
 
 /// Answer of the question that lifts the allowance.
 pub(super) const YES: &str = "Yes";
@@ -30,6 +42,20 @@ pub(super) struct Pause {
     rows: u64,
     asking_all: bool,
     stopped: bool,
+    count: Count,
+}
+
+/// How far the count of a run's rows has come.
+#[derive(Debug)]
+enum Count {
+    /// Nobody asked yet.
+    Idle,
+    /// On its way from its own connection.
+    Counting(Receiver<Result<u64, String>>),
+    /// The total number of rows.
+    Known(u64),
+    /// The run cannot be counted, or the count failed.
+    Unknown,
 }
 
 /// What the user pressed on the paused bar.
@@ -71,6 +97,7 @@ impl App {
                     rows,
                     asking_all: false,
                     stopped: false,
+                    count: Count::Idle,
                 },
             );
         }
@@ -131,15 +158,17 @@ impl App {
             return;
         };
         let limit = self.settings.row_limit;
+        self.poll_count(profile_id);
         let asking = self
             .pause_of(profile_id)
             .is_some_and(|pause| pause.asking_all);
+        let question = self.question_of(profile_id, rows);
         let mut chosen = None;
         ui.horizontal(|ui| {
             ui.label(format!("Paused at {} rows —", format_count(rows)));
             if asking {
-                ui.label(LOAD_ALL_ASK);
-                if ui.button(YES).clicked() {
+                ui.label(&question);
+                if question != COUNTING && ui.button(YES).clicked() {
                     chosen = Some(BarAction::ConfirmAll);
                 }
                 if ui.button(NO).clicked() {
@@ -163,18 +192,86 @@ impl App {
         });
         match chosen {
             Some(BarAction::More) => self.load_more(profile_id, limit),
-            Some(BarAction::AskAll) => self.ask_all(profile_id, true),
-            Some(BarAction::Back) => self.ask_all(profile_id, false),
+            Some(BarAction::AskAll) => self.ask_all(profile_id, ui.ctx()),
+            Some(BarAction::Back) => self.back_from_all(profile_id),
             Some(BarAction::ConfirmAll) => self.load_all(profile_id),
             Some(BarAction::Stop) => self.stop_paused(profile_id),
             None => {}
         }
     }
 
-    /// Shows or hides the question that lifts the allowance.
-    fn ask_all(&mut self, profile_id: i64, asking: bool) {
+    /// Shows the question that lifts the allowance and starts counting the rows it would load.
+    fn ask_all(&mut self, profile_id: i64, ctx: &egui::Context) {
+        let count = match self.start_count(profile_id, ctx) {
+            Some(receiver) => Count::Counting(receiver),
+            None => Count::Unknown,
+        };
         if let Some(pause) = self.paused.get_mut(&profile_id) {
-            pause.asking_all = asking;
+            pause.asking_all = true;
+            pause.count = count;
+        }
+    }
+
+    /// Hides the question; the run stays paused and a count still on its way is dropped.
+    fn back_from_all(&mut self, profile_id: i64) {
+        if let Some(pause) = self.paused.get_mut(&profile_id) {
+            pause.asking_all = false;
+            pause.count = Count::Idle;
+        }
+    }
+
+    /// Asks a connection of its own for the number of rows the paused run's query returns; None
+    /// when the query cannot be counted, the gate would not let the count through, or the
+    /// password is out of reach.
+    fn start_count(
+        &self,
+        profile_id: i64,
+        ctx: &egui::Context,
+    ) -> Option<Receiver<Result<u64, String>>> {
+        let query = count_query(self.query_sql.as_deref()?)?;
+        if !matches!(self.gate_for(profile_id, &query).0, Gate::Run { .. }) {
+            return None;
+        }
+        let link = self.link(profile_id)?;
+        let mut cfg = link.profile.cfg.clone();
+        cfg.password = match link.profile.id {
+            Some(id) if self.session_passwords.contains_key(&id) => {
+                self.session_passwords[&id].clone()
+            }
+            Some(id) => (self.keychain.password)(id).ok()?.unwrap_or_default(),
+            None => String::new(),
+        };
+        if let Some(context) = &link.session.context {
+            cfg.database = Some(context.database.clone());
+        }
+        Some((self.count_rows)(cfg, query, ctx.clone()))
+    }
+
+    /// Takes in the answer of a count that has arrived.
+    fn poll_count(&mut self, profile_id: i64) {
+        let Some(pause) = self.paused.get_mut(&profile_id) else {
+            return;
+        };
+        let Count::Counting(receiver) = &pause.count else {
+            return;
+        };
+        pause.count = match receiver.try_recv() {
+            Ok(Ok(total)) => Count::Known(total),
+            Ok(Err(_)) | Err(TryRecvError::Disconnected) => Count::Unknown,
+            Err(TryRecvError::Empty) => return,
+        };
+    }
+
+    /// The question the bar asks before it lifts the allowance of a run paused at `rows`.
+    fn question_of(&self, profile_id: i64, rows: u64) -> String {
+        match self.pause_of(profile_id).map(|pause| &pause.count) {
+            Some(Count::Counting(_)) => COUNTING.to_owned(),
+            Some(Count::Known(total)) => format!(
+                "About {} rows ({} more). Load all?",
+                format_count(*total),
+                format_count(total.saturating_sub(rows))
+            ),
+            _ => LOAD_ALL_ASK.to_owned(),
         }
     }
 
