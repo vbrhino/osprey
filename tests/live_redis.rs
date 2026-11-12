@@ -943,6 +943,47 @@ fn a_prefix_holding_a_glob_character_is_matched_literally() {
     clear(&worker, &[inside.as_str(), neighbour]);
 }
 
+// A key that is not UTF-8 must not fail the scan of its folder, shows escaped, and is typed back
+// with the same escapes: reading the scan as text refuses the whole folder, and a lossy name would
+// open another key.
+#[test]
+#[ignore]
+fn a_binary_key_is_listed_escaped_and_read_by_its_escape() {
+    let worker = connected(|_| {});
+    let prefix = "mssql-ui-test:binary:";
+    let escaped = format!("{prefix}\\xff\\xfe");
+
+    run(&worker, &format!("SET \"{escaped}\" raw"), true);
+    let (keys, complete) = scan(&worker, prefix);
+    assert!(complete, "the cursor came back to 0");
+    assert_eq!(
+        keys,
+        [Item {
+            name: escaped.clone(),
+            detail: "string".to_owned(),
+        }]
+    );
+    assert_eq!(
+        outline(&run(&worker, &format!("GET \"{escaped}\""), false)),
+        ["set 0 value:", "rows 0 raw", "done 1"]
+    );
+
+    run(&worker, &format!("DEL \"{escaped}\""), true);
+}
+
+// A comment line before a command must not make the script a write: the gate reading `#` as a
+// command refuses a read-only profile's PING.
+#[test]
+#[ignore]
+fn a_comment_line_before_ping_runs_ping_on_a_read_only_profile() {
+    let worker = connected(|cfg| cfg.read_only = true);
+
+    assert_eq!(
+        outline(&run(&worker, "# check the link\nPING", false)),
+        ["set 0 value:", "rows 0 PONG", "done 1"]
+    );
+}
+
 // A scan stops at 10 000 keys and says the folder is not complete: a tree showing a partial folder
 // as the whole of it hides keys the user will never find.
 #[test]

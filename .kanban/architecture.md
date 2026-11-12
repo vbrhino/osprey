@@ -1267,6 +1267,15 @@ estimated-versus-actual skew flag (actual plans only, ratio ≥ 10×). Plans sav
 files (the XML as received; opening needs no connection); two plans compare side by side. "Explain with AI"
 sends a compact plan summary without row data and with literals masked, obeying the profile's local-only rule.
 
+### Messages
+
+With the vendored tiberius patch (T-13) the SQL worker forwards what the server says besides rows:
+`Event::Info { query_id: u64, message: String }` (PRINT, RAISERROR below severity 11, `STATISTICS IO/TIME`
+lines) and `Event::StatementDone { query_id: u64, rows: u64 }` (one per DONE/DONEINPROC with a count); every
+error of a batch arrives, the first one fails the query. `Tab` gains `pub messages: Vec<TabMessage>`
+(`enum TabMessage { Info(String), RowsAffected(u64), Error(String) }`), cleared when the tab runs; a
+`Messages` results tab lists them in order.
+
 ### Editor and grid helpers
 
 Syntax highlighting (SQL, redis-cli, console + JSON) colours visible lines only; snippets expand on Tab;

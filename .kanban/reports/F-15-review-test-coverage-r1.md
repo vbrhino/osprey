@@ -1,0 +1,17 @@
+# F-15 review — test-coverage (r1)
+
+Ran `cargo test -q`: green. Findings:
+
+1. src/ui/app/tests/messages.rs:22 — "toggle off sends no SET" is asserted only for the default state on a fresh app. Missing: toggle on + non-MSSQL kind (`statistics = io_time && kind == Mssql` in run.rs) must send the plain script, and toggle switched back off after being on. A bug dropping the `Kind::Mssql` guard (SET sent to Elastic/other) passes every test. Add a test with `io_time = true` on a non-MSSQL connection.
+2. src/ui/app/tests/messages.rs:47 — AC "raw messages stay available" is asserted only for the German case (`messages.len() == 1`). The English path (statistics parsed) never asserts `tab.messages` still holds the raw lines; a bug that stores only the parsed summary / clears lines when parsed passes. Assert `messages` after the English event too.
+3. src/ui/app/messages.rs:24 (`file_messages`) — no test for a message event on a non-active tab (`on_screen` false must not switch `app.tab`), nor for an unknown `query_id` (silently dropped). Removing the `on_screen` check hijacks the user's current tab and nothing fails.
+4. src/ui/tabs.rs:363 — `tab.messages.clear()` on a new run is untested. Without it, a second run shows stale statistics; add a test: Messages event, rerun, assert empty and tab slot gone.
+5. src/ui/app/view.rs:246 — Messages tab slot only appears when `messages` non-empty; the slot list is pure-ish logic with no test (tab absent when empty, present with raw non-English messages so the fallback is reachable).
+6. src/sql/statistics.rs:93 — parser edge cases untested: multiple statements (several `Execution Times` accumulate: sum, not last); a table message lacking `physical reads`/`read-ahead reads` (the `unwrap_or(0)` branches — older servers); table name with quote/`#temp`/`Worktable`; `Table '...'` with missing `Scan count` returning no row; a message with only "parse and compile time" yielding `None` vs `Some`. The parse-and-compile exclusion is covered only incidentally inside the join test.
+7. src/sql/statistics.rs:122 — `non_english_messages_give_nothing` and the mixed case: English table message + German time line (partial parse) is not covered; the contract "fall back to raw when not understood" is only checked for fully German input.
+8. src/db/worker.rs:1169 — `Collected::push_message` byte cap (`MESSAGES_LIMIT`) is untested (cap reached drops later messages; boundary `<=`). Pure and trivially testable. Also the worker emitting `Event::Messages` only when non-empty, and before the end event, has no test (may need a server; at least the `Collected` unit).
+9. src/ui/app/tests/gate.rs:126 — existing assertion weakened (`texts(..).is_empty()` "no connection: no bar" replaced by "no OVERRIDE label"). The no-bar guarantee is no longer checked; if the weakening was needed because the IO/Time checkbox draws without a connection, that is a defect in view.rs (toggle shown while no link) hidden by the test change. Restore the original assertion or justify.
+10. src/ui/app/messages.rs:17 — `with_statistics` tested only via a prefix/suffix check in the run test; no check that the script body is passed intact between the wrappers (e.g. exact equality `"SET ...ON\nGO\nSELECT 2\nGO\nSET ... OFF"`), and none that a script already ending in a line comment (`-- x`) still terminates correctly (`\nGO` starts on a new line, so fine, but unasserted).
+
+VERDICT: rework
+KANBAN-DONE F-15

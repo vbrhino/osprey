@@ -46,3 +46,5 @@ As a developer, I want PRINT output and row counts, so that I see what a script 
 - 2026-11-12 overseer: block accepted (tiberius drops info/done/extra errors); depends on T-13 (vendored patch); back to implement.
 - 2026-11-12 10:23 kanban-flow: implement on sonnet
 - 2026-11-12 10:24 kanban-flow: STOPPED for the overseer: implement ended rc=4 (blocked)
+- 2026-11-12 overseer: T-13 landed; signatures added to architecture (Messages); steered to merge build.
+- 2026-11-12 10:34 kanban-flow: implement on sonnet
