@@ -427,6 +427,12 @@ impl App {
             .as_ref()
             .and_then(|store| store.history_retention_days().ok())
             .unwrap_or(DEFAULT_RETENTION_DAYS);
+        settings.set_snippets(
+            store
+                .as_ref()
+                .and_then(|store| store.snippets().ok())
+                .unwrap_or_default(),
+        );
         let results_of = tabs.active().id;
         let mut app = Self {
             links: Vec::new(),

@@ -1,9 +1,11 @@
 //! The SQL editor pane: the buffer, completion over the catalog, and what it asks the app to do.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use crate::db::catalog::CatalogObject;
 use crate::engine::Kind;
+use crate::store::settings::Snippet;
 use crate::ui::complete::{Candidate, complete, identifier_at};
 
 /// The SQL to run: the selected text if the selection is non-empty, else the whole buffer, trimmed.
@@ -68,6 +70,139 @@ const LIMIT: usize = 12;
 /// Gap between the text cursor and the popup below it.
 const POPUP_GAP: f32 = 2.0;
 
+/// The popup's detail column for a snippet candidate.
+const SNIPPET_DETAIL: &str = "snippet";
+
+/// The snippets every editor of an engine starts with, as (abbreviation, template); a user snippet with
+/// the same abbreviation takes the place of one of these.
+fn built_in_snippets(kind: Kind) -> &'static [(&'static str, &'static str)] {
+    match kind {
+        Kind::Mssql => &[
+            ("sel", "SELECT $1\nFROM $2\nWHERE $0"),
+            ("selt", "SELECT TOP (100) *\nFROM $0"),
+            ("cnt", "SELECT COUNT(*)\nFROM $0"),
+            ("ins", "INSERT INTO $1 ($2)\nVALUES ($0)"),
+            ("upd", "UPDATE $1\nSET $2\nWHERE $0"),
+            ("del", "DELETE FROM $1\nWHERE $0"),
+        ],
+        Kind::Redis => &[("scan", "SCAN 0 MATCH $1 COUNT 100")],
+        Kind::Elastic => &[(
+            "search",
+            "GET /$1/_search\n{\n  \"query\": {\n    \"match_all\": {}\n  }\n}",
+        )],
+    }
+}
+
+/// The snippets an editor of `kind` offers: the user's first, then the built-in ones they did not replace.
+fn snippets_for(kind: Kind, user: &[Snippet]) -> Vec<(&str, &str)> {
+    let mut all: Vec<(&str, &str)> = user
+        .iter()
+        .filter(|snippet| snippet.engine == kind)
+        .map(|snippet| (snippet.abbreviation.as_str(), snippet.template.as_str()))
+        .collect();
+    let taken = all.len();
+    for (abbreviation, template) in built_in_snippets(kind) {
+        if !all[..taken]
+            .iter()
+            .any(|(taken, _)| taken.eq_ignore_ascii_case(abbreviation))
+        {
+            all.push((abbreviation, template));
+        }
+    }
+    all
+}
+
+/// The word that ends at char `caret` and the char range it covers, when a snippet may expand there:
+/// not after a `.`, and not inside a string, quoted name or comment.
+fn snippet_word(text: &str, caret: usize) -> Option<(Range<usize>, String)> {
+    let before: Vec<char> = text.chars().take(caret).collect();
+    let start = before
+        .iter()
+        .rposition(|ch| !(ch.is_alphanumeric() || *ch == '_'))
+        .map_or(0, |at| at + 1);
+    let word: String = before[start..].iter().collect();
+    let dotted = start > 0 && before[start - 1] == '.';
+    (!word.is_empty() && !dotted && !in_string_or_comment(&before)).then_some((start..caret, word))
+}
+
+/// Whether the end of `before` lies inside a `'string'`, `"quoted"` or `[bracketed]` name, a `--` line
+/// comment or a `/* block */` comment.
+fn in_string_or_comment(before: &[char]) -> bool {
+    #[derive(PartialEq)]
+    enum State {
+        Code,
+        Quote(char),
+        Line,
+        Block,
+    }
+    let mut state = State::Code;
+    let mut at = 0;
+    while at < before.len() {
+        let ch = before[at];
+        let next = before.get(at + 1).copied();
+        match state {
+            State::Code => match (ch, next) {
+                ('-', Some('-')) => {
+                    state = State::Line;
+                    at += 1;
+                }
+                ('/', Some('*')) => {
+                    state = State::Block;
+                    at += 1;
+                }
+                ('\'' | '"', _) => state = State::Quote(ch),
+                ('[', _) => state = State::Quote(']'),
+                _ => {}
+            },
+            State::Quote(close) => {
+                if ch == close {
+                    if next == Some(close) {
+                        at += 1;
+                    } else {
+                        state = State::Code;
+                    }
+                }
+            }
+            State::Line => {
+                if ch == '\n' {
+                    state = State::Code;
+                }
+            }
+            State::Block => {
+                if ch == '*' && next == Some('/') {
+                    state = State::Code;
+                    at += 1;
+                }
+            }
+        }
+        at += 1;
+    }
+    state != State::Code
+}
+
+/// The text of `template` without its tab stops, and the char offsets of the stops in visiting
+/// order: `$1` to `$9` as they come, `$0` last.
+fn parse_template(template: &str) -> (String, Vec<usize>) {
+    let mut text = String::new();
+    let mut stops: Vec<(u32, usize)> = Vec::new();
+    let mut chars = template.chars().peekable();
+    let mut length = 0;
+    while let Some(ch) = chars.next() {
+        match (ch, chars.peek().and_then(|next| next.to_digit(10))) {
+            ('$', Some(number)) => {
+                chars.next();
+                stops.push((if number == 0 { 10 } else { number }, length));
+            }
+            _ => {
+                text.push(ch);
+                length += 1;
+            }
+        }
+    }
+    stops.sort_by_key(|(number, _)| *number);
+    (text, stops.into_iter().map(|(_, at)| at).collect())
+}
+
 /// The completion popup between frames: the word its candidates replace, which one stands out,
 /// and whether Ctrl+Space is holding it open.
 struct Completion {
@@ -95,6 +230,8 @@ struct Keys {
     down: usize,
     /// Tab or Enter while the popup is open.
     accept: bool,
+    /// Tab with the popup closed, where a snippet expands or a tab stop waits.
+    snippet: bool,
     /// Esc while the popup is open.
     dismiss: bool,
 }
@@ -115,6 +252,14 @@ pub struct Editor {
     hint: &'static str,
     /// Whether the engine of the tab can explain a query, so the Explain button is shown.
     explain: bool,
+    /// The engine of the tab, whose snippets the editor offers.
+    kind: Kind,
+    /// The snippets the user wrote, which take the place of the built-in ones of the same name.
+    snippets: Arc<Vec<Snippet>>,
+    /// Char offsets of the tab stops a Tab still visits after the last expansion.
+    stops: Vec<usize>,
+    /// Chars in `text` when `stops` last matched it, to move the stops along with what is typed.
+    stops_len: usize,
 }
 
 impl Editor {
@@ -128,11 +273,16 @@ impl Editor {
             completion: None,
             hint: HINT,
             explain: true,
+            kind: Kind::default(),
+            snippets: Arc::default(),
+            stops: Vec::new(),
+            stops_len: 0,
         }
     }
 
     /// Lets the empty buffer say what `kind` runs, so a tab on another engine does not ask for SQL.
     pub(crate) fn set_engine(&mut self, kind: Kind) {
+        self.kind = kind;
         self.explain = kind.caps().explain;
         self.hint = match kind {
             Kind::Mssql | Kind::Redis => HINT,
@@ -140,9 +290,15 @@ impl Editor {
         };
     }
 
+    /// Lets the editor expand and offer the snippets the user wrote next to the built-in ones.
+    pub(crate) fn set_snippets(&mut self, snippets: Arc<Vec<Snippet>>) {
+        self.snippets = snippets;
+    }
+
     /// Replace the buffer and forget the selection, so the next run sends the whole new text.
     pub fn set_text(&mut self, text: String) {
         self.text = text;
+        self.stops.clear();
         self.selection = None;
         self.stale_cursor = true;
         self.completion = None;
@@ -166,7 +322,9 @@ impl Editor {
     /// [`EditorAction::GoToDefinition`] for the identifier at the cursor. Ctrl+Space, or typing a
     /// word character, opens a popup of at most [`LIMIT`] candidates from `catalog` below the
     /// cursor: Up and Down select, Tab and Enter accept one by replacing the word it stands on,
-    /// Esc closes it, and typing narrows it.
+    /// Esc closes it, and typing narrows it. Snippets whose abbreviation starts with the word come
+    /// first in it; Tab on a word that is an abbreviation, popup or not, expands it with the cursor on
+    /// its first tab stop, and Tab then visits the next stop. Nothing expands inside a string or comment.
     pub fn show(&mut self, ui: &mut egui::Ui, catalog: &[CatalogObject]) -> Option<EditorAction> {
         let id = ui.make_persistent_id(TEXT_ID);
         if self.stale_cursor {
@@ -179,7 +337,16 @@ impl Editor {
             .and_then(|state| state.cursor.char_range())
             .map(|cursor| cursor.primary.index.0..cursor.secondary.index.0);
 
-        let keys = request_keys(ui, self.completion.is_some());
+        let caret = self
+            .selection
+            .as_ref()
+            .filter(|range| range.start == range.end)
+            .map(|range| range.start);
+        self.follow_stops();
+        let tab_waits = self.completion.is_none()
+            && ui.input(|input| input.key_pressed(egui::Key::Tab))
+            && caret.is_some_and(|caret| self.expansion(caret).is_some() || !self.stops.is_empty());
+        let keys = request_keys(ui, self.completion.is_some(), tab_waits);
 
         let buttons = ui.horizontal(|ui| {
             (
@@ -219,11 +386,23 @@ impl Editor {
         let previous = self.completion.take();
         let was_open = previous.is_some();
         let held = previous.as_ref().is_some_and(|previous| previous.held) && !typed_something;
-        let (range, candidates) = if keys.complete || typed_word_char || was_open {
+        let (range, mut candidates) = if keys.complete || typed_word_char || was_open {
             complete(&self.text, cursor, catalog, LIMIT)
         } else {
             (cursor..cursor, Vec::new())
         };
+        let (snippet_range, snippets) = if keys.complete || typed_word_char || was_open {
+            self.snippet_candidates(cursor)
+        } else {
+            (cursor..cursor, Vec::new())
+        };
+        let snippet_count = snippets.len();
+        if snippet_count > 0 {
+            let mut all = snippets;
+            all.append(&mut candidates);
+            all.truncate(LIMIT);
+            candidates = all;
+        }
         let mut selected = previous
             .filter(|previous| previous.range == range)
             .map_or(0, |previous| previous.selected);
@@ -238,9 +417,23 @@ impl Editor {
             && !candidates.is_empty()
             && (keys.complete || typed_word_char || (was_open && (!range.is_empty() || held)));
 
-        match accepted {
+        let placed = match accepted {
+            Some(candidate) if selected < snippet_count => {
+                Some(self.expand(snippet_range, &candidate.insert))
+            }
             Some(candidate) => {
-                let end = apply_candidate(&mut self.text, range, &candidate.insert);
+                self.stops.clear();
+                Some(apply_candidate(
+                    &mut self.text,
+                    range.clone(),
+                    &candidate.insert,
+                ))
+            }
+            None if keys.snippet => caret.and_then(|caret| self.tab(caret)),
+            None => None,
+        };
+        match placed {
+            Some(end) => {
                 let mut state = output.state;
                 state
                     .cursor
@@ -267,6 +460,81 @@ impl Editor {
             self.selection.as_ref(),
             cursor,
         )
+    }
+}
+
+impl Editor {
+    /// The snippet whose abbreviation is the word ending at `caret`: the char range it replaces and
+    /// its template.
+    fn expansion(&self, caret: usize) -> Option<(Range<usize>, String)> {
+        let (range, word) = snippet_word(&self.text, caret)?;
+        snippets_for(self.kind, &self.snippets)
+            .into_iter()
+            .find(|(abbreviation, _)| abbreviation.eq_ignore_ascii_case(&word))
+            .map(|(_, template)| (range, template.to_owned()))
+    }
+
+    /// The word before `caret` and the popup candidates for the snippets whose abbreviation starts
+    /// with it, an exact match first.
+    fn snippet_candidates(&self, caret: usize) -> (Range<usize>, Vec<Candidate>) {
+        let Some((range, word)) = snippet_word(&self.text, caret) else {
+            return (caret..caret, Vec::new());
+        };
+        let lower = word.to_lowercase();
+        let mut found: Vec<(bool, Candidate)> = snippets_for(self.kind, &self.snippets)
+            .into_iter()
+            .filter(|(abbreviation, _)| abbreviation.to_lowercase().starts_with(&lower))
+            .map(|(abbreviation, template)| {
+                (
+                    abbreviation.eq_ignore_ascii_case(&word),
+                    Candidate {
+                        label: abbreviation.to_owned(),
+                        insert: template.to_owned(),
+                        detail: SNIPPET_DETAIL.to_owned(),
+                    },
+                )
+            })
+            .collect();
+        found.sort_by_key(|(exact, _)| !exact);
+        (
+            range,
+            found.into_iter().map(|(_, candidate)| candidate).collect(),
+        )
+    }
+
+    /// Replaces `range` with `template` and keeps its tab stops for Tab; the char index of the first.
+    fn expand(&mut self, range: Range<usize>, template: &str) -> usize {
+        let (text, stops) = parse_template(template);
+        let start = range.start;
+        let end = apply_candidate(&mut self.text, range, &text);
+        let mut stops = stops.into_iter().map(|at| start + at);
+        let first = stops.next().unwrap_or(end);
+        self.stops = stops.collect();
+        self.stops_len = self.text.chars().count();
+        first
+    }
+
+    /// Tab with the popup closed: expands the abbreviation at `caret`, else moves to the next tab
+    /// stop; the char index the cursor goes to.
+    fn tab(&mut self, caret: usize) -> Option<usize> {
+        if let Some((range, template)) = self.expansion(caret) {
+            return Some(self.expand(range, &template));
+        }
+        (!self.stops.is_empty()).then(|| self.stops.remove(0))
+    }
+
+    /// Moves the remaining tab stops by what was typed since they were last in step with the buffer.
+    fn follow_stops(&mut self) {
+        if self.stops.is_empty() {
+            return;
+        }
+        let length = self.text.chars().count();
+        if length != self.stops_len {
+            for stop in &mut self.stops {
+                *stop = stop.saturating_add_signed(length as isize - self.stops_len as isize);
+            }
+            self.stops_len = length;
+        }
     }
 }
 
@@ -308,7 +576,7 @@ fn sql_to_send(text: &str, selection: Option<&Range<usize>>) -> Option<String> {
 
 /// The keys the editor answers, taken before the `TextEdit` sees them. While the popup is open it
 /// also takes the keys that move its selection or answer it, so Enter never inserts a newline there.
-fn request_keys(ui: &egui::Ui, popup_open: bool) -> Keys {
+fn request_keys(ui: &egui::Ui, popup_open: bool, tab_waits: bool) -> Keys {
     ui.input_mut(|input| {
         // most specific first: `consume_shortcut` ignores a Shift it was not told about.
         let explain = if input.consume_shortcut(&shortcut(
@@ -336,6 +604,8 @@ fn request_keys(ui: &egui::Ui, popup_open: bool) -> Keys {
                 + count_plain_press(input, egui::Key::Tab)
                 > 0;
             keys.dismiss = count_plain_press(input, egui::Key::Escape) > 0;
+        } else if tab_waits {
+            keys.snippet = count_plain_press(input, egui::Key::Tab) > 0;
         }
         keys
     })

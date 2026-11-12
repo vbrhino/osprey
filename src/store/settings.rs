@@ -2,7 +2,24 @@
 
 use rusqlite::{OptionalExtension, params};
 
+use crate::engine::Kind;
 use crate::store::db::{Store, StoreError};
+
+/// The `app_settings` name of the user's snippets.
+const SNIPPETS_SETTING: &str = "snippets";
+
+/// A template the editor expands when its abbreviation is typed and Tab is pressed.
+///
+/// `$1`..`$9` in the template are tab stops visited in that order, `$0` is the last one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Snippet {
+    /// The engine whose editors offer it.
+    pub engine: Kind,
+    /// The word that expands, matched case-insensitively.
+    pub abbreviation: String,
+    /// The text that replaces the abbreviation.
+    pub template: String,
+}
 
 /// The `db_settings` profile id that marks a row as a panel's, not a database's; stored ids start at 1.
 const PANEL_ROWS: i64 = 0;
@@ -16,6 +33,62 @@ impl Store {
     /// Stores whether the panel `name` is folded away.
     pub fn set_panel_collapsed(&self, name: &str, collapsed: bool) -> Result<(), StoreError> {
         self.set_confirm_writes(PANEL_ROWS, name, collapsed)
+    }
+
+    /// The snippets the user wrote, in the order they were saved; none if none were saved or the
+    /// stored text is unreadable.
+    pub fn snippets(&self) -> Result<Vec<Snippet>, StoreError> {
+        let stored = self
+            .conn()
+            .query_row(
+                "SELECT value FROM app_settings WHERE name = ?",
+                [SNIPPETS_SETTING],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        let Some(serde_json::Value::Array(items)) =
+            stored.and_then(|text| serde_json::from_str(&text).ok())
+        else {
+            return Ok(Vec::new());
+        };
+        let text = |item: &serde_json::Value, field: &str| {
+            item.get(field)
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        };
+        Ok(items
+            .iter()
+            .filter_map(|item| {
+                Some(Snippet {
+                    engine: Kind::parse(&text(item, "engine")?)?,
+                    abbreviation: text(item, "abbreviation")?,
+                    template: text(item, "template")?,
+                })
+            })
+            .collect())
+    }
+
+    /// Stores `snippets` as the user's list, replacing the one stored before.
+    pub fn set_snippets(&self, snippets: &[Snippet]) -> Result<(), StoreError> {
+        let items: Vec<serde_json::Value> = snippets
+            .iter()
+            .map(|snippet| {
+                serde_json::json!({
+                    "engine": snippet.engine.label(),
+                    "abbreviation": snippet.abbreviation,
+                    "template": snippet.template,
+                })
+            })
+            .collect();
+        self.conn().execute(
+            "INSERT INTO app_settings (name, value) VALUES (?, ?) \
+             ON CONFLICT (name) DO UPDATE SET value = excluded.value",
+            params![
+                SNIPPETS_SETTING,
+                serde_json::Value::Array(items).to_string()
+            ],
+        )?;
+        Ok(())
     }
 
     /// The stored confirm-before-write setting of `database` of profile `profile_id`; None = never
@@ -160,5 +233,36 @@ mod tests {
             .set_panel_collapsed("connections", false)
             .expect("open");
         assert!(!store.panel_collapsed("connections").expect("open"));
+    }
+
+    // A snippet that is lost on reopen is no snippet: the file store must hand back what was saved,
+    // newlines and quotes included, and a later save must replace the list, not add to it.
+    #[test]
+    fn snippets_survive_a_reopen_and_a_save_replaces_the_list() {
+        let dir = std::env::temp_dir().join(format!("mssql-ui-snippets-{}", std::process::id()));
+        let path = dir.join("store.sqlite3");
+        let first = Snippet {
+            engine: Kind::Mssql,
+            abbreviation: "sel1".to_owned(),
+            template: "SELECT '$1'\nFROM $0".to_owned(),
+        };
+        let second = Snippet {
+            engine: Kind::Redis,
+            abbreviation: "scan".to_owned(),
+            template: "SCAN 0".to_owned(),
+        };
+        {
+            let store = Store::open(&path).expect("open");
+            assert_eq!(store.snippets().expect("none yet"), []);
+            store
+                .set_snippets(&[first.clone(), second.clone()])
+                .expect("save two");
+            store.set_snippets(&[second.clone()]).expect("save one");
+        }
+
+        let reopened = Store::open(&path).expect("reopen");
+        assert_eq!(reopened.snippets().expect("read"), [second]);
+        drop(reopened);
+        std::fs::remove_dir_all(&dir).expect("clean up");
     }
 }

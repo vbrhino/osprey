@@ -1,7 +1,11 @@
 //! The AI provider settings window: the configured commands, the form that edits one, save and delete.
 
+use std::sync::Arc;
+
+use crate::engine::Kind;
 use crate::store::ai::AiProvider;
 use crate::store::history::DEFAULT_RETENTION_DAYS;
+use crate::store::settings::Snippet;
 use crate::ui::icons;
 
 /// Width of the text fields in the provider form.
@@ -23,6 +27,8 @@ pub enum SettingsAction {
     Delete(i64),
     /// Keep the history this many days; 0 keeps all of it.
     HistoryRetention(u32),
+    /// Keep exactly these snippets as the user's own.
+    Snippets(Vec<Snippet>),
 }
 
 /// The provider being edited: `command` is the one line the user types, program and args come from it.
@@ -54,6 +60,7 @@ pub struct Settings {
     pub history_retention_days: u32,
     providers: Vec<AiProvider>,
     form: Option<Form>,
+    snippets: Arc<Vec<Snippet>>,
 }
 
 impl Settings {
@@ -64,7 +71,18 @@ impl Settings {
             history_retention_days: DEFAULT_RETENTION_DAYS,
             providers,
             form: None,
+            snippets: Arc::default(),
         }
+    }
+
+    /// The snippets the user wrote, shared with the editors.
+    pub fn snippets(&self) -> Arc<Vec<Snippet>> {
+        Arc::clone(&self.snippets)
+    }
+
+    /// Replace the snippets the window lists, as the app does when it reads them from the store.
+    pub fn set_snippets(&mut self, snippets: Vec<Snippet>) {
+        self.snippets = Arc::new(snippets);
     }
 
     /// Replace the list, as the app does after a save or a delete wrote to the store.
@@ -86,6 +104,73 @@ impl Settings {
             .and_then(|response| response.inner.flatten())
     }
 
+    /// The snippets the user wrote, one row each, with the Add button under them; `Some(action)` for
+    /// every change.
+    fn show_snippets(&mut self, ui: &mut egui::Ui) -> Option<SettingsAction> {
+        let mut changed = false;
+        let mut removed = None;
+        let snippets = Arc::make_mut(&mut self.snippets);
+        egui::CollapsingHeader::new("Snippets")
+            .id_salt("snippets")
+            .show(ui, |ui| {
+                ui.weak(
+                    "Type the abbreviation and press Tab. $1 to $9 are tab stops, $0 the last.",
+                );
+                for (index, snippet) in snippets.iter_mut().enumerate() {
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt(("snippet-engine", index))
+                            .selected_text(snippet.engine.display())
+                            .show_ui(ui, |ui| {
+                                for kind in Kind::ALL {
+                                    changed |= ui
+                                        .selectable_value(&mut snippet.engine, kind, kind.display())
+                                        .changed();
+                                }
+                            });
+                        changed |= ui
+                            .add(
+                                egui::TextEdit::singleline(&mut snippet.abbreviation)
+                                    .desired_width(80.0)
+                                    .hint_text("abbreviation"),
+                            )
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::TextEdit::multiline(&mut snippet.template)
+                                    .desired_width(FIELD_WIDTH)
+                                    .desired_rows(2)
+                                    .code_editor(),
+                            )
+                            .changed();
+                        if ui.button("Delete").clicked() {
+                            removed = Some(index);
+                        }
+                    });
+                }
+                if ui.button("Add snippet").clicked() {
+                    snippets.push(Snippet {
+                        engine: Kind::default(),
+                        abbreviation: String::new(),
+                        template: String::new(),
+                    });
+                }
+            });
+        if let Some(index) = removed {
+            Arc::make_mut(&mut self.snippets).remove(index);
+            changed = true;
+        }
+        changed.then(|| SettingsAction::Snippets(self.saved_snippets()))
+    }
+
+    /// The snippets worth keeping: a row without an abbreviation or a template is still being typed.
+    fn saved_snippets(&self) -> Vec<Snippet> {
+        self.snippets
+            .iter()
+            .filter(|snippet| !snippet.abbreviation.is_empty() && !snippet.template.is_empty())
+            .cloned()
+            .collect()
+    }
+
     /// The providers on the left, the form of the open one on the right.
     fn draw(&mut self, ui: &mut egui::Ui) -> Option<SettingsAction> {
         let mut action = None;
@@ -104,6 +189,7 @@ impl Settings {
                 ));
             }
         });
+        action = self.show_snippets(ui).or(action);
         ui.separator();
         ui.columns(2, |columns| {
             self.show_list(&mut columns[0]);
