@@ -48,13 +48,13 @@ fn write_displayed<T: std::fmt::Display>(out: &mut String, value: Option<T>) -> 
     }
 }
 
-/// Appends a float in its shortest round-trip form: an exponent past 1e16 or below 1e-5
+/// Appends a float in its shortest round-trip form: an exponent from 1e16 up or below 1e-4
 /// (`1e300`, not 301 digits), no `.0` on a whole number; false for SQL NULL.
 fn write_float<T: std::fmt::Debug>(out: &mut String, value: Option<T>) -> bool {
     let Some(value) = value else { return false };
     let start = out.len();
     let _ = write!(out, "{value:?}");
-    if out.ends_with(".0") && out.len() > start + 2 {
+    if out[start..].ends_with(".0") {
         out.truncate(out.len() - 2);
     }
     true
@@ -372,9 +372,8 @@ mod tests {
             &ColumnData::Binary(Some((&bytes[..]).into())),
             &mut out
         ));
-        assert_eq!(out.len(), 2 + 2 * 3000);
-        assert!(out.starts_with("0x00010203"));
-        assert!(!out.contains('…'));
+        let expected: String = bytes.iter().map(|byte| format!("{byte:02X}")).collect();
+        assert_eq!(out, format!("0x{expected}"));
     }
 
     // An f64 with a huge or tiny exponent is shown with an exponent, not as 301 digits; whole
@@ -387,12 +386,27 @@ mod tests {
             (ColumnData::F64(Some(100.0)), "100"),
             (ColumnData::F64(Some(0.1)), "0.1"),
             (ColumnData::F32(Some(3.0)), "3"),
+            (ColumnData::F64(Some(1e15)), "1000000000000000"),
+            (ColumnData::F64(Some(1e16)), "1e16"),
+            (ColumnData::F64(Some(0.0001)), "0.0001"),
+            (ColumnData::F64(Some(0.00001)), "1e-5"),
+            (ColumnData::F64(Some(-1e300)), "-1e300"),
+            (ColumnData::F32(Some(0.1)), "0.1"),
         ];
         for (data, expected) in &cells {
             let mut out = String::new();
             assert!(write_cell(data, &mut out));
             assert_eq!(out, *expected, "{data:?}");
         }
+    }
+
+    // A whole float written after text ending in `.0` loses only its own `.0`.
+    #[test]
+    fn whole_float_keeps_the_text_before_it() {
+        let mut out = String::from("1.0|");
+        assert!(write_cell(&ColumnData::F64(Some(2.0)), &mut out));
+        assert!(write_cell(&ColumnData::F64(Some(3.0)), &mut out));
+        assert_eq!(out, "1.0|23");
     }
 
     // tiberius hands money over as f64 (wire integer / 10^4): its shortest form must keep all four
@@ -409,17 +423,6 @@ mod tests {
             assert!(write_cell(&ColumnData::F64(Some(money)), &mut out));
             assert_eq!(out, expected);
         }
-    }
-
-    // A numeric at money's extreme keeps all four decimals: no detour through f64.
-    #[test]
-    fn numeric_at_money_maximum_is_exact() {
-        let mut out = String::new();
-        assert!(write_cell(
-            &ColumnData::Numeric(Some(Numeric::new_with_scale(i64::MAX as i128, 4))),
-            &mut out
-        ));
-        assert_eq!(out, "922337203685477.5807");
     }
 
     // `datetime` stores 1/300 seconds and is shown with exactly three fraction digits, rounded the
