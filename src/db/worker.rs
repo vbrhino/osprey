@@ -25,7 +25,7 @@ use crate::sql::lex::{TokenKind, tokenize};
 use crate::sql::readonly::check_read_only;
 
 /// How long one connect attempt may take before the UI is told it timed out.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a wait for the server may go by between two looks at the cancel flag.
 const CANCEL_POLL: Duration = Duration::from_millis(50);
 /// What the UI is told about a query it cancelled itself.
@@ -107,7 +107,7 @@ fn spawn_with_connect_timeout(
 
 /// Why a connect attempt failed; the message is what the UI shows the user.
 #[derive(Debug, thiserror::Error)]
-enum ConnectError {
+pub(super) enum ConnectError {
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
@@ -953,7 +953,9 @@ fn text_of(row: &Row, at: usize) -> Result<String, String> {
 }
 
 /// Opens a connection with these settings and reads the server's version line from it.
-async fn connect(cfg: &ConnConfig) -> Result<(Client<Compat<TcpStream>>, String), ConnectError> {
+pub(super) async fn connect(
+    cfg: &ConnConfig,
+) -> Result<(Client<Compat<TcpStream>>, String), ConnectError> {
     let config = cfg.to_tiberius();
     let tcp = TcpStream::connect(config.get_addr()).await?;
     tcp.set_nodelay(true)?;

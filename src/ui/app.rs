@@ -263,6 +263,8 @@ pub struct App {
     append_limit: usize,
     /// The runs held at their row allowance, by profile id.
     paused: BTreeMap<i64, paused::Pause>,
+    /// Counts the rows of a paused run on a connection of its own.
+    count_rows: paused::CountRows,
     /// Whether the next runs send `SET STATISTICS IO, TIME ON` with the script.
     io_time: bool,
     /// Why a plan of the tab on screen could not be read.
@@ -512,6 +514,9 @@ impl App {
             widths: Vec::new(),
             append_limit: ARENA_LIMIT,
             paused: BTreeMap::new(),
+            count_rows: Box::new(|cfg, query, ctx| {
+                crate::db::count::spawn(cfg, query, move || ctx.request_repaint())
+            }),
             io_time: false,
             plan_error: None,
             plan_files: plan_file::PlanFiles::default(),
