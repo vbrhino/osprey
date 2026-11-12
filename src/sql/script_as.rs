@@ -97,7 +97,7 @@ pub struct ScriptParameter {
 /// What a script is generated from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ScriptSubject {
-    /// A table, or a view when `primary_key` and `foreign_keys` are empty.
+    /// A table, or a view when `is_table` is false.
     Table {
         /// Schema of the object.
         schema: String,
@@ -126,28 +126,22 @@ pub enum ScriptSubject {
 /// The script `kind` for `subject` in `database`, or why the object cannot have that script. A
 /// `CREATE` leaves the database out of its names so it runs in whichever database it is pasted to.
 pub fn script(kind: ScriptAs, database: &str, subject: &ScriptSubject) -> Result<String, String> {
-    match (kind, subject) {
-        (
-            ScriptAs::Exec,
-            ScriptSubject::Routine {
-                schema,
-                name,
-                parameters,
-            },
-        ) => Ok(exec(database, schema, name, parameters)),
-        (ScriptAs::Exec, ScriptSubject::Table { .. }) => Err("EXEC needs a procedure".to_owned()),
-        (
-            _,
-            ScriptSubject::Table {
-                schema,
-                name,
-                is_table,
-                columns,
-                primary_key,
-                foreign_keys,
-            },
-        ) => {
-            if !is_table && kind != ScriptAs::Select {
+    match subject {
+        ScriptSubject::Routine {
+            schema,
+            name,
+            parameters,
+        } if kind == ScriptAs::Exec => Ok(exec(database, schema, name, parameters)),
+        ScriptSubject::Routine { .. } => Err(format!("{} needs a table", kind.label())),
+        ScriptSubject::Table {
+            schema,
+            name,
+            is_table,
+            columns,
+            primary_key,
+            foreign_keys,
+        } => {
+            if !is_table && !matches!(kind, ScriptAs::Select | ScriptAs::Exec) {
                 return Err(format!("{} needs a table", kind.label()));
             }
             let target = format!(
@@ -157,7 +151,13 @@ pub fn script(kind: ScriptAs, database: &str, subject: &ScriptSubject) -> Result
                 quote_ident(name)
             );
             match kind {
-                ScriptAs::Create => Ok(create(schema, name, columns, primary_key, foreign_keys)),
+                ScriptAs::Create => Ok(create(
+                    schema,
+                    name,
+                    columns,
+                    primary_key.as_ref(),
+                    foreign_keys,
+                )),
                 ScriptAs::Select => Ok(select(&target, columns)),
                 ScriptAs::Insert => Ok(insert(&target, columns)),
                 ScriptAs::Update => update(&target, columns),
@@ -165,7 +165,6 @@ pub fn script(kind: ScriptAs, database: &str, subject: &ScriptSubject) -> Result
                 ScriptAs::Exec => Err("EXEC needs a procedure".to_owned()),
             }
         }
-        (_, ScriptSubject::Routine { .. }) => Err(format!("{} needs a table", kind.label())),
     }
 }
 
@@ -176,7 +175,7 @@ fn server_filled(column: &ScriptColumn) -> bool {
         || column.type_name.eq_ignore_ascii_case("timestamp")
 }
 
-/// `[a], [b]` for the columns that are written.
+/// The columns a write names: those the server does not fill itself.
 fn writable(columns: &[ScriptColumn]) -> Vec<&ScriptColumn> {
     columns
         .iter()
@@ -272,7 +271,7 @@ fn create(
     schema: &str,
     name: &str,
     columns: &[ScriptColumn],
-    primary_key: &Option<ScriptKey>,
+    primary_key: Option<&ScriptKey>,
     foreign_keys: &[ScriptForeignKey],
 ) -> String {
     let table = format!("{}.{}", quote_ident(schema), quote_ident(name));
@@ -493,6 +492,114 @@ mod tests {
             foreign_keys: Vec::new(),
         };
         assert!(script(ScriptAs::Select, "shop", &view).is_ok());
-        assert!(script(ScriptAs::Insert, "shop", &view).is_err());
+        for kind in [
+            ScriptAs::Create,
+            ScriptAs::Insert,
+            ScriptAs::Update,
+            ScriptAs::Delete,
+        ] {
+            assert_eq!(
+                script(kind, "shop", &view),
+                Err(format!("{} needs a table", kind.label()))
+            );
+        }
+    }
+
+    // A composite key written in the wrong order, ON DELETE and ON UPDATE swapped, or a lost PERSISTED
+    // gives a table that differs from the one scripted.
+    #[test]
+    fn create_keeps_composite_key_order_actions_and_persisted() {
+        let subject = ScriptSubject::Table {
+            schema: "dbo".to_owned(),
+            name: "line".to_owned(),
+            is_table: true,
+            columns: vec![
+                column("a", "int"),
+                column("b", "int"),
+                ScriptColumn {
+                    computed: Some(("([a]+[b])".to_owned(), true)),
+                    ..column("sum", "int")
+                },
+            ],
+            primary_key: Some(ScriptKey {
+                name: "PK_line".to_owned(),
+                kind: "NONCLUSTERED".to_owned(),
+                columns: vec!["b".to_owned(), "a".to_owned()],
+            }),
+            foreign_keys: vec![ScriptForeignKey {
+                name: "FK_line".to_owned(),
+                columns: vec!["b".to_owned(), "a".to_owned()],
+                ref_schema: "x".to_owned(),
+                ref_table: "y".to_owned(),
+                ref_columns: vec!["q".to_owned(), "p".to_owned()],
+                on_delete: "NO_ACTION".to_owned(),
+                on_update: "SET_DEFAULT".to_owned(),
+            }],
+        };
+        assert_eq!(
+            script(ScriptAs::Create, "shop", &subject).unwrap(),
+            "CREATE TABLE [dbo].[line] (\n    [a] int NOT NULL,\n    [b] int NOT NULL,\n    \
+             [sum] AS ([a]+[b]) PERSISTED,\n    \
+             CONSTRAINT [PK_line] PRIMARY KEY NONCLUSTERED ([b], [a])\n);\n\
+             ALTER TABLE [dbo].[line] ADD CONSTRAINT [FK_line] FOREIGN KEY ([b], [a]) \
+             REFERENCES [x].[y] ([q], [p]) ON UPDATE SET DEFAULT;"
+        );
+    }
+
+    // A table whose columns the server fills has nothing to name: `INSERT INTO t ()` is invalid, and
+    // an UPDATE with an empty SET is too.
+    #[test]
+    fn a_table_the_server_fills_gets_default_values_and_no_update() {
+        let subject = ScriptSubject::Table {
+            schema: "dbo".to_owned(),
+            name: "t".to_owned(),
+            is_table: true,
+            columns: vec![ScriptColumn {
+                identity: Some(("1".to_owned(), "1".to_owned())),
+                ..column("id", "int")
+            }],
+            primary_key: None,
+            foreign_keys: Vec::new(),
+        };
+        assert_eq!(
+            script(ScriptAs::Insert, "d", &subject).unwrap(),
+            "INSERT INTO [d].[dbo].[t]\nDEFAULT VALUES;"
+        );
+        assert_eq!(
+            script(ScriptAs::Update, "d", &subject),
+            Err("no column to update".to_owned())
+        );
+        assert_eq!(
+            script(ScriptAs::Delete, "d", &subject).unwrap(),
+            "DELETE FROM [d].[dbo].[t]\nWHERE <search_condition>;"
+        );
+        assert_eq!(
+            script(ScriptAs::Select, "d", &orders()).unwrap(),
+            "SELECT [id],\n       [customer_id],\n       [status],\n       [qty],\n       [price],\n       \
+             [total],\n       [rv]\nFROM [d].[dbo].[orders];"
+        );
+    }
+
+    // EXEC on a table, a table script on a procedure and a parameterless procedure each have to say
+    // so instead of producing broken text.
+    #[test]
+    fn exec_and_table_scripts_refuse_the_wrong_object() {
+        let routine = ScriptSubject::Routine {
+            schema: "dbo".to_owned(),
+            name: "p".to_owned(),
+            parameters: Vec::new(),
+        };
+        assert_eq!(
+            script(ScriptAs::Exec, "d", &routine).unwrap(),
+            "EXEC [d].[dbo].[p];"
+        );
+        assert_eq!(
+            script(ScriptAs::Insert, "d", &routine),
+            Err("INSERT needs a table".to_owned())
+        );
+        assert_eq!(
+            script(ScriptAs::Exec, "d", &orders()),
+            Err("EXEC needs a procedure".to_owned())
+        );
     }
 }

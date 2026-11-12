@@ -2991,11 +2991,17 @@ fn create_script_recreates_a_table_on_an_empty_database() {
            customer_id int NULL, \
            qty int NOT NULL, \
            price decimal(18,2) NOT NULL, \
+           fixed nchar(10) NULL, wide varchar(max) NULL, raw varbinary(16) NULL, tm time(3) NULL, \
            total AS (qty * price) PERSISTED, \
            created datetime2(3) NOT NULL CONSTRAINT DF_script_order_created DEFAULT (sysutcdatetime()), \
            CONSTRAINT PK_script_order PRIMARY KEY NONCLUSTERED (id), \
            CONSTRAINT FK_script_order_customer FOREIGN KEY (customer_id) \
              REFERENCES dbo.script_customer (id) ON DELETE SET NULL)",
+        "CREATE TABLE dbo.script_pair (a int NOT NULL, b int NOT NULL, \
+           CONSTRAINT PK_script_pair PRIMARY KEY (a, b))",
+        "CREATE TABLE dbo.script_pair_child (a int NOT NULL, b int NOT NULL, \
+           CONSTRAINT FK_script_pair_child FOREIGN KEY (a, b) REFERENCES dbo.script_pair (a, b) \
+           ON UPDATE CASCADE)",
         "EXEC('CREATE PROCEDURE dbo.script_place @customer_id int, @note nvarchar(max) = NULL, \
            @order_id int OUTPUT AS SELECT 1')",
     ] {
@@ -3014,15 +3020,28 @@ fn create_script_recreates_a_table_on_an_empty_database() {
         "script_customer",
     );
     let order = script_of(&worker, 2, ScriptAs::Create, SCRIPT_SOURCE, "script_order");
+    let pair = script_of(&worker, 7, ScriptAs::Create, SCRIPT_SOURCE, "script_pair");
+    let child = script_of(
+        &worker,
+        8,
+        ScriptAs::Create,
+        SCRIPT_SOURCE,
+        "script_pair_child",
+    );
     use_database(&worker, SCRIPT_COPY);
-    for sql in [&customer, &order] {
+    for sql in [&customer, &order, &pair, &child] {
         let events = run_query(&worker, sql);
         assert!(
             matches!(events.last(), Some(Event::QueryDone { .. })),
             "{sql}: {events:?}"
         );
     }
-    for (id, name) in [(3, "script_customer"), (4, "script_order")] {
+    for (id, name) in [
+        (3, "script_customer"),
+        (4, "script_order"),
+        (9, "script_pair"),
+        (10, "script_pair_child"),
+    ] {
         assert_eq!(
             script_subject(&worker, id, SCRIPT_COPY, name),
             script_subject(&worker, id + 10, SCRIPT_SOURCE, name),
@@ -3030,9 +3049,50 @@ fn create_script_recreates_a_table_on_an_empty_database() {
         );
     }
 
+    // The round trip alone would pass if both sides lost the same thing.
+    let ScriptSubject::Table {
+        columns,
+        primary_key,
+        ..
+    } = script_subject(&worker, 20, SCRIPT_SOURCE, "script_customer")
+    else {
+        panic!("a table");
+    };
+    assert_eq!(columns[0].identity, Some(("5".to_owned(), "2".to_owned())));
+    assert_eq!(
+        columns[1].default,
+        Some(("DF_script_customer_name".to_owned(), "(N'anon')".to_owned()))
+    );
+    assert_eq!(
+        primary_key.map(|key| key.kind),
+        Some("CLUSTERED".to_owned())
+    );
+    let ScriptSubject::Table {
+        columns,
+        foreign_keys,
+        ..
+    } = script_subject(&worker, 21, SCRIPT_SOURCE, "script_order")
+    else {
+        panic!("a table");
+    };
+    let types: Vec<&str> = columns[4..8].iter().map(|c| c.type_name.as_str()).collect();
+    assert_eq!(
+        types,
+        ["nchar(10)", "varchar(max)", "varbinary(16)", "time(3)"]
+    );
+    assert_eq!(foreign_keys[0].on_delete, "SET_NULL");
+
     let insert = script_of(&worker, 5, ScriptAs::Insert, SCRIPT_SOURCE, "script_order");
     assert!(
-        insert.contains("([customer_id], [qty], [price], [created])"),
+        insert.contains("([customer_id], [qty], [price], [fixed]"),
+        "{insert}"
+    );
+    assert!(
+        !insert.contains("[id]") && !insert.contains("[total]"),
+        "{insert}"
+    );
+    assert!(
+        !insert.contains("<id,") && !insert.contains("<total,"),
         "{insert}"
     );
     let exec = script_of(&worker, 6, ScriptAs::Exec, SCRIPT_SOURCE, "script_place");

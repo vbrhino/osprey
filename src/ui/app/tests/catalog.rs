@@ -1193,3 +1193,59 @@ fn a_tree_script_as_opens_a_tab_naming_the_tree_database() {
         "SELECT [id]\nFROM [reporting].[sales].[Orders];"
     );
 }
+
+// A failed script must reach the user, and an answer to a request since replaced must not open a
+// tab: both share the id counter of the definition flow.
+#[test]
+fn a_failed_or_stale_script_answer_opens_no_tab() {
+    use crate::sql::script_as::ScriptAs;
+
+    let (mut app, sent, events) = app_on_test_channels();
+    connect_to(&mut app, "example.test", "master");
+    let tabs = app.tabs.ids().count();
+    let ask = |app: &mut App| {
+        app.apply_explorer_action(
+            APP_PROFILE,
+            ExplorerAction::ScriptAs {
+                database: "reporting".to_owned(),
+                schema: "sales".to_owned(),
+                name: "Orders".to_owned(),
+                kind: ScriptAs::Select,
+            },
+        );
+    };
+
+    ask(&mut app);
+    ask(&mut app);
+    let ids: Vec<u64> = sent
+        .try_iter()
+        .filter_map(|command| match command {
+            Command::ScriptSubject { request_id, .. } => Some(request_id),
+            _ => None,
+        })
+        .collect();
+    events
+        .send(Event::ScriptSubjectFailed {
+            request_id: ids[0],
+            message: "stale".to_owned(),
+        })
+        .unwrap();
+    app.drain_events();
+    assert_eq!(
+        app.definition_error, None,
+        "the replaced request is dropped"
+    );
+
+    events
+        .send(Event::ScriptSubjectFailed {
+            request_id: ids[1],
+            message: "not found: [sales].[Orders]".to_owned(),
+        })
+        .unwrap();
+    app.drain_events();
+    assert_eq!(
+        app.definition_error.as_deref(),
+        Some("not found: [sales].[Orders]")
+    );
+    assert_eq!(app.tabs.ids().count(), tabs);
+}
