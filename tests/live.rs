@@ -4340,3 +4340,114 @@ fn a_tree_request_can_be_cancelled() {
         started.elapsed()
     );
 }
+
+// A cancel has to end a query on a reader that is already open, not only its first connect, and a
+// cancelled read says nothing of the main connection: it is reported as exactly "cancelled", with no
+// lost connection and no disconnect behind it.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn a_tree_request_on_an_open_reader_can_be_cancelled_without_losing_the_connection() {
+    let (worker, stall) = behind_half_open_proxy(false);
+    assert!(matches!(
+        explore(&worker, 1, &Node::Databases),
+        Event::Explored { .. }
+    ));
+    stall.store(true, Ordering::Relaxed);
+
+    worker
+        .commands
+        .send(Command::Explore {
+            request_id: 2,
+            node: Node::Databases,
+        })
+        .unwrap();
+    std::thread::sleep(STARTED);
+    let started = Instant::now();
+    worker.cancel.store(true, Ordering::Relaxed);
+    let event = worker.events.recv_timeout(QUERY_WITHIN).unwrap();
+
+    assert!(
+        matches!(&event, Event::ExploreFailed { message, .. } if message == "cancelled"),
+        "the cancel did not end a read on an open reader: {event:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_silent(&worker, "the cancelled read");
+}
+
+// A flag left set by a cancel that came too late must not cancel the next request.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn a_stale_cancel_flag_does_not_cancel_the_next_tree_request() {
+    let worker = connected_worker();
+    worker.cancel.store(true, Ordering::Relaxed);
+
+    assert!(matches!(
+        explore(&worker, 1, &Node::Databases),
+        Event::Explored { .. }
+    ));
+}
+
+// Every command that waits on the server has to reach the cancel: one that kept a plain wait holds
+// the app on a half-open connection.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn every_command_that_waits_on_the_server_can_be_cancelled() {
+    let database = "master".to_owned();
+    let commands = vec![
+        Command::Definition {
+            request_id: 1,
+            database: database.clone(),
+            schema: "sys".to_owned(),
+            object: "objects".to_owned(),
+        },
+        Command::TableDetails {
+            request_id: 1,
+            database: database.clone(),
+            schema: "sys".to_owned(),
+            table: "objects".to_owned(),
+        },
+        Command::ScriptSubject {
+            request_id: 1,
+            database: database.clone(),
+            schema: "sys".to_owned(),
+            object: "objects".to_owned(),
+        },
+        Command::Search {
+            request_id: 1,
+            database: database.clone(),
+            term: "obj".to_owned(),
+        },
+        Command::ReadSchema {
+            request_id: 1,
+            database: database.clone(),
+        },
+        Command::LoadCatalog {
+            database: database.clone(),
+        },
+        Command::UseDatabase("tempdb".to_owned()),
+        Command::Health,
+    ];
+    for (at, command) in commands.into_iter().enumerate() {
+        let name = format!("command #{at}");
+        let (worker, stall) = behind_half_open_proxy(false);
+        stall.store(true, Ordering::Relaxed);
+        worker.commands.send(command).unwrap();
+        std::thread::sleep(STARTED);
+        let started = Instant::now();
+        worker.cancel.store(true, Ordering::Relaxed);
+        let event = worker.events.recv_timeout(QUERY_WITHIN).unwrap();
+
+        let message = match event {
+            Event::DefinitionFailed { message, .. }
+            | Event::TableDetailsFailed { message, .. }
+            | Event::ScriptSubjectFailed { message, .. }
+            | Event::SearchFailed { message, .. }
+            | Event::SchemaFailed { message, .. }
+            | Event::UseFailed { message, .. }
+            | Event::HealthFailed(message) => message,
+            other => panic!("{name} was not cancelled: {other:?}"),
+        };
+        assert_eq!(message, "cancelled", "{name}");
+        assert!(started.elapsed() < Duration::from_secs(1), "{name}");
+    }
+}

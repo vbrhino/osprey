@@ -1840,6 +1840,28 @@ mod tests {
         assert!(ended.is_none());
     }
 
+    // A wait that lets work through whatever the flag says drops cancels on fast servers; a wait
+    // that always cancels fails every read.
+    #[test]
+    fn a_wait_ends_on_the_flag_and_otherwise_returns_the_answer() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let answer = || std::future::ready(Ok::<_, tiberius::error::Error>(5));
+        let idle = AtomicBool::new(false);
+        assert_eq!(
+            runtime.block_on(cancellable(std::future::ready(5), &idle)),
+            Some(5)
+        );
+        assert!(matches!(runtime.block_on(wait_for(answer(), &idle)), Ok(5)));
+        let set = AtomicBool::new(true);
+        assert!(matches!(
+            runtime.block_on(wait_for(answer(), &set)),
+            Err(QueryError::Cancelled)
+        ));
+    }
+
     // A flipped bound or a missing byte count lets a chatty query grow the messages without limit,
     // or drops a message that still fits: up to the limit exactly is kept, past it is dropped, and
     // a later message that fits again is kept.
