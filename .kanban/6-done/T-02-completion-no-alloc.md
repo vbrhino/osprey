@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: []
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -26,9 +26,9 @@ As a user with a 20 000-object catalog, I want completion to answer in about a m
 
 ## Acceptance criteria
 
-- [ ] `complete_20k` (20 000 objects × 12 columns, tails `SEL`, `FROM obj`, `o.col`) p95 ≤ 1.5 ms (today ~5–6 ms)
-- [ ] existing completion tests pass unchanged
-- [ ] no `format!` or `to_lowercase` in the per-object path
+- [x] `complete_20k` (20 000 objects × 12 columns, tails `SEL`, `FROM obj`, `o.col`) p95 ≤ 1.5 ms (today ~5–6 ms)
+- [x] existing completion tests pass unchanged
+- [x] no `format!` or `to_lowercase` in the per-object path
 
 ## Artifacts
 
@@ -46,3 +46,4 @@ As a user with a 20 000-object catalog, I want completion to answer in about a m
 - 2026-11-12 overseer: back to implement after the night run stopped (weekly usage limit at ~01:00 made workers end without a report).
 - 2026-11-12 09:09 kanban-flow: implement on sonnet
 - 2026-11-12 09:17 kanban-flow: facets accept after 3 round(s) on opus; merged; functional review: overseer
+- 2026-11-12 11:13 overseer: functional accept — verified 2026-11-12 on build 9ff393a: 1414 unit, live SQL 86 / Redis 30 / ES 13, UAT 13 green; perf suites within budget (editor_type_50k → U-05) → 6-done
