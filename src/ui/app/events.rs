@@ -458,7 +458,8 @@ pub(super) fn append_rows(
 /// The set at `set_index` of `tab`, filling any gap before it with empty sets.
 pub(super) fn set_at(tab: &mut Tab, set_index: usize) -> &mut ResultSet {
     if set_index >= tab.sets.len() {
-        tab.sets.resize_with(set_index + 1, ResultSet::default);
+        tab.sets
+            .resize_with(set_index + 1, || Arc::new(ResultSet::default()));
     }
-    &mut tab.sets[set_index]
+    Arc::make_mut(&mut tab.sets[set_index])
 }

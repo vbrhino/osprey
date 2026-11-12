@@ -430,7 +430,10 @@ fn without_include_results_the_prompt_holds_no_rows() {
     let (ai_sent, _ai_events) = hold_ai(&mut app);
     connect_to(&mut app, "example.test", "reporting");
     seed_providers(&mut app, &[provider("here", "qwen", true)]);
-    app.tabs.active().sets.push(chunk(1, 2, "rowvalue"));
+    app.tabs
+        .active()
+        .sets
+        .push(Arc::new(chunk(1, 2, "rowvalue")));
 
     let without = asked_prompt(&mut app, &ai_sent, false);
     assert!(!without.contains("rowvalue"), "the prompt holds {without}");
@@ -448,8 +451,14 @@ fn the_prompt_holds_the_first_result_set_of_the_tab() {
     let (ai_sent, _ai_events) = hold_ai(&mut app);
     connect_to(&mut app, "example.test", "reporting");
     seed_providers(&mut app, &[provider("here", "qwen", true)]);
-    app.tabs.active().sets.push(chunk(1, 1, "firstvalue"));
-    app.tabs.active().sets.push(chunk(1, 1, "secondvalue"));
+    app.tabs
+        .active()
+        .sets
+        .push(Arc::new(chunk(1, 1, "firstvalue")));
+    app.tabs
+        .active()
+        .sets
+        .push(Arc::new(chunk(1, 1, "secondvalue")));
 
     let prompt = asked_prompt(&mut app, &ai_sent, true);
     assert!(prompt.contains("firstvalue"), "the prompt holds {prompt}");

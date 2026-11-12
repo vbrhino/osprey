@@ -1,6 +1,8 @@
 //! The count, sum and average of the block of cells selected in the grid, computed on a thread of
 //! its own and shown in the status line.
 
+use std::sync::Arc;
+
 use crate::model::aggregate::{Aggregate, aggregate, describe};
 use crate::ui::grid::Selection;
 
@@ -84,7 +86,7 @@ impl App {
         let Some(set) = set_of(tab, slot) else {
             return;
         };
-        let (set, order) = (set.clone(), order.map(<[u32]>::to_vec));
+        let (set, order) = (Arc::clone(set), order.map(<[u32]>::to_vec));
         self.aggregate = Some((asking, None));
         let sender = self.aggregate_tx.clone();
         let ctx = ctx.clone();

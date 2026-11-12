@@ -1,6 +1,8 @@
 //! Ordering the rows of one result set locally: the ask, the thread that answers it, and the set
 //! the row order lands on.
 
+use std::sync::Arc;
+
 use crate::model::result::ResultSet;
 use crate::model::sort::{sort_order, value_kind};
 use crate::ui::session::Status;
@@ -85,7 +87,7 @@ impl App {
             col,
             descending,
         };
-        let (type_name, set) = (column.type_name.clone(), set.clone());
+        let (type_name, set) = (column.type_name.clone(), Arc::clone(set));
         self.sort = Some(asking);
         let sender = self.sort_tx.clone();
         let ctx = ctx.clone();

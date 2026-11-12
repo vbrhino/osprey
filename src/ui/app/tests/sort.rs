@@ -72,7 +72,7 @@ pub(super) fn free_query_tab(app: &mut App, sent: &Receiver<Command>, events: &S
 
 /// The same tab with a second result set of its own, so a test can sort one and look at the other.
 fn second_set(app: &mut App) {
-    app.tabs.active().sets.push(other_rows());
+    app.tabs.active().sets.push(Arc::new(other_rows()));
 }
 
 /// Waits for the app to stop waiting on its sort thread, and fails the test if it never does.
@@ -250,7 +250,7 @@ fn an_order_answer_for_another_tab_is_dropped() {
     click_in_results(&mut app, &ctx, "qty");
 
     app.tabs.add();
-    app.tabs.active().sets.push(other_rows());
+    app.tabs.active().sets.push(Arc::new(other_rows()));
     frame_of(|ui| app.show_results(ui), &ctx, Vec::new());
 
     await_sort(&mut app);

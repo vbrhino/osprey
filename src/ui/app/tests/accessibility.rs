@@ -100,7 +100,7 @@ fn app_with_every_button(cc: &mut eframe::CreationContext<'_>) -> App {
     let sql = table.sql().expect("a finished filter has SQL");
     let tab = app.tabs.active();
     tab.profile_id = Some(STORED_PROFILE);
-    tab.sets.push(chunk(2, 3, "x"));
+    tab.sets.push(Arc::new(chunk(2, 3, "x")));
     tab.editor.set_text(sql);
     tab.source = TabSource::Table(table);
     app.tabs.pin(0);

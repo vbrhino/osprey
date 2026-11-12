@@ -256,7 +256,7 @@ impl App {
         };
         let base =
             local_sort(tab, self.sorted_slot, wanted.rows.slot).map(|(_, _, order)| order.clone());
-        let set = set.clone();
+        let set = Arc::clone(set);
         self.filter_cancel = Arc::new(AtomicBool::new(false));
         let cancel = Arc::clone(&self.filter_cancel);
         self.filtering = Some(wanted.clone());
