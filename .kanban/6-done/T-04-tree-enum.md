@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [S-10]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -26,10 +26,10 @@ As the developer, I want a link to hold exactly the tree of its engine, so that 
 
 ## Acceptance criteria
 
-- [ ] `conn_tree.rs` has no `Kind::` and no `caps()`
-- [ ] `Kind` gains an exhaustive `tree()` match used by `Tree::new`
-- [ ] a Redis link holds no `Explorer`
-- [ ] existing tree tests pass with only their constructors edited
+- [x] `conn_tree.rs` has no `Kind::` and no `caps()`
+- [x] `Kind` gains an exhaustive `tree()` match used by `Tree::new`
+- [x] a Redis link holds no `Explorer`
+- [x] existing tree tests pass with only their constructors edited
 
 ## Artifacts
 
@@ -47,3 +47,4 @@ As the developer, I want a link to hold exactly the tree of its engine, so that 
 - 2026-11-12 overseer: back to implement after the night run stopped (weekly usage limit at ~01:00 made workers end without a report).
 - 2026-11-12 09:15 kanban-flow: implement on sonnet
 - 2026-11-12 09:19 kanban-flow: facets accept after 1 round(s) on sonnet; merged; functional review: overseer
+- 2026-11-12 11:13 overseer: functional accept — verified 2026-11-12 on build 9ff393a: 1414 unit, live SQL 86 / Redis 30 / ES 13, UAT 13 green; perf suites within budget (editor_type_50k → U-05) → 6-done
