@@ -39,7 +39,7 @@ use crate::ui::profiles::ProfileForm;
 use crate::ui::run_gate::ConfirmDialog;
 use crate::ui::session::Status;
 use crate::ui::settings::Settings;
-use crate::ui::tabs::{Tab, Tabs};
+use crate::ui::tabs::{Tab, TabMessage, Tabs};
 use crate::ui::theme;
 
 use view::{CONNECTIONS_PANEL, SIDE_PANEL};
@@ -84,6 +84,8 @@ enum ResultsTab {
     Plan,
     /// The details of the table or index the tab browses.
     Details,
+    /// What the server said besides rows while the query of the tab ran.
+    Messages,
 }
 
 /// What the open run-gate question was asked for: a run, or the plan of a run that really happens.
@@ -696,7 +698,7 @@ fn set_of(tab: &Tab, slot: ResultsTab) -> Option<&Arc<ResultSet>> {
     match slot {
         ResultsTab::Set(index) => tab.sets.get(index),
         ResultsTab::Pinned(index) => tab.pinned.get(index).map(|(_, set)| set),
-        ResultsTab::Plan | ResultsTab::Details => None,
+        ResultsTab::Plan | ResultsTab::Details | ResultsTab::Messages => None,
     }
 }
 
@@ -707,7 +709,7 @@ fn slot_index(tab: &Tab, slot: ResultsTab) -> usize {
     match slot {
         ResultsTab::Set(index) => index,
         ResultsTab::Pinned(index) => tab.sets.len() + index,
-        ResultsTab::Plan | ResultsTab::Details => 0,
+        ResultsTab::Plan | ResultsTab::Details | ResultsTab::Messages => 0,
     }
 }
 

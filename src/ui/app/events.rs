@@ -183,6 +183,18 @@ impl App {
                 self.show_plans(profile_id, query_id, xml);
                 return;
             }
+            Event::Info { query_id, message } => {
+                self.note(profile_id, query_id, TabMessage::Info(message));
+                return;
+            }
+            Event::StatementDone { query_id, rows } => {
+                self.note(profile_id, query_id, TabMessage::RowsAffected(rows));
+                return;
+            }
+            Event::BatchError { query_id, message } => {
+                self.note(profile_id, query_id, TabMessage::Error(message));
+                return;
+            }
             Event::ConnectFailed { ref message } => {
                 self.profile_error = Some(message.clone());
                 self.connect_error.insert(profile_id, message.clone());
@@ -272,6 +284,13 @@ impl App {
                     && link.cancelling
                 {
                     link.session_set = SessionSet::default();
+                }
+                // An error the driver reports without a batch error before it still reads in Messages.
+                let error = TabMessage::Error(message.clone());
+                if let Some(tab) = self.tabs.running(profile_id, query_id)
+                    && !tab.messages.contains(&error)
+                {
+                    tab.messages.push(error);
                 }
                 self.finish_tab(profile_id, query_id, Status::Failed(message.clone()));
             }
@@ -393,6 +412,13 @@ impl App {
             && let Status::Running { rows: seen } = &mut link.session.status
         {
             *seen += received;
+        }
+    }
+
+    /// Files a message of the running query in the tab that ran it.
+    fn note(&mut self, profile_id: i64, query_id: u64, message: TabMessage) {
+        if let Some(tab) = self.tabs.running(profile_id, query_id) {
+            tab.messages.push(message);
         }
     }
 

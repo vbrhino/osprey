@@ -1236,8 +1236,16 @@ async fn run_batch(
                         })?;
                     }
                 }
-                // The stream ends with the batch's first error; messages wait for a Messages tab.
-                QueryItem::Info(_) | QueryItem::RowCount(_) | QueryItem::Error(_) => {}
+                QueryItem::Info(info) => emit(Event::Info {
+                    query_id,
+                    message: info.message().to_owned(),
+                })?,
+                QueryItem::RowCount(rows) => emit(Event::StatementDone { query_id, rows })?,
+                // The stream still ends with the first error, which fails the query.
+                QueryItem::Error(error) => emit(Event::BatchError {
+                    query_id,
+                    message: tiberius::error::Error::Server(error).to_string(),
+                })?,
             }
         }
         Ok(rows)

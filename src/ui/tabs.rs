@@ -65,6 +65,19 @@ pub struct Tab {
     /// What the details view of this table tab holds; None until the view is opened for the first
     /// time.
     pub details: Option<Details>,
+    /// What the server said while the query of this tab ran, in the order it said it.
+    pub messages: Vec<TabMessage>,
+}
+
+/// One thing the server said besides rows.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TabMessage {
+    /// A PRINT, a low-severity RAISERROR or a statistics line.
+    Info(String),
+    /// The rows a statement touched.
+    RowsAffected(u64),
+    /// An error of a batch.
+    Error(String),
 }
 
 /// What a tab shows; a tab is one kind at a time.
@@ -272,6 +285,7 @@ impl Tabs {
             source: TabSource::Free,
             order: None,
             details: None,
+            messages: Vec::new(),
         }
     }
 
@@ -357,6 +371,7 @@ impl Tabs {
         let tab = &mut self.tabs[index];
         tab.sets.clear();
         tab.plans.clear();
+        tab.messages.clear();
         tab.order = None;
         tab.status = Status::Running { rows: 0 };
         self.running.retain(|(owner, _, _)| *owner != profile_id);

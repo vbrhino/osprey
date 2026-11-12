@@ -17,7 +17,7 @@ use crate::ui::plan_view::show_plan;
 use crate::ui::profiles::profile_color;
 use crate::ui::run_gate::ConfirmKind;
 use crate::ui::session::Status;
-use crate::ui::tabs::{Tab, TabSource};
+use crate::ui::tabs::{Tab, TabMessage, TabSource};
 use crate::ui::theme;
 
 use super::follow::follows_of;
@@ -178,6 +178,9 @@ pub(super) const ANALYSE: &str = "Analyse";
 /// Tab of the results area that shows the execution plans of the query.
 pub(super) const PLAN_TAB: &str = "Plan";
 
+/// Label of the tab that lists the messages of the query.
+const MESSAGES_TAB: &str = "Messages";
+
 /// Label of the tab that shows the details of a table.
 const DETAILS_TAB: &str = "Details";
 
@@ -236,6 +239,9 @@ impl App {
         }));
         if !tab.plans.is_empty() {
             slots.push((ResultsTab::Plan, PLAN_TAB.to_owned()));
+        }
+        if !tab.messages.is_empty() {
+            slots.push((ResultsTab::Messages, MESSAGES_TAB.to_owned()));
         }
         if tab.table().is_some() || tab.index().is_some() {
             slots.push((ResultsTab::Details, DETAILS_TAB.to_owned()));
@@ -743,6 +749,7 @@ impl App {
                     self.explain_plan_with_ai(&plan);
                 }
             }
+            ResultsTab::Messages => Self::show_messages(ui, &self.tabs.active().messages),
             ResultsTab::Details if self.tabs.active().index().is_some() => {
                 self.show_index_details(ui)
             }
@@ -758,6 +765,25 @@ impl App {
             ResultsTab::Set(_) | ResultsTab::Pinned(_) => self.show_slot(ui, self.tab),
         }
     }
+    /// The messages of a query, one line each, in the order the server said them.
+    fn show_messages(ui: &mut egui::Ui, messages: &[TabMessage]) {
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for message in messages {
+                match message {
+                    TabMessage::Info(text) => {
+                        ui.label(text);
+                    }
+                    TabMessage::RowsAffected(rows) => {
+                        ui.label(format!("{rows} rows affected"));
+                    }
+                    TabMessage::Error(text) => {
+                        ui.colored_label(ui.visuals().error_fg_color, text);
+                    }
+                }
+            }
+        });
+    }
+
     /// The chips above the grid of a table or index tab (an index tab with its search box first),
     /// and Apply and Clear beside them: what the bar asks for changes the tab's filters and runs
     /// its query again. A tab whose text is typed by hand has no filters to show.
