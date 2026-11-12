@@ -42,3 +42,4 @@ As a user, I want every filter chip visible, a missing full backup flagged and t
 - 2026-11-11 `1-requirement` — from the overseer's functional review of round S (UAT screenshots).
 - 2026-11-11 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
+- 2026-11-12 09:37 kanban-flow: implement on sonnet
