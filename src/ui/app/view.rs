@@ -218,7 +218,7 @@ impl App {
     }
     /// The slots of the results area of the tab on screen, in the order they are drawn: its own
     /// result sets, the sets it pinned, and its plans when its query had any.
-    fn result_slots(&mut self) -> Vec<(ResultsTab, String)> {
+    pub(super) fn result_slots(&mut self) -> Vec<(ResultsTab, String)> {
         let tab = self.tabs.active();
         let mut slots = tab
             .sets

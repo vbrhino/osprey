@@ -853,12 +853,16 @@ mod tests {
         let mut tabs = Tabs::new(Vec::new());
         tabs.active().sets.push(result_set("1"));
         tabs.active().plans.push(plan());
+        tabs.active()
+            .messages
+            .push(TabMessage::Info("old".to_owned()));
         tabs.pin(0);
 
         tabs.start(PROFILE, 3);
 
         assert!(tabs.active().sets.is_empty());
         assert!(tabs.active().plans.is_empty());
+        assert!(tabs.active().messages.is_empty());
         assert_eq!(tabs.active().pinned.len(), 1);
         assert_eq!(tabs.active().status, Status::Running { rows: 0 });
     }

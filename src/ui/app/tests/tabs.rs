@@ -1493,3 +1493,61 @@ fn the_messages_of_a_query_fill_the_tab_that_ran_it_and_list_a_failure_once() {
         ]
     );
 }
+
+// a failure the driver reports without a batch error (a lost connection) must still read in
+// Messages: without the fallback the tab stays empty and the failure shows in the status line only.
+#[test]
+fn a_failure_without_a_batch_error_is_listed_in_messages() {
+    let (mut app, _sent, events) = app_on_test_channels();
+    let query_id = connected_query(&mut app, "SELECT 1");
+
+    events
+        .send(Event::QueryFailed {
+            query_id,
+            message: "connection reset".to_owned(),
+        })
+        .unwrap();
+    app.drain_events();
+
+    assert_eq!(
+        app.tabs.active().messages,
+        [TabMessage::Error("connection reset".to_owned())]
+    );
+}
+
+// a message of a query the user replaced must not land in the tab now running another query.
+#[test]
+fn a_message_of_a_replaced_query_is_dropped() {
+    let (mut app, _sent, events) = app_on_test_channels();
+    let query_id = connected_query(&mut app, "SELECT 1");
+
+    events
+        .send(Event::Info {
+            query_id: query_id + 1,
+            message: "stale".to_owned(),
+        })
+        .unwrap();
+    app.drain_events();
+
+    assert!(app.tabs.active().messages.is_empty());
+}
+
+// the Messages slot hides when the query said nothing: a flipped
+// gate hides PRINT output.
+#[test]
+fn the_messages_slot_shows_only_with_messages() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    let has = |app: &mut App| {
+        app.result_slots()
+            .iter()
+            .any(|(slot, _)| *slot == ResultsTab::Messages)
+    };
+    assert!(!has(&mut app), "no messages, no slot");
+
+    app.tabs
+        .active()
+        .messages
+        .push(TabMessage::Info("hello".to_owned()));
+
+    assert!(has(&mut app));
+}
