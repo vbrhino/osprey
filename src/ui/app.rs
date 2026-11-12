@@ -1278,6 +1278,7 @@ mod plan_compare;
 mod plan_file;
 mod run;
 mod schema_compare;
+mod script_pieces;
 mod search;
 mod sort;
 mod view;

@@ -160,14 +160,14 @@ fn a_sensitive_database_starts_confirming_writes_only_when_unset() {
         let sensitive = test_key("reporting");
         let chosen = test_key("sandbox");
         store(&app)
-            .set_confirm_writes(&chosen, false)
+            .set_confirm_writes(APP_PROFILE, &chosen.database, false)
             .expect("a choice was made before");
 
         events.send(Event::ContextChanged(sensitive)).unwrap();
         app.drain_events();
         assert_eq!(
             store(&app)
-                .confirm_writes(&test_key("reporting"))
+                .confirm_writes(APP_PROFILE, "reporting")
                 .expect("setting"),
             Some(true),
             "{environment:?} starts confirming writes"
@@ -181,7 +181,7 @@ fn a_sensitive_database_starts_confirming_writes_only_when_unset() {
         app.drain_events();
         assert_eq!(
             store(&app)
-                .confirm_writes(&test_key("sandbox"))
+                .confirm_writes(APP_PROFILE, "sandbox")
                 .expect("setting"),
             Some(false),
             "{environment:?} leaves a stored choice alone"
@@ -198,7 +198,9 @@ fn a_sensitive_database_starts_confirming_writes_only_when_unset() {
     events.send(Event::ContextChanged(local.clone())).unwrap();
     app.drain_events();
     assert_eq!(
-        store(&app).confirm_writes(&local).expect("setting"),
+        store(&app)
+            .confirm_writes(APP_PROFILE, &local.database)
+            .expect("setting"),
         None,
         "a local database gets no setting at all"
     );
@@ -305,7 +307,7 @@ fn a_database_switch_or_a_new_connection_retires_the_question_and_the_override()
         "reporting",
     );
     store(&app)
-        .set_confirm_writes(&test_key("sandbox"), true)
+        .set_confirm_writes(APP_PROFILE, "sandbox", true)
         .expect("a setting was chosen before");
     link_mut(&mut app).override_on = true;
     app.run("INSERT INTO t VALUES (1)".to_owned());
@@ -496,7 +498,9 @@ fn the_bar_shows_and_toggles_confirm_writes_for_the_current_database() {
     let label = text_center(&ctx, |ui| app.show_connection(ui), "Confirm writes: off");
     frame_of(|ui| app.show_connection(ui), &ctx, press_and_release(label));
     assert_eq!(
-        store(&app).confirm_writes(&key).expect("setting"),
+        store(&app)
+            .confirm_writes(APP_PROFILE, &key.database)
+            .expect("setting"),
         Some(true),
         "the click reaches the store"
     );
@@ -508,7 +512,9 @@ fn the_bar_shows_and_toggles_confirm_writes_for_the_current_database() {
     let label = text_center(&ctx, |ui| app.show_connection(ui), "Confirm writes: on");
     frame_of(|ui| app.show_connection(ui), &ctx, press_and_release(label));
     assert_eq!(
-        store(&app).confirm_writes(&key).expect("setting"),
+        store(&app)
+            .confirm_writes(APP_PROFILE, &key.database)
+            .expect("setting"),
         Some(false),
         "the second click puts it back"
     );
@@ -599,4 +605,185 @@ fn the_status_says_cancelling_until_the_worker_answers() {
         !names(&texts(|ui| app.show_status(ui)), CANCELLING),
         "a new query does not inherit the cancel"
     );
+}
+
+// Two containers behind one ServerName: keyed on the server, switching confirm-writes off on dev
+// switches it off on prod.
+#[test]
+fn two_profiles_with_the_same_server_name_do_not_share_confirm_writes() {
+    let (mut app, workers) = app_on_test_workers();
+    connect(
+        &mut app,
+        &workers,
+        profile(Some(75), "", "dev", Environment::Dev, false),
+        "reporting",
+    );
+    connect(
+        &mut app,
+        &workers,
+        profile(Some(76), "", "prod", Environment::Dev, false),
+        "reporting",
+    );
+
+    app.set_confirm_writes(75, "reporting", true);
+
+    assert!(app.confirm_writes_on(75));
+    assert!(!app.confirm_writes_on(76), "the other profile stays off");
+    assert_eq!(
+        store(&app)
+            .confirm_writes(76, "reporting")
+            .expect("setting"),
+        None
+    );
+}
+
+// A script judged on the database it started in asks (or lets a write through) by the setting of
+// `master` while the statement runs in `other`.
+#[test]
+fn a_write_after_use_is_judged_on_the_database_it_switched_to() {
+    let (mut app, sent, events) = app_on_test_channels();
+    connect_as(&mut app, Environment::Dev, false, "master");
+    events
+        .send(Event::ContextChanged(test_key("master")))
+        .unwrap();
+    app.drain_events();
+    store(&app)
+        .set_confirm_writes(APP_PROFILE, "other", true)
+        .expect("other confirms");
+
+    app.run("USE other; DELETE FROM t".to_owned());
+
+    assert!(no_run_sent(&sent), "the write waits for an answer");
+    assert_eq!(
+        app.confirm
+            .as_ref()
+            .expect("the write question")
+            .dialog
+            .kind(),
+        ConfirmKind::Write
+    );
+
+    app.confirm = None;
+    app.set_confirm_writes(APP_PROFILE, "master", true);
+    store(&app)
+        .set_confirm_writes(APP_PROFILE, "other", false)
+        .expect("other does not");
+    app.run("USE other; DELETE FROM t".to_owned());
+
+    let (sql, _) = sent_execute(&sent);
+    assert_eq!(sql, "USE other; DELETE FROM t", "other's setting is off");
+}
+
+/// Whether the open question names `database` as the one its script runs in.
+fn question_names(app: &mut App, database: &str) -> bool {
+    let wanted = format!("Database: {database}");
+    texts(|ui| app.show_confirm(ui)).contains(&wanted)
+}
+
+// Defaulting to off for a database nobody has seen lets a write to an unvisited prod database run
+// unasked, and naming the starting database makes the user confirm against the wrong name.
+#[test]
+fn a_write_after_use_on_a_sensitive_profile_asks_by_default_and_names_that_database() {
+    let (mut app, sent, events) = app_on_test_channels();
+    connect_as(&mut app, Environment::Production, false, "master");
+    events
+        .send(Event::ContextChanged(test_key("master")))
+        .unwrap();
+    app.drain_events();
+
+    app.run("USE other; DELETE FROM t".to_owned());
+
+    assert!(no_run_sent(&sent), "an unvisited prod database asks");
+    assert!(question_names(&mut app, "other"), "the dialog names other");
+}
+
+// First Confirm wins: a loop that keeps only the first or last piece lets the master write through
+// after `USE off_db`, or asks for a SELECT after `USE on_db`.
+#[test]
+fn a_mixed_script_asks_for_any_write_on_a_confirming_database_and_only_then() {
+    let (mut app, sent, events) = app_on_test_channels();
+    connect_as(&mut app, Environment::Dev, false, "master");
+    events
+        .send(Event::ContextChanged(test_key("master")))
+        .unwrap();
+    app.drain_events();
+    app.set_confirm_writes(APP_PROFILE, "master", true);
+    store(&app)
+        .set_confirm_writes(APP_PROFILE, "off_db", false)
+        .expect("off");
+    store(&app)
+        .set_confirm_writes(APP_PROFILE, "on_db", true)
+        .expect("on");
+
+    app.run("DELETE FROM t; USE off_db; SELECT 1".to_owned());
+    assert!(no_run_sent(&sent), "the master write asks");
+    assert!(question_names(&mut app, "master"));
+
+    app.confirm = None;
+    app.run("USE on_db; SELECT 1".to_owned());
+    sent_execute(&sent);
+}
+
+// A cached setting wins over the store, whatever case the script spells the database in.
+#[test]
+fn use_judges_a_database_by_the_connections_cached_setting_in_any_case() {
+    let (mut app, sent, events) = app_on_test_channels();
+    connect_as(&mut app, Environment::Dev, false, "master");
+    events
+        .send(Event::ContextChanged(test_key("master")))
+        .unwrap();
+    app.drain_events();
+    link_mut(&mut app)
+        .confirm_writes
+        .insert("prod".to_owned(), true);
+    store(&app)
+        .set_confirm_writes(APP_PROFILE, "prod", false)
+        .expect("the store disagrees");
+
+    app.run("USE PROD; DELETE FROM t".to_owned());
+
+    assert!(no_run_sent(&sent), "the cached setting asks");
+}
+
+// The actual plan runs the script, so `USE other; DELETE` asks on other's setting like a run does.
+#[test]
+fn an_actual_plan_after_use_is_judged_on_the_database_it_switched_to() {
+    let (mut app, sent, events) = app_on_test_channels();
+    connect_as(&mut app, Environment::Dev, false, "master");
+    events
+        .send(Event::ContextChanged(test_key("master")))
+        .unwrap();
+    app.drain_events();
+    store(&app)
+        .set_confirm_writes(APP_PROFILE, "other", true)
+        .expect("other confirms");
+
+    app.explain("USE other; DELETE FROM t".to_owned(), true);
+
+    assert!(no_run_sent(&sent), "the plan waits for an answer");
+    assert!(question_names(&mut app, "other"));
+}
+
+// A default stored once for the server name would leave the second prod profile unconfirmed.
+#[test]
+fn two_production_profiles_with_one_server_name_each_store_their_default() {
+    let (mut app, workers) = app_on_test_workers();
+    for (id, name) in [(75, "first"), (76, "second")] {
+        connect(
+            &mut app,
+            &workers,
+            profile(Some(id), "", name, Environment::Production, false),
+            "reporting",
+        );
+    }
+
+    for id in [75, 76] {
+        assert_eq!(
+            store(&app)
+                .confirm_writes(id, "reporting")
+                .expect("setting"),
+            Some(true),
+            "profile {id} stores its own default"
+        );
+    }
 }
