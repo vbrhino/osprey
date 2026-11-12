@@ -38,22 +38,19 @@ code (`show*`) is exempt; its pure helpers are not.
 Your previous findings are below. Judge ONLY whether they are fixed, and whether the fix introduced a new defect.
 Do not raise new findings about code that did not change since then. Unfixed or newly broken = rework; otherwise accept.
 
-# F-24 review — test-coverage (r2)
+# F-24 review — test-coverage (r3)
 
-`cargo test -q`: 1361 passed.
+`cargo test -q`: all pass.
 
-## r1 status
-1. Own session "never offered" — NOT fixed. `kill_link` (`src/ui/app/kill.rs:33`) is still row-independent, so the menu offers `Kill session…` on the own row. `the_apps_own_session_is_never_killed` (`tests/kill.rs`) still only checks the refusal after a direct `kill_session` call. Nothing fails if the entry is offered on the own row, which is what the AC forbids.
-2. Menu click path — fixed. `clicking_kill_in_the_session_menu_asks_about_that_session_in_a_query_tab` right-clicks the `session` cell, clicks the entry and reaches the question; `is_kill_entry` dispatch by label identity.
-3. `kill_link` helper — not fixed, no direct test (set without `is_me`/`session` gets no entry). Low priority; the menu test covers the positive case only.
-4. Dialog content — fixed: the menu test asserts session, login, host, open transactions, statement. `target_of` edge cases (non-numeric id, truncation, missing statement) still untested; low priority.
-5. blocked / refused_while_running — unchanged, low priority.
-6. Own tab — fixed: asserts the active tab title is `KILL 53` after Confirm.
+## r2 blocker
+- Own session "never offered" — fixed. `kill_link` now fills `GridLink.skip` with rows where `is_me = 1`; `show_grid` leaves the entry out for them. `the_menu_of_the_apps_own_session_offers_no_kill` right-clicks the `54` cell, asserts the menu is open ("Copy as" present) and that `Kill session…` is absent. It fails if the entry is offered on the own row; the open-menu check keeps it from passing on a closed menu. The positive case on row 53 stays covered by the menu-click test.
 
-## Remaining blocker
-- `src/ui/app/kill.rs:33` + `src/ui/app/tests/kill.rs` (own-session test) — AC 2 says "never offered"; offer is unconditional per row and untested. Make the menu row-aware (or otherwise drop the entry on `is_me = 1`) and add a test that right-clicking the own `session` cell lists no `Kill session…`; or have the card owner explicitly accept refusal-on-click as the reading of the AC.
+## New defects from the fix
+None found. `skip: Vec::new()` added to the existing `GridLink` literals.
 
-VERDICT: rework
+Low-priority items from r1/r2 (`kill_link`/`target_of` edge cases, blocked/running early returns) unchanged and not blockers.
+
+VERDICT: accept
 
 ## Report
 Findings as a short list: file:line — problem — why it matters. Only actionable findings; no praise.
