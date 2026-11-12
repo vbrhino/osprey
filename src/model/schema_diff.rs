@@ -1,5 +1,6 @@
 //! Schema compare: which objects two databases hold alone or differently, and a line diff of each.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use crate::db::catalog::{ObjectKind, SchemaObject};
@@ -31,7 +32,7 @@ pub enum DiffLine {
     Added(String),
 }
 
-/// An object the two sides do not agree on, with the diff of its text.
+/// An object the two sides do not agree on, as positions in the slices that were compared.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Difference {
     /// Schema the object belongs to.
@@ -42,13 +43,38 @@ pub struct Difference {
     pub kind: ObjectKind,
     /// On which side the object is, or that both differ.
     pub change: Change,
-    /// The lines of the diff, left to right in the order of the text.
-    pub lines: Vec<DiffLine>,
+    left: Option<usize>,
+    right: Option<usize>,
+}
+
+impl Difference {
+    /// The diff of the object's text, read from the slices this difference was found in and with
+    /// the same `ignore_whitespace`; only the object on screen needs it, so it is worked out here
+    /// and not for every difference.
+    pub fn lines(
+        &self,
+        left: &[SchemaObject],
+        right: &[SchemaObject],
+        ignore_whitespace: bool,
+    ) -> Vec<DiffLine> {
+        let (old, new) = (text_at(left, self.left), text_at(right, self.right));
+        match self.change {
+            Change::Different => diff(old, new, ignore_whitespace),
+            Change::OnlyLeft => lines_of(old, ignore_whitespace)
+                .iter()
+                .map(|line| DiffLine::Removed(line.text.to_owned()))
+                .collect(),
+            Change::OnlyRight => lines_of(new, ignore_whitespace)
+                .iter()
+                .map(|line| DiffLine::Added(line.text.to_owned()))
+                .collect(),
+        }
+    }
 }
 
 /// The objects `left` and `right` do not agree on, ordered by schema and name. Objects pair up by
 /// schema, name and kind, without regard to case. With `ignore_whitespace`, lines that differ in
-/// white space only are the same line, and blank lines are left out of the diff.
+/// white space only are the same line, and blank lines do not count.
 pub fn compare(
     left: &[SchemaObject],
     right: &[SchemaObject],
@@ -61,58 +87,82 @@ pub fn compare(
             object.kind,
         )
     };
-    let on_right: HashMap<_, _> = right.iter().map(|object| (key(object), object)).collect();
+    let on_right: HashMap<_, _> = right
+        .iter()
+        .enumerate()
+        .map(|(at, object)| (key(object), at))
+        .collect();
     let on_left: HashSet<_> = left.iter().map(key).collect();
     let mut found = Vec::new();
 
-    for object in left {
-        let lines = match on_right.get(&key(object)) {
-            Some(other) => {
-                let lines = diff(&object.text, &other.text, ignore_whitespace);
-                if lines.iter().all(|line| matches!(line, DiffLine::Same(_))) {
-                    continue;
-                }
-                (Change::Different, lines)
+    for (at, object) in left.iter().enumerate() {
+        match on_right.get(&key(object)) {
+            Some(&other) if same_text(&object.text, &right[other].text, ignore_whitespace) => {}
+            Some(&other) => {
+                found.push(difference(object, Change::Different, Some(at), Some(other)))
             }
-            None => (
-                Change::OnlyLeft,
-                lines_of(&object.text, ignore_whitespace)
-                    .into_iter()
-                    .map(|line| DiffLine::Removed(line.text.to_owned()))
-                    .collect(),
-            ),
-        };
-        found.push(difference(object, lines.0, lines.1));
+            None => found.push(difference(object, Change::OnlyLeft, Some(at), None)),
+        }
     }
-    for object in right
-        .iter()
-        .filter(|object| !on_left.contains(&key(object)))
-    {
-        let lines = lines_of(&object.text, ignore_whitespace)
-            .into_iter()
-            .map(|line| DiffLine::Added(line.text.to_owned()))
-            .collect();
-        found.push(difference(object, Change::OnlyRight, lines));
+    for (at, object) in right.iter().enumerate() {
+        if !on_left.contains(&key(object)) {
+            found.push(difference(object, Change::OnlyRight, None, Some(at)));
+        }
     }
     found.sort_by_cached_key(|found| (found.schema.to_lowercase(), found.name.to_lowercase()));
     found
 }
 
-/// The difference of `object` with the given change and lines.
-fn difference(object: &SchemaObject, change: Change, lines: Vec<DiffLine>) -> Difference {
+/// The difference of `object` with the given change and positions.
+fn difference(
+    object: &SchemaObject,
+    change: Change,
+    left: Option<usize>,
+    right: Option<usize>,
+) -> Difference {
     Difference {
         schema: object.schema.clone(),
         name: object.name.clone(),
         kind: object.kind,
         change,
-        lines,
+        left,
+        right,
     }
+}
+
+/// The text of the object at `at` in `side`; empty for a side the object is not on.
+fn text_at(side: &[SchemaObject], at: Option<usize>) -> &str {
+    at.and_then(|at| side.get(at))
+        .map_or("", |object| object.text.as_str())
+}
+
+/// The lines of `text` that are not blank.
+fn significant(text: &str) -> Vec<&str> {
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect()
+}
+
+/// Whether two texts have the same lines, without allocating.
+fn same_text(left: &str, right: &str, ignore_whitespace: bool) -> bool {
+    if left == right {
+        return true;
+    }
+    if !ignore_whitespace {
+        return left.lines().eq(right.lines());
+    }
+    let (left, right) = (significant(left), significant(right));
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(&right)
+            .all(|(a, b)| a.split_whitespace().eq(b.split_whitespace()))
 }
 
 /// A line of text with the form it is compared in.
 struct Line<'a> {
     text: &'a str,
-    key: String,
+    key: Cow<'a, str>,
 }
 
 /// The lines of `text` in the form they are compared in.
@@ -121,9 +171,9 @@ fn lines_of(text: &str, ignore_whitespace: bool) -> Vec<Line<'_>> {
         .map(|line| Line {
             text: line,
             key: if ignore_whitespace {
-                line.split_whitespace().collect::<Vec<_>>().join(" ")
+                Cow::Owned(line.split_whitespace().collect::<Vec<_>>().join(" "))
             } else {
-                line.to_owned()
+                Cow::Borrowed(line)
             },
         })
         .filter(|line| !(ignore_whitespace && line.key.is_empty()))
@@ -226,6 +276,30 @@ mod tests {
         object("dbo", name, ObjectKind::Procedure, text)
     }
 
+    fn owned(lines: &[DiffLine]) -> Vec<DiffLine> {
+        lines.to_vec()
+    }
+
+    fn same(text: &str) -> DiffLine {
+        DiffLine::Same(text.to_owned())
+    }
+
+    fn removed(text: &str) -> DiffLine {
+        DiffLine::Removed(text.to_owned())
+    }
+
+    fn added(text: &str) -> DiffLine {
+        DiffLine::Added(text.to_owned())
+    }
+
+    /// The diff lines of the one difference between a proc `P` of the two texts.
+    fn proc_diff(left: &str, right: &str, ignore_whitespace: bool) -> Vec<DiffLine> {
+        let (left, right) = ([proc("P", left)], [proc("P", right)]);
+        let found = compare(&left, &right, ignore_whitespace);
+        assert_eq!(found.len(), 1);
+        found[0].lines(&left, &right, ignore_whitespace)
+    }
+
     // A proc changed on one side must list with the changed lines marked and the rest kept.
     #[test]
     fn a_changed_proc_lists_with_a_line_diff() {
@@ -243,13 +317,43 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].change, Change::Different);
         assert_eq!(
-            found[0].lines,
+            found[0].lines(&left, &right, false),
             [
-                DiffLine::Same("CREATE PROC GetOrders".to_owned()),
-                DiffLine::Same("AS".to_owned()),
-                DiffLine::Removed("SELECT * FROM orders".to_owned()),
-                DiffLine::Added("SELECT id FROM orders".to_owned()),
-                DiffLine::Same("ORDER BY id".to_owned()),
+                same("CREATE PROC GetOrders"),
+                same("AS"),
+                removed("SELECT * FROM orders"),
+                added("SELECT id FROM orders"),
+                same("ORDER BY id"),
+            ]
+        );
+    }
+
+    // A line both sides keep between two changes must stay the same line, and an insertion inside a
+    // changed stretch must stay an insertion: a wrong index or a flipped tie in the match would
+    // report the common line as removed and added.
+    #[test]
+    fn a_line_kept_between_changes_stays_the_same_line() {
+        assert_eq!(
+            proc_diff("A\nX\nB\nY\nC", "A\nP\nB\nQ\nC", false),
+            [
+                same("A"),
+                removed("X"),
+                added("P"),
+                same("B"),
+                removed("Y"),
+                added("Q"),
+                same("C"),
+            ]
+        );
+        assert_eq!(
+            proc_diff("S\nX\nB\nE", "S\nY\nB\nN\nE", false),
+            [
+                same("S"),
+                removed("X"),
+                added("Y"),
+                same("B"),
+                added("N"),
+                same("E"),
             ]
         );
     }
@@ -267,18 +371,17 @@ mod tests {
     // Ignoring white space must still list a real change next to a re-indented line.
     #[test]
     fn a_real_change_survives_ignoring_whitespace() {
-        let left = [proc("P", "AS\n  SELECT 1\n  SELECT 2")];
-        let right = [proc("P", "AS\n\tSELECT 1\n\tSELECT 3")];
-
-        let found = compare(&left, &right, true);
-
         assert_eq!(
-            found[0].lines,
+            proc_diff(
+                "AS\n  SELECT 1\n  SELECT 2",
+                "AS\n\tSELECT 1\n\tSELECT 3",
+                true
+            ),
             [
-                DiffLine::Same("AS".to_owned()),
-                DiffLine::Same("  SELECT 1".to_owned()),
-                DiffLine::Removed("  SELECT 2".to_owned()),
-                DiffLine::Added("\tSELECT 3".to_owned()),
+                same("AS"),
+                same("  SELECT 1"),
+                removed("  SELECT 2"),
+                added("\tSELECT 3"),
             ]
         );
     }
@@ -303,11 +406,11 @@ mod tests {
 
         assert_eq!(found[0].kind, ObjectKind::Table);
         assert_eq!(
-            found[0].lines,
+            found[0].lines(&left, &right, true),
             [
-                DiffLine::Removed("[id] INT NOT NULL".to_owned()),
-                DiffLine::Added("[id] BIGINT NOT NULL".to_owned()),
-                DiffLine::Same("[total] DECIMAL(10,2) NOT NULL".to_owned()),
+                removed("[id] INT NOT NULL"),
+                added("[id] BIGINT NOT NULL"),
+                same("[total] DECIMAL(10,2) NOT NULL"),
             ]
         );
     }
@@ -329,8 +432,8 @@ mod tests {
                 ("Zed", Change::OnlyLeft),
             ]
         );
-        assert_eq!(found[0].lines, [DiffLine::Removed("b".to_owned())]);
-        assert_eq!(found[1].lines, [DiffLine::Added("c".to_owned())]);
+        assert_eq!(owned(&found[0].lines(&left, &right, false)), [removed("b")]);
+        assert_eq!(owned(&found[1].lines(&left, &right, false)), [added("c")]);
     }
 
     // The same name as a table on one side and a view on the other is two objects, not one.
@@ -342,7 +445,7 @@ mod tests {
         assert_eq!(compare(&left, &right, false).len(), 2);
     }
 
-    // Quadratic pairing or matching would blow the 5 s budget on 5 000 changed objects.
+    // Quadratic pairing would blow the 5 s budget on 5 000 changed objects.
     #[test]
     fn five_thousand_objects_compare_within_five_seconds() {
         let body = |tag: &str| {
@@ -361,25 +464,40 @@ mod tests {
 
         let started = Instant::now();
         let found = compare(&left, &right, true);
+        let lines = found[0].lines(&left, &right, true);
 
         assert_eq!(found.len(), 2500);
+        assert!(!lines.is_empty());
         assert!(started.elapsed() < Duration::from_secs(5));
     }
 
-    // A rewrite of two huge scripts must fall back instead of building a quadratic table.
+    // Two huge scripts that share every other line must not build a quadratic match table: past the
+    // limit the stretch is all removed, then all added, even where lines are shared.
     #[test]
-    fn a_huge_rewrite_diffs_as_removed_then_added() {
+    fn a_huge_rewrite_past_the_limit_is_not_matched_line_by_line() {
         let text = |tag: &str| {
             (0..3000)
-                .map(|n| format!("{tag}{n}"))
+                .map(|n| {
+                    if n % 2 == 1 {
+                        format!("same{n}")
+                    } else {
+                        format!("{tag}{n}")
+                    }
+                })
                 .collect::<Vec<_>>()
                 .join("\n")
         };
 
-        let found = compare(&[proc("P", &text("a"))], &[proc("P", &text("b"))], false);
+        let lines = proc_diff(&text("l"), &text("r"), false);
 
-        assert_eq!(found[0].lines.len(), 6000);
-        assert!(matches!(found[0].lines[2999], DiffLine::Removed(_)));
-        assert!(matches!(found[0].lines[3000], DiffLine::Added(_)));
+        let kept = lines
+            .iter()
+            .filter(|line| matches!(line, DiffLine::Same(_)));
+        assert_eq!(
+            kept.count(),
+            1,
+            "only the shared last line is trimmed, not matched"
+        );
+        assert_eq!(lines.len(), 2 * 2999 + 1);
     }
 }
