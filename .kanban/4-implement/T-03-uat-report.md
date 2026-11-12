@@ -44,3 +44,4 @@ As the owner, I want one page with every UAT scenario, its steps and screenshots
 - 2026-11-12 00:45 kanban-flow: implement on sonnet
 - 2026-11-12 00:50 kanban-flow: STOPPED for the overseer: implement ended rc=3 (no report)
 - 2026-11-12 overseer: back to implement after the night run stopped (weekly usage limit at ~01:00 made workers end without a report).
+- 2026-11-12 09:10 kanban-flow: implement on sonnet
