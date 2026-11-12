@@ -44,3 +44,4 @@ As the developer, I want event handling in its own file, so that app.rs stays th
 - 2026-11-12 09:37 kanban-flow: STOPPED for the overseer: implement ended rc=4 (blocked)
 - 2026-11-12 overseer: block accepted; scope/criterion adjusted in the brief; back to implement.
 - 2026-11-12 10:10 kanban-flow: implement on sonnet
+- 2026-11-12 10:13 kanban-flow: facets accept after 1 round(s) on sonnet; merged; functional review: overseer
