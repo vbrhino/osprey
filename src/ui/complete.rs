@@ -1159,6 +1159,62 @@ mod tests {
         assert_eq!(labels(4), ["dbo.Ab_1", "dbo.ab_2", "dbo.ab_3", "dbo.x_ab"]);
     }
 
+    // the schema-qualified label counts as a prefix toward `limit`, a skipped schema does not, and class-0
+    // columns already matched are counted before the objects are scanned.
+    #[test]
+    fn the_limit_counts_label_prefixes_and_earlier_column_prefixes() {
+        let tables = vec![
+            object("hr", "x_sales", ObjectKind::Table, &[]),
+            object("sales", "lines", ObjectKind::Table, &[]),
+            object("sales", "sal_b", ObjectKind::Table, &[]),
+        ];
+        let labels = |sql: &str, limit| -> Vec<String> {
+            complete(sql, sql.chars().count(), &tables, limit)
+                .1
+                .into_iter()
+                .map(|c| c.label)
+                .collect()
+        };
+        assert_eq!(
+            labels("SELECT * FROM sal", 2),
+            ["sales.lines", "sales.sal_b"]
+        );
+        assert_eq!(
+            labels("SELECT * FROM sales.", 3),
+            ["sales.lines", "sales.sal_b"]
+        );
+        let with_column = vec![
+            object("dbo", "t", ObjectKind::Table, &[("sal_c", "int")]),
+            object("dbo", "sal_t", ObjectKind::Table, &[]),
+        ];
+        let sql = "SELECT * FROM t WHERE sal";
+        let got = complete(sql, sql.chars().count(), &with_column, 1).1;
+        assert_eq!(got[0].label, "sal_c");
+    }
+
+    // an upper-case filter against a lower-case name, a filter longer than the name, and non-ASCII names or
+    // filters (which take the char path) all match as before.
+    #[test]
+    fn ascii_and_non_ascii_names_and_filters_match_without_case() {
+        let tables: Vec<CatalogObject> = ["ab_2", "Ünder_ab", "café", "ÉCOLE"]
+            .iter()
+            .map(|name| object("dbo", name, ObjectKind::Table, &[]))
+            .collect();
+        let labels = |filter: &str| -> Vec<String> {
+            let sql = format!("SELECT * FROM {filter}");
+            complete(&sql, sql.chars().count(), &tables, 10)
+                .1
+                .into_iter()
+                .filter(|c| c.detail == "table")
+                .map(|c| c.label)
+                .collect()
+        };
+        assert_eq!(labels("AB"), ["dbo.ab_2", "dbo.Ünder_ab"]);
+        assert_eq!(labels("caf"), ["dbo.café"]);
+        assert_eq!(labels("é"), ["dbo.ÉCOLE", "dbo.café"]);
+        assert_eq!(labels("ab_2x"), Vec::<String>::new());
+    }
+
     // 1 000 objects of 20 columns each stay under 2 ms, also where the columns of the statement and the
     // substring scan are the work (cargo test --release -- --ignored).
     #[test]
