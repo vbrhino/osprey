@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: []
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -27,9 +27,9 @@ As a user who exports money and binary data, I want exact values, so that export
 
 ## Acceptance criteria
 
-- [ ] test: money renders from the driver value rounded to 4 decimals (exact for |x| < 9×10^11; tiberius decodes money to f64 before the app sees it); a test with `123456789.1234` renders exactly
-- [ ] test: a 3 000-byte varbinary exports in full
-- [ ] test: `1e300` renders as `1e300`
+- [x] test: money renders from the driver value rounded to 4 decimals (exact for |x| < 9×10^11; tiberius decodes money to f64 before the app sees it); a test with `123456789.1234` renders exactly
+- [x] test: a 3 000-byte varbinary exports in full
+- [x] test: `1e300` renders as `1e300`
 
 ## Artifacts
 
@@ -47,3 +47,4 @@ As a user who exports money and binary data, I want exact values, so that export
 - 2026-11-12 overseer: block accepted; money criterion narrowed (tiberius decodes money to f64); back to implement.
 - 2026-11-12 09:01 kanban-flow: implement on sonnet
 - 2026-11-12 09:05 kanban-flow: facets accept after 2 round(s) on sonnet; merged; functional review: overseer
+- 2026-11-12 11:13 overseer: functional accept — verified 2026-11-12 on build 9ff393a: 1414 unit, live SQL 86 / Redis 30 / ES 13, UAT 13 green; perf suites within budget (editor_type_50k → U-05) → 6-done
