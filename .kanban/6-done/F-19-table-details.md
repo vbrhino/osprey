@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [S-10]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -25,9 +25,9 @@ As a developer, I want a table's columns, indexes, keys and size in one view, so
 
 ## Acceptance criteria
 
-- [ ] a composite FK shows all column pairs; included columns apart from keys
-- [ ] size falls back to row count without `VIEW DATABASE STATE`
-- [ ] loads once per open; live test on demo_shop.sales.orders
+- [x] a composite FK shows all column pairs; included columns apart from keys
+- [x] size falls back to row count without `VIEW DATABASE STATE`
+- [x] loads once per open; live test on demo_shop.sales.orders
 
 ## Artifacts
 
@@ -42,3 +42,4 @@ As a developer, I want a table's columns, indexes, keys and size in one view, so
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-12 00:13 kanban-flow: implement on sonnet
 - 2026-11-12 00:22 kanban-flow: facets accept after 2 round(s) on sonnet; merged; functional review: overseer
+- 2026-11-12 11:13 overseer: functional accept — verified 2026-11-12 on build 9ff393a: 1414 unit, live SQL 86 / Redis 30 / ES 13, UAT 13 green; perf suites within budget (editor_type_50k → U-05) → 6-done
