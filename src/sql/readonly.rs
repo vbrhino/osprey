@@ -30,10 +30,11 @@ const INFO_PROCS: &[&str] = &[
 
 /// Words that write, take locks, or change server or session state wherever they appear.
 const DENIED_WORDS: &[&str] = &[
+    "ADD",
     "ALTER",
     "BACKUP",
-    "BULK",
     "BEGIN",
+    "BULK",
     "CHECKPOINT",
     "COMMIT",
     "CONVERSATION",
@@ -44,19 +45,26 @@ const DENIED_WORDS: &[&str] = &[
     "DISABLE",
     "DROP",
     "ENABLE",
+    "GOTO",
     "GRANT",
     "HOLDLOCK",
     "INSERT",
     "INTO",
     "KILL",
     "MERGE",
+    "OPEN",
+    "OPENDATASOURCE",
     "OPENQUERY",
     "OPENROWSET",
-    "OPENDATASOURCE",
     "PAGLOCK",
+    "QUERYTRACEON",
+    "RAISERROR",
+    "READCOMMITTEDLOCK",
     "RECEIVE",
     "RECONFIGURE",
+    "REPEATABLEREAD",
     "RESTORE",
+    "REVERT",
     "REVOKE",
     "ROLLBACK",
     "SAVE",
@@ -67,10 +75,13 @@ const DENIED_WORDS: &[&str] = &[
     "SP_EXECUTESQL",
     "TABLOCK",
     "TABLOCKX",
+    "THROW",
     "TRUNCATE",
     "UPDATE",
     "UPDATETEXT",
     "UPDLOCK",
+    "WAITFOR",
+    "WHILE",
     "WRITETEXT",
     "XLOCK",
 ];
@@ -93,7 +104,6 @@ const SET_OPTIONS: &[&str] = &[
     "QUOTED_IDENTIFIER",
     "CONCAT_NULL_YIELDS_NULL",
     "LOCK_TIMEOUT",
-    "DEADLOCK_PRIORITY",
     "XACT_ABORT",
     "TEXTSIZE",
 ];
@@ -200,7 +210,7 @@ fn starts_statement(token: &Token<'_>) -> bool {
     }
 }
 
-/// `EXEC`/`EXECUTE` must name an info proc, optionally qualified by `sys.`.
+/// `EXEC`/`EXECUTE` must name an info proc, optionally qualified by `sys.` and by nothing more.
 fn check_proc(tokens: &[Token<'_>], exec: &str, operand: usize) -> Result<(), Refused> {
     let proc = if is_word(tokens, operand, "sys") && is_punct(tokens, operand + 1, ".") {
         operand + 2
@@ -214,6 +224,9 @@ fn check_proc(tokens: &[Token<'_>], exec: &str, operand: usize) -> Result<(), Re
                     .iter()
                     .any(|name| token.text.eq_ignore_ascii_case(name)) =>
         {
+            if is_punct(tokens, proc + 1, ".") {
+                return Err(refuse_at(tokens, proc + 1, token.text));
+            }
             Ok(())
         }
         Some(token) => Err(not_allowed(token.text)),
@@ -650,13 +663,72 @@ mod tests {
         }
     }
 
+    // Loops, waits, jumps, errors, cursors and signatures block the server or reach beyond a read.
+    #[test]
+    fn control_flow_and_server_escapes_are_refused() {
+        for (script, word) in [
+            ("SELECT 1 WAITFOR DELAY '00:00:01'", "WAITFOR"),
+            ("SELECT 1 WHILE 1 = 1 SELECT 1", "WHILE"),
+            ("SELECT 1 GOTO l", "GOTO"),
+            ("SELECT 1 RAISERROR('x', 10, 1) WITH LOG", "RAISERROR"),
+            ("SELECT 1 THROW 50000, 'x', 1", "THROW"),
+            ("SELECT 1 ADD SIGNATURE TO p BY CERTIFICATE c", "ADD"),
+            ("SELECT 1 OPEN c", "OPEN"),
+            ("SELECT 1 REVERT", "REVERT"),
+        ] {
+            assert_eq!(
+                refusal(script),
+                format!("read-only connection: {word} is not allowed")
+            );
+        }
+    }
+
+    // Hints that hold locks or switch server trace flags are not reads.
+    #[test]
+    fn locking_and_trace_hints_are_refused() {
+        for (script, word) in [
+            ("SELECT * FROM t WITH (REPEATABLEREAD)", "REPEATABLEREAD"),
+            (
+                "SELECT * FROM t WITH (READCOMMITTEDLOCK)",
+                "READCOMMITTEDLOCK",
+            ),
+            ("SELECT 1 OPTION (QUERYTRACEON 9481)", "QUERYTRACEON"),
+        ] {
+            assert_eq!(
+                refusal(script),
+                format!("read-only connection: {word} is not allowed")
+            );
+        }
+    }
+
+    // A dotted name after an info proc runs another proc: the proc name must end there.
+    #[test]
+    fn exec_with_a_dotted_proc_name_is_refused() {
+        for script in [
+            "EXEC sp_help.evil_proc",
+            "EXEC sp_tables.dbo.evil",
+            "EXEC sys.sp_help.evil_proc",
+        ] {
+            assert_eq!(refusal(script), "read-only connection: . is not allowed");
+        }
+    }
+
+    // A higher deadlock priority changes how the server picks victims for everyone.
+    #[test]
+    fn deadlock_priority_is_refused() {
+        assert_eq!(
+            refusal("SET DEADLOCK_PRIORITY HIGH"),
+            "read-only connection: DEADLOCK_PRIORITY is not allowed"
+        );
+    }
+
     // A start the gate does not know is refused at a batch start, after `;` and in a later GO batch.
     #[test]
     fn unknown_statement_starts_are_refused() {
         for script in [
-            "WAITFOR DELAY '00:00:01'",
-            "SELECT 1; OPEN c",
-            "SELECT 1\nGO\nWAITFOR DELAY '00:00:01'",
+            "IF 1 = 1 SELECT 1",
+            "SELECT 1; RETURN",
+            "SELECT 1\nGO\nRETURN",
         ] {
             assert_eq!(
                 refusal(script),

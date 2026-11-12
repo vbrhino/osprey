@@ -33,6 +33,8 @@ pub const SORT_DESCENDING: &str = "\u{E446}";
 pub const CARET_UP: &str = "\u{E13C}";
 /// A closed expander, pointing down.
 pub const CARET_DOWN: &str = "\u{E136}";
+/// A fold-away control, pointing left.
+pub const CARET_LEFT: &str = "\u{E138}";
 /// A closed expander, pointing right.
 pub const CARET_RIGHT: &str = "\u{E13A}";
 /// A connection that is closed.
@@ -95,6 +97,7 @@ pub const ALL: &[&str] = &[
     SORT_DESCENDING,
     CARET_UP,
     CARET_DOWN,
+    CARET_LEFT,
     CARET_RIGHT,
     PLUGS,
     PLUGS_CONNECTED,
@@ -124,10 +127,10 @@ mod tests {
     use super::*;
 
     // An icon const left out of `ALL` never has its codepoint checked against the fonts, so a wrong
-    // one ships as a box in the UI: `ALL` has to hold all 37 the card asks for.
+    // one ships as a box in the UI: `ALL` has to hold all 38 the card asks for.
     #[test]
     fn all_holds_every_icon_const() {
-        assert_eq!(ALL.len(), 37, "{ALL:?}");
+        assert_eq!(ALL.len(), 38, "{ALL:?}");
     }
 
     // A codepoint outside the Phosphor range draws a letter or a box where the icon belongs, and a

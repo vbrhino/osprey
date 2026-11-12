@@ -13,13 +13,14 @@ use crate::kv::protocol::KvCommand;
 use crate::store::db::Store;
 use crate::store::profiles::{Environment, Kind, Profile};
 use crate::ui::conn_tree::TreeAction;
-use crate::ui::explorer::Explorer;
-use crate::ui::index_tree::IndexTree;
-use crate::ui::key_tree::KeyTree;
+use crate::ui::index_tree::IndexTreeAction;
+use crate::ui::key_tree::KeyTreeAction;
 use crate::ui::link::{Backend, HealthPoll, Link, Unsupported};
 use crate::ui::password_prompt::{PasswordPrompt, PromptAction};
 use crate::ui::profiles::{FormAction, ProfileForm};
 use crate::ui::session::{Session, Status};
+use crate::ui::tree::Tree;
+use crate::ui::tree::TreeAsk;
 
 use super::{NO_PROFILE, link_id};
 
@@ -34,6 +35,9 @@ const PASSWORD_NOT_STORED: &str = "Password not stored: no keychain on this syst
 /// The port a new profile starts on, before the user says what it points at; the same the profile
 /// form pre-fills for a SQL Server connection.
 const DEFAULT_PORT: u16 = 1433;
+
+/// What a connection and its running tab say when the thread of that connection is gone.
+pub(super) const THREAD_STOPPED: &str = "the connection thread stopped";
 
 /// Names the modal that asks about removing a profile, so its state survives across frames.
 const DELETE_MODAL: &str = "profile-delete";
@@ -132,7 +136,8 @@ impl App {
     /// Opens a connection for `profile` on a thread of its own: every connection runs one command
     /// at a time, and two connections run side by side. Each profile gets a thread of its engine.
     fn open_link(&mut self, profile: Profile) -> i64 {
-        let backend = match profile.kind {
+        let kind = profile.kind;
+        let backend = match kind {
             Kind::Mssql => Backend::Sql((self.spawn_worker)()),
             Kind::Redis => Backend::Kv((self.spawn_kv)()),
             Kind::Elastic => Backend::Es((self.spawn_es)()),
@@ -142,9 +147,7 @@ impl App {
             profile,
             backend,
             session: Session::default(),
-            explorer: Explorer::new(),
-            keys: KeyTree::new(),
-            indices: IndexTree::new(),
+            tree: Tree::new(kind),
             favorites: BTreeMap::new(),
             confirm_writes: BTreeMap::new(),
             catalog: HashMap::new(),
@@ -153,6 +156,7 @@ impl App {
             cancelling: false,
             health: None,
             health_poll: HealthPoll::default(),
+            session_set: Default::default(),
         });
         profile_id
     }
@@ -229,8 +233,6 @@ impl App {
         if let Some(index) = self.link_index(profile_id) {
             self.links.remove(index);
         }
-        self.databases.remove(&profile_id);
-        self.key_kinds.remove(&profile_id);
         self.tabs.disconnected(profile_id);
         self.drop_question_of(profile_id);
         // What the window says about this connection describes a server the user is no longer on.
@@ -275,7 +277,8 @@ impl App {
         }
         let command = self
             .link_mut(profile_id)
-            .and_then(|link| link.explorer.request(Node::Databases));
+            .and_then(|link| link.tree.explorer_mut())
+            .and_then(|explorer| explorer.request(Node::Databases));
         if let Some(command) = command {
             self.send_to(profile_id, command);
         }
@@ -359,7 +362,25 @@ impl App {
     /// What a stopped thread leaves behind: the session of its connection says so, and so does the
     /// tab that was running its query.
     pub(super) fn thread_stopped(&mut self, profile_id: i64) {
-        self.fail_link(profile_id, "the connection thread stopped".to_owned());
+        self.fail_link(profile_id, THREAD_STOPPED.to_owned());
+    }
+
+    /// Answers the event channel of `profile_id` closing. A link that never connected fails its
+    /// connect the way a refused one does, so it stops waiting and Connect can try again; the
+    /// password of the session stays, nothing says it was wrong. A connected link stays with the
+    /// failure on show, set once: the channel reports closed on every frame after.
+    pub(super) fn channel_closed(&mut self, profile_id: i64) {
+        let Some(link) = self.link(profile_id) else {
+            return;
+        };
+        if link.session.server.is_none() {
+            self.profile_error = Some(THREAD_STOPPED.to_owned());
+            self.connect_error
+                .insert(profile_id, THREAD_STOPPED.to_owned());
+            self.close_link(profile_id);
+        } else if link.session.status != Status::Failed(THREAD_STOPPED.to_owned()) {
+            self.thread_stopped(profile_id);
+        }
     }
 
     /// Ends the query the connection of `profile_id` was running as failed with `message`, in its
@@ -482,23 +503,17 @@ impl App {
                 }
             }
             TreeAction::Delete(id) => self.deleting = Some(id),
-            TreeAction::Explorer { profile_id, action } => {
-                self.apply_explorer_action(profile_id, action);
-            }
-            TreeAction::OpenKey { profile_id, key } => {
-                self.open_key_tab(profile_id, &key);
-            }
-            TreeAction::OpenIndex { profile_id, index } => {
-                self.open_index_tab(profile_id, &index);
-            }
-            TreeAction::Kv {
-                profile_id,
-                command,
-            } => self.send_kv(profile_id, command),
-            TreeAction::Es {
-                profile_id,
-                command,
-            } => self.send_es(profile_id, command),
+            TreeAction::Tree { profile_id, ask } => match ask {
+                TreeAsk::Objects(action) => self.apply_explorer_action(profile_id, action),
+                TreeAsk::Keys(KeyTreeAction::Send(command)) => self.send_kv(profile_id, command),
+                TreeAsk::Keys(KeyTreeAction::Open(key)) => self.open_key_tab(profile_id, &key),
+                TreeAsk::Indices(IndexTreeAction::Send(command)) => {
+                    self.send_es(profile_id, command);
+                }
+                TreeAsk::Indices(IndexTreeAction::Open(index)) => {
+                    self.open_index_tab(profile_id, &index);
+                }
+            },
         }
     }
     /// The form the tree opened for New, Edit or Duplicate; what it saves goes to the store and its

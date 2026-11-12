@@ -62,7 +62,7 @@ impl TestIndex {
             http::Method::PUT,
             "",
             Some(
-                r#"{"mappings":{"properties":{"name":{"type":"keyword"},"total":{"type":"double"},
+                r#"{"settings":{"number_of_replicas":0},"mappings":{"properties":{"name":{"type":"keyword"},"total":{"type":"double"},
                     "customer":{"properties":{"city":{"type":"text"}}}}}}"#,
             ),
         );
@@ -74,11 +74,27 @@ impl TestIndex {
         index
     }
 
+    /// The index name as one URL path segment, non-ASCII bytes as `%XX`.
+    fn segment(&self) -> String {
+        self.name
+            .bytes()
+            .map(|byte| {
+                if byte.is_ascii() {
+                    char::from(byte).to_string()
+                } else {
+                    format!("%{byte:02X}")
+                }
+            })
+            .collect()
+    }
+
     /// Sends one request to `/<index><suffix>` and returns its status.
     fn call(&self, method: http::Method, suffix: &str, body: Option<&str>) -> u16 {
-        let mut builder = http::Request::builder()
-            .method(method)
-            .uri(format!("{}/{}{suffix}", self.config.base_url, self.name));
+        let mut builder = http::Request::builder().method(method).uri(format!(
+            "{}/{}{suffix}",
+            self.config.base_url,
+            self.segment()
+        ));
         if let Some(auth) = &self.config.auth {
             builder = builder.header("Authorization", auth);
         }
@@ -99,7 +115,11 @@ impl TestIndex {
         self.call(http::Method::POST, "/_refresh", None);
         let mut builder = http::Request::builder()
             .method(http::Method::GET)
-            .uri(format!("{}/{}/_count", self.config.base_url, self.name));
+            .uri(format!(
+                "{}/{}/_count",
+                self.config.base_url,
+                self.segment()
+            ));
         if let Some(auth) = &self.config.auth {
             builder = builder.header("Authorization", auth);
         }
@@ -280,6 +300,20 @@ fn list_indices_lists_the_test_index() {
     assert!(items.iter().all(|item| !item.name.starts_with('.')));
 }
 
+// A Cyrillic index name must reach the cluster as UTF-8 percent-encoding; sent raw it is mojibake.
+#[test]
+#[ignore]
+fn a_non_ascii_index_name_reaches_the_cluster_intact() {
+    let Some(config) = live_server() else { return };
+    let index = TestIndex::new(&config, "индекс", &[r#"{"name":"alpha"}"#]);
+    let (worker, _) = connected(&config);
+    let events = run(&worker, &format!("GET /{}/_search", index.name), false);
+    assert!(
+        matches!(events.last(), Some(Event::QueryDone { total_rows, .. }) if *total_rows == 1),
+        "{events:?}"
+    );
+}
+
 // Expanding an index lists its fields by dotted path with their mapping types.
 #[test]
 #[ignore]
@@ -323,4 +357,147 @@ fn health_has_status_disk_and_heap() {
             "{label}"
         );
     }
+}
+
+/// The first result set of every request of the bundled diagnostic `title`, run on a read-only
+/// profile: its column names and its row count.
+fn diagnostic_sets(title: &str) -> Vec<(Vec<String>, usize, String)> {
+    let Some(mut config) = live_server() else {
+        return Vec::new();
+    };
+    config.read_only = true;
+    let _index = TestIndex::new(&config, "diagnostics", &[r#"{"name":"a","total":1}"#]);
+    let (worker, _) = connected(&config);
+    let script = mssql_ui::diag::load(mssql_ui::engine::Kind::Elastic, None)
+        .into_iter()
+        .find(|d| d.title == title)
+        .unwrap_or_else(|| panic!("no diagnostic {title}"))
+        .text;
+    let mut sets: Vec<(Vec<String>, usize, String)> = Vec::new();
+    for event in run(&worker, &script, false) {
+        match event {
+            Event::ResultStarted { columns, .. } => {
+                sets.push((
+                    columns.iter().map(|c| c.name.to_string()).collect(),
+                    0,
+                    String::new(),
+                ));
+            }
+            Event::Rows { rows, .. } => {
+                let (_, count, text) = sets.last_mut().unwrap();
+                *count += rows.row_count();
+                for row in 0..rows.row_count() {
+                    for col in 0..rows.columns().len() {
+                        text.push_str(rows.cell(row, col).unwrap_or_default());
+                        text.push('\n');
+                    }
+                }
+            }
+            Event::QueryFailed { message, .. } => panic!("{title}: {message}"),
+            _ => {}
+        }
+    }
+    sets
+}
+
+// Shards come with their state, one row per shard of the test index at least.
+#[test]
+#[ignore]
+fn the_shards_diagnostic_lists_shards_with_state() {
+    let sets = diagnostic_sets("Shards");
+    if let Some((columns, rows, _)) = sets.first() {
+        assert!(columns.iter().any(|c| c == "state"), "{columns:?}");
+        assert!(*rows > 0);
+    }
+}
+
+// Indices come with stats, and the second set carries the three settings the card names.
+#[test]
+#[ignore]
+fn the_indices_diagnostic_lists_stats_and_settings() {
+    let sets = diagnostic_sets("Indices");
+    if sets.is_empty() {
+        return;
+    }
+    assert_eq!(sets.len(), 2, "{sets:?}");
+    assert!(sets[0].0.iter().any(|c| c == "docs.count"), "{sets:?}");
+    assert!(sets[0].1 > 0);
+    for setting in ["number_of_shards", "number_of_replicas", "refresh_interval"] {
+        assert!(sets[1].2.contains(setting), "{setting}: {sets:?}");
+    }
+}
+
+// Nodes come with heap and disk columns.
+#[test]
+#[ignore]
+fn the_nodes_diagnostic_lists_heap_and_disk() {
+    let sets = diagnostic_sets("Nodes");
+    if let Some((columns, rows, _)) = sets.first() {
+        for column in ["heap.percent", "disk.used_percent"] {
+            assert!(columns.iter().any(|c| c == column), "{column}: {columns:?}");
+        }
+        assert!(*rows > 0);
+    }
+}
+
+// On a green cluster (every test index has no replica) the explain 400 becomes one message row
+// through the worker, not a failed query.
+#[test]
+#[ignore]
+fn explain_on_a_green_cluster_is_one_message_row() {
+    let sets = diagnostic_sets("Allocation explain");
+    if !sets.is_empty() {
+        assert_eq!(sets.len(), 1);
+        assert_eq!(sets[0].0, ["message"]);
+        assert_eq!(sets[0].1, 1);
+    }
+}
+
+// The details of an index come back on a read-only profile: documents, a human-readable store
+// size, shards, the replica count the index was created with, dotted object paths and its alias.
+#[test]
+#[ignore]
+fn index_details_work_on_a_read_only_profile() {
+    let Some(mut config) = live_server() else {
+        return;
+    };
+    let index = TestIndex::new(&config, "details", &[r#"{"name":"a","total":1.5}"#]);
+    assert_eq!(index.count(), 1);
+    let alias = format!("{}-alias", index.name);
+    assert_eq!(
+        index.call(http::Method::PUT, &format!("/_alias/{alias}"), None),
+        200
+    );
+    config.read_only = true;
+    let (worker, _) = connected(&config);
+    worker
+        .commands
+        .send(EsCommand::IndexDetails {
+            query_id: 5,
+            index: index.name.clone(),
+        })
+        .unwrap();
+    let mut sets = Vec::new();
+    loop {
+        match worker.events.recv_timeout(ANSWER_WITHIN).unwrap() {
+            Event::Rows { rows, .. } => sets.push(rows),
+            Event::QueryDone { .. } => break,
+            Event::ResultStarted { .. } => {}
+            other => panic!("details failed: {other:?}"),
+        }
+    }
+    let cell = |set: usize, row: usize, col: usize| sets[set].cell(row, col).map(str::to_owned);
+    assert_eq!(cell(0, 0, 1).as_deref(), Some("1"), "documents");
+    assert_eq!(cell(0, 1, 0).as_deref(), Some("Store size"));
+    assert_eq!(cell(0, 2, 1).as_deref(), Some("1"), "primary shards");
+    assert_eq!(cell(2, 0, 0), Some(alias), "alias");
+    assert!(
+        cell(0, 1, 1).is_some_and(|size| size.ends_with("B")),
+        "human-readable size"
+    );
+    assert_eq!(cell(0, 3, 1).as_deref(), Some("0"), "replicas");
+    let fields: Vec<String> = (0..sets[1].row_count())
+        .filter_map(|row| cell(1, row, 0))
+        .collect();
+    assert_eq!(fields, ["customer.city", "name", "total"]);
 }

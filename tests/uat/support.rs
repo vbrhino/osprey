@@ -1,7 +1,8 @@
 //! The harness every scenario drives: the app on a temporary store and a keychain stand-in.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -117,17 +118,57 @@ impl Drop for TempDir {
     }
 }
 
+/// The directory the screenshots and the step log of a run go to.
+fn uat_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/uat")
+}
+
+/// The step logs this run already emptied.
+static STARTED_LOGS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Appends one JSON line to `<dir>/steps.jsonl`, the log `examples/uat_report.rs` reads; the
+/// first line of a run empties the log, so a removed scenario leaves no trace in the report.
+fn log_line(dir: &Path, line: &serde_json::Value) {
+    std::fs::create_dir_all(dir).expect("the uat directory");
+    let mut started = STARTED_LOGS.lock().expect("the started logs");
+    if !started.iter().any(|log| log == dir) {
+        std::fs::write(dir.join("steps.jsonl"), "").expect("an emptied step log");
+        started.push(dir.to_owned());
+    }
+    drop(started);
+    let mut log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("steps.jsonl"))
+        .expect("the step log");
+    writeln!(log, "{line}").expect("a written log line");
+}
+
+/// `file` relative to `dir`, with forward slashes.
+fn relative(dir: &Path, file: &Path) -> String {
+    file.strip_prefix(dir)
+        .unwrap_or(file)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
 /// One scenario: the app in a test window, its screenshots, and the store it runs on.
 pub struct Uat {
     harness: Harness<'static, App>,
     scenario: String,
     shots: usize,
+    dir: PathBuf,
     _store_dir: TempDir,
 }
 
 impl Uat {
     /// The app on a fresh store holding `profiles`, their passwords served from the test env.
     pub fn start(scenario: &str, profiles: &[Profile]) -> Self {
+        Self::start_in(uat_dir(), scenario, profiles)
+    }
+
+    /// `start`, with the screenshots and the step log under `dir`.
+    fn start_in(dir: PathBuf, scenario: &str, profiles: &[Profile]) -> Self {
         let store_dir = TempDir::new(scenario);
         let store = Store::open(&store_dir.0.join("store.sqlite")).expect("a temporary store");
         let mut passwords = HashMap::new();
@@ -148,9 +189,14 @@ impl Uat {
             harness,
             scenario: scenario.to_owned(),
             shots: 0,
+            dir,
             _store_dir: store_dir,
         };
         uat.harness.run_steps(3);
+        log_line(
+            &uat.dir,
+            &serde_json::json!({ "scenario": scenario, "start": true }),
+        );
         uat
     }
 
@@ -414,15 +460,97 @@ impl Uat {
             .collect()
     }
 
-    /// Renders the window to `target/uat/<scenario>/<nn>-<step>.png`.
+    /// Renders the window to `target/uat/<scenario>/<nn>-<step>.png` and logs the step.
     pub fn shot(&mut self, step: &str) {
         self.shots += 1;
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target/uat")
-            .join(&self.scenario);
+        let dir = self.dir.join(&self.scenario);
         std::fs::create_dir_all(&dir).expect("the screenshot directory");
         let path = dir.join(format!("{:02}-{step}.png", self.shots));
         let image = self.harness.render().expect("a rendered window");
         image.save(&path).expect("a saved screenshot");
+        log_line(
+            &self.dir,
+            &serde_json::json!({
+            "scenario": self.scenario,
+            "step": step,
+            "file": relative(&self.dir, &path),
+            }),
+        );
+    }
+}
+
+impl Drop for Uat {
+    fn drop(&mut self) {
+        log_line(
+            &self.dir,
+            &serde_json::json!({
+                "scenario": self.scenario,
+                "passed": !std::thread::panicking(),
+            }),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The step log of `dir`, one JSON value per line.
+    fn logged(dir: &Path) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(dir.join("steps.jsonl"))
+            .expect("a step log")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("a JSON line"))
+            .collect()
+    }
+
+    // An absolute path in the log would break the report opened from file://.
+    #[test]
+    fn a_screenshot_is_logged_relative_to_the_uat_directory() {
+        let dir = Path::new("/uat");
+        assert_eq!(
+            relative(dir, &dir.join("scenario").join("01-step.png")),
+            "scenario/01-step.png"
+        );
+    }
+
+    // A panicking scenario logged as passed, or a passing one as failed, or under keys the report does
+    // not read (`scenario`, `start`, `passed`), would put the wrong result on the report.
+    #[test]
+    fn a_scenario_logs_its_start_and_whether_it_panicked() {
+        let dir = TempDir::new("result-log");
+        drop(Uat::start_in(dir.0.clone(), "passes", &[]));
+        let failed = std::panic::catch_unwind(|| {
+            let _uat = Uat::start_in(dir.0.clone(), "fails", &[]);
+            panic!("the scenario fails");
+        });
+        assert!(failed.is_err());
+        assert_eq!(
+            logged(&dir.0),
+            [
+                serde_json::json!({ "scenario": "passes", "start": true }),
+                serde_json::json!({ "scenario": "passes", "passed": true }),
+                serde_json::json!({ "scenario": "fails", "start": true }),
+                serde_json::json!({ "scenario": "fails", "passed": false }),
+            ]
+        );
+    }
+
+    // A log left by an earlier run would list removed scenarios; emptying it on every line would keep
+    // only the last.
+    #[test]
+    fn a_run_empties_the_log_once() {
+        let dir = TempDir::new("stale-log");
+        std::fs::write(dir.0.join("steps.jsonl"), "{\"scenario\":\"removed\"}\n")
+            .expect("a stale log");
+        log_line(&dir.0, &serde_json::json!({ "scenario": "first" }));
+        log_line(&dir.0, &serde_json::json!({ "scenario": "second" }));
+        assert_eq!(
+            logged(&dir.0),
+            [
+                serde_json::json!({ "scenario": "first" }),
+                serde_json::json!({ "scenario": "second" }),
+            ]
+        );
     }
 }

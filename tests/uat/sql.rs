@@ -173,6 +173,33 @@ fn sorting_orders_newest_first() {
     uat.shot("sorted-newest-first");
 }
 
+// Explain on a writable production profile must not run the script behind the plan: a script that
+// switches SHOWPLAN off would execute its later batches for real.
+#[test]
+#[ignore]
+fn a_writable_production_profile_refuses_an_estimated_plan_that_changes_showplan() {
+    let Some(profile) = demo_profile("Demo prod", Environment::Production, false) else {
+        return;
+    };
+    let mut uat = Uat::start(
+        "a_writable_production_profile_refuses_an_estimated_plan_that_changes_showplan",
+        &[profile],
+    );
+
+    uat.right_click("Demo prod");
+    uat.click("New query");
+    uat.wait_for("Disconnect", ANSWER);
+    uat.wait_for_health(ANSWER);
+
+    uat.click_editor();
+    uat.type_text("SET SHOWPLAN_XML OFF\nGO\nSELECT @@SPID AS spid");
+    uat.key(egui::Key::Escape);
+
+    uat.click("Explain");
+    uat.wait_for("an estimated plan may not change", ANSWER);
+    uat.shot("explain-refused");
+}
+
 // a tab runs on the connection it was made for: a bar that followed the last profile clicked in
 // the tree instead of the tab on screen would let a query run against the server the user is not
 // looking at.
@@ -256,4 +283,27 @@ fn two_connections_side_by_side() {
         "prod is read-only: {bar:?}"
     );
     uat.shot("back-to-prod-tab");
+}
+
+// a long query in History has to end in … before its run count and age: a preview that takes the
+// whole row runs into the labels on its right.
+#[test]
+#[ignore]
+fn a_long_history_row_ends_before_its_labels() {
+    let Some(profile) = demo_profile("Demo tst", Environment::Test, false) else {
+        return;
+    };
+    let mut uat = Uat::start("a_long_history_row_ends_before_its_labels", &[profile]);
+    uat.right_click("Demo tst");
+    uat.click("New query");
+    uat.wait_for("Disconnect", ANSWER);
+    uat.wait_for_health(ANSWER);
+
+    uat.click_editor();
+    uat.type_text(&format!("SELECT {} 1 AS one", "1 AS one, ".repeat(30)));
+    uat.click("Run");
+    uat.wait_for("1 rows in", ANSWER);
+    uat.click("History");
+    uat.wait_for("1×", ANSWER);
+    uat.shot("long-history-row");
 }

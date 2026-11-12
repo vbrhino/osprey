@@ -9,6 +9,7 @@ use std::ops::Range;
 
 use crate::db::catalog::quote_ident;
 use crate::model::result::ResultSet;
+use crate::model::sort::{ValueKind, value_kind};
 
 /// A format a result set can be written out in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,8 +59,24 @@ impl Format {
     }
 }
 
-/// Writes display rows `rows` (all when None) of `rs` in `format`, in the order `order` gives
-/// (display row `i` is source row `order[i]`); `table` names the target of Insert ("[dbo].[t]").
+/// How faithfully an export carries what the grid shows; the default is the plain form.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExportOptions {
+    /// CSV and TSV: the text of a NULL cell (empty when unset).
+    pub null_token: String,
+    /// CSV and TSV: start the file with a UTF-8 byte order mark, which Excel needs to read UTF-8.
+    pub bom: bool,
+    /// CSV and TSV: prefix a text cell that starts with `=`, `+`, `-` or `@` with `'`, so a
+    /// spreadsheet does not run it as a formula.
+    pub formula_guard: bool,
+    /// JSON and INSERT: write numbers bare, bits as booleans (JSON) or `0`/`1` (INSERT) and binary
+    /// as `0x…`, by the column's server type, instead of every value as a string.
+    pub typed: bool,
+}
+
+/// Writes display rows `rows` (all when None) of `rs` in `format` with the default options, in the
+/// order `order` gives (display row `i` is source row `order[i]`); `table` names the target of
+/// Insert ("[dbo].[t]").
 pub fn export(
     rs: &ResultSet,
     rows: Option<Range<usize>>,
@@ -68,14 +85,80 @@ pub fn export(
     table: &str,
     out: &mut dyn Write,
 ) -> io::Result<()> {
+    export_with(
+        rs,
+        rows,
+        order,
+        format,
+        table,
+        &ExportOptions::default(),
+        out,
+    )
+}
+
+/// [`export`] with `options` applied.
+pub fn export_with(
+    rs: &ResultSet,
+    rows: Option<Range<usize>>,
+    order: Option<&[u32]>,
+    format: Format,
+    table: &str,
+    options: &ExportOptions,
+    out: &mut dyn Write,
+) -> io::Result<()> {
     let rows = source_rows(rs, order, rows);
     match format {
-        Format::Csv => write_csv(rs, rows, out),
-        Format::Tsv => write_tsv(rs, rows, out),
-        Format::Json => write_json(rs, rows, out),
+        Format::Csv => write_csv(rs, rows, options, out),
+        Format::Tsv => write_tsv(rs, rows, options, out),
+        Format::Json => write_json(rs, rows, options.typed, out),
         Format::Markdown => write_markdown(rs, rows, out),
-        Format::Insert => write_insert(rs, rows, table, out),
+        Format::Insert => write_insert(rs, rows, table, options.typed, out),
     }
+}
+
+/// Whether a text cell starting with `=`, `+`, `-` or `@` would be run as a formula; a number in a
+/// numeric column is data, not a formula.
+fn needs_guard(rs: &ResultSet, col: usize, value: &str) -> bool {
+    value.starts_with(['=', '+', '-', '@'])
+        && !(is_kind(rs, col, ValueKind::Number) && is_number(value))
+}
+
+/// Whether column `col` holds `kind` by its server type.
+fn is_kind(rs: &ResultSet, col: usize, kind: ValueKind) -> bool {
+    rs.columns()
+        .get(col)
+        .is_some_and(|column| value_kind(&column.type_name) == kind)
+}
+
+/// Whether column `col` is a binary type, whose cells are already `0x…` text.
+fn is_binary(rs: &ResultSet, col: usize) -> bool {
+    rs.columns().get(col).is_some_and(|column| {
+        let name = column.type_name.to_ascii_lowercase();
+        matches!(
+            name.split('(').next().unwrap_or(&name),
+            "binary" | "varbinary" | "image" | "timestamp" | "rowversion"
+        )
+    })
+}
+
+/// Whether `value` is a finite number written as a plain decimal.
+fn is_number(value: &str) -> bool {
+    value.parse::<f64>().is_ok_and(f64::is_finite)
+}
+
+/// Whether `value` is `0x` followed by hex digits only.
+fn is_hex_literal(value: &str) -> bool {
+    value
+        .strip_prefix("0x")
+        .is_some_and(|digits| digits.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
+/// Whether `value` is a number as JSON spells it: no `+`, no leading zero, no bare `.5`.
+fn is_json_number(value: &str) -> bool {
+    matches!(
+        serde_json::from_str::<serde_json::Value>(value),
+        Ok(serde_json::Value::Number(_))
+    )
 }
 
 /// The source rows behind display rows `rows`: mapped through `order`, both clamped to the rows `rs` has.
@@ -94,13 +177,17 @@ fn source_rows<'a>(
 fn write_csv(
     rs: &ResultSet,
     rows: impl Iterator<Item = usize>,
+    options: &ExportOptions,
     out: &mut dyn Write,
 ) -> io::Result<()> {
+    if options.bom {
+        out.write_all(BOM)?;
+    }
     for (index, column) in rs.columns().iter().enumerate() {
         if index > 0 {
             out.write_all(b",")?;
         }
-        csv_field(&column.name, out)?;
+        csv_field(&column.name, "", out)?;
     }
     out.write_all(b"\r\n")?;
     for row in rows {
@@ -108,8 +195,12 @@ fn write_csv(
             if col > 0 {
                 out.write_all(b",")?;
             }
-            if let Some(value) = rs.cell(row, col) {
-                csv_field(value, out)?;
+            match rs.cell(row, col) {
+                Some(value) => {
+                    let guard = options.formula_guard && needs_guard(rs, col, value);
+                    csv_field(value, if guard { "'" } else { "" }, out)?;
+                }
+                None => csv_field(&options.null_token, "", out)?,
             }
         }
         out.write_all(b"\r\n")?;
@@ -117,12 +208,18 @@ fn write_csv(
     Ok(())
 }
 
-/// One CSV field: quoted when it holds a comma, a quote or a line break, with every `"` doubled.
-fn csv_field(value: &str, out: &mut dyn Write) -> io::Result<()> {
+/// UTF-8 byte order mark.
+const BOM: &[u8] = b"\xEF\xBB\xBF";
+
+/// One CSV field, `prefix` first: quoted when it holds a comma, a quote or a line break, with every
+/// `"` doubled.
+fn csv_field(value: &str, prefix: &str, out: &mut dyn Write) -> io::Result<()> {
     if !value.contains(['"', ',', '\r', '\n']) {
+        out.write_all(prefix.as_bytes())?;
         return out.write_all(value.as_bytes());
     }
     out.write_all(b"\"")?;
+    out.write_all(prefix.as_bytes())?;
     write_replacing(value, out, '"', b"\"\"")?;
     out.write_all(b"\"")
 }
@@ -131,13 +228,17 @@ fn csv_field(value: &str, out: &mut dyn Write) -> io::Result<()> {
 fn write_tsv(
     rs: &ResultSet,
     rows: impl Iterator<Item = usize>,
+    options: &ExportOptions,
     out: &mut dyn Write,
 ) -> io::Result<()> {
+    if options.bom {
+        out.write_all(BOM)?;
+    }
     for (index, column) in rs.columns().iter().enumerate() {
         if index > 0 {
             out.write_all(b"\t")?;
         }
-        tsv_field(&column.name, out)?;
+        tsv_field(&column.name, "", out)?;
     }
     out.write_all(b"\n")?;
     for row in rows {
@@ -145,8 +246,12 @@ fn write_tsv(
             if col > 0 {
                 out.write_all(b"\t")?;
             }
-            if let Some(value) = rs.cell(row, col) {
-                tsv_field(value, out)?;
+            match rs.cell(row, col) {
+                Some(value) => {
+                    let guard = options.formula_guard && needs_guard(rs, col, value);
+                    tsv_field(value, if guard { "'" } else { "" }, out)?;
+                }
+                None => tsv_field(&options.null_token, "", out)?,
             }
         }
         out.write_all(b"\n")?;
@@ -154,8 +259,10 @@ fn write_tsv(
     Ok(())
 }
 
-/// One TSV field: a tab or line break in the value would move or split the row, so it becomes a space.
-fn tsv_field(value: &str, out: &mut dyn Write) -> io::Result<()> {
+/// One TSV field, `prefix` first: a tab or line break in the value would move or split the row, so
+/// it becomes a space.
+fn tsv_field(value: &str, prefix: &str, out: &mut dyn Write) -> io::Result<()> {
+    out.write_all(prefix.as_bytes())?;
     let bytes = value.as_bytes();
     let mut start = 0;
     for (index, ch) in value.char_indices() {
@@ -168,10 +275,11 @@ fn tsv_field(value: &str, out: &mut dyn Write) -> io::Result<()> {
     out.write_all(&bytes[start..])
 }
 
-/// JSON: one array of objects, `[` … `]`, a `,` between the objects.
+/// JSON: one array of objects, `[` … `]`, a `,` between the objects; values are strings unless `typed`.
 fn write_json(
     rs: &ResultSet,
     rows: impl Iterator<Item = usize>,
+    typed: bool,
     out: &mut dyn Write,
 ) -> io::Result<()> {
     let keys = json_keys(rs);
@@ -188,6 +296,14 @@ fn write_json(
             serde_json::to_writer(&mut *out, key)?;
             out.write_all(b":")?;
             match rs.cell(row, col) {
+                Some(value)
+                    if typed && is_kind(rs, col, ValueKind::Number) && is_json_number(value) =>
+                {
+                    out.write_all(value.as_bytes())?;
+                }
+                Some(flag @ ("0" | "1")) if typed && is_kind(rs, col, ValueKind::Bit) => {
+                    out.write_all(if flag == "1" { b"true" } else { b"false" })?;
+                }
                 Some(value) => serde_json::to_writer(&mut *out, value)?,
                 None => out.write_all(b"null")?,
             }
@@ -273,11 +389,13 @@ fn markdown_cell(value: &str, out: &mut dyn Write) -> io::Result<()> {
     out.write_all(&bytes[start..])
 }
 
-/// INSERT: one statement per row, `table` as the caller names it, column names quoted.
+/// INSERT: one statement per row, `table` as the caller names it, column names quoted; values are
+/// `N'…'` strings unless `typed`.
 fn write_insert(
     rs: &ResultSet,
     rows: impl Iterator<Item = usize>,
     table: &str,
+    typed: bool,
     out: &mut dyn Write,
 ) -> io::Result<()> {
     let names: Vec<String> = rs
@@ -293,6 +411,9 @@ fn write_insert(
                 out.write_all(b", ")?;
             }
             match rs.cell(row, col) {
+                Some(value) if typed && is_bare_literal(rs, col, value) => {
+                    out.write_all(value.as_bytes())?;
+                }
                 Some(value) => {
                     out.write_all(b"N'")?;
                     write_replacing(value, out, '\'', b"''")?;
@@ -304,6 +425,17 @@ fn write_insert(
         out.write_all(b");\n")?;
     }
     Ok(())
+}
+
+/// Whether T-SQL takes `value` of column `col` without quotes: a number, a bit, a `0x…` binary.
+fn is_bare_literal(rs: &ResultSet, col: usize, value: &str) -> bool {
+    if is_kind(rs, col, ValueKind::Number) {
+        is_number(value)
+    } else if is_kind(rs, col, ValueKind::Bit) {
+        matches!(value, "0" | "1")
+    } else {
+        is_binary(rs, col) && is_hex_literal(value)
+    }
 }
 
 /// Writes `value` with every `target` replaced by `replacement`, without copying the value.
@@ -613,5 +745,164 @@ mod tests {
         let mut out = DiskFull { room: 3 };
         let error = export(&rs, None, None, Format::Csv, "[t]", &mut out).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Other);
+    }
+
+    fn typed_set(rows: &[&[Option<&str>]]) -> ResultSet {
+        let types = [
+            ("id", "int"),
+            ("price", "decimal"),
+            ("flag", "bit"),
+            ("blob", "varbinary"),
+            ("name", "nvarchar"),
+        ];
+        let columns = types
+            .iter()
+            .map(|&(name, type_name)| ColumnMeta {
+                name: name.to_owned(),
+                type_name: type_name.to_owned(),
+            })
+            .collect();
+        let mut rs = ResultSet::new(columns);
+        for row in rows {
+            for value in row.iter().copied() {
+                rs.push_cell(|text| match value {
+                    Some(value) => {
+                        text.push_str(value);
+                        true
+                    }
+                    None => false,
+                })
+                .unwrap();
+            }
+        }
+        rs
+    }
+
+    fn exported_with(rs: &ResultSet, format: Format, options: &ExportOptions) -> Vec<u8> {
+        let mut out = Vec::new();
+        export_with(rs, None, None, format, "[dbo].[t]", options, &mut out).unwrap();
+        out
+    }
+
+    // a NULL token tells NULL from an empty string in a spreadsheet; it is quoted like any field, and
+    // an empty cell stays empty, in both CSV and TSV.
+    #[test]
+    fn null_token_replaces_null_but_not_the_empty_string() {
+        let rs = result_set(&["a", "b"], &[&[None, Some("")], &[Some("x"), None]]);
+        let options = ExportOptions {
+            null_token: "\\N".to_owned(),
+            ..ExportOptions::default()
+        };
+        let csv = exported_with(&rs, Format::Csv, &options);
+        assert_eq!(csv, b"a,b\r\n\\N,\r\nx,\\N\r\n");
+        let tsv = exported_with(&rs, Format::Tsv, &options);
+        assert_eq!(tsv, b"a\tb\n\\N\t\nx\t\\N\n");
+        let comma = ExportOptions {
+            null_token: "n,a".to_owned(),
+            ..ExportOptions::default()
+        };
+        assert_eq!(
+            exported_with(&rs, Format::Csv, &comma),
+            b"a,b\r\n\"n,a\",\r\nx,\"n,a\"\r\n"
+        );
+    }
+
+    // without the BOM Excel reads UTF-8 as ANSI and mangles é and ✓: the three bytes come first in
+    // CSV and TSV, once, before the header, and never in JSON where they would be invalid.
+    #[test]
+    fn bom_leads_csv_and_tsv_only() {
+        let rs = result_set(&["é"], &[&[Some("✓")]]);
+        let options = ExportOptions {
+            bom: true,
+            ..ExportOptions::default()
+        };
+        assert!(exported_with(&rs, Format::Csv, &options).starts_with(b"\xEF\xBB\xBF\xC3\xA9\r\n"));
+        assert!(exported_with(&rs, Format::Tsv, &options).starts_with(b"\xEF\xBB\xBF\xC3\xA9\n"));
+        assert_eq!(exported_with(&rs, Format::Json, &options)[0], b'[');
+        assert!(!exported_with(&rs, Format::Csv, &ExportOptions::default()).starts_with(b"\xEF"));
+    }
+
+    // a text cell starting = + - @ is run as a formula by Excel (=HYPERLINK, =cmd|…): it gets a ' prefix,
+    // inside the quotes when the field needs them; a number in a numeric column (-5) is data and stays.
+    #[test]
+    fn formula_guard_prefixes_formula_cells_but_not_numbers() {
+        let rs = typed_set(&[&[
+            Some("-5"),
+            Some("+1.5"),
+            Some("1"),
+            Some("0x"),
+            Some("=1+1,\"x\""),
+        ]]);
+        let options = ExportOptions {
+            formula_guard: true,
+            ..ExportOptions::default()
+        };
+        assert_eq!(
+            exported_with(&rs, Format::Csv, &options),
+            b"id,price,flag,blob,name\r\n-5,+1.5,1,0x,\"'=1+1,\"\"x\"\"\"\r\n"
+        );
+        let text = result_set(&["a"], &[&[Some("@SUM(1)")], &[Some("-x")], &[Some("ok-")]]);
+        assert_eq!(
+            exported_with(&text, Format::Tsv, &options),
+            b"a\n'@SUM(1)\n'-x\nok-\n"
+        );
+        assert_eq!(
+            exported_with(&text, Format::Csv, &ExportOptions::default()),
+            b"a\r\n@SUM(1)\r\n-x\r\nok-\r\n"
+        );
+    }
+
+    // typed JSON: numbers and bits stop being strings, but only when the text is a valid JSON number
+    // (007 and +1 stay strings), binary stays its 0x… text, and NULL is still null.
+    #[test]
+    fn typed_json_writes_numbers_and_bits_bare() {
+        let rs = typed_set(&[
+            &[
+                Some("42"),
+                Some("12.50"),
+                Some("1"),
+                Some("0x0ABC"),
+                Some("x"),
+            ],
+            &[Some("007"), Some("+1"), Some("0"), None, None],
+        ]);
+        let typed = ExportOptions {
+            typed: true,
+            ..ExportOptions::default()
+        };
+        assert_eq!(
+            String::from_utf8(exported_with(&rs, Format::Json, &typed)).unwrap(),
+            r#"[{"id":42,"price":12.50,"flag":true,"blob":"0x0ABC","name":"x"},{"id":"007","price":"+1","flag":false,"blob":null,"name":null}]"#
+        );
+        assert!(
+            String::from_utf8(exported_with(&rs, Format::Json, &ExportOptions::default()))
+                .unwrap()
+                .starts_with(r#"[{"id":"42","price":"12.50","flag":"1""#)
+        );
+    }
+
+    // typed INSERT: numbers, bits and 0x… binary are bare literals, text stays N'…', and a value that
+    // only looks numeric in a text column, or a non-hex "binary", stays quoted instead of breaking the script.
+    #[test]
+    fn typed_insert_writes_numbers_and_binary_bare() {
+        let rs = typed_set(&[
+            &[
+                Some("42"),
+                Some("12.50"),
+                Some("1"),
+                Some("0x0ABC"),
+                Some("7"),
+            ],
+            &[Some("NaN"), Some("-3"), Some("0"), Some("0xZZ"), None],
+        ]);
+        let typed = ExportOptions {
+            typed: true,
+            ..ExportOptions::default()
+        };
+        let want = "INSERT INTO [dbo].[t] ([id], [price], [flag], [blob], [name]) VALUES ";
+        assert_eq!(
+            String::from_utf8(exported_with(&rs, Format::Insert, &typed)).unwrap(),
+            format!("{want}(42, 12.50, 1, 0x0ABC, N'7');\n{want}(N'NaN', -3, 0, N'0xZZ', NULL);\n")
+        );
     }
 }

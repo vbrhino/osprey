@@ -2,17 +2,12 @@
 
 use std::collections::HashMap;
 
-use crate::engine::Kind;
-use crate::es::protocol::EsCommand;
-use crate::kv::protocol::KvCommand;
 use crate::store::profiles::Profile;
-use crate::ui::explorer::ExplorerAction;
 use crate::ui::icons;
-use crate::ui::index_tree::IndexTreeAction;
-use crate::ui::key_tree::KeyTreeAction;
 use crate::ui::link::Link;
 use crate::ui::profiles::{grouped, profile_color};
 use crate::ui::theme;
+use crate::ui::tree::{TreeAsk, TreeCtx};
 use egui::collapsing_header::CollapsingState;
 
 /// Hint of the box that narrows the panel down to the profiles it names.
@@ -68,40 +63,12 @@ pub enum TreeAction {
     Duplicate(i64),
     /// Remove this profile.
     Delete(i64),
-    /// What the object tree of this profile's connection asked for.
-    Explorer {
-        /// The profile whose connection the object tree belongs to.
+    /// What the tree of this profile's connection asked for.
+    Tree {
+        /// The profile whose connection the tree belongs to.
         profile_id: i64,
         /// What its tree asked for.
-        action: ExplorerAction,
-    },
-    /// Show this key of this profile's Redis connection.
-    OpenKey {
-        /// The profile whose connection the key belongs to.
-        profile_id: i64,
-        /// The key to show.
-        key: String,
-    },
-    /// Show this index of this profile's Elasticsearch connection.
-    OpenIndex {
-        /// The profile whose connection the index belongs to.
-        profile_id: i64,
-        /// The index or alias to show.
-        index: String,
-    },
-    /// What the index tree of this profile's Elasticsearch connection asked its thread to do.
-    Es {
-        /// The profile whose connection the index tree belongs to.
-        profile_id: i64,
-        /// The command its thread should run.
-        command: EsCommand,
-    },
-    /// What the key tree of this profile's Redis connection asked its thread to do.
-    Kv {
-        /// The profile whose connection the key tree belongs to.
-        profile_id: i64,
-        /// The command its thread should run.
-        command: KvCommand,
+        ask: TreeAsk,
     },
 }
 
@@ -203,48 +170,21 @@ fn show_profile(
         };
         let width = ui.available_width();
         ui.allocate_ui(egui::vec2(width, TREE_HEIGHT), |ui| {
-            if link.kind() == Kind::Elastic {
-                actions.extend(link.indices.request().map(|command| TreeAction::Es {
-                    profile_id: id,
-                    command,
-                }));
-                let asked = link.indices.show(ui);
-                actions.extend(asked.into_iter().map(|action| match action {
-                    IndexTreeAction::Send(command) => TreeAction::Es {
-                        profile_id: id,
-                        command,
-                    },
-                    IndexTreeAction::Open(index) => TreeAction::OpenIndex {
-                        profile_id: id,
-                        index,
-                    },
-                }));
-                return;
-            }
-            if !link.kind().caps().catalog {
-                let asked = link.keys.show(ui);
-                actions.extend(asked.into_iter().map(|action| match action {
-                    KeyTreeAction::Send(command) => TreeAction::Kv {
-                        profile_id: id,
-                        command,
-                    },
-                    KeyTreeAction::Open(key) => TreeAction::OpenKey {
-                        profile_id: id,
-                        key,
-                    },
-                }));
-                return;
-            }
             let Link {
-                explorer,
+                tree,
                 favorites,
                 confirm_writes,
                 ..
             } = link;
-            let asked = explorer.show(ui, current_db(id).as_deref(), favorites, confirm_writes);
-            actions.extend(asked.into_iter().map(|action| TreeAction::Explorer {
+            let current = current_db(id);
+            let ctx = TreeCtx {
+                current_db: current.as_deref(),
+                favorites,
+                confirm_writes,
+            };
+            actions.extend(tree.show(ui, &ctx).into_iter().map(|ask| TreeAction::Tree {
                 profile_id: id,
-                action,
+                ask,
             }));
         });
     });
@@ -367,13 +307,12 @@ mod tests {
     use crate::db::protocol::Command;
     use crate::db::worker::WorkerHandle;
     use crate::store::profiles::{Environment, Kind};
-    use crate::ui::explorer::Explorer;
-    use crate::ui::index_tree::IndexTree;
-    use crate::ui::key_tree::KeyTree;
+    use crate::ui::explorer::ExplorerAction;
     use crate::ui::link::Backend;
     use crate::ui::link::HealthPoll;
     use crate::ui::profiles::environment_color;
     use crate::ui::session::Session;
+    use crate::ui::tree::Tree;
 
     /// A saved profile in `folder`, pointing at a server nobody is on.
     fn profile(id: i64, folder: &str, name: &str, environment: Environment) -> Profile {
@@ -411,9 +350,7 @@ mod tests {
                 cancel: Arc::new(AtomicBool::new(false)),
             }),
             session: Session::default(),
-            explorer: Explorer::new(),
-            keys: KeyTree::new(),
-            indices: IndexTree::new(),
+            tree: Tree::new(Kind::Mssql),
             favorites: BTreeMap::new(),
             confirm_writes: BTreeMap::new(),
             catalog: HashMap::new(),
@@ -422,6 +359,7 @@ mod tests {
             cancelling: false,
             health: None,
             health_poll: HealthPoll::default(),
+            session_set: Default::default(),
         }
     }
 
@@ -507,9 +445,9 @@ mod tests {
             self.actions
                 .iter()
                 .filter_map(|action| match action {
-                    TreeAction::Explorer {
+                    TreeAction::Tree {
                         profile_id,
-                        action: ExplorerAction::Send(Command::Explore { node, .. }),
+                        ask: TreeAsk::Objects(ExplorerAction::Send(Command::Explore { node, .. })),
                     } => Some((*profile_id, node.clone())),
                     _ => None,
                 })
@@ -732,7 +670,7 @@ mod tests {
     #[test]
     fn a_frame_without_a_press_asks_for_nothing() {
         let ctx = ctx_without_animation();
-        let profiles = [profile(1, "clients", "acerta", Environment::Acceptance)];
+        let profiles = [profile(1, "clients", "example", Environment::Acceptance)];
 
         let drawn = panel(&profiles, &mut [], &ctx);
         assert!(drawn.actions.is_empty());
@@ -743,15 +681,15 @@ mod tests {
     #[test]
     fn a_click_on_a_closed_profile_asks_to_connect_it() {
         let ctx = ctx_without_animation();
-        let profiles = [profile(1, "clients", "acerta", Environment::Production)];
+        let profiles = [profile(1, "clients", "example", Environment::Production)];
         let mut filter = String::new();
 
         let drawn = panel(&profiles, &mut [], &ctx);
-        let name = drawn.center("acerta");
+        let name = drawn.center("example");
         let drawn = frame(&profiles, &mut [], &mut filter, &ctx, click_at(name));
         assert_eq!(drawn.connects(), [1], "a click on the name");
 
-        let arrow = drawn.arrow_of(&ctx, "acerta");
+        let arrow = drawn.arrow_of(&ctx, "example");
         let drawn = frame(&profiles, &mut [], &mut filter, &ctx, click_at(arrow));
         assert_eq!(drawn.connects(), [1], "a click on the arrow");
         assert!(drawn.queries().is_empty(), "a single click opens no tab");
@@ -762,13 +700,13 @@ mod tests {
     #[test]
     fn a_click_on_an_open_profile_asks_for_nothing() {
         let ctx = ctx_without_animation();
-        let profiles = [profile(1, "clients", "acerta", Environment::Acceptance)];
+        let profiles = [profile(1, "clients", "example", Environment::Acceptance)];
         let mut links = [link(&profiles[0])];
         let mut filter = String::new();
 
         let drawn = panel(&profiles, &mut links, &ctx);
-        let name = drawn.center("acerta");
-        let arrow = drawn.arrow_of(&ctx, "acerta");
+        let name = drawn.center("example");
+        let arrow = drawn.arrow_of(&ctx, "example");
 
         let drawn = frame(&profiles, &mut links, &mut filter, &ctx, click_at(name));
         assert!(drawn.connects().is_empty(), "the name of an open profile");
@@ -783,12 +721,12 @@ mod tests {
     #[test]
     fn a_double_click_on_a_profile_asks_for_a_query_on_it() {
         let ctx = ctx_without_animation();
-        let profiles = [profile(1, "clients", "acerta", Environment::Acceptance)];
+        let profiles = [profile(1, "clients", "example", Environment::Acceptance)];
         let mut links = [link(&profiles[0])];
         let mut filter = String::new();
 
         let drawn = panel(&profiles, &mut links, &ctx);
-        let name = drawn.center("acerta");
+        let name = drawn.center("example");
         let drawn = frame(&profiles, &mut links, &mut filter, &ctx, click_at(name));
         assert!(drawn.queries().is_empty(), "the first click opens nothing");
 
@@ -845,7 +783,7 @@ mod tests {
     #[test]
     fn a_connection_that_arrives_opens_its_profile() {
         let ctx = ctx_without_animation();
-        let profiles = [profile(1, "clients", "acerta", Environment::Acceptance)];
+        let profiles = [profile(1, "clients", "example", Environment::Acceptance)];
         let mut filter = String::new();
 
         let drawn = panel(&profiles, &mut [], &ctx);
@@ -864,13 +802,13 @@ mod tests {
     #[test]
     fn a_branch_the_user_collapses_stays_collapsed() {
         let ctx = ctx_without_animation();
-        let profiles = [profile(1, "clients", "acerta", Environment::Acceptance)];
+        let profiles = [profile(1, "clients", "example", Environment::Acceptance)];
         let mut filter = String::new();
 
         panel(&profiles, &mut [], &ctx);
         let mut links = [link(&profiles[0])];
         let drawn = frame(&profiles, &mut links, &mut filter, &ctx, Vec::new());
-        let arrow = drawn.arrow_of(&ctx, "acerta");
+        let arrow = drawn.arrow_of(&ctx, "example");
 
         let drawn = frame(&profiles, &mut links, &mut filter, &ctx, click_at(arrow));
         assert!(drawn.connects().is_empty(), "collapsing connects nothing");
@@ -980,7 +918,7 @@ mod tests {
     #[test]
     fn a_folder_menu_asks_for_a_connection_in_that_folder() {
         let ctx = ctx_without_animation();
-        let profiles = [profile(1, "clients", "acerta", Environment::Acceptance)];
+        let profiles = [profile(1, "clients", "example", Environment::Acceptance)];
         let mut filter = String::new();
 
         let drawn = panel(&profiles, &mut [], &ctx);
@@ -1023,7 +961,7 @@ mod tests {
     #[test]
     fn the_folderless_menu_asks_for_a_connection_in_no_folder() {
         let ctx = ctx_without_animation();
-        let profiles = [profile(1, "", "acerta", Environment::Acceptance)];
+        let profiles = [profile(1, "", "example", Environment::Acceptance)];
         let mut filter = String::new();
 
         let drawn = panel(&profiles, &mut [], &ctx);
@@ -1051,7 +989,7 @@ mod tests {
     #[test]
     fn a_folder_hides_its_profiles_when_collapsed() {
         let ctx = ctx_without_animation();
-        let profiles = [profile(1, "clients", "acerta", Environment::Acceptance)];
+        let profiles = [profile(1, "clients", "example", Environment::Acceptance)];
         let mut filter = String::new();
 
         let drawn = panel(&profiles, &mut [], &ctx);
@@ -1059,13 +997,13 @@ mod tests {
 
         let drawn = frame(&profiles, &mut [], &mut filter, &ctx, click_at(header));
         assert!(
-            !drawn.texts().contains(&"acerta"),
+            !drawn.texts().contains(&"example"),
             "the header closed the folder: {:?}",
             drawn.texts()
         );
 
         let drawn = frame(&profiles, &mut [], &mut filter, &ctx, click_at(header));
-        assert!(drawn.texts().contains(&"acerta"), "and opened it again");
+        assert!(drawn.texts().contains(&"example"), "and opened it again");
     }
 
     // the box feeds the list below it: text typed into a filter the panel never reads leaves
@@ -1093,7 +1031,7 @@ mod tests {
     #[test]
     fn a_row_carries_its_colour_its_lock_and_its_plugs() {
         let ctx = ctx_without_animation();
-        let mut open = profile(1, "clients", "acerta", Environment::Production);
+        let mut open = profile(1, "clients", "example", Environment::Production);
         open.color = Some([0x12, 0x34, 0x56]);
         let mut writable = profile(2, "clients", "cache", Environment::Local);
         writable.cfg.read_only = false;
@@ -1136,11 +1074,11 @@ mod tests {
     #[test]
     fn a_profile_without_a_connection_shows_no_tree() {
         let ctx = ctx_without_animation();
-        let profiles = [profile(1, "clients", "acerta", Environment::Acceptance)];
+        let profiles = [profile(1, "clients", "example", Environment::Acceptance)];
         let mut filter = String::new();
 
         let drawn = panel(&profiles, &mut [], &ctx);
-        let arrow = drawn.arrow_of(&ctx, "acerta");
+        let arrow = drawn.arrow_of(&ctx, "example");
         let drawn = frame(&profiles, &mut [], &mut filter, &ctx, click_at(arrow));
         assert_eq!(drawn.connects(), [1]);
 

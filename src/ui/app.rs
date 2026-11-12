@@ -1,20 +1,23 @@
 //! The application window: the panes, the connections it keeps open, and the threads behind them.
 
 use std::collections::HashMap;
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::CreationContext;
 
 use crate::ai::runner::{self, AiCommand, AiHandle};
 use crate::conn::config::DbKey;
-use crate::db::catalog::{CatalogObject, Item, Node};
+use crate::db::catalog::{CatalogObject, Node};
 use crate::db::protocol::Event;
 use crate::db::worker::{self, WorkerHandle};
 use crate::es::worker::EsHandle;
 use crate::kv::worker::KvHandle;
+use crate::model::aggregate::Aggregate;
+use crate::model::export::ExportOptions;
 use crate::model::plan::parse_showplan;
 use crate::model::result::{CapacityError, ColumnMeta, ResultSet};
+use crate::sql::script_as::ScriptAs;
 use crate::store::ai::AiProvider;
 use crate::store::db::{Store, StoreError};
 use crate::store::favorites::TableRef;
@@ -22,11 +25,12 @@ use crate::store::profiles::Profile;
 use crate::store::secrets::{self, SecretError};
 use crate::store::tabs::SavedTab;
 use crate::ui::ai_panel::AiPanel;
+use crate::ui::details_view::Details;
 use crate::ui::editor::EditorAction;
 use crate::ui::explorer::select_top_sql;
 use crate::ui::grid::Selection;
 use crate::ui::history::HistoryPanel;
-use crate::ui::link::Link;
+use crate::ui::link::{Link, SessionSet};
 use crate::ui::palette::{Palette, PaletteAction};
 use crate::ui::password_prompt::PasswordPrompt;
 use crate::ui::profiles::ProfileForm;
@@ -35,6 +39,8 @@ use crate::ui::session::Status;
 use crate::ui::settings::Settings;
 use crate::ui::tabs::{Tab, Tabs};
 use crate::ui::theme;
+
+use view::{CONNECTIONS_PANEL, SIDE_PANEL};
 
 /// How long the app waits between two looks at the open tabs.
 const TABS_SAVED_AFTER: Duration = Duration::from_secs(30);
@@ -74,6 +80,8 @@ enum ResultsTab {
     Pinned(usize),
     /// The plans of the query the tab ran.
     Plan,
+    /// The details of the table or index the tab browses.
+    Details,
 }
 
 /// What the open run-gate question was asked for: a run, or the plan of a run that really happens.
@@ -141,6 +149,8 @@ pub struct App {
     history_error: Option<String>,
     /// Why the starred tables could not be read or changed.
     favorites_error: Option<String>,
+    /// The editor bar toggle that adds `"profile": true` to the searches of the next Elasticsearch runs.
+    profile_search: bool,
     /// Why the last switch of a connection to another database failed.
     use_error: Option<String>,
     /// Why the confirm-before-write setting of the current database could not be read or written.
@@ -164,13 +174,10 @@ pub struct App {
     deleting: Option<i64>,
     /// The filter box of the connections tree, kept by the app so it survives the frames.
     tree_filter: String,
-    /// The databases each open connection listed, for the selector in its bar.
-    databases: HashMap<i64, Vec<String>>,
-    /// The type each open Redis connection reported for its keys, as the key tree showed them: what
-    /// a click on a key turns into the command that shows that kind of key.
-    key_kinds: HashMap<i64, HashMap<String, String>>,
     /// The mapping types the app asked for to search an index tab.
     index_fields: search::IndexFields,
+    /// The details of the indices the app asked for, per connection.
+    index_details: index_details::IndexDetailsStore,
     /// Why the connection of a profile could not be opened, shown under its row in the tree.
     connect_error: HashMap<i64, String>,
     /// The query log of the connection the tab on screen belongs to.
@@ -199,18 +206,37 @@ pub struct App {
     settings_open: bool,
     /// Which half of the side panel is on screen.
     side: Side,
+    /// Whether the connections panel is folded away to its strip.
+    connections_folded: bool,
+    /// Whether the side panel is folded away to its strip.
+    side_folded: bool,
     /// The quick object search of Ctrl+P.
     palette: Palette,
+    /// Where the user's diagnostic scripts live: `<data dir>/diagnostics`; None reads only the
+    /// bundled ones.
+    diagnostics_dir: Option<std::path::PathBuf>,
     /// Char index in the buffer where a name from the search or an inserted AI block goes: the
     /// editor's cursor, as egui holds it for the buffer.
     insert_at: usize,
     /// The part of the buffer of the tab on screen its cursor selects: a range of characters, as
     /// egui held its cursor for the last frame the editor was drawn.
     editor_selection: Option<(usize, usize)>,
+    /// Id of the table details the app last asked for.
+    details_id: u64,
     /// Id of the definition the app last asked for; an answer under another id is stale.
     definition_id: u64,
+    /// The script the app last asked for under `definition_id`: which script, and the database it names.
+    script_request: Option<(ScriptAs, String)>,
     /// What the tab the last definition asked for is titled after.
     definition_title: Option<String>,
+    /// Id of the everywhere search the app last started.
+    search_id: u64,
+    /// The text the definition being asked for is opened at, from the everywhere search.
+    definition_find: Option<String>,
+    /// The connection the last everywhere search ran on: the one its hits are opened on.
+    search_profile: Option<i64>,
+    /// The everywhere search that is running, if any.
+    everywhere: Option<everywhere::Run>,
     /// Why the last definition was not shown: an object the catalog does not know, or the server
     /// refusing to read it.
     definition_error: Option<String>,
@@ -225,11 +251,26 @@ pub struct App {
     append_limit: usize,
     /// Why a plan of the tab on screen could not be read.
     plan_error: Option<String>,
+    /// The showplan documents behind the plans on screen, and the dialogs of the plan files.
+    plan_files: plan_file::PlanFiles,
+    /// The two plans set side by side in the results area, while a comparison is open.
+    plan_compare: Option<plan_compare::Compare>,
+    /// The window that compares the schemas of two databases.
+    schema_compare: crate::ui::schema_compare::SchemaCompare,
+    /// The prompt that explains a plan, shown until the user sends or drops it.
+    plan_prompt: Option<plan_ai::PlanPrompt>,
     /// The script the result sets of the tab on screen came from; an `INSERT` export names its
     /// table after it.
     query_sql: Option<String>,
     /// The cell the viewer shows, per slot of the tab on screen.
     cell: Vec<Option<Selection>>,
+    /// The far corner of the block selected from that cell, per slot of the tab on screen.
+    extent: Vec<Option<Selection>>,
+    /// The aggregate of the selected block the status line shows: what it was asked for and, once the
+    /// thread answers, what it found.
+    aggregate: Option<(aggregate::Asking, Option<Aggregate>)>,
+    aggregate_tx: Sender<aggregate::Answer>,
+    aggregate_rx: Receiver<aggregate::Answer>,
     /// The chip of a table tab's filter bar whose value box takes the keyboard: set by a header's
     /// `Filter on column`, spent by the next frame that draws the bar.
     filter_focus: Option<usize>,
@@ -251,8 +292,26 @@ pub struct App {
     /// Which set the row order of a tab belongs to: the tab that was sorted and the result tab it
     /// was sorted in. A tab keeps one order, so its other sets are drawn as they came.
     sorted_slot: Option<(u64, ResultsTab)>,
+    /// The local filter box of the results area, open or not. It belongs to the window, not to a tab:
+    /// its text filters whichever result set is on screen, and the box stays open as the user moves
+    /// between tabs.
+    filter_box: Option<filter::FilterBox>,
+    /// The filter the app waits on, the rows the last one kept, and the channel its thread reports
+    /// back on.
+    filtering: Option<filter::Asking>,
+    filtered: Option<filter::Answer>,
+    /// The filter the box asks for and when it first did, kept until the text has stood still, and
+    /// the flag that stops the thread of the filter it replaces.
+    filter_wait: Option<(filter::Asking, Instant)>,
+    filter_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    filter_tx: Sender<filter::Answer>,
+    filter_rx: Receiver<filter::Answer>,
+    /// How many filter answers the app took in.
+    filter_serial: u64,
     /// Where the app asks for the file an export writes to.
     dialog: export::Dialog,
+    /// The fidelity options the export menu sets, applied to every file written.
+    export_options: ExportOptions,
     /// Why a copy did not put the set on the clipboard.
     copy_error: Option<String>,
 }
@@ -270,6 +329,20 @@ impl App {
         Self::start(ctx, Some(store), None, keychain)
     }
 
+    /// The app on handles the caller spawns, with no thread, network or file of its own: what the
+    /// performance suite measures a frame of.
+    #[doc(hidden)]
+    pub fn with_spawners(
+        spawn_worker: Box<dyn FnMut() -> WorkerHandle>,
+        spawn_kv: Box<dyn FnMut() -> KvHandle>,
+        spawn_es: Box<dyn FnMut() -> EsHandle>,
+        ai: AiHandle,
+        store: Option<Store>,
+        keychain: Keychain,
+    ) -> Self {
+        Self::with_worker(spawn_worker, spawn_kv, spawn_es, ai, store, None, keychain)
+    }
+
     /// Installs the theme and starts the AI thread; every connection the app opens later gets its
     /// own thread, asking `ctx` for a repaint.
     fn start(
@@ -283,7 +356,7 @@ impl App {
         let kv_ctx = ctx.clone();
         let es_ctx = ctx.clone();
         let ai_ctx = ctx.clone();
-        Self::with_worker(
+        let mut app = Self::with_worker(
             Box::new(move || {
                 worker::spawn({
                     let ctx = worker_ctx.clone();
@@ -306,7 +379,9 @@ impl App {
             store,
             store_error,
             keychain,
-        )
+        );
+        app.diagnostics_dir = crate::diag::user_dir();
+        app
     }
 
     /// The app around the `ai` thread, on `store` and the reason it is not the file, spawning every
@@ -323,9 +398,18 @@ impl App {
     ) -> Self {
         let (export_tx, export_rx) = std::sync::mpsc::channel();
         let (sort_tx, sort_rx) = std::sync::mpsc::channel();
+        let (filter_tx, filter_rx) = std::sync::mpsc::channel();
+        let (aggregate_tx, aggregate_rx) = std::sync::mpsc::channel();
         let (mut tabs, tabs_error) = open_tabs(store.as_ref());
         let (ai_providers, ai_error) = open_ai_providers(store.as_ref());
         let saved_tabs = tabs.saved();
+        let folded = |name: &str| {
+            store
+                .as_ref()
+                .and_then(|store| store.panel_collapsed(name).ok())
+                .unwrap_or(false)
+        };
+        let (connections_folded, side_folded) = (folded(CONNECTIONS_PANEL), folded(SIDE_PANEL));
         let results_of = tabs.active().id;
         let mut app = Self {
             links: Vec::new(),
@@ -345,12 +429,12 @@ impl App {
             session_passwords: HashMap::new(),
             deleting: None,
             tree_filter: String::new(),
-            databases: HashMap::new(),
-            key_kinds: HashMap::new(),
             index_fields: search::IndexFields::default(),
+            index_details: index_details::IndexDetailsStore::default(),
             connect_error: HashMap::new(),
             history: HistoryPanel::new(),
             favorites_error: None,
+            profile_search: false,
             use_error: None,
             settings_error: None,
             tabs_error,
@@ -366,17 +450,30 @@ impl App {
             settings: Settings::new(ai_providers),
             settings_open: false,
             side: Side::default(),
+            connections_folded,
+            side_folded,
             palette: Palette::new(),
+            diagnostics_dir: None,
             insert_at: 0,
             editor_selection: None,
+            details_id: 0,
+            script_request: None,
             definition_id: 0,
             definition_title: None,
+            search_id: 0,
+            definition_find: None,
+            search_profile: None,
+            everywhere: None,
             definition_error: None,
             tab: ResultsTab::Set(0),
             results_of,
             widths: Vec::new(),
             append_limit: ARENA_LIMIT,
             plan_error: None,
+            plan_files: plan_file::PlanFiles::default(),
+            plan_compare: None,
+            schema_compare: Default::default(),
+            plan_prompt: None,
             query_sql: None,
             cell: Vec::new(),
             filter_focus: None,
@@ -390,7 +487,20 @@ impl App {
             sort_tx,
             sort_rx,
             sorted_slot: None,
+            filter_box: None,
+            filtering: None,
+            filtered: None,
+            filter_wait: None,
+            filter_cancel: std::sync::Arc::default(),
+            filter_tx,
+            filter_rx,
+            filter_serial: 0,
+            extent: Vec::new(),
+            aggregate: None,
+            aggregate_tx,
+            aggregate_rx,
             dialog: export::Dialog::default(),
+            export_options: ExportOptions::default(),
             copy_error: None,
         };
         app.reload_profiles();
@@ -407,16 +517,28 @@ impl App {
 
     /// Hands every event that arrived since the last frame to the link that sent it: the tree first,
     /// then the tab that ran its query and the state of its connection. Every link drains its own
-    /// channel, so the rows of a query on one connection are read while another runs its own.
+    /// channel, so the rows of a query on one connection are read while another runs its own. A
+    /// channel whose thread is gone ends its link after the events it still held.
     fn drain_events(&mut self) {
         let mut arrived: Vec<(i64, Event)> = Vec::new();
+        let mut stopped: Vec<i64> = Vec::new();
         for link in &self.links {
-            while let Ok(event) = link.events().try_recv() {
-                arrived.push((link_id(link), event));
+            loop {
+                match link.events().try_recv() {
+                    Ok(event) => arrived.push((link_id(link), event)),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        stopped.push(link_id(link));
+                        break;
+                    }
+                }
             }
         }
         for (profile_id, event) in arrived {
             self.apply_event(profile_id, event);
+        }
+        for profile_id in stopped {
+            self.channel_closed(profile_id);
         }
     }
 
@@ -425,6 +547,10 @@ impl App {
         if self.link_index(profile_id).is_none() {
             return;
         }
+        let event = self.explain_failure(profile_id, event);
+        let Some(event) = self.index_details.apply(profile_id, event) else {
+            return;
+        };
         // A connection that names itself is only ready to run once its session has taken that
         // answer, which happens below: the DB thread sends `Connected` and `ContextChanged` in one
         // go, so the run waiting for this connection is asked for after the session moved.
@@ -440,12 +566,8 @@ impl App {
             } => {
                 if self
                     .link_mut(profile_id)
-                    .is_some_and(|link| link.explorer.apply(&event))
+                    .is_some_and(|link| link.tree.apply(&event))
                 {
-                    self.databases.insert(
-                        profile_id,
-                        items.iter().map(|item| item.name.clone()).collect(),
-                    );
                     self.show_confirm_writes_of(profile_id, items);
                     return;
                 }
@@ -453,7 +575,7 @@ impl App {
             Event::Explored { .. } | Event::ExploreFailed { .. } => {
                 if self
                     .link_mut(profile_id)
-                    .is_some_and(|link| link.explorer.apply(&event))
+                    .is_some_and(|link| link.tree.apply(&event))
                 {
                     return;
                 }
@@ -483,6 +605,64 @@ impl App {
                 }
                 return;
             }
+            Event::Schema {
+                request_id,
+                objects,
+            } => {
+                self.schema_compare.file(request_id, Ok(objects));
+                return;
+            }
+            Event::SchemaFailed {
+                request_id,
+                message,
+            } => {
+                self.schema_compare.file(request_id, Err(message));
+                return;
+            }
+            Event::SearchHits {
+                request_id,
+                database,
+                hits,
+            } => {
+                self.search_answered(profile_id, request_id, database, Ok(hits));
+                return;
+            }
+            Event::SearchFailed {
+                request_id,
+                database,
+                message,
+            } => {
+                self.search_answered(profile_id, request_id, database, Err(message));
+                return;
+            }
+            Event::ScriptSubject {
+                request_id,
+                subject,
+            } => {
+                self.show_script(profile_id, request_id, Ok(*subject));
+                return;
+            }
+            Event::ScriptSubjectFailed {
+                request_id,
+                message,
+            } => {
+                self.show_script(profile_id, request_id, Err(message));
+                return;
+            }
+            Event::TableDetails {
+                request_id,
+                details,
+            } => {
+                self.file_details(request_id, Details::Ready(details));
+                return;
+            }
+            Event::TableDetailsFailed {
+                request_id,
+                message,
+            } => {
+                self.file_details(request_id, Details::Failed(message));
+                return;
+            }
             // A result set belongs to the tab that ran the query: it opens there whichever tab the
             // user is looking at, and a tab the user closed drops it.
             Event::ResultStarted {
@@ -503,7 +683,7 @@ impl App {
             }
             // The plans belong to the tab that asked for them: one of a query the user replaced
             // would take the results of the tab now on screen.
-            Event::Plan { query_id, ref xml } => {
+            Event::Plan { query_id, xml } => {
                 self.show_plans(profile_id, query_id, xml);
                 return;
             }
@@ -523,13 +703,11 @@ impl App {
                 }
                 self.retire_run_state(profile_id);
                 if let Some(link) = self.link_mut(profile_id) {
-                    link.explorer.reset();
-                    link.keys.reset();
-                    link.indices.reset();
+                    link.session_set = SessionSet::default();
+                    link.tree.reset();
                 }
-                self.databases.remove(&profile_id);
-                self.key_kinds.remove(&profile_id);
                 self.index_fields.forget(profile_id);
+                self.index_details.forget(profile_id);
                 self.request_databases(profile_id);
             }
             Event::Disconnected => {
@@ -593,16 +771,18 @@ impl App {
                 query_id,
                 ref message,
             } => {
+                // A cancel drops the socket and opens a fresh server session: its options are gone.
+                if let Some(link) = self.link_mut(profile_id)
+                    && link.cancelling
+                {
+                    link.session_set = SessionSet::default();
+                }
                 self.finish_tab(profile_id, query_id, Status::Failed(message.clone()));
             }
-            // A scan answer belongs to the key tree of its own connection; the kinds a scan
-            // carries are what a click on a key turns into the command for that kind of key.
+            // A scan answer belongs to the key tree of its own connection.
             Event::KeysScanned { .. } | Event::ScanFailed { .. } => {
-                if let Event::KeysScanned { keys, .. } = &event {
-                    self.note_key_kinds(profile_id, keys);
-                }
                 if let Some(link) = self.link_mut(profile_id) {
-                    link.keys.apply(&event);
+                    link.tree.apply(&event);
                 }
                 return;
             }
@@ -610,7 +790,7 @@ impl App {
             Event::EsListed { .. } | Event::EsListFailed { .. } => {
                 self.index_fields.apply(profile_id, &event);
                 if let Some(link) = self.link_mut(profile_id) {
-                    link.indices.apply(&event);
+                    link.tree.apply(&event);
                 }
                 return;
             }
@@ -630,15 +810,6 @@ impl App {
         }
         if names_itself {
             self.run_pending();
-        }
-    }
-
-    /// Files the type of every key a scan answer brought back under the connection it was read
-    /// from, so a click on one of those keys can ask for it the way its kind is read.
-    fn note_key_kinds(&mut self, profile_id: i64, keys: &[Item]) {
-        let kinds = self.key_kinds.entry(profile_id).or_default();
-        for key in keys {
-            kinds.insert(key.name.clone(), key.detail.clone());
         }
     }
 
@@ -732,7 +903,7 @@ impl App {
     /// Files the plans a query reported in the tab that asked for them: every showplan document
     /// through the parser, one entry per statement. The first document the parser refuses says so
     /// in the status line, and the plans that did parse stay on screen.
-    fn show_plans(&mut self, profile_id: i64, query_id: u64, xml: &[String]) {
+    fn show_plans(&mut self, profile_id: i64, query_id: u64, xml: Vec<String>) {
         let active = self.tabs.active().id;
         let Some(tab) = self.tabs.running(profile_id, query_id) else {
             return;
@@ -740,7 +911,7 @@ impl App {
         let on_screen = tab.id == active;
         let mut parsed = Vec::new();
         let mut refused: Option<String> = None;
-        for document in xml {
+        for document in &xml {
             match parse_showplan(document) {
                 Ok(plans) => parsed.extend(plans),
                 Err(message) => {
@@ -751,6 +922,9 @@ impl App {
             }
         }
         tab.plans = parsed;
+        let id = tab.id;
+        self.plan_files
+            .keep(id, xml.into_iter().map(String::into_bytes).collect());
         if !on_screen {
             return;
         }
@@ -799,17 +973,28 @@ impl App {
         self.active_link().map_or(0, |link| link.session.query_id)
     }
 
-    /// The search of the current frame: Ctrl+P opens it over the objects of the database the tab on
+    /// The search of the current frame: Cmd/Ctrl+P opens it over the objects of the database the tab on
     /// screen runs its queries in, and what it chose is carried out. A tab of an engine the search
-    /// does not cover has no objects to search, so its Ctrl+P asks for nothing.
+    /// does not cover has no objects to search, so its Cmd/Ctrl+P asks for nothing.
     pub(super) fn show_search(&mut self, ui: &egui::Ui) {
         self.sync_active_tab();
         if !self.tab_caps().palette {
             return;
         }
         let ctx = ui.ctx();
-        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::P)) {
+        if ctx.input_mut(|input| {
+            input.consume_key(
+                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                egui::Key::F,
+            )
+        }) {
+            self.cancel_everywhere();
+            self.palette.open_everywhere();
+        } else if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::P)) {
+            self.cancel_everywhere();
             self.palette.open();
+            let titles = self.diagnostic_titles();
+            self.palette.set_diagnostics(titles);
         }
         let chosen = self
             .palette
@@ -839,7 +1024,26 @@ impl App {
                     self.request_definition(profile_id, &database, &schema, &name);
                 }
             }
+            PaletteAction::Search {
+                term,
+                all_databases,
+            } => self.start_everywhere(&term, all_databases),
+            PaletteAction::CancelSearch => self.cancel_everywhere(),
+            PaletteAction::OpenHit {
+                database,
+                schema,
+                name,
+                term,
+            } => {
+                let Some(profile_id) = self.search_profile else {
+                    return;
+                };
+                self.cancel_everywhere();
+                self.request_definition(profile_id, &database, &schema, &name);
+                self.definition_find = Some(term);
+            }
             PaletteAction::InsertName(name) => self.insert_at_cursor(&name),
+            PaletteAction::Diagnostic(title) => self.open_diagnostic(&title),
         }
     }
 }
@@ -922,7 +1126,7 @@ fn set_of(tab: &Tab, slot: ResultsTab) -> Option<&ResultSet> {
     match slot {
         ResultsTab::Set(index) => tab.sets.get(index),
         ResultsTab::Pinned(index) => tab.pinned.get(index).map(|(_, set)| set),
-        ResultsTab::Plan => None,
+        ResultsTab::Plan | ResultsTab::Details => None,
     }
 }
 
@@ -933,7 +1137,7 @@ fn slot_index(tab: &Tab, slot: ResultsTab) -> usize {
     match slot {
         ResultsTab::Set(index) => index,
         ResultsTab::Pinned(index) => tab.sets.len() + index,
-        ResultsTab::Plan => 0,
+        ResultsTab::Plan | ResultsTab::Details => 0,
     }
 }
 
@@ -1010,9 +1214,14 @@ impl eframe::App for App {
         self.drain_ai_events();
         self.drain_exports();
         self.drain_sorts();
+        self.drain_filters();
+        self.drain_aggregates();
         self.save_tabs_when_due();
         self.tick_health(ui.ctx());
 
+        self.open_dropped_plans(ui.ctx());
+        self.forget_closed_plans();
+        egui::Panel::top("menu").show(ui, |ui| self.show_menu(ui));
         egui::Panel::top("connection").show(ui, |ui| self.show_connection(ui));
         egui::Panel::bottom("status").show(ui, |ui| self.show_status(ui));
         self.show_cell_viewer(ui);
@@ -1035,6 +1244,8 @@ impl eframe::App for App {
         }
         self.show_confirm(ui);
         self.show_settings(ui);
+        self.show_schema_compare(ui.ctx());
+        self.show_plan_prompt(ui.ctx());
         self.show_profile_form(ui.ctx());
         self.show_delete_question(ui.ctx());
         self.show_password_prompt(ui.ctx());
@@ -1050,12 +1261,23 @@ impl eframe::App for App {
     }
 }
 
+mod aggregate;
 mod ai;
 mod connection;
+mod details;
+mod diag;
+mod everywhere;
 mod export;
+mod filter;
+mod follow;
 mod health;
+mod index_details;
 mod panels;
+mod plan_ai;
+mod plan_compare;
+mod plan_file;
 mod run;
+mod schema_compare;
 mod search;
 mod sort;
 mod view;

@@ -78,8 +78,9 @@ impl App {
     pub(super) fn ask_index_fields(&mut self, profile_id: i64, index: &str) {
         let key = (profile_id, index.to_owned());
         let in_tree = self
-            .link(profile_id)
-            .is_some_and(|link| link.indices.fields(index).is_some());
+            .link_mut(profile_id)
+            .and_then(|link| link.tree.indices_mut())
+            .is_some_and(|indices| indices.fields(index).is_some());
         if in_tree
             || self.index_fields.types.contains_key(&key)
             || self.index_fields.asked.contains_key(&key)
@@ -102,13 +103,14 @@ impl App {
     /// the app's own; empty while neither answered or for a tab that is not an index tab.
     fn active_types(&mut self) -> BTreeMap<String, String> {
         let tab = self.tabs.active();
-        let (Some(profile_id), Some(query)) = (tab.profile_id, tab.index.as_ref()) else {
+        let (Some(profile_id), Some(query)) = (tab.profile_id, tab.index()) else {
             return BTreeMap::new();
         };
         let index = query.index.clone();
         if let Some(fields) = self
-            .link(profile_id)
-            .and_then(|link| link.indices.fields(&index))
+            .link_mut(profile_id)
+            .and_then(|link| link.tree.indices_mut())
+            .and_then(|indices| indices.fields(&index))
         {
             return fields
                 .iter()
@@ -132,7 +134,7 @@ impl App {
     /// [`App::run_index_query`]; false when there was nothing to run or the translator refused.
     fn try_run_index_query(&mut self) -> bool {
         let types = self.active_types();
-        let Some(query) = self.tabs.active().index.as_ref() else {
+        let Some(query) = self.tabs.active().index() else {
             return false;
         };
         match query.console(&types) {
@@ -152,7 +154,7 @@ impl App {
 
     /// Runs what the bar of the tab on screen stands for: its index search or its table query.
     pub(super) fn run_tab_query(&mut self) {
-        if self.tabs.active().index.is_some() {
+        if self.tabs.active().index().is_some() {
             self.run_index_query();
         } else {
             self.run_table_query();
@@ -162,13 +164,13 @@ impl App {
     /// A header click on an index tab: the server orders on `field` (ascending, descending, off)
     /// and the tab runs again. An order the server cannot sort on says so and is not kept.
     pub(super) fn sort_index_tab(&mut self, field: &str) {
-        let Some(query) = self.tabs.active().index.as_mut() else {
+        let Some(query) = self.tabs.active().index_mut() else {
             return;
         };
         let previous = query.order.clone();
         query.cycle_order(field);
         if !self.try_run_index_query()
-            && let Some(query) = self.tabs.active().index.as_mut()
+            && let Some(query) = self.tabs.active().index_mut()
         {
             query.order = previous;
         }
@@ -216,7 +218,7 @@ impl App {
         chip_of: impl FnOnce(&str) -> Filter,
     ) -> Option<usize> {
         let types = self.active_types();
-        let query = self.tabs.active().index.as_mut()?;
+        let query = self.tabs.active().index_mut()?;
         query
             .filters
             .push(chip_of(types.get(field).map_or("", String::as_str)));

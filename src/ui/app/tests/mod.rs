@@ -6,11 +6,12 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::ai::{AI_THREAD_STOPPED, LOCAL_ONLY, PROVIDER_GONE};
-use super::connection::PASSWORD_NOT_TOUCHED;
+use super::connection::{PASSWORD_NOT_TOUCHED, THREAD_STOPPED};
 use super::panels::HISTORY_LIMIT;
 use super::view::{
-    AI_TAB, CANCEL, CANCELLING, CONNECTIONS_WIDTH, HISTORY_TAB, OVERRIDE, PLAN_TAB, READ_ONLY,
-    SETTINGS, SIDE_WIDTH, status_text,
+    AI_TAB, CANCEL, CANCELLING, CONNECTIONS_PANEL, CONNECTIONS_WIDTH, HIDE_CONNECTIONS, HIDE_SIDE,
+    HISTORY_TAB, OVERRIDE, PLAN_TAB, READ_ONLY, SETTINGS, SHOW_CONNECTIONS, SHOW_SIDE, SIDE_PANEL,
+    SIDE_WIDTH, status_text,
 };
 use super::*;
 use crate::ai::runner::{AiCommand, AiEvent, AiHandle};
@@ -28,16 +29,18 @@ use crate::store::profiles::Profile;
 use crate::store::profiles::{Environment, Kind};
 use crate::ui::ai_panel::AiAction;
 use crate::ui::conn_tree::TreeAction;
-use crate::ui::explorer::{Explorer, ExplorerAction};
+use crate::ui::explorer::ExplorerAction;
 use crate::ui::history::HistoryAction;
 use crate::ui::icons;
-use crate::ui::index_tree::IndexTree;
-use crate::ui::key_tree::KeyTree;
+use crate::ui::index_tree::IndexTreeAction;
+use crate::ui::key_tree::KeyTreeAction;
 use crate::ui::link::{Backend, HealthPoll};
 use crate::ui::profiles::{environment_color, profile_color};
 use crate::ui::run_gate::ConfirmKind;
 use crate::ui::session::{Session, Status};
 use crate::ui::settings::SettingsAction;
+use crate::ui::tree::Tree;
+use crate::ui::tree::TreeAsk;
 
 /// How wide a character is taken to be while sampling; the grid only has to agree with itself.
 const CHAR_WIDTH: f32 = 8.0;
@@ -422,9 +425,7 @@ fn new_link(handle: WorkerHandle, profile: Profile) -> Link {
         profile,
         backend: Backend::Sql(handle),
         session: Session::default(),
-        explorer: Explorer::new(),
-        keys: KeyTree::new(),
-        indices: IndexTree::new(),
+        tree: Tree::new(Kind::Mssql),
         favorites: BTreeMap::new(),
         confirm_writes: BTreeMap::new(),
         catalog: HashMap::new(),
@@ -433,6 +434,7 @@ fn new_link(handle: WorkerHandle, profile: Profile) -> Link {
         cancelling: false,
         health: None,
         health_poll: HealthPoll::default(),
+        session_set: Default::default(),
     }
 }
 
@@ -900,19 +902,26 @@ fn rects(pane: impl FnMut(&mut egui::Ui)) -> Vec<egui::epaint::RectShape> {
 }
 
 mod accessibility;
+mod aggregate;
 mod ai;
 mod catalog;
 mod connection;
+mod details;
+mod diag;
 mod env;
 mod es;
 mod export;
+mod filter;
+mod follow;
 mod gate;
 mod health;
 mod index_tabs;
+mod layout;
 mod panels;
 mod plan;
 mod redis;
 mod run;
+mod schema_compare;
 mod sort;
 mod table_tabs;
 mod tabs;

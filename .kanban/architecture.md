@@ -56,6 +56,7 @@ API source of truth is the vendored source, not memory:
 - Exports run on a short-lived thread with a clone of the result set; the UI shows "exporting…".
 - The UI never awaits a server; it drains `try_recv()` each frame.
 - One client, one command at a time: an `Explore` sent during a long query waits in the channel behind it.
+- A second (reading) connection serves explorer, definition, catalog and health reads, so session options (`ROWCOUNT`, `SHOWPLAN_*`, `TEXTSIZE`) of the main connection cannot bend them; it follows the main connection's database with `USE`.
 - Store and keychain calls run on the UI thread, only on discrete user actions (connect, save, run, star,
   filter change), never per frame. Lists they return are cached in the UI state.
 - Cancel / timeouts are deferred (tiberius has no attention signal).

@@ -16,12 +16,11 @@ use crate::es::protocol::{EsCommand, EsConfig};
 use crate::es::worker::EsHandle;
 use crate::kv::protocol::{KvCommand, KvConfig};
 use crate::kv::worker::KvHandle;
+use crate::sql::lex::{TokenKind, tokenize};
 use crate::store::favorites::TableRef;
 use crate::store::profiles::Profile;
-use crate::ui::explorer::Explorer;
-use crate::ui::index_tree::IndexTree;
-use crate::ui::key_tree::KeyTree;
 use crate::ui::session::Session;
+use crate::ui::tree::Tree;
 
 /// The thread an open connection runs on.
 pub enum Backend {
@@ -180,12 +179,8 @@ pub struct Link {
     pub backend: Backend,
     /// State of the connection and the query it last started.
     pub session: Session,
-    /// The object tree of the connected server.
-    pub explorer: Explorer,
-    /// The key tree of the connected Redis server.
-    pub keys: KeyTree,
-    /// The index tree of the connected Elasticsearch server.
-    pub indices: IndexTree,
+    /// The tree of the connected server, of the kind its engine browses in.
+    pub tree: Tree,
     /// Starred tables by database, as the store holds them for this server.
     pub favorites: BTreeMap<String, Vec<TableRef>>,
     /// Confirm-before-write per database of the connected server; unset means off.
@@ -203,6 +198,55 @@ pub struct Link {
     pub health: Option<Health>,
     /// The polling state of `health`.
     pub health_poll: HealthPoll,
+    /// The session options the user's scripts left on, which bend what the editor's queries return.
+    pub session_set: SessionSet,
+}
+
+/// The session options that change what a query returns, as far as the scripts sent on one
+/// connection set them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionSet {
+    rowcount: Option<String>,
+    showplan: Option<String>,
+}
+
+impl SessionSet {
+    /// Follows every `SET ROWCOUNT n` and `SET SHOWPLAN_… ON|OFF` of `sql`, in order.
+    pub fn apply(&mut self, sql: &str) {
+        let Ok(tokens) = tokenize(sql) else {
+            return;
+        };
+        for window in tokens.windows(3) {
+            let [set, option, value] = window else {
+                continue;
+            };
+            if !set.text.eq_ignore_ascii_case("SET") {
+                continue;
+            }
+            let option = option.text.to_uppercase();
+            if option == "ROWCOUNT" && value.kind == TokenKind::Number {
+                let off = value.text.parse::<u64>().is_ok_and(|rows| rows == 0);
+                self.rowcount = (!off).then(|| value.text.to_owned());
+            } else if option.starts_with("SHOWPLAN_") && value.kind == TokenKind::Word {
+                let on = value.text.eq_ignore_ascii_case("ON");
+                self.showplan = on.then_some(option);
+            }
+        }
+    }
+
+    /// The words of the status-bar chip; `None` while both options are at their defaults.
+    pub fn chip(&self) -> Option<String> {
+        let parts: Vec<String> = [
+            self.rowcount
+                .as_ref()
+                .map(|rows| format!("ROWCOUNT {rows}")),
+            self.showplan.clone(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    }
 }
 
 impl Link {
@@ -220,5 +264,56 @@ impl Link {
     /// that engine's caps, every engine-specific command is picked from this.
     pub fn kind(&self) -> Kind {
         self.backend.kind()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SessionSet;
+
+    // The chip must follow the last SET of each option: one that stays after `ROWCOUNT 0` or
+    // `SHOWPLAN_XML OFF` tells the user a limit is on that is not.
+    #[test]
+    fn the_chip_follows_the_last_set_of_each_option() {
+        let mut set = SessionSet::default();
+        assert_eq!(set.chip(), None);
+
+        set.apply("select 1; set rowcount 2\nSET SHOWPLAN_XML ON");
+        assert_eq!(set.chip().as_deref(), Some("ROWCOUNT 2 · SHOWPLAN_XML"));
+
+        set.apply("SET ROWCOUNT 0");
+        assert_eq!(set.chip().as_deref(), Some("SHOWPLAN_XML"));
+
+        set.apply("SET SHOWPLAN_XML OFF");
+        assert_eq!(set.chip(), None);
+    }
+
+    // SHOWPLAN_TEXT and _ALL bend a read like _XML does; a chip blind to them lets the editor look dead.
+    #[test]
+    fn every_showplan_flavour_shows() {
+        for option in ["SHOWPLAN_TEXT", "SHOWPLAN_ALL"] {
+            let mut set = SessionSet::default();
+            set.apply(&format!("SET {option} ON"));
+            assert_eq!(set.chip().as_deref(), Some(option));
+        }
+    }
+
+    // A SET in a comment or string, or in a script the lexer refuses, did not run: the chip must not
+    // claim it.
+    #[test]
+    fn a_set_that_did_not_run_leaves_the_chip_alone() {
+        let mut set = SessionSet::default();
+        set.apply("-- SET ROWCOUNT 2\nSELECT 'SET ROWCOUNT 3'");
+        set.apply("SET ROWCOUNT 4 SELECT 'open");
+        assert_eq!(set.chip(), None);
+    }
+
+    // `SET ROWCOUNT 0` among other statements of one script still lifts the limit.
+    #[test]
+    fn a_rowcount_reset_inside_a_longer_script_clears_the_chip() {
+        let mut set = SessionSet::default();
+        set.apply("SET ROWCOUNT 5");
+        set.apply("SELECT 1;\nSET ROWCOUNT 0;\nSELECT 2");
+        assert_eq!(set.chip(), None);
     }
 }

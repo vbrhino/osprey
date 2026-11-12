@@ -1,5 +1,70 @@
 use super::*;
 
+// a lost connection reopens inside the next run, which says `Connected` ahead of its rows: a UI that
+// ended the running tab on it loses the rows, and one that kept its tree lists what the dropped
+// session had loaded.
+#[test]
+fn a_connection_reopened_inside_a_run_reloads_the_tree_and_keeps_the_run() {
+    let (mut app, workers) = app_on_test_workers();
+    let (sent, events) = connect(
+        &mut app,
+        &workers,
+        stored_profile(Environment::Test, false),
+        "master",
+    );
+    sent.try_iter().for_each(drop);
+    app.run("SELECT 1".to_owned());
+    let query_id = sent
+        .try_iter()
+        .find_map(|command| match command {
+            Command::Execute { query_id, .. } => Some(query_id),
+            _ => None,
+        })
+        .expect("the run goes out");
+
+    for event in [
+        Event::Connected {
+            server: SERVER.to_owned(),
+        },
+        Event::ContextChanged(test_key("master")),
+        Event::ResultStarted {
+            query_id,
+            set_index: 0,
+            columns: columns(1),
+        },
+        Event::Rows {
+            query_id,
+            set_index: 0,
+            rows: chunk(1, 1, "1"),
+        },
+        Event::QueryDone {
+            query_id,
+            elapsed: Duration::ZERO,
+            total_rows: 1,
+        },
+    ] {
+        events.send(event).unwrap();
+    }
+    app.drain_events();
+
+    assert!(
+        sent.try_iter().any(|command| matches!(
+            command,
+            Command::Explore {
+                node: Node::Databases,
+                ..
+            }
+        )),
+        "the tree asks the reopened connection for its databases"
+    );
+    let done = Status::Done {
+        rows: 1,
+        elapsed: Duration::ZERO,
+    };
+    assert_eq!(link(&app).session.status, done);
+    assert_eq!(app.tabs.active().status, done, "the tab keeps its run");
+}
+
 // a query asked for on a profile that is not open has to run on that profile: a tab bound to no
 // connection, or to the one that was on screen, puts its rows somewhere else.
 #[test]
@@ -262,13 +327,13 @@ fn a_table_opened_in_a_tree_runs_on_the_connection_it_hangs_under() {
     );
     app.tabs.select(0);
 
-    app.apply_tree_action(TreeAction::Explorer {
+    app.apply_tree_action(TreeAction::Tree {
         profile_id: 88,
-        action: ExplorerAction::OpenTable {
+        ask: TreeAsk::Objects(ExplorerAction::OpenTable {
             database: "shop".to_owned(),
             schema: "dbo".to_owned(),
             name: "orders".to_owned(),
-        },
+        }),
     });
 
     assert_eq!(
@@ -347,7 +412,7 @@ fn ctrl_t_opens_a_tab_bound_to_the_connection_of_the_tab_it_comes_from() {
             physical_key: None,
             pressed: true,
             repeat: false,
-            modifiers: egui::Modifiers::CTRL,
+            modifiers: egui::Modifiers::COMMAND,
         }],
     );
 
@@ -378,14 +443,14 @@ fn expanding_a_node_asks_the_connection_its_tree_hangs_under() {
     );
     app.tabs.select(0);
 
-    app.apply_tree_action(TreeAction::Explorer {
+    app.apply_tree_action(TreeAction::Tree {
         profile_id: 91,
-        action: ExplorerAction::Send(Command::Explore {
+        ask: TreeAsk::Objects(ExplorerAction::Send(Command::Explore {
             request_id: 7,
             node: Node::Schemas {
                 database: "reporting".to_owned(),
             },
-        }),
+        })),
     });
 
     let asked = |sent: &Receiver<Command>| {
@@ -425,9 +490,9 @@ fn a_select_from_a_tree_is_typed_into_a_tab_of_that_connection() {
     );
     let sql = "SELECT TOP (1000) * FROM [shop].[dbo].[orders]";
 
-    app.apply_tree_action(TreeAction::Explorer {
+    app.apply_tree_action(TreeAction::Tree {
         profile_id: 92,
-        action: ExplorerAction::InsertSql(sql.to_owned()),
+        ask: TreeAsk::Objects(ExplorerAction::InsertSql(sql.to_owned())),
     });
 
     assert_eq!(
@@ -456,13 +521,13 @@ fn a_definition_answer_opens_a_tab_of_the_connection_it_was_asked_for() {
         "reporting",
     );
 
-    app.apply_tree_action(TreeAction::Explorer {
+    app.apply_tree_action(TreeAction::Tree {
         profile_id: 94,
-        action: ExplorerAction::ScriptDefinition {
+        ask: TreeAsk::Objects(ExplorerAction::ScriptDefinition {
             database: "shop".to_owned(),
             schema: "dbo".to_owned(),
             name: "orders".to_owned(),
-        },
+        }),
     });
     let request_id = sent_shop
         .try_iter()
@@ -596,15 +661,15 @@ fn a_star_clicked_in_a_tree_belongs_to_that_connection() {
     );
     app.tabs.select(0);
 
-    app.apply_tree_action(TreeAction::Explorer {
+    app.apply_tree_action(TreeAction::Tree {
         profile_id: 101,
-        action: ExplorerAction::ToggleFavorite {
+        ask: TreeAsk::Objects(ExplorerAction::ToggleFavorite {
             database: "reporting".to_owned(),
             table: TableRef {
                 schema: "dbo".to_owned(),
                 name: "orders".to_owned(),
             },
-        },
+        }),
     });
 
     let starred = |app: &App, profile_id: i64| {
@@ -640,12 +705,12 @@ fn the_confirm_writes_switch_of_a_tree_belongs_to_that_connection() {
     );
     app.tabs.select(0);
 
-    app.apply_tree_action(TreeAction::Explorer {
+    app.apply_tree_action(TreeAction::Tree {
         profile_id: 103,
-        action: ExplorerAction::SetConfirmWrites {
+        ask: TreeAsk::Objects(ExplorerAction::SetConfirmWrites {
             database: "reporting".to_owned(),
             on: true,
-        },
+        }),
     });
 
     let confirmed = |app: &App, profile_id: i64| {

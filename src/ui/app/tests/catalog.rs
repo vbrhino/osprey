@@ -1,6 +1,7 @@
 use super::*;
-use crate::db::catalog::ObjectKind;
+use crate::db::catalog::{MatchIn, ObjectKind, SearchHit};
 use crate::ui::icons;
+use crate::ui::palette::PaletteAction;
 
 /// A stored procedure of the catalog, which has no columns.
 fn procedure(schema: &str, name: &str) -> CatalogObject {
@@ -25,7 +26,7 @@ fn key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
 
 /// Ctrl+P, the shortcut that opens the quick search.
 fn ctrl_p() -> egui::Event {
-    key(egui::Key::P, egui::Modifiers::CTRL)
+    key(egui::Key::P, egui::Modifiers::COMMAND)
 }
 
 /// Types `text` one character at a time, the way a keyboard does.
@@ -81,7 +82,7 @@ fn editor_text(app: &mut App, ctx: &egui::Context) -> egui::Pos2 {
         |ui| {
             app.show_editor(ui);
         },
-        "SQL \u{2014} Ctrl+Enter or Run",
+        "SQL \u{2014} Cmd/Ctrl+Enter or Run",
     )
 }
 
@@ -869,4 +870,388 @@ fn a_tree_object_menu_asks_for_the_source_of_its_row() {
         );
         assert_eq!(name, row, "{row} is the object asked for");
     }
+}
+
+/// The `Search` the app sent: its request id, database and term.
+fn sent_search(sent: &Receiver<Command>) -> (u64, String, String) {
+    match sent.try_recv() {
+        Ok(Command::Search {
+            request_id,
+            database,
+            term,
+        }) => (request_id, database, term),
+        Ok(_) => panic!("a search sends Command::Search"),
+        Err(_) => panic!("the app sent no search"),
+    }
+}
+
+/// An empty answer of `database` to the search `request_id`.
+fn no_hits(request_id: u64, database: &str) -> Event {
+    Event::SearchHits {
+        request_id,
+        database: database.to_owned(),
+        hits: Vec::new(),
+    }
+}
+
+// The databases are searched one after the other, each answer asking for the next, and a cancel
+// leaves the rest unasked: sending all at once cannot be stopped, and ignoring the cancel keeps
+// scanning every database after the user gave up.
+#[test]
+fn the_everywhere_search_asks_database_by_database_and_a_cancel_stops_the_rest() {
+    let (mut app, sent, events) = app_on_test_channels();
+    connect_to(&mut app, "example.test", "reporting");
+    let asked = link_mut(&mut app)
+        .tree
+        .explorer_mut()
+        .and_then(|tree| tree.request(Node::Databases));
+    let Some(Command::Explore { request_id, .. }) = asked else {
+        panic!("the tree asks for the databases");
+    };
+    link_mut(&mut app).tree.apply(&Event::Explored {
+        request_id,
+        node: Node::Databases,
+        items: ["a", "b", "c"]
+            .map(|name| Item {
+                name: name.to_owned(),
+                detail: String::new(),
+            })
+            .to_vec(),
+    });
+    while sent.try_recv().is_ok() {}
+
+    app.start_everywhere("needle", true);
+    let (id, database, term) = sent_search(&sent);
+    assert_eq!((database.as_str(), term.as_str()), ("a", "needle"));
+    assert!(
+        sent.try_recv().is_err(),
+        "only one database is asked at a time"
+    );
+
+    events.send(no_hits(id, "a")).unwrap();
+    app.drain_events();
+    let (_, database, _) = sent_search(&sent);
+    assert_eq!(database, "b");
+
+    app.cancel_everywhere();
+    events.send(no_hits(id, "b")).unwrap();
+    app.drain_events();
+    assert!(sent.try_recv().is_err(), "c is not asked after a cancel");
+}
+
+/// A hit of the everywhere search on a procedure of `database`, matched in its source.
+fn source_hit(database: &str, object: &str) -> SearchHit {
+    SearchHit {
+        database: database.to_owned(),
+        schema: "dbo".to_owned(),
+        object: object.to_owned(),
+        kind: ObjectKind::Procedure,
+        matched: MatchIn::Source,
+        column: String::new(),
+    }
+}
+
+/// The row the palette draws for [`source_hit`].
+fn source_row(database: &str, object: &str) -> String {
+    format!(
+        "{} {database}.dbo.{object}  \u{b7}  procedure  \u{b7}  source",
+        icons::PLAY
+    )
+}
+
+/// Lists `names` as the databases of the tree of the connection on screen.
+fn list_databases(app: &mut App, names: &[&str]) {
+    let Some(Command::Explore { request_id, .. }) = link_mut(app)
+        .tree
+        .explorer_mut()
+        .and_then(|tree| tree.request(Node::Databases))
+    else {
+        panic!("the tree asks for the databases");
+    };
+    link_mut(app).tree.apply(&Event::Explored {
+        request_id,
+        node: Node::Databases,
+        items: names
+            .iter()
+            .map(|name| Item {
+                name: (*name).to_owned(),
+                detail: String::new(),
+            })
+            .collect(),
+    });
+}
+
+// Hits of every database reach the palette as each answers (none cleared by the next database), a
+// database that fails is told and the search goes on, the answer of a cancelled search is dropped
+// even once a newer one runs, and the run ends after the last database.
+#[test]
+fn everywhere_hits_stream_in_a_failure_is_told_and_a_stale_answer_is_dropped() {
+    let (mut app, sent, events) = app_on_test_channels();
+    connect_to(&mut app, "example.test", "reporting");
+    list_databases(&mut app, &["a", "b", "c"]);
+    while sent.try_recv().is_ok() {}
+    let ctx = egui::Context::default();
+    frame_of(
+        |ui| app.show_search(ui),
+        &ctx,
+        vec![key(
+            egui::Key::F,
+            egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+        )],
+    );
+
+    app.start_everywhere("needle", true);
+    let (stale, _, _) = sent_search(&sent);
+    app.cancel_everywhere();
+    app.start_everywhere("needle", true);
+    let (id, database, _) = sent_search(&sent);
+    assert_eq!(database, "a");
+    assert_ne!(id, stale);
+
+    events.send(no_hits(stale, "a")).unwrap();
+    app.drain_events();
+    assert!(
+        sent.try_recv().is_err(),
+        "the answer of a cancelled search asks nothing"
+    );
+
+    events
+        .send(Event::SearchHits {
+            request_id: id,
+            database: "a".to_owned(),
+            hits: vec![source_hit("a", "p1")],
+        })
+        .unwrap();
+    events
+        .send(Event::SearchFailed {
+            request_id: id,
+            database: "b".to_owned(),
+            message: "denied".to_owned(),
+        })
+        .unwrap();
+    events
+        .send(Event::SearchHits {
+            request_id: id,
+            database: "c".to_owned(),
+            hits: vec![source_hit("c", "p3")],
+        })
+        .unwrap();
+    app.drain_events();
+    let (_, second, _) = sent_search(&sent);
+    let (_, third, _) = sent_search(&sent);
+    assert_eq!((second.as_str(), third.as_str()), ("b", "c"));
+    assert!(
+        sent.try_recv().is_err(),
+        "nothing is asked after the last database"
+    );
+
+    let drawn = frame_of(|ui| app.show_search(ui), &ctx, Vec::new());
+    assert!(names(&drawn, &source_row("a", "p1")), "{drawn:?}");
+    assert!(names(&drawn, &source_row("c", "p3")), "{drawn:?}");
+    assert!(drawn.iter().any(|row| row == "b: denied"), "{drawn:?}");
+    assert!(
+        !drawn.iter().any(|row| row.starts_with("Searching")),
+        "{drawn:?}"
+    );
+}
+
+// Without "All databases" only the database the tab runs in is searched, and ticking it before the
+// tree listed anything says so instead of searching one database in silence.
+#[test]
+fn everywhere_scope_is_the_current_database_unless_all_are_listed() {
+    let (mut app, sent, _events) = app_on_test_channels();
+    connect_to(&mut app, "example.test", "reporting");
+    list_databases(&mut app, &["a", "b"]);
+    while sent.try_recv().is_ok() {}
+
+    app.start_everywhere("x", false);
+    let (_, database, _) = sent_search(&sent);
+    assert_eq!(database, "reporting");
+
+    app.cancel_everywhere();
+    let (mut app, sent, _events) = app_on_test_channels();
+    connect_to(&mut app, "example.test", "reporting");
+    let ctx = egui::Context::default();
+    frame_of(
+        |ui| app.show_search(ui),
+        &ctx,
+        vec![key(
+            egui::Key::F,
+            egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+        )],
+    );
+    app.start_everywhere("x", true);
+    let (_, database, _) = sent_search(&sent);
+    assert_eq!(database, "reporting");
+    let drawn = frame_of(|ui| app.show_search(ui), &ctx, Vec::new());
+    assert!(
+        drawn
+            .iter()
+            .any(|row| row.starts_with("databases not listed")),
+        "{drawn:?}"
+    );
+}
+
+// Opening a hit asks for the definition on the connection the search ran on, in the hit's database,
+// even when the search was cancelled by that very choice; the source then opens at the first match.
+#[test]
+fn opening_a_hit_asks_for_its_definition_and_stops_the_search() {
+    let (mut app, sent, events) = app_on_test_channels();
+    connect_to(&mut app, "example.test", "reporting");
+    list_databases(&mut app, &["a", "b"]);
+    while sent.try_recv().is_ok() {}
+    app.start_everywhere("NEEDLE", true);
+    let _ = sent_search(&sent);
+
+    app.apply_palette_action(PaletteAction::OpenHit {
+        database: "a".to_owned(),
+        schema: "dbo".to_owned(),
+        name: "p1".to_owned(),
+        term: "NEEDLE".to_owned(),
+    });
+    let (request_id, database, schema, object) = sent_definition(&sent);
+    assert_eq!(
+        (database.as_str(), schema.as_str(), object.as_str()),
+        ("a", "dbo", "p1")
+    );
+    assert!(app.everywhere.is_none(), "choosing a hit ends the search");
+    assert_eq!(app.definition_find.as_deref(), Some("NEEDLE"));
+
+    events
+        .send(Event::Definition {
+            request_id,
+            text: "SELECT 'é needle'".to_owned(),
+        })
+        .unwrap();
+    app.drain_events();
+    assert_eq!(app.definition_find, None);
+    let editor = &app.tabs.active().editor;
+    assert_eq!(editor.text, "SELECT 'é needle'");
+    assert_eq!(editor.revealing(), Some(10), "the cursor goes to the match");
+}
+
+// The match is found whatever its case, at its first occurrence, counted in characters; an absent
+// or empty term has no place, so the cursor stays where a plain definition leaves it.
+#[test]
+fn the_match_is_the_first_occurrence_ignoring_case() {
+    use crate::ui::app::panels::find_ignoring_case;
+
+    assert_eq!(
+        find_ignoring_case("é SELECT Needle needle", "NEEDLE"),
+        Some(9)
+    );
+    assert_eq!(find_ignoring_case("SELECT 1", "needle"), None);
+    assert_eq!(find_ignoring_case("SELECT 1", ""), None);
+}
+
+// A script names the database the tree named, not the one queries run in, and opens in a tab of
+// its own: writing it into the buffer the user was typing in loses that buffer.
+#[test]
+fn a_tree_script_as_opens_a_tab_naming_the_tree_database() {
+    use crate::sql::script_as::{ScriptAs, ScriptColumn, ScriptSubject};
+
+    let (mut app, sent, events) = app_on_test_channels();
+    connect_to(&mut app, "example.test", "master");
+    app.tabs.active().editor.set_text("SELECT 1".to_owned());
+    let tabs = app.tabs.ids().count();
+
+    app.apply_explorer_action(
+        APP_PROFILE,
+        ExplorerAction::ScriptAs {
+            database: "reporting".to_owned(),
+            schema: "sales".to_owned(),
+            name: "Orders".to_owned(),
+            kind: ScriptAs::Select,
+        },
+    );
+    let Ok(Command::ScriptSubject {
+        request_id,
+        database,
+        ..
+    }) = sent.try_recv()
+    else {
+        panic!("a script asks for what it is generated from");
+    };
+    assert_eq!(database, "reporting");
+    events
+        .send(Event::ScriptSubject {
+            request_id,
+            subject: Box::new(ScriptSubject::Table {
+                schema: "sales".to_owned(),
+                name: "Orders".to_owned(),
+                is_table: true,
+                columns: vec![ScriptColumn {
+                    name: "id".to_owned(),
+                    type_name: "int".to_owned(),
+                    ..ScriptColumn::default()
+                }],
+                primary_key: None,
+                foreign_keys: Vec::new(),
+            }),
+        })
+        .unwrap();
+    app.drain_events();
+
+    assert_eq!(app.tabs.ids().count(), tabs + 1);
+    assert_eq!(app.tabs.active().title, "SELECT Orders");
+    assert_eq!(
+        app.tabs.active().editor.text,
+        "SELECT [id]\nFROM [reporting].[sales].[Orders];"
+    );
+}
+
+// A failed script must reach the user, and an answer to a request since replaced must not open a
+// tab: both share the id counter of the definition flow.
+#[test]
+fn a_failed_or_stale_script_answer_opens_no_tab() {
+    use crate::sql::script_as::ScriptAs;
+
+    let (mut app, sent, events) = app_on_test_channels();
+    connect_to(&mut app, "example.test", "master");
+    let tabs = app.tabs.ids().count();
+    let ask = |app: &mut App| {
+        app.apply_explorer_action(
+            APP_PROFILE,
+            ExplorerAction::ScriptAs {
+                database: "reporting".to_owned(),
+                schema: "sales".to_owned(),
+                name: "Orders".to_owned(),
+                kind: ScriptAs::Select,
+            },
+        );
+    };
+
+    ask(&mut app);
+    ask(&mut app);
+    let ids: Vec<u64> = sent
+        .try_iter()
+        .filter_map(|command| match command {
+            Command::ScriptSubject { request_id, .. } => Some(request_id),
+            _ => None,
+        })
+        .collect();
+    events
+        .send(Event::ScriptSubjectFailed {
+            request_id: ids[0],
+            message: "stale".to_owned(),
+        })
+        .unwrap();
+    app.drain_events();
+    assert_eq!(
+        app.definition_error, None,
+        "the replaced request is dropped"
+    );
+
+    events
+        .send(Event::ScriptSubjectFailed {
+            request_id: ids[1],
+            message: "not found: [sales].[Orders]".to_owned(),
+        })
+        .unwrap();
+    app.drain_events();
+    assert_eq!(
+        app.definition_error.as_deref(),
+        Some("not found: [sales].[Orders]")
+    );
+    assert_eq!(app.tabs.ids().count(), tabs);
 }

@@ -24,6 +24,11 @@ pub fn parse_line(line: &str) -> Result<Vec<String>, String> {
     Ok(args)
 }
 
+/// A line whose first non-blank byte is `#`: comment text in a script, no command.
+pub(crate) fn is_comment(line: &str) -> bool {
+    line.trim_start().starts_with('#')
+}
+
 /// An argument as `parse_line` reads it back: bare when safe, else double-quoted with escapes.
 pub fn quote_arg(arg: &str) -> String {
     if !arg.is_empty() && arg.bytes().all(is_bare_byte) {

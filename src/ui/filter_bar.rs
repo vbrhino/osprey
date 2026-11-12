@@ -126,39 +126,36 @@ fn chip(
     focused: bool,
 ) -> Option<FilterBarAction> {
     let mut asked = None;
-    egui::Frame::group(ui.style()).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.strong(filter.column.as_str());
-            egui::ComboBox::from_id_salt(("filter operator", index))
-                .selected_text(operator_label(filter.op))
-                .show_ui(ui, |ui| {
-                    for op in operators(filter.kind) {
-                        ui.selectable_value(&mut filter.op, *op, operator_label(*op));
-                    }
-                });
-            if takes_value(filter.op) {
-                // the box keeps its own id per chip: when a chip is dropped, the boxes after it
-                // must not inherit its cursor and half-typed text.
-                let typing = ui
-                    .push_id(("filter value", index), |ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut filter.value)
-                                .desired_width(VALUE_WIDTH),
-                        )
-                    })
-                    .inner;
-                if focused {
-                    typing.request_focus();
-                }
-                if typing.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
-                    asked = Some(FilterBarAction::Apply);
-                }
-            }
-            if theme::icon_button(ui, icons::X, REMOVE_FILTER).clicked() {
-                asked = Some(FilterBarAction::Remove(index));
+    ui.separator();
+    ui.strong(filter.column.as_str());
+    egui::ComboBox::from_id_salt(("filter operator", index))
+        .selected_text(operator_label(filter.op))
+        .show_ui(ui, |ui| {
+            for op in operators(filter.kind) {
+                ui.selectable_value(&mut filter.op, *op, operator_label(*op));
             }
         });
-    });
+    if takes_value(filter.op) {
+        if ui.available_size_before_wrap().x < VALUE_WIDTH {
+            ui.end_row();
+        }
+        // the box keeps its own id per chip: when a chip is dropped, the boxes after it
+        // must not inherit its cursor and half-typed text.
+        let typing = ui
+            .push_id(("filter value", index), |ui| {
+                ui.add(egui::TextEdit::singleline(&mut filter.value).desired_width(VALUE_WIDTH))
+            })
+            .inner;
+        if focused {
+            typing.request_focus();
+        }
+        if typing.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+            asked = Some(FilterBarAction::Apply);
+        }
+    }
+    if theme::icon_button(ui, icons::X, REMOVE_FILTER).clicked() {
+        asked = Some(FilterBarAction::Remove(index));
+    }
     asked
 }
 
@@ -466,5 +463,34 @@ mod tests {
 
         assert_eq!(text, "ada");
         assert_eq!(asked, Some(FilterBarAction::Apply));
+    }
+
+    // Chips laid out in one row run off a narrow panel: the later chips lose their value box and
+    // the user cannot type into the filter they just added.
+    #[test]
+    fn four_chips_in_a_600_point_panel_all_show_their_value_box() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut filters = vec![
+            typed("naam", "nvarchar", "ada"),
+            typed("qty", "int", "42"),
+            typed("stad", "nvarchar", "gent"),
+            typed("land", "nvarchar", "be"),
+        ];
+        let harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(600.0, 300.0))
+            .with_context_setup(theme::install)
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                show_filter_bar(ui, &mut filters, None, None);
+            });
+
+        let boxes: Vec<_> = harness.query_all_by_role(egui::Role::TextInput).collect();
+        assert_eq!(boxes.len(), 4);
+        for value_box in boxes {
+            let rect = value_box.rect();
+            assert!(rect.right() <= 600.0, "{rect:?}");
+            assert!(rect.width() >= VALUE_WIDTH - 1.0, "{rect:?}");
+        }
     }
 }

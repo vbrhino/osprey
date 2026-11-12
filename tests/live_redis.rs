@@ -4,9 +4,12 @@
 //! to name a scratch server, never the default one.
 
 use std::fmt::Write as _;
-use std::sync::Arc;
+use std::io::ErrorKind;
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use mssql_ui::conn::config::DbKey;
@@ -21,6 +24,11 @@ const QUERY_WITHIN: Duration = Duration::from_secs(10);
 /// How long the worker may stay silent after a query ended, which is how long its context event is
 /// given to arrive.
 const SILENCE: Duration = Duration::from_millis(300);
+/// How a command that lost its connection ends its message; it reopens on the next command, never
+/// inside this one.
+const LOST: &str = "the connection was lost, reconnecting on the next run";
+/// What a health poll says while the connection waits to be reopened by the next run.
+const HEALTH_LOST: &str = "the connection was lost";
 /// The port Redis listens on by default: these tests write, so they never run against it.
 const DEFAULT_PORT: u16 = 6379;
 /// Keys one `MSET` or `UNLINK` line moves.
@@ -198,6 +206,121 @@ fn clear(worker: &KvHandle, keys: &[&str]) {
             Some(Event::QueryDone { .. })
         ),
         "{script} did not delete"
+    );
+}
+
+/// A proxy on a fixed local port to the scratch server that can be killed — every connection it
+/// carries closed and its port no longer listening, as a dropped VPN leaves it — and started again
+/// on the same port, as the network that comes back.
+struct KillableProxy {
+    port: u16,
+    running: Option<ProxyRun>,
+}
+
+/// One life of a [`KillableProxy`]: the flag that stops its accept loop, that loop, and the sockets of
+/// every connection it carries.
+struct ProxyRun {
+    stop: Arc<AtomicBool>,
+    acceptor: JoinHandle<()>,
+    sockets: Arc<Mutex<Vec<TcpStream>>>,
+}
+
+impl KillableProxy {
+    /// A proxy to the scratch server on a free local port.
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        KillableProxy {
+            port,
+            running: Some(serve(listener)),
+        }
+    }
+
+    /// Closes every connection the proxy carries and stops listening on its port.
+    fn kill(&mut self) {
+        if let Some(run) = self.running.take() {
+            run.stop.store(true, Ordering::Relaxed);
+            run.acceptor.join().unwrap();
+            for socket in run.sockets.lock().unwrap().drain(..) {
+                let _ = socket.shutdown(Shutdown::Both);
+            }
+        }
+    }
+
+    /// Listens on the same port again.
+    fn revive(&mut self) {
+        assert!(self.running.is_none(), "the proxy is still running");
+        self.running = Some(serve(TcpListener::bind(("127.0.0.1", self.port)).unwrap()));
+    }
+}
+
+impl Drop for KillableProxy {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+/// Accepts connections on `listener` until stopped, piping each to the scratch server.
+fn serve(listener: TcpListener) -> ProxyRun {
+    let server = live_server();
+    let stop = Arc::new(AtomicBool::new(false));
+    let sockets = Arc::new(Mutex::new(Vec::new()));
+    listener.set_nonblocking(true).unwrap();
+    let acceptor = {
+        let stop = Arc::clone(&stop);
+        let sockets = Arc::clone(&sockets);
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((client, _)) => {
+                        client.set_nonblocking(false).unwrap();
+                        let upstream =
+                            TcpStream::connect((server.host.as_str(), server.port)).unwrap();
+                        let mut open = sockets.lock().unwrap();
+                        open.push(client.try_clone().unwrap());
+                        open.push(upstream.try_clone().unwrap());
+                        pipe(client.try_clone().unwrap(), upstream.try_clone().unwrap());
+                        pipe(upstream, client);
+                    }
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("the proxy stopped accepting: {error}"),
+                }
+            }
+        })
+    };
+    ProxyRun {
+        stop,
+        acceptor,
+        sockets,
+    }
+}
+
+/// Copies `from` into `to` on a thread of its own until either side closes, then closes both.
+fn pipe(mut from: TcpStream, mut to: TcpStream) {
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut from, &mut to);
+        let _ = to.shutdown(Shutdown::Both);
+        let _ = from.shutdown(Shutdown::Both);
+    });
+}
+
+/// A Redis thread connected through `proxy`.
+fn through(proxy: &KillableProxy) -> KvHandle {
+    let port = proxy.port;
+    connected(|cfg| {
+        cfg.host = "127.0.0.1".to_owned();
+        cfg.port = port;
+    })
+}
+
+/// Checks nothing arrives within [`SILENCE`]: a lost connection waits for the next command.
+fn assert_silent(worker: &KvHandle, after: &str) {
+    let next = worker.events.recv_timeout(SILENCE);
+    assert!(
+        matches!(next, Err(RecvTimeoutError::Timeout)),
+        "something arrives after {after}: {next:?}"
     );
 }
 
@@ -418,6 +541,59 @@ fn get_and_hgetall_come_back_as_their_own_tables() {
     );
 
     clear(&worker, &[key, hash]);
+}
+
+// The bundled diagnostics run on a read-only profile as they are: header comments included, the
+// slow-log threshold behind the entries as a second set, one row per client and per command.
+#[test]
+#[ignore]
+fn the_bundled_diagnostics_run_on_a_read_only_profile() {
+    let admin = connected(|_| {});
+    let before = outline(&run(&admin, "CONFIG GET slowlog-log-slower-than", false))[1].clone();
+    let before = before.rsplit(',').next().unwrap_or("10000").to_owned();
+    run(&admin, "CONFIG SET slowlog-log-slower-than 0", true);
+    run(&admin, "PING", false);
+    let guarded = connected(|cfg| cfg.read_only = true);
+
+    let diagnostics = |name: &str| {
+        mssql_ui::diag::load(mssql_ui::engine::Kind::Redis, None)
+            .into_iter()
+            .find(|d| d.title == name)
+            .unwrap_or_else(|| panic!("no diagnostic {name}"))
+            .text
+    };
+
+    let slow = outline(&run(&guarded, &diagnostics("Slow log"), false));
+    assert_eq!(
+        slow[0], "set 0 id:int,time:,duration_us:int,command:,client:",
+        "{slow:?}"
+    );
+    assert!(slow[1].contains(",PING,"), "{slow:?}");
+    assert_eq!(slow[2], "set 1 field:,value:", "{slow:?}");
+    assert_eq!(slow[3], "rows 1 slowlog-log-slower-than,0", "{slow:?}");
+
+    let clients = outline(&run(&guarded, &diagnostics("Clients"), false));
+    assert!(clients[0].starts_with("set 0 id:,addr:"), "{clients:?}");
+    assert!(clients[0].contains(",cmd:"), "{clients:?}");
+    assert!(clients[1].contains("client|list"), "{clients:?}");
+
+    let stats = outline(&run(&guarded, &diagnostics("Command stats"), false));
+    assert_eq!(
+        stats[0], "set 0 command:,calls:int,usec:int,usec_per_call:float",
+        "{stats:?}"
+    );
+    assert!(
+        stats[1].starts_with("rows 0 ping,") || stats[1].contains(" | ping,"),
+        "{stats:?}"
+    );
+
+    let config = outline(&run(&guarded, &diagnostics("Configuration"), false));
+    assert_eq!(config[0], "set 0 field:,value:", "{config:?}");
+    run(
+        &admin,
+        &format!("CONFIG SET slowlog-log-slower-than {before}"),
+        true,
+    );
 }
 
 // A line the parser refuses ends the script: the user reading the grid cannot tell which of the
@@ -803,4 +979,365 @@ fn health_reports_memory_clients_uptime_persistence_and_keys() {
             health.items
         );
     }
+}
+
+// A dropped network left a socket answering "Broken pipe" to every command while the UI showed it
+// connected, and a reopened connection landed in the profile's database, not the one SELECT chose.
+#[test]
+#[ignore]
+fn a_dropped_connection_reopens_on_the_next_run_in_the_database_it_was_in() {
+    let mut proxy = KillableProxy::start();
+    let worker = through(&proxy);
+    run_moved(&worker, "SELECT 3", false);
+
+    proxy.kill();
+    let lost = failure(&run(&worker, "PING", false));
+    assert!(
+        lost.ends_with(LOST),
+        "the run on the dropped connection does not say it reconnects: {lost}"
+    );
+    assert_silent(&worker, "the lost run");
+
+    proxy.revive();
+    let events = run(&worker, "PING", false);
+    assert!(
+        matches!(events.first(), Some(Event::Connected { .. })),
+        "the UI is not told the connection reopened, so its key tree stays stale: {events:?}"
+    );
+    let lines = outline(&events[1..]);
+    assert_eq!(
+        lines.first().map(String::as_str),
+        Some("context 3"),
+        "the reopened connection is not back in database 3: {lines:?}"
+    );
+    assert_eq!(
+        lines.last().map(String::as_str),
+        Some("done 1"),
+        "the run after the network came back failed: {lines:?}"
+    );
+}
+
+// A reopen that fails has to close the link with its reason: a slot left lost would retry on every
+// command, and one closed without a word leaves the user guessing why.
+#[test]
+#[ignore]
+fn a_reopen_that_fails_says_why_and_disconnects() {
+    let mut proxy = KillableProxy::start();
+    let worker = through(&proxy);
+
+    proxy.kill();
+    failure(&run(&worker, "PING", false));
+    let reason = failure(&run(&worker, "PING", false));
+    assert!(
+        reason.starts_with("reconnecting failed: ") && reason.len() > "reconnecting failed: ".len(),
+        "the failed reopen does not say why: {reason}"
+    );
+    assert!(
+        matches!(
+            worker.events.recv_timeout(QUERY_WITHIN),
+            Ok(Event::Disconnected)
+        ),
+        "the UI is not told its connection is gone"
+    );
+    assert_silent(&worker, "Disconnected");
+    assert_eq!(failure(&run(&worker, "PING", false)), "not connected");
+}
+
+/// Sends one `Scan` of the root and returns every event until its answer.
+fn scan_events(worker: &KvHandle) -> Vec<Event> {
+    worker
+        .commands
+        .send(KvCommand::Scan {
+            request_id: QUERY_ID.fetch_add(1, Ordering::Relaxed),
+            prefix: String::new(),
+        })
+        .unwrap();
+    let mut events = Vec::new();
+    loop {
+        let event = worker.events.recv_timeout(QUERY_WITHIN).unwrap();
+        let answered = matches!(event, Event::KeysScanned { .. } | Event::ScanFailed { .. });
+        events.push(event);
+        if answered {
+            return events;
+        }
+    }
+}
+
+// The key tree scans on its own: a scan that found the socket dead and left it in the slot failed
+// every later command with "Broken pipe", and a scan after the network came back did not reopen.
+#[test]
+#[ignore]
+fn a_scan_on_a_dropped_connection_marks_it_lost_and_the_next_scan_reopens_it() {
+    let mut proxy = KillableProxy::start();
+    let worker = through(&proxy);
+
+    proxy.kill();
+    let failed = scan_events(&worker);
+    assert!(
+        matches!(failed.as_slice(), [Event::ScanFailed { message, .. }] if message.ends_with(LOST)),
+        "the scan does not find the connection lost: {failed:?}"
+    );
+    assert_silent(&worker, "the failed scan");
+
+    proxy.revive();
+    let events = scan_events(&worker);
+    assert!(
+        matches!(
+            events.as_slice(),
+            [
+                Event::Connected { .. },
+                Event::ContextChanged(_),
+                Event::KeysScanned { .. }
+            ]
+        ),
+        "the scan after the network came back did not reopen the connection: {events:?}"
+    );
+}
+
+/// Sends one `Health` and returns the message of the `HealthFailed` that answers it.
+fn health_failure(worker: &KvHandle) -> String {
+    worker.commands.send(KvCommand::Health).unwrap();
+    match worker.events.recv_timeout(QUERY_WITHIN).unwrap() {
+        Event::HealthFailed(message) => message,
+        other => panic!("the health poll answered {other:?}"),
+    }
+}
+
+// An idle user's connection is found dead by the health poll first: a poll that left the dead
+// socket in its slot failed every later run, and one that reopened kept reconnecting, or closed the
+// link, while the network was still down.
+#[test]
+#[ignore]
+fn a_health_poll_marks_a_dropped_connection_lost_without_reopening_it() {
+    let mut proxy = KillableProxy::start();
+    let worker = through(&proxy);
+
+    proxy.kill();
+    let found = health_failure(&worker);
+    assert!(
+        found.ends_with(LOST),
+        "the poll does not find the connection lost: {found}"
+    );
+    assert_eq!(health_failure(&worker), HEALTH_LOST);
+    assert_silent(&worker, "the polls");
+
+    proxy.revive();
+    let events = run(&worker, "PING", false);
+    assert!(
+        matches!(events.first(), Some(Event::Connected { .. }))
+            && matches!(events.last(), Some(Event::QueryDone { .. })),
+        "the run after the network came back did not reopen the connection: {events:?}"
+    );
+}
+
+// A link the user closed has to stay closed: a lost slot kept across Disconnect reconnected it on
+// the next command behind the user's back.
+#[test]
+#[ignore]
+fn disconnecting_a_lost_connection_does_not_reopen_it() {
+    let mut proxy = KillableProxy::start();
+    let worker = through(&proxy);
+
+    proxy.kill();
+    run(&worker, "PING", false);
+    worker.commands.send(KvCommand::Disconnect).unwrap();
+    assert!(matches!(
+        worker.events.recv_timeout(QUERY_WITHIN).unwrap(),
+        Event::Disconnected
+    ));
+
+    proxy.revive();
+    let events = run(&worker, "PING", false);
+    assert!(
+        matches!(events.as_slice(), [Event::QueryFailed { message, .. }] if message == "not connected"),
+        "the closed link reopened: {events:?}"
+    );
+}
+
+/// Sends an analysis of up to `sample` keys and returns its events up to `QueryDone` or `QueryFailed`.
+fn analyse(worker: &KvHandle, sample: usize) -> Vec<Event> {
+    worker
+        .commands
+        .send(KvCommand::Analyse {
+            query_id: QUERY_ID.fetch_add(1, Ordering::Relaxed),
+            sample,
+        })
+        .unwrap();
+    let mut events = Vec::new();
+    loop {
+        let event = worker.events.recv_timeout(QUERY_WITHIN).unwrap();
+        let ended = matches!(event, Event::QueryDone { .. } | Event::QueryFailed { .. });
+        events.push(event);
+        if ended {
+            return events;
+        }
+    }
+}
+
+/// How many times the scratch server ran `command` (as `INFO commandstats` names it, such as `scan`
+/// or `memory|usage`); 0 for a command it never ran.
+fn calls(command: &str) -> u64 {
+    let client = redis::Client::open(live_server().url()).unwrap();
+    let mut con = client.get_connection().unwrap();
+    let stats: String = redis::cmd("INFO")
+        .arg("commandstats")
+        .query(&mut con)
+        .unwrap();
+    let prefix = format!("cmdstat_{command}:calls=");
+    stats
+        .lines()
+        .find_map(|line| line.strip_prefix(prefix.as_str()))
+        .and_then(|rest| rest.split(',').next())
+        .and_then(|number| number.parse().ok())
+        .unwrap_or(0)
+}
+
+/// The number of keys the scratch server holds.
+fn dbsize(worker: &KvHandle) -> u64 {
+    match run(worker, "DBSIZE", false)
+        .iter()
+        .find_map(|event| match event {
+            Event::Rows { rows, .. } => rows.cell(0, 0).and_then(|cell| cell.parse().ok()),
+            _ => None,
+        }) {
+        Some(size) => size,
+        None => panic!("DBSIZE answered no number"),
+    }
+}
+
+/// The result sets of an analysis by their index.
+fn tables(events: Vec<Event>) -> Vec<(usize, mssql_ui::model::result::ResultSet)> {
+    events
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::Rows {
+                set_index, rows, ..
+            } => Some((set_index, rows)),
+            _ => None,
+        })
+        .collect()
+}
+
+// The largest key of a test set has to head the top-keys table, whatever order SCAN lists keys in,
+// and a key with an expiry has to show its seconds while one without shows "none": a TTL of -1
+// read as a number would empty the keys-without-TTL table.
+#[test]
+#[ignore]
+fn the_largest_key_of_a_test_set_ranks_first_in_the_analysis() {
+    let worker = connected(|_| {});
+    let prefix = "mssql-ui-test:analyse:";
+    let big = format!("{prefix}big");
+    let expiring = format!("{prefix}expiring");
+    seed(&worker, prefix, 30);
+    run(
+        &worker,
+        &format!("SETRANGE {big} 200000 x\nSETRANGE {expiring} 100000 x\nEXPIRE {expiring} 1000"),
+        true,
+    );
+
+    let found = tables(analyse(&worker, 10_000));
+    unseed(&worker, prefix, 30);
+    clear(&worker, &[big.as_str(), expiring.as_str()]);
+
+    let top = &found.iter().find(|(index, _)| *index == 2).unwrap().1;
+    assert_eq!(top.cell(0, 1), Some(big.as_str()));
+    assert_eq!(top.cell(0, 4), Some("none"));
+    assert_eq!(top.cell(1, 1), Some(expiring.as_str()));
+    let seconds: u64 = top.cell(1, 4).unwrap().parse().unwrap();
+    assert!((1..=1000).contains(&seconds), "{seconds} seconds to live");
+    let without_ttl = &found.iter().find(|(index, _)| *index == 4).unwrap().1;
+    assert_eq!(without_ttl.cell(0, 1), Some(big.as_str()));
+}
+
+// A sample smaller than the keyspace has to say "N of M keys" and that totals are extrapolated, has
+// to stop at N keys, and has to scan: a `KEYS *` would give the same tables but block a shared server.
+#[test]
+#[ignore]
+fn a_sample_smaller_than_the_keyspace_is_stated_and_scans_instead_of_keys() {
+    let worker = connected(|_| {});
+    let prefix = "mssql-ui-test:sampled:";
+    seed(&worker, prefix, 30);
+    let (scans, keys) = (calls("scan"), calls("keys"));
+
+    let found = tables(analyse(&worker, 10));
+    let (scanned, keyed) = (calls("scan"), calls("keys"));
+    let size = dbsize(&worker);
+    unseed(&worker, prefix, 30);
+
+    let summary = &found.iter().find(|(index, _)| *index == 0).unwrap().1;
+    assert!(summary.cell(0, 1).unwrap().contains("extrapolated"));
+    assert_eq!(
+        summary.cell(1, 1),
+        Some(format!("10 of {size} keys").as_str())
+    );
+    assert!(scanned > scans, "the analysis did not SCAN");
+    assert_eq!(keyed, keys, "the analysis sent KEYS");
+}
+
+// The flag is read between SCAN rounds and between pipelines: an analysis stopped once it is under
+// way has to fail with "cancelled" and stop asking the server what keys weigh, instead of reporting
+// a part of the keyspace as if it were all of it.
+#[test]
+#[ignore]
+fn a_cancelled_analysis_reports_cancelled_and_stops_asking() {
+    let worker = connected(|_| {});
+    let prefix = "mssql-ui-test:cancelled-analysis:";
+    seed(&worker, prefix, SEED_LIMIT);
+    let (scans, weighed) = (calls("scan"), calls("memory|usage"));
+
+    // The worker clears the flag when the analysis starts, so the flag goes up only once its first
+    // SCAN has gone out.
+    let answered = Arc::new(AtomicBool::new(false));
+    let raising = {
+        let cancel = Arc::clone(&worker.cancel);
+        let answered = Arc::clone(&answered);
+        std::thread::spawn(move || {
+            while calls("scan") == scans && !answered.load(Ordering::Relaxed) {
+                std::hint::spin_loop();
+            }
+            while !answered.load(Ordering::Relaxed) {
+                cancel.store(true, Ordering::Relaxed);
+                std::hint::spin_loop();
+            }
+        })
+    };
+    let events = analyse(&worker, 10_000);
+    answered.store(true, Ordering::Relaxed);
+    raising.join().unwrap();
+    let asked = calls("memory|usage") - weighed;
+    unseed(&worker, prefix, SEED_LIMIT);
+
+    assert_eq!(failure(&events), "cancelled");
+    assert!(asked < 10_000, "{asked} keys were weighed after the cancel");
+}
+
+// An analysis is a command that reopens a lost connection like a run or a scan: one that left the
+// dead socket in its slot failed every later command, and one that never reopened stayed failed.
+#[test]
+#[ignore]
+fn an_analysis_on_a_dropped_connection_marks_it_lost_and_the_next_one_reopens_it() {
+    let mut proxy = KillableProxy::start();
+    let worker = through(&proxy);
+
+    proxy.kill();
+    let failed = analyse(&worker, 100);
+    assert!(
+        failure(&failed).ends_with(LOST),
+        "the analysis does not find the connection lost: {failed:?}"
+    );
+
+    proxy.revive();
+    let events = analyse(&worker, 100);
+    assert!(
+        matches!(
+            events.as_slice(),
+            [
+                Event::Connected { .. },
+                Event::ContextChanged(_),
+                ..,
+                Event::QueryDone { .. }
+            ]
+        ),
+        "the analysis after the network came back did not reopen the connection: {events:?}"
+    );
 }

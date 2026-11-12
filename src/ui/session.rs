@@ -101,6 +101,14 @@ impl Session {
             | Event::Plan { .. }
             | Event::Definition { .. }
             | Event::DefinitionFailed { .. }
+            | Event::TableDetails { .. }
+            | Event::TableDetailsFailed { .. }
+            | Event::ScriptSubject { .. }
+            | Event::ScriptSubjectFailed { .. }
+            | Event::Schema { .. }
+            | Event::SchemaFailed { .. }
+            | Event::SearchHits { .. }
+            | Event::SearchFailed { .. }
             | Event::Catalog { .. }
             | Event::KeysScanned { .. }
             | Event::ScanFailed { .. }

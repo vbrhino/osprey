@@ -132,7 +132,7 @@ fn the_editor_bar_offers_the_override_only_on_a_read_only_connection() {
     let drawn = texts(|ui| app.show_editor_bar(ui));
     assert!(!names(&drawn, OVERRIDE), "{drawn:?}");
 
-    link_mut(&mut app).profile = profile(Some(1), "", "acerta", Environment::Acceptance, true);
+    link_mut(&mut app).profile = profile(Some(1), "", "example", Environment::Acceptance, true);
     let drawn = texts(|ui| app.show_editor_bar(ui));
     assert!(names(&drawn, OVERRIDE), "{drawn:?}");
 
@@ -156,7 +156,7 @@ fn the_editor_bar_offers_the_override_only_on_a_read_only_connection() {
 fn a_sensitive_database_starts_confirming_writes_only_when_unset() {
     for environment in [Environment::Acceptance, Environment::Production] {
         let (mut app, _sent, events) = app_on_test_channels();
-        link_mut(&mut app).profile = profile(Some(1), "", "acerta", environment, false);
+        link_mut(&mut app).profile = profile(Some(1), "", "example", environment, false);
         let sensitive = test_key("reporting");
         let chosen = test_key("sandbox");
         store(&app)
@@ -193,7 +193,7 @@ fn a_sensitive_database_starts_confirming_writes_only_when_unset() {
     }
 
     let (mut app, _sent, events) = app_on_test_channels();
-    link_mut(&mut app).profile = profile(Some(1), "", "acerta", Environment::Local, false);
+    link_mut(&mut app).profile = profile(Some(1), "", "example", Environment::Local, false);
     let local = test_key("playground");
     events.send(Event::ContextChanged(local.clone())).unwrap();
     app.drain_events();
@@ -215,7 +215,7 @@ fn an_unreadable_setting_still_confirms_a_sensitive_database() {
         .conn()
         .execute("DROP TABLE db_settings", [])
         .expect("db_settings gone");
-    link_mut(&mut app).profile = profile(Some(1), "", "acerta", Environment::Production, false);
+    link_mut(&mut app).profile = profile(Some(1), "", "example", Environment::Production, false);
     events
         .send(Event::ContextChanged(test_key("reporting")))
         .unwrap();
@@ -241,7 +241,7 @@ fn an_unreadable_setting_still_confirms_a_sensitive_database() {
 fn a_default_the_store_refuses_leaves_the_database_unconfirmed_and_says_so() {
     let (mut app, _sent, events) = app_on_test_channels();
     store_that_takes_no_settings(store(&app));
-    link_mut(&mut app).profile = profile(Some(1), "", "acerta", Environment::Production, false);
+    link_mut(&mut app).profile = profile(Some(1), "", "example", Environment::Production, false);
     events
         .send(Event::ContextChanged(test_key("reporting")))
         .unwrap();
@@ -477,7 +477,7 @@ fn answering_an_override_after_switching_tabs_allows_the_write_on_that_connectio
 #[test]
 fn the_bar_shows_and_toggles_confirm_writes_for_the_current_database() {
     let (mut app, _sent, events) = app_on_test_channels();
-    link_mut(&mut app).profile = profile(Some(1), "", "acerta", Environment::Local, false);
+    link_mut(&mut app).profile = profile(Some(1), "", "example", Environment::Local, false);
     link_mut(&mut app).session.server = Some("Microsoft SQL Server 2022".to_owned());
     let drawn = texts(|ui| app.show_connection(ui));
     assert!(

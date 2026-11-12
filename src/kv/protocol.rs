@@ -123,6 +123,14 @@ pub enum KvCommand {
         /// The folder whose keys to list, as the tree shows it.
         prefix: String,
     },
+    /// Sample up to `sample` keys with `SCAN` and report their memory as result sets under
+    /// `query_id`; the cancel flag stops the scan.
+    Analyse {
+        /// Identifies this analysis so the UI can ignore events of older queries.
+        query_id: u64,
+        /// The most keys to sample.
+        sample: usize,
+    },
     /// Ask for the health of the server, answered with `Health` or `HealthFailed`.
     Health,
     /// Close the current connection.

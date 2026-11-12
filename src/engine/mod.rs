@@ -4,7 +4,7 @@ pub mod health;
 
 use crate::es::console::parse_console;
 use crate::es::readonly::check_read_only as check_es_request;
-use crate::kv::command::parse_line;
+use crate::kv::command::{is_comment, parse_line};
 use crate::kv::readonly::check_read_only as check_kv_command;
 use crate::sql::readonly::{Refused, check_read_only as check_sql_script};
 
@@ -18,6 +18,17 @@ pub enum Kind {
     Redis,
     /// An Elasticsearch cluster.
     Elastic,
+}
+
+/// The tree an engine browses its data in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TreeKind {
+    /// Databases, schemas and objects.
+    Objects,
+    /// Keys grouped into folders.
+    Keys,
+    /// Indices and aliases with their fields.
+    Indices,
 }
 
 /// What an engine answers yes to: a cap that is off is a question the app never asks it.
@@ -90,6 +101,15 @@ impl Kind {
         }
     }
 
+    /// The tree this engine browses its data in.
+    pub fn tree(self) -> TreeKind {
+        match self {
+            Kind::Mssql => TreeKind::Objects,
+            Kind::Redis => TreeKind::Keys,
+            Kind::Elastic => TreeKind::Indices,
+        }
+    }
+
     /// The port a profile of this kind starts on.
     pub fn default_port(self) -> u16 {
         match self {
@@ -109,11 +129,11 @@ impl Kind {
     }
 }
 
-/// Ok when every non-empty line of `script` only reads; a line that is not a command counts as a
-/// write, because the Redis gate has no backstop to fall back on.
+/// Ok when every line of `script` that is not blank or a `#` comment only reads; a line that is
+/// not a command counts as a write, because the Redis gate has no backstop to fall back on.
 fn check_kv_script(script: &str) -> Result<(), Refused> {
     for line in script.lines().map(str::trim) {
-        if line.is_empty() {
+        if line.is_empty() || is_comment(line) {
             continue;
         }
         match parse_line(line) {
@@ -266,5 +286,17 @@ mod tests {
     fn blank_lines_are_not_redis_commands() {
         assert!(Kind::Redis.check_read_only("GET a\n\n  \nGET b\n").is_ok());
         assert!(Kind::Redis.check_read_only("").is_ok());
+    }
+
+    // A diagnostic's `#` header is comment text: read as a command it would be refused, and every
+    // bundled Redis script would ask for the override.
+    #[test]
+    fn hash_lines_are_not_redis_commands() {
+        assert!(
+            Kind::Redis
+                .check_read_only("# title: Slow log\nGET a\n")
+                .is_ok()
+        );
+        assert!(Kind::Redis.check_read_only("# note\nSET a 1").is_err());
     }
 }

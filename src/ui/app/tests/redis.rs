@@ -93,6 +93,7 @@ fn command_kind(command: &KvCommand) -> &'static str {
         KvCommand::Connect(_) => "Connect",
         KvCommand::Execute { .. } => "Execute",
         KvCommand::Scan { .. } => "Scan",
+        KvCommand::Analyse { .. } => "Analyse",
         KvCommand::Health => "Health",
         KvCommand::Disconnect => "Disconnect",
         KvCommand::Shutdown => "Shutdown",
@@ -292,12 +293,12 @@ fn the_key_tree_lists_keys_and_a_click_opens_one_with_its_command() {
         "the key hangs under its profile: {drawn:?}"
     );
 
-    app.apply_tree_action(TreeAction::OpenKey {
+    app.apply_tree_action(TreeAction::Tree {
         profile_id: 7,
-        key: "config".to_owned(),
+        ask: TreeAsk::Keys(KeyTreeAction::Open("config".to_owned())),
     });
     assert_eq!(
-        app.tabs.active().key.as_deref(),
+        app.tabs.active().key(),
         Some("config"),
         "the key got a tab of its own"
     );
@@ -308,26 +309,29 @@ fn the_key_tree_lists_keys_and_a_click_opens_one_with_its_command() {
     );
 }
 
-// The kinds a scan reported belong to the connection that scanned them: kept past its close, a
-// reopened connection would answer a key with the kind of the server it replaced.
+// A lost Redis connection reopens with `Connected` on the same link: a key tree that kept its scans
+// lists the keys of the dropped session and never asks the reopened one.
 #[test]
-fn a_closed_connection_takes_its_key_kinds_with_it() {
+fn a_reopened_redis_connection_scans_its_key_tree_again() {
     let (mut app, workers) = app_on_kv_workers();
     let (sent, events, _cancel) = open_redis(&mut app, &workers, redis_profile(7, true, "0"));
-    answer_first_scan(&mut app, &sent, &events, "config", "hash");
-    assert!(
-        app.key_kinds
-            .get(&7)
-            .is_some_and(|kinds| kinds.contains_key("config")),
-        "the scan filed the kind of the key it listed"
-    );
+    answer_first_scan(&mut app, &sent, &events, "stale", "string");
 
-    app.disconnect_link(7);
+    events
+        .send(Event::Connected {
+            server: "Redis 7.2".to_owned(),
+        })
+        .expect("the reopen");
+    events
+        .send(Event::ContextChanged(redis_key("0")))
+        .expect("the context of the reopen");
+    app.drain_events();
+    answer_first_scan(&mut app, &sent, &events, "fresh", "string");
 
+    let drawn = texts(|ui| app.show_panels(ui));
     assert!(
-        app.key_kinds.get(&7).is_none_or(|kinds| kinds.is_empty()),
-        "closing the connection drops what its scans reported: {:?}",
-        app.key_kinds.get(&7)
+        drawn.iter().any(|shown| shown == "fresh") && !drawn.iter().any(|shown| shown == "stale"),
+        "the tree lists the keys of the reopened connection only: {drawn:?}"
     );
 }
 
@@ -393,7 +397,7 @@ fn a_redis_command_sent_to_a_sql_connection_fails_the_tab() {
     let (sent, _events) = open_connection(
         &mut app,
         &workers,
-        profile(Some(7), "", "acerta", Environment::Test, false),
+        profile(Some(7), "", "example", Environment::Test, false),
     );
 
     connected_query(&mut app, "SELECT 1");
@@ -422,7 +426,7 @@ fn pressed_ctrl_p(ctx: &egui::Context, app: &mut App) -> Vec<String> {
         physical_key: None,
         pressed,
         repeat: false,
-        modifiers: egui::Modifiers::CTRL,
+        modifiers: egui::Modifiers::COMMAND,
     };
     frame_of(|ui| app.show_search(ui), ctx, vec![key(true), key(false)]);
     frame_of(|ui| app.show_search(ui), ctx, Vec::new())
@@ -496,9 +500,9 @@ fn a_key_of_unknown_kind_is_opened_with_type() {
     let (mut app, workers) = app_on_kv_workers();
     let (sent, _events, _cancel) = open_redis(&mut app, &workers, redis_profile(7, true, "0"));
 
-    app.apply_tree_action(TreeAction::OpenKey {
+    app.apply_tree_action(TreeAction::Tree {
         profile_id: 7,
-        key: "mystery".to_owned(),
+        ask: TreeAsk::Keys(KeyTreeAction::Open("mystery".to_owned())),
     });
 
     let (script, _) = sent_kv_execute(&sent);
@@ -527,5 +531,90 @@ fn a_fixed_profile_stops_complaining_in_the_tree() {
     assert!(
         !tree_says(&mut app, "database must be a number from 0 to 15"),
         "the line is gone once that profile connects"
+    );
+}
+
+// A Redis thread that dies on its connect (a panic, as `rediss://` did) leaves a link that never
+// connects: the run it holds waits forever and Connect, seeing the link, does nothing.
+#[test]
+fn a_redis_thread_that_ends_while_connecting_fails_the_connect_and_frees_the_profile() {
+    let (mut app, workers) = app_on_kv_workers();
+    let profile = redis_profile(7, true, "0");
+    save_profile(&mut app, &profile);
+    let tab = app.tabs.add_for(Some(7));
+    app.tabs.select(tab);
+    app.run("GET shop:1".to_owned());
+    assert!(app.pending.is_some(), "the run waits for its connection");
+    drop(workers.last().expect("the Redis thread of the run"));
+
+    app.drain_events();
+
+    assert!(app.link_index(7).is_none(), "the link stops connecting");
+    assert!(app.pending.is_none(), "the held run is dropped");
+    assert!(
+        tree_says(&mut app, THREAD_STOPPED),
+        "the profile row says why"
+    );
+    app.connect(profile);
+    assert!(workers.last().is_some(), "Connect opens a new Redis thread");
+}
+
+// The Analyse button has to reach the Redis thread of the tab on screen with the default sample; a
+// tab left idle would show an analysis that never started.
+#[test]
+fn analyse_asks_the_redis_thread_for_the_default_sample() {
+    let (mut app, workers) = app_on_kv_workers();
+    let (sent, _events, _cancel) = open_redis(&mut app, &workers, redis_profile(7, true, "0"));
+
+    app.analyse();
+
+    let sample = sent.try_iter().find_map(|command| match command {
+        KvCommand::Analyse { sample, .. } => Some(sample),
+        _ => None,
+    });
+    assert_eq!(sample, Some(crate::kv::memory::DEFAULT_SAMPLE));
+    assert!(
+        matches!(app.tabs.active().status, Status::Running { .. }),
+        "the tab shows the analysis as running"
+    );
+}
+
+// A second click while the analysis runs must not start another: two scans of one connection would
+// answer under ids the tab has already moved past.
+#[test]
+fn analyse_on_a_busy_connection_sends_nothing() {
+    let (mut app, workers) = app_on_kv_workers();
+    let (sent, _events, _cancel) = open_redis(&mut app, &workers, redis_profile(7, true, "0"));
+    app.analyse();
+    sent.try_iter().for_each(drop);
+
+    app.analyse();
+
+    assert!(
+        sent.try_iter().next().is_none(),
+        "a second analysis went out"
+    );
+}
+
+// The Analyse button is drawn on Redis connections only, but the method is reachable from anywhere:
+// on a SQL connection it must send nothing.
+#[test]
+fn analyse_on_a_sql_connection_sends_nothing() {
+    let (mut app, workers) = app_on_workers(
+        Some(Store::open_in_memory().expect("in memory store")),
+        None,
+    );
+    let (sent, _events) = open_connection(
+        &mut app,
+        &workers,
+        profile(Some(7), "", "example", Environment::Test, false),
+    );
+    sent.try_iter().for_each(drop);
+
+    app.analyse();
+
+    assert!(
+        sent.try_iter().next().is_none(),
+        "the SQL thread was sent a command"
     );
 }

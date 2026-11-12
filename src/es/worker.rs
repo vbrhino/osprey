@@ -2,6 +2,8 @@
 //! a script one after the other, shaping every response into result sets, stopping a query the UI
 //! cancels, and listing the indices and fields of the index tree.
 
+use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
@@ -17,10 +19,11 @@ use crate::db::catalog::Item;
 use crate::db::protocol::Event;
 use crate::engine::health::Health;
 use crate::es::console::{Method, parse_console};
+use crate::es::details::details_sets;
 use crate::es::health::assess;
 use crate::es::protocol::{EsCommand, EsConfig};
 use crate::es::readonly::check_read_only;
-use crate::es::reply::shape;
+use crate::es::reply::{no_unassigned_shards, shape};
 
 /// How long one request may take, connect to last byte, before it fails.
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -176,6 +179,13 @@ fn handle(cmd: EsCommand, cluster: &mut Option<Cluster>, uplink: Uplink<'_>) -> 
             };
             uplink.send(listed(request_id, Some(index), answer))
         }
+        EsCommand::IndexDetails { query_id, index } => match cluster.as_ref() {
+            None => uplink.send(Event::QueryFailed {
+                query_id,
+                message: NOT_CONNECTED.to_owned(),
+            }),
+            Some(open) => index_details(open, query_id, &index, uplink),
+        },
         EsCommand::Health => uplink.send(match cluster.as_ref() {
             None => Event::HealthFailed(NOT_CONNECTED.to_owned()),
             Some(open) => match read_health(open) {
@@ -255,8 +265,11 @@ fn execute(
                     .as_deref()
                     .map(|body| (body, content_type(&req.path))),
             )?;
-            let body = success_json(&answer)?;
-            for set in shape(&req, &body) {
+            let sets = match no_unassigned_shards(&req.path, answer.status, &answer.body) {
+                Some(set) => vec![set],
+                None => shape(&req, &success_json(&answer)?),
+            };
+            for set in sets {
                 total_rows += set.row_count() as u64;
                 if !uplink.send(Event::ResultStarted {
                     query_id,
@@ -286,6 +299,53 @@ fn execute(
     }
 }
 
+/// The four calls that describe `index`, shaped into the sets of query `query_id`. A call that
+/// fails leaves its figures `n/a`; only when all four fail is the first failure the answer. GETs
+/// only, so a read-only profile asks them freely.
+fn index_details(open: &Cluster, query_id: u64, index: &str, uplink: Uplink<'_>) -> bool {
+    let started = Instant::now();
+    let name = encode_index(index);
+    let call =
+        |path: String| send(open, http::Method::GET, &path, None).and_then(|a| success_json(&a));
+    let answers = [
+        format!("/{name}/_settings?flat_settings=true"),
+        format!("/{name}/_mapping"),
+        format!("/{name}/_alias"),
+        format!("/_cat/indices/{name}?format=json&bytes=b&h=docs.count,store.size"),
+    ]
+    .map(call);
+    if let [Err(message), Err(_), Err(_), Err(_)] = &answers {
+        return uplink.send(Event::QueryFailed {
+            query_id,
+            message: message.clone(),
+        });
+    }
+    let [settings, mapping, aliases, stats] = answers.map(|a| a.unwrap_or(Value::Null));
+    let mut total_rows = 0;
+    for (set_index, set) in details_sets(&settings, &mapping, &aliases, &stats)
+        .into_iter()
+        .enumerate()
+    {
+        total_rows += set.row_count() as u64;
+        if !uplink.send(Event::ResultStarted {
+            query_id,
+            set_index,
+            columns: set.columns().to_vec(),
+        }) || !uplink.send(Event::Rows {
+            query_id,
+            set_index,
+            rows: set,
+        }) {
+            return false;
+        }
+    }
+    uplink.send(Event::QueryDone {
+        query_id,
+        elapsed: started.elapsed(),
+        total_rows,
+    })
+}
+
 /// The three health calls, judged; a call that fails leaves its figures `n/a`, and only when all
 /// three fail is the first failure the answer.
 fn read_health(open: &Cluster) -> Result<Health, String> {
@@ -305,11 +365,14 @@ fn list_indices(open: &Cluster) -> Result<Vec<Item>, String> {
     let indices = success_json(&send(open, http::Method::GET, CAT_INDICES, None)?)?;
     let aliases = success_json(&send(open, http::Method::GET, CAT_ALIASES, None)?)?;
     let mut items: Vec<Item> = Vec::new();
-    for row in rows(&indices) {
-        let Some(name) = visible(&row["index"]) else {
-            continue;
-        };
-        let docs = top_level_docs(open, &name).unwrap_or_else(|| text(&row["docs.count"]));
+    let listed: Vec<(String, &Value)> = rows(&indices)
+        .filter_map(|row| Some((visible(&row["index"])?, row)))
+        .collect();
+    let mut counted = top_level_docs(open, listed.len());
+    for (name, row) in listed {
+        let docs = counted
+            .remove(&name)
+            .unwrap_or_else(|| text(&row["docs.count"]));
         items.push(Item {
             detail: format!("index · {docs} docs · {}", text(&row["health"])),
             name,
@@ -334,13 +397,37 @@ fn list_indices(open: &Cluster) -> Result<Vec<Item>, String> {
     Ok(items)
 }
 
-/// The documents of `index` as `_count` counts them, nested documents left out; `None` when the
-/// cluster does not answer, so the tree falls back to the Lucene count `_cat/indices` listed.
-fn top_level_docs(open: &Cluster, index: &str) -> Option<String> {
-    let path = format!("/_cat/count/{}?format=json&h=count", encode_index(index));
-    let answer = success_json(&send(open, http::Method::GET, &path, None).ok()?).ok()?;
-    let count = text(&rows(&answer).next()?["count"]);
-    (!count.is_empty()).then_some(count)
+/// The documents per index as a search counts them, nested documents left out, for at most `limit`
+/// indices in one call; empty when the cluster does not answer, so the tree falls back to the Lucene
+/// count `_cat/indices` listed.
+fn top_level_docs(open: &Cluster, limit: usize) -> HashMap<String, String> {
+    if limit == 0 {
+        return HashMap::new();
+    }
+    let body = format!(
+        r#"{{"size":0,"track_total_hits":false,"aggs":{{"i":{{"terms":{{"field":"_index","size":{limit}}}}}}}}}"#
+    );
+    let answer = send(
+        open,
+        http::Method::POST,
+        "/*,-.*/_search?ignore_unavailable=true",
+        Some((&body, "application/json")),
+    )
+    .and_then(|answer| success_json(&answer));
+    let Ok(answer) = answer else {
+        return HashMap::new();
+    };
+    answer["aggregations"]["i"]["buckets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|bucket| {
+            Some((
+                bucket["key"].as_str()?.to_owned(),
+                text(&bucket["doc_count"]),
+            ))
+        })
+        .collect()
 }
 
 /// The fields of one index or alias by dotted path, with their mapping type; an alias over several
@@ -424,9 +511,11 @@ fn send(
     path: &str,
     body: Option<(&str, &str)>,
 ) -> Result<Answer, String> {
-    let mut builder = http::Request::builder()
-        .method(method)
-        .uri(format!("{}{path}", open.config.base_url));
+    let mut builder = http::Request::builder().method(method).uri(format!(
+        "{}{}",
+        open.config.base_url,
+        encode_non_ascii(path)
+    ));
     if let Some(auth) = &open.config.auth {
         builder = builder.header("Authorization", auth);
     }
@@ -536,6 +625,19 @@ fn ndjson_terminated(body: &str, content_type: &str) -> String {
     } else {
         body.to_owned()
     }
+}
+
+/// The path with every non-ASCII byte as `%XX`, so a Cyrillic index name reaches the cluster as UTF-8.
+fn encode_non_ascii(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        if byte.is_ascii() {
+            out.push(char::from(byte));
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
 }
 
 /// An index or alias name as one path segment: everything outside the characters index names use
@@ -1016,6 +1118,38 @@ mod tests {
         );
     }
 
+    // The healthy cluster's 400 from allocation explain reaches the grid as one message row and the
+    // query is done; wiring the check after `success_json` would make it a QueryFailed.
+    #[test]
+    fn explain_without_unassigned_shards_ends_the_query_with_a_message() {
+        let (worker, seen) = connected(vec![(
+            400,
+            r#"{"error":{"type":"illegal_argument_exception","reason":"There are no unassigned shards in this cluster."},"status":400}"#,
+        )]);
+        worker
+            .commands
+            .send(EsCommand::Execute {
+                query_id: 6,
+                script: "GET /_cluster/allocation/explain".to_owned(),
+                allow_write: false,
+            })
+            .unwrap();
+        let events = events_until(&worker, ended);
+        assert!(
+            matches!(&events[..], [
+                Event::ResultStarted { set_index: 0, .. },
+                Event::Rows { rows, .. },
+                Event::QueryDone { total_rows: 1, .. },
+            ] if rows.cell(0, 0) == Some("No unassigned shards: nothing to explain.")),
+            "{events:?}"
+        );
+        assert!(
+            seen.recv_timeout(ANSWER_WITHIN)
+                .unwrap()
+                .starts_with("GET /_cluster/allocation/explain ")
+        );
+    }
+
     // An error body that is not Elasticsearch's JSON (a proxy's HTML page) still has to say something:
     // the status and the start of the body, cut on a character boundary.
     #[test]
@@ -1055,9 +1189,8 @@ mod tests {
             ),
             (
                 200,
-                r#"[{"epoch":"1","timestamp":"10:00:00","count":"12"}]"#,
+                r#"{"aggregations":{"i":{"buckets":[{"key":"orders-1","doc_count":12},{"key":"orders-2","doc_count":4}]}}}"#,
             ),
-            (200, r#"[{"epoch":"1","timestamp":"10:00:00","count":"4"}]"#),
         ]);
         worker
             .commands
@@ -1091,16 +1224,57 @@ mod tests {
         );
         let counts: Vec<String> = seen
             .try_iter()
-            .filter(|request| request.contains("/_cat/count/"))
+            .filter(|request| request.contains("_search"))
+            .collect();
+        assert_eq!(counts.len(), 1, "one count request, never one per index");
+        let request = &counts[0];
+        assert!(
+            request.starts_with("POST /*,-.*/_search?ignore_unavailable=true HTTP/1.1"),
+            "{request}"
+        );
+        assert!(
+            request.contains(r#""size":2"#) && request.contains(r#""field":"_index""#),
+            "the bucket size must cover every listed index: {request}"
+        );
+    }
+
+    // With no index listed there is nothing to count: a size-0 terms aggregation must not go out.
+    #[test]
+    fn list_indices_sends_no_count_request_for_an_empty_cluster() {
+        let (worker, seen) = connected(vec![(200, "[]"), (200, "[]")]);
+        worker
+            .commands
+            .send(EsCommand::ListIndices { request_id: 7 })
+            .unwrap();
+        let event = worker.events.recv_timeout(ANSWER_WITHIN).unwrap();
+        assert!(matches!(event, Event::EsListed { .. }), "{event:?}");
+        assert!(seen.try_iter().all(|request| !request.contains("_search")));
+    }
+
+    // A Cyrillic path must go out as UTF-8 percent-encoding and an existing `%20` or query string must
+    // stay untouched; raw bytes are mojibake and double-encoding breaks `%20`.
+    #[test]
+    fn non_ascii_path_bytes_are_percent_encoded_and_the_rest_is_kept() {
+        let (worker, seen) = connected(vec![(200, "{}"), (200, "{}")]);
+        worker
+            .commands
+            .send(EsCommand::Execute {
+                query_id: 1,
+                script: "GET /индекс/_search\nGET /a%20b?x=1".to_owned(),
+                allow_write: false,
+            })
+            .unwrap();
+        events_until(&worker, ended);
+        let lines: Vec<String> = seen
+            .try_iter()
             .map(|request| request.lines().next().unwrap_or_default().to_owned())
             .collect();
         assert_eq!(
-            counts,
+            lines,
             [
-                "GET /_cat/count/orders-1?format=json&h=count HTTP/1.1",
-                "GET /_cat/count/orders-2?format=json&h=count HTTP/1.1",
-            ],
-            "one count per listed index, never for the cluster's own"
+                "GET /%D0%B8%D0%BD%D0%B4%D0%B5%D0%BA%D1%81/_search HTTP/1.1",
+                "GET /a%20b?x=1 HTTP/1.1",
+            ]
         );
     }
 
@@ -1171,6 +1345,98 @@ mod tests {
                 .unwrap()
                 .starts_with("GET /orders/_mapping ")
         );
+    }
+
+    /// The sets and the end of the details query `query_id`, and the requests the cluster saw.
+    fn details_of(
+        answers: Vec<(u16, &str)>,
+        seen: &Receiver<String>,
+        worker: &EsHandle,
+    ) -> (Vec<Event>, Vec<String>) {
+        worker
+            .commands
+            .send(EsCommand::IndexDetails {
+                query_id: 4,
+                index: "orders".to_owned(),
+            })
+            .unwrap();
+        let events = events_until(worker, ended);
+        let requests = (0..answers.len())
+            .filter_map(|_| seen.recv_timeout(ANSWER_WITHIN).ok())
+            .collect();
+        (events, requests)
+    }
+
+    // One refused call (no privilege on `_cat`) must blank its own figures, not fail the details; all
+    // four calls are GETs, so a read-only profile asks them freely.
+    #[test]
+    fn index_details_blank_a_failed_call_and_send_only_gets() {
+        let answers = vec![
+            (
+                200,
+                r#"{"orders":{"settings":{"index.number_of_shards":"2"}}}"#,
+            ),
+            (
+                200,
+                r#"{"orders":{"mappings":{"properties":{"total":{"type":"double"}}}}}"#,
+            ),
+            (200, r#"{"orders":{"aliases":{}}}"#),
+            (
+                403,
+                r#"{"error":{"type":"security_exception","reason":"no"}}"#,
+            ),
+        ];
+        let (worker, seen) = connected(answers.clone());
+
+        let (events, requests) = details_of(answers, &seen, &worker);
+
+        assert!(matches!(
+            events.last(),
+            Some(Event::QueryDone { query_id: 4, .. })
+        ));
+        let sets: Vec<&crate::model::result::ResultSet> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Rows { rows, .. } => Some(rows),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sets.len(), 3);
+        assert_eq!(
+            sets[0].cell(1, 1),
+            Some("n/a"),
+            "store size of the failed call"
+        );
+        assert_eq!(
+            sets[0].cell(2, 1),
+            Some("2"),
+            "shards of a call that worked"
+        );
+        assert_eq!(sets[1].cell(0, 0), Some("total"));
+        assert_eq!(requests.len(), 4);
+        assert!(
+            requests.iter().all(|request| request.starts_with("GET /")),
+            "{requests:?}"
+        );
+    }
+
+    // When every call fails the details fail with the first message instead of showing a table of n/a.
+    #[test]
+    fn index_details_fail_when_every_call_fails() {
+        let refused = r#"{"error":{"type":"index_not_found_exception","reason":"no such index"}}"#;
+        let answers = vec![(404, refused); 4];
+        let (worker, seen) = connected(answers.clone());
+
+        let (events, _) = details_of(answers, &seen, &worker);
+
+        let Some(Event::QueryFailed {
+            query_id: 4,
+            message,
+        }) = events.last()
+        else {
+            panic!("expected QueryFailed: {events:?}");
+        };
+        assert_eq!(message, "index_not_found_exception: no such index");
     }
 
     // The index tree matches the answer to the node it opened: without a cluster the index it asked
