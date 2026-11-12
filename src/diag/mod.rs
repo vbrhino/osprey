@@ -82,6 +82,41 @@ const BUNDLED: &[(Kind, &str, &str)] = &[
         "waits",
         include_str!("../../diagnostics/mssql/waits.sql"),
     ),
+    (
+        Kind::Mssql,
+        "top-queries-cpu",
+        include_str!("../../diagnostics/mssql/top-queries-cpu.sql"),
+    ),
+    (
+        Kind::Mssql,
+        "top-queries-reads",
+        include_str!("../../diagnostics/mssql/top-queries-reads.sql"),
+    ),
+    (
+        Kind::Mssql,
+        "database-properties",
+        include_str!("../../diagnostics/mssql/database-properties.sql"),
+    ),
+    (
+        Kind::Mssql,
+        "query-store-top",
+        include_str!("../../diagnostics/mssql/query-store-top.sql"),
+    ),
+    (
+        Kind::Mssql,
+        "query-store-regressed",
+        include_str!("../../diagnostics/mssql/query-store-regressed.sql"),
+    ),
+    (
+        Kind::Mssql,
+        "agent-jobs",
+        include_str!("../../diagnostics/mssql/agent-jobs.sql"),
+    ),
+    (
+        Kind::Mssql,
+        "deadlocks",
+        include_str!("../../diagnostics/mssql/deadlocks.sql"),
+    ),
 ];
 
 /// How the driver writes the SQL Server errors that say the login lacks a permission: 297 (no
@@ -230,7 +265,7 @@ fn user_scripts(dir: &Path, engine: Kind) -> Vec<Diagnostic> {
 mod tests {
     use super::*;
 
-    const BUNDLED_TITLES: [&str; 7] = [
+    const BUNDLED_TITLES: [&str; 14] = [
         "Activity",
         "Blocking",
         "Index usage",
@@ -238,6 +273,13 @@ mod tests {
         "Missing indexes",
         "Open transactions",
         "Waits",
+        "Top queries by CPU",
+        "Top queries by reads",
+        "Database properties",
+        "Query Store top consumers",
+        "Query Store regressed queries",
+        "Agent jobs",
+        "Deadlocks",
     ];
 
     // every bundled script has to pass the read-only gate, or a diagnostic on a read-only profile
@@ -265,7 +307,7 @@ mod tests {
     // header is no `#` header, so without the bundled engine they pass as scripts of any engine.
     #[test]
     fn the_bundled_scripts_are_listed_for_their_own_engine_only() {
-        assert_eq!(load(Kind::Mssql, None).len(), 7);
+        assert_eq!(load(Kind::Mssql, None).len(), 14);
         let redis = load(Kind::Redis, None);
         let titles: Vec<&str> = redis.iter().map(|d| d.title.as_str()).collect();
         assert_eq!(

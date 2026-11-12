@@ -3632,3 +3632,111 @@ fn schema_read_returns_view_source_and_table_columns() {
     );
     assert_eq!(find("wide").text.lines().count(), 300);
 }
+
+// The second batch of scripts has to run through the read-only gate and name the columns the card
+// lists: a T-SQL typo or a view that differs per version fails only on a live server, and the
+// Agent and Query Store views may hold no rows there, so the columns come from the result header.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn the_second_batch_of_diagnostics_runs_read_only_and_names_its_columns() {
+    let worker = read_only_worker();
+    let cases: [(&str, &[&str]); 7] = [
+        (
+            "Top queries by CPU",
+            &[
+                "query_hash",
+                "executions",
+                "avg_cpu_ms",
+                "avg_reads",
+                "creation_time",
+                "statement",
+            ],
+        ),
+        (
+            "Top queries by reads",
+            &["query_hash", "avg_reads", "creation_time", "statement"],
+        ),
+        (
+            "Database properties",
+            &[
+                "database",
+                "compatibility",
+                "recovery_model",
+                "collation",
+                "rcsi",
+                "query_store",
+                "files_growth",
+                "last_full_backup",
+                "full_age_hours",
+                "last_diff_backup",
+                "last_log_backup",
+            ],
+        ),
+        (
+            "Query Store top consumers",
+            &["status", "query_id", "avg_cpu_ms", "statement"],
+        ),
+        (
+            "Query Store regressed queries",
+            &[
+                "status",
+                "query_id",
+                "recent_avg_ms",
+                "history_avg_ms",
+                "ratio",
+            ],
+        ),
+        (
+            "Agent jobs",
+            &[
+                "job",
+                "enabled",
+                "last_outcome",
+                "last_duration_s",
+                "next_run",
+                "running_now",
+            ],
+        ),
+        (
+            "Deadlocks",
+            &["time", "victim_process", "victim_login", "deadlock_xml"],
+        ),
+    ];
+    for (title, expected) in cases {
+        let events = run_query(&worker, &diagnostic(title));
+        assert!(
+            matches!(events.last(), Some(Event::QueryDone { .. })),
+            "{title}: {events:?}"
+        );
+        let names: Vec<&str> = columns_of(&events, 0)
+            .iter()
+            .map(|column| column.name.as_str())
+            .collect();
+        for column in expected {
+            assert!(names.contains(column), "{title} lacks {column}: {names:?}");
+        }
+    }
+}
+
+// With Query Store off the two scripts have to answer with one row saying so: an empty grid reads
+// as "no regressions" on a database that records nothing.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn query_store_scripts_say_so_in_one_row_when_query_store_is_off() {
+    let worker = read_only_worker();
+    let off = rows_of(&run_query(
+        &worker,
+        "SELECT name FROM sys.databases WHERE is_query_store_on = 0 AND name = 'master'",
+    ));
+    assert_eq!(off.len(), 1, "Query Store is on in master");
+    run_query(&worker, "USE master");
+    for title in ["Query Store top consumers", "Query Store regressed queries"] {
+        let rows = rows_of(&run_query(&worker, &diagnostic(title)));
+        assert_eq!(rows.len(), 1, "{title}: {rows:?}");
+        assert_eq!(
+            value(&rows[0], "status"),
+            Some("Query Store is off in master"),
+            "{title}"
+        );
+    }
+}
