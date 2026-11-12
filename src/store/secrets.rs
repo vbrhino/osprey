@@ -157,6 +157,7 @@ mod tests {
             .set(LEGACY_SERVICE, "profile-7", "secret")
             .expect("seed");
 
+        assert_eq!(LEGACY_SERVICE, "mssql-ui"); // the name old builds stored under
         let read_back = read(&vault, "profile-7").expect("read");
 
         assert_eq!(read_back.as_deref(), Some("secret"));
@@ -168,6 +169,55 @@ mod tests {
             vault.get(LEGACY_SERVICE, "profile-7"),
             Err(keyring::Error::NoEntry)
         ));
+    }
+
+    // Preferring the legacy entry, or overwriting the current one with it, would resurrect an old password.
+    #[test]
+    fn a_current_password_wins_over_a_legacy_one_and_leaves_it_alone() {
+        let vault = MemoryVault::default();
+        vault.set(SERVICE, "profile-7", "new").expect("seed");
+        vault
+            .set(LEGACY_SERVICE, "profile-7", "old")
+            .expect("seed legacy");
+
+        assert_eq!(
+            read(&vault, "profile-7").expect("read").as_deref(),
+            Some("new")
+        );
+        assert_eq!(
+            vault.get(LEGACY_SERVICE, "profile-7").as_deref().ok(),
+            Some("old")
+        );
+    }
+
+    // Deleting the legacy entry after a failed write would lose the only copy of the password.
+    #[test]
+    fn a_failed_write_to_the_current_service_keeps_the_legacy_entry() {
+        struct WriteDenied(MemoryVault);
+        impl Vault for WriteDenied {
+            fn get(&self, service: &str, account: &str) -> keyring::Result<String> {
+                self.0.get(service, account)
+            }
+            fn set(&self, _: &str, _: &str, _: &str) -> keyring::Result<()> {
+                Err(keyring::Error::NoStorageAccess(Box::new(io::Error::other(
+                    "locked",
+                ))))
+            }
+            fn delete(&self, service: &str, account: &str) -> keyring::Result<()> {
+                self.0.delete(service, account)
+            }
+        }
+        let vault = WriteDenied(MemoryVault::default());
+        vault
+            .0
+            .set(LEGACY_SERVICE, "profile-7", "old")
+            .expect("seed");
+
+        assert!(read(&vault, "profile-7").is_err());
+        assert_eq!(
+            vault.0.get(LEGACY_SERVICE, "profile-7").as_deref().ok(),
+            Some("old")
+        );
     }
 
     // Deleting a profile whose password still sits under the old service must not leave it behind.

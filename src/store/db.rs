@@ -392,6 +392,36 @@ mod tests {
         );
     }
 
+    // A first run has no legacy dir: it must not fail or create the new dir behind the store's back.
+    // A typo in the legacy name silently disables the migration for every existing user.
+    #[test]
+    fn no_legacy_data_dir_is_no_move_and_the_legacy_name_is_the_old_app_name() {
+        let root = TempPath::new("legacy-absent");
+
+        move_legacy_data(&root.path().join("old"), &root.path().join("new")).expect("no-op");
+
+        assert!(!root.path().join("new").exists());
+        assert_eq!(LEGACY_APP, "mssql-ui");
+    }
+
+    // A swallowed move error would open an empty store while the real one sits in the old dir.
+    #[test]
+    fn a_failed_move_names_both_dirs_and_keeps_what_has_not_moved() {
+        let root = TempPath::new("legacy-fail");
+        let (legacy, current) = (root.path().join("old"), root.path().join("new"));
+        std::fs::create_dir_all(legacy.join("diagnostics")).expect("legacy dirs");
+        std::fs::write(legacy.join("diagnostics/x"), "x").expect("legacy file");
+        std::fs::create_dir_all(current.join("diagnostics")).expect("current dirs");
+        std::fs::write(current.join("diagnostics/y"), "y").expect("current file");
+
+        let error = move_legacy_data(&legacy, &current).expect_err("collision");
+
+        let text = error.to_string();
+        assert!(text.contains(&legacy.display().to_string()), "{text}");
+        assert!(text.contains(&current.display().to_string()), "{text}");
+        assert!(legacy.join("diagnostics/x").exists());
+    }
+
     // Pragmas are per connection: without them a second writer hits SQLITE_BUSY and a crash loses rows.
     #[test]
     fn opening_a_file_store_sets_wal_foreign_keys_and_the_busy_timeout() {
