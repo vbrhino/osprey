@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [F-16]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -26,9 +26,9 @@ As a Java developer, I want to paste a Hibernate query with its binds and run it
 
 ## Acceptance criteria
 
-- [ ] `?` inside a string is not a parameter (tested with the lexer)
-- [ ] a Hibernate snippet with three binds becomes one runnable statement (tested)
-- [ ] NULL and dates typed correctly; the gate checks the final text
+- [x] `?` inside a string is not a parameter (tested with the lexer)
+- [x] a Hibernate snippet with three binds becomes one runnable statement (tested)
+- [x] NULL and dates typed correctly; the gate checks the final text
 
 ## Artifacts
 
@@ -43,3 +43,4 @@ As a Java developer, I want to paste a Hibernate query with its binds and run it
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-12 10:47 kanban-flow: implement on sonnet
 - 2026-11-12 10:55 kanban-flow: facets accept after 2 round(s) on sonnet; merged; functional review: overseer
+- 2026-11-12 11:13 overseer: functional accept — verified 2026-11-12 on build 9ff393a: 1414 unit, live SQL 86 / Redis 30 / ES 13, UAT 13 green; perf suites within budget (editor_type_50k → U-05) → 6-done
