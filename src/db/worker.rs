@@ -270,6 +270,10 @@ fn failure_of(cmd: &Command, message: String) -> Option<Event> {
             request_id: *request_id,
             message,
         }),
+        Command::ScriptSubject { request_id, .. } => Some(Event::ScriptSubjectFailed {
+            request_id: *request_id,
+            message,
+        }),
         Command::Search {
             request_id,
             database,
@@ -582,6 +586,37 @@ async fn handle(
                         details: Box::new(details),
                     },
                     Err(message) => Event::TableDetailsFailed {
+                        request_id,
+                        message: checked(slot, message).await,
+                    },
+                };
+                uplink.send(answer)
+            }
+        },
+        Command::ScriptSubject {
+            request_id,
+            database,
+            schema,
+            object,
+        } => match slot.open() {
+            None => uplink.send(Event::ScriptSubjectFailed {
+                request_id,
+                message: "not connected".to_owned(),
+            }),
+            Some(connection) => {
+                let read = match reader(connection).await {
+                    Ok(client) => {
+                        catalog::script_subject(client, &database, &schema, &object).await
+                    }
+                    Err(message) => Err(message),
+                };
+                forget_failed_reader(connection, &read);
+                let answer = match read {
+                    Ok(subject) => Event::ScriptSubject {
+                        request_id,
+                        subject: Box::new(subject),
+                    },
+                    Err(message) => Event::ScriptSubjectFailed {
                         request_id,
                         message: checked(slot, message).await,
                     },

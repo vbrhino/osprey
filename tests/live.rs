@@ -17,6 +17,7 @@ use mssql_ui::db::worker::{WorkerHandle, spawn};
 use mssql_ui::diag;
 use mssql_ui::engine::Kind;
 use mssql_ui::model::result::{ColumnMeta, ResultSet};
+use mssql_ui::sql::script_as::{ScriptAs, ScriptSubject, script};
 
 /// How long the server may take for one query, and how long it is given to stay silent.
 const QUERY_WITHIN: Duration = Duration::from_secs(30);
@@ -2911,4 +2912,200 @@ fn a_composite_key_keeps_every_pair_and_a_login_without_database_state_still_get
     drop(limited);
     run_query(&worker, &format!("DROP USER [{DETAILS_LOGIN}]"));
     drop_scratch_login(&worker, DETAILS_LOGIN);
+}
+
+/// The databases the script test builds a table in and recreates it in.
+const SCRIPT_SOURCE: &str = "mssql_ui_live_script_src";
+const SCRIPT_COPY: &str = "mssql_ui_live_script_copy";
+
+/// The script `kind` of `[schema].[name]` in `database`, generated from what the server declares.
+fn script_of(
+    worker: &WorkerHandle,
+    request_id: u64,
+    kind: ScriptAs,
+    database: &str,
+    name: &str,
+) -> String {
+    let subject = script_subject(worker, request_id, database, name);
+    script(kind, database, &subject).unwrap()
+}
+
+/// What a script of `[dbo].[name]` in `database` is generated from.
+fn script_subject(
+    worker: &WorkerHandle,
+    request_id: u64,
+    database: &str,
+    name: &str,
+) -> ScriptSubject {
+    worker
+        .commands
+        .send(Command::ScriptSubject {
+            request_id,
+            database: database.to_owned(),
+            schema: "dbo".to_owned(),
+            object: name.to_owned(),
+        })
+        .unwrap();
+    match worker.events.recv_timeout(QUERY_WITHIN).unwrap() {
+        Event::ScriptSubject {
+            request_id: id,
+            subject,
+        } => {
+            assert_eq!(id, request_id, "answered under another request id");
+            *subject
+        }
+        other => panic!("expected ScriptSubject, got {other:?}"),
+    }
+}
+
+// A CREATE script that loses the key, a default, a foreign key or the identity is not a recreation
+// of the table; running the generated script on an empty database must give back the same table.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn create_script_recreates_a_table_on_an_empty_database() {
+    let worker = connected_worker();
+    for database in [SCRIPT_SOURCE, SCRIPT_COPY] {
+        for sql in [
+            format!(
+                "IF DB_ID('{database}') IS NOT NULL BEGIN \
+                 ALTER DATABASE {database} SET SINGLE_USER WITH ROLLBACK IMMEDIATE; \
+                 DROP DATABASE {database} END"
+            ),
+            format!("CREATE DATABASE {database}"),
+        ] {
+            let events = run_query(&worker, &sql);
+            assert!(
+                matches!(events.last(), Some(Event::QueryDone { .. })),
+                "{sql}: {events:?}"
+            );
+        }
+    }
+    use_database(&worker, SCRIPT_SOURCE);
+    for sql in [
+        "CREATE TABLE dbo.script_customer (\
+           id int IDENTITY(5,2) NOT NULL, \
+           name nvarchar(40) NOT NULL CONSTRAINT DF_script_customer_name DEFAULT (N'anon'), \
+           CONSTRAINT PK_script_customer PRIMARY KEY CLUSTERED (id))",
+        "CREATE TABLE dbo.script_order (\
+           id int IDENTITY(1,1) NOT NULL, \
+           customer_id int NULL, \
+           qty int NOT NULL, \
+           price decimal(18,2) NOT NULL, \
+           fixed nchar(10) NULL, wide varchar(max) NULL, raw varbinary(16) NULL, tm time(3) NULL, \
+           total AS (qty * price) PERSISTED, \
+           created datetime2(3) NOT NULL CONSTRAINT DF_script_order_created DEFAULT (sysutcdatetime()), \
+           CONSTRAINT PK_script_order PRIMARY KEY NONCLUSTERED (id), \
+           CONSTRAINT FK_script_order_customer FOREIGN KEY (customer_id) \
+             REFERENCES dbo.script_customer (id) ON DELETE SET NULL)",
+        "CREATE TABLE dbo.script_pair (a int NOT NULL, b int NOT NULL, \
+           CONSTRAINT PK_script_pair PRIMARY KEY (a, b))",
+        "CREATE TABLE dbo.script_pair_child (a int NOT NULL, b int NOT NULL, \
+           CONSTRAINT FK_script_pair_child FOREIGN KEY (a, b) REFERENCES dbo.script_pair (a, b) \
+           ON UPDATE CASCADE)",
+        "EXEC('CREATE PROCEDURE dbo.script_place @customer_id int, @note nvarchar(max) = NULL, \
+           @order_id int OUTPUT AS SELECT 1')",
+    ] {
+        let events = run_query(&worker, sql);
+        assert!(
+            matches!(events.last(), Some(Event::QueryDone { .. })),
+            "{sql}: {events:?}"
+        );
+    }
+
+    let customer = script_of(
+        &worker,
+        1,
+        ScriptAs::Create,
+        SCRIPT_SOURCE,
+        "script_customer",
+    );
+    let order = script_of(&worker, 2, ScriptAs::Create, SCRIPT_SOURCE, "script_order");
+    let pair = script_of(&worker, 7, ScriptAs::Create, SCRIPT_SOURCE, "script_pair");
+    let child = script_of(
+        &worker,
+        8,
+        ScriptAs::Create,
+        SCRIPT_SOURCE,
+        "script_pair_child",
+    );
+    use_database(&worker, SCRIPT_COPY);
+    for sql in [&customer, &order, &pair, &child] {
+        let events = run_query(&worker, sql);
+        assert!(
+            matches!(events.last(), Some(Event::QueryDone { .. })),
+            "{sql}: {events:?}"
+        );
+    }
+    for (id, name) in [
+        (3, "script_customer"),
+        (4, "script_order"),
+        (9, "script_pair"),
+        (10, "script_pair_child"),
+    ] {
+        assert_eq!(
+            script_subject(&worker, id, SCRIPT_COPY, name),
+            script_subject(&worker, id + 10, SCRIPT_SOURCE, name),
+            "{name} came back different"
+        );
+    }
+
+    // The round trip alone would pass if both sides lost the same thing.
+    let ScriptSubject::Table {
+        columns,
+        primary_key,
+        ..
+    } = script_subject(&worker, 20, SCRIPT_SOURCE, "script_customer")
+    else {
+        panic!("a table");
+    };
+    assert_eq!(columns[0].identity, Some(("5".to_owned(), "2".to_owned())));
+    assert_eq!(
+        columns[1].default,
+        Some(("DF_script_customer_name".to_owned(), "(N'anon')".to_owned()))
+    );
+    assert_eq!(
+        primary_key.map(|key| key.kind),
+        Some("CLUSTERED".to_owned())
+    );
+    let ScriptSubject::Table {
+        columns,
+        foreign_keys,
+        ..
+    } = script_subject(&worker, 21, SCRIPT_SOURCE, "script_order")
+    else {
+        panic!("a table");
+    };
+    let types: Vec<&str> = columns[4..8].iter().map(|c| c.type_name.as_str()).collect();
+    assert_eq!(
+        types,
+        ["nchar(10)", "varchar(max)", "varbinary(16)", "time(3)"]
+    );
+    assert_eq!(foreign_keys[0].on_delete, "SET_NULL");
+
+    let insert = script_of(&worker, 5, ScriptAs::Insert, SCRIPT_SOURCE, "script_order");
+    assert!(
+        insert.contains("([customer_id], [qty], [price], [fixed]"),
+        "{insert}"
+    );
+    assert!(
+        !insert.contains("[id]") && !insert.contains("[total]"),
+        "{insert}"
+    );
+    assert!(
+        !insert.contains("<id,") && !insert.contains("<total,"),
+        "{insert}"
+    );
+    let exec = script_of(&worker, 6, ScriptAs::Exec, SCRIPT_SOURCE, "script_place");
+    for part in [
+        "@customer_id = NULL, -- int",
+        "@note = NULL, -- nvarchar(max)",
+        "@order_id = NULL OUTPUT; -- int, output",
+    ] {
+        assert!(exec.contains(part), "{part}: {exec}");
+    }
+
+    use_database(&worker, "master");
+    for database in [SCRIPT_SOURCE, SCRIPT_COPY] {
+        run_query(&worker, &format!("DROP DATABASE {database}"));
+    }
 }

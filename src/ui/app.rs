@@ -17,6 +17,7 @@ use crate::model::aggregate::Aggregate;
 use crate::model::export::ExportOptions;
 use crate::model::plan::parse_showplan;
 use crate::model::result::{CapacityError, ColumnMeta, ResultSet};
+use crate::sql::script_as::ScriptAs;
 use crate::store::ai::AiProvider;
 use crate::store::db::{Store, StoreError};
 use crate::store::favorites::TableRef;
@@ -223,6 +224,8 @@ pub struct App {
     details_id: u64,
     /// Id of the definition the app last asked for; an answer under another id is stale.
     definition_id: u64,
+    /// The script the app last asked for under `definition_id`: which script, and the database it names.
+    script_request: Option<(ScriptAs, String)>,
     /// What the tab the last definition asked for is titled after.
     definition_title: Option<String>,
     /// Id of the everywhere search the app last started.
@@ -430,6 +433,7 @@ impl App {
             insert_at: 0,
             editor_selection: None,
             details_id: 0,
+            script_request: None,
             definition_id: 0,
             definition_title: None,
             search_id: 0,
@@ -594,6 +598,20 @@ impl App {
                 message,
             } => {
                 self.search_answered(profile_id, request_id, database, Err(message));
+                return;
+            }
+            Event::ScriptSubject {
+                request_id,
+                subject,
+            } => {
+                self.show_script(profile_id, request_id, Ok(*subject));
+                return;
+            }
+            Event::ScriptSubjectFailed {
+                request_id,
+                message,
+            } => {
+                self.show_script(profile_id, request_id, Err(message));
                 return;
             }
             Event::TableDetails {
