@@ -901,11 +901,14 @@ fn no_hits(request_id: u64, database: &str) -> Event {
 fn the_everywhere_search_asks_database_by_database_and_a_cancel_stops_the_rest() {
     let (mut app, sent, events) = app_on_test_channels();
     connect_to(&mut app, "example.test", "reporting");
-    let asked = link_mut(&mut app).explorer.request(Node::Databases);
+    let asked = link_mut(&mut app)
+        .tree
+        .explorer_mut()
+        .and_then(|tree| tree.request(Node::Databases));
     let Some(Command::Explore { request_id, .. }) = asked else {
         panic!("the tree asks for the databases");
     };
-    link_mut(&mut app).explorer.apply(&Event::Explored {
+    link_mut(&mut app).tree.apply(&Event::Explored {
         request_id,
         node: Node::Databases,
         items: ["a", "b", "c"]
@@ -958,11 +961,14 @@ fn source_row(database: &str, object: &str) -> String {
 
 /// Lists `names` as the databases of the tree of the connection on screen.
 fn list_databases(app: &mut App, names: &[&str]) {
-    let Some(Command::Explore { request_id, .. }) = link_mut(app).explorer.request(Node::Databases)
+    let Some(Command::Explore { request_id, .. }) = link_mut(app)
+        .tree
+        .explorer_mut()
+        .and_then(|tree| tree.request(Node::Databases))
     else {
         panic!("the tree asks for the databases");
     };
-    link_mut(app).explorer.apply(&Event::Explored {
+    link_mut(app).tree.apply(&Event::Explored {
         request_id,
         node: Node::Databases,
         items: names

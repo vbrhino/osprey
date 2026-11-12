@@ -1,0 +1,96 @@
+//! The tree of one connection: exactly the one its engine browses its data in.
+
+use crate::db::protocol::Event;
+use crate::engine::{Kind, TreeKind};
+use crate::ui::explorer::Explorer;
+use crate::ui::index_tree::IndexTree;
+use crate::ui::key_tree::KeyTree;
+
+/// The tree a link holds.
+pub enum Tree {
+    /// Databases, schemas and objects of a SQL server.
+    Objects(Explorer),
+    /// The keys of a Redis server.
+    Keys(KeyTree),
+    /// The indices of an Elasticsearch cluster.
+    Indices(IndexTree),
+}
+
+impl Tree {
+    /// An empty tree of the kind `kind` browses in.
+    pub fn new(kind: Kind) -> Self {
+        match kind.tree() {
+            TreeKind::Objects => Tree::Objects(Explorer::new()),
+            TreeKind::Keys => Tree::Keys(KeyTree::new()),
+            TreeKind::Indices => Tree::Indices(IndexTree::new()),
+        }
+    }
+
+    /// Forgets everything listed, so the next frame asks again.
+    pub fn reset(&mut self) {
+        match self {
+            Tree::Objects(tree) => tree.reset(),
+            Tree::Keys(tree) => tree.reset(),
+            Tree::Indices(tree) => tree.reset(),
+        }
+    }
+
+    /// Takes in a server answer; true when this tree asked for it.
+    pub fn apply(&mut self, ev: &Event) -> bool {
+        match self {
+            Tree::Objects(tree) => tree.apply(ev),
+            Tree::Keys(tree) => tree.apply(ev),
+            Tree::Indices(tree) => tree.apply(ev),
+        }
+    }
+
+    /// The object tree, None on an engine that browses another way.
+    pub fn explorer_mut(&mut self) -> Option<&mut Explorer> {
+        match self {
+            Tree::Objects(tree) => Some(tree),
+            _ => None,
+        }
+    }
+
+    /// The key tree, None on an engine that browses another way.
+    pub fn keys_mut(&mut self) -> Option<&mut KeyTree> {
+        match self {
+            Tree::Keys(tree) => Some(tree),
+            _ => None,
+        }
+    }
+
+    /// The index tree, None on an engine that browses another way.
+    pub fn indices_mut(&mut self) -> Option<&mut IndexTree> {
+        match self {
+            Tree::Indices(tree) => Some(tree),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Tree;
+    use crate::engine::Kind;
+
+    // A fourth engine, or a swapped arm, must not hand a link another engine's tree: Redis would
+    // hold an Explorer again.
+    #[test]
+    fn each_engine_holds_only_its_own_tree() {
+        for kind in Kind::ALL {
+            let mut tree = Tree::new(kind);
+            let held = (
+                tree.explorer_mut().is_some(),
+                tree.keys_mut().is_some(),
+                tree.indices_mut().is_some(),
+            );
+            let expected = match kind {
+                Kind::Mssql => (true, false, false),
+                Kind::Redis => (false, true, false),
+                Kind::Elastic => (false, false, true),
+            };
+            assert_eq!(held, expected, "{kind:?}");
+        }
+    }
+}

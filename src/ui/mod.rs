@@ -26,3 +26,4 @@ pub mod session;
 pub mod settings;
 pub mod tabs;
 pub mod theme;
+pub mod tree;

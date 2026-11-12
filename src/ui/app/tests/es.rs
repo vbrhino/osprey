@@ -247,7 +247,11 @@ fn a_listing_failure_reaches_the_tree_of_its_own_connection() {
     let (_first, _first_events, _cancel) = open_es(&mut app, &workers, es_profile(31, true));
     let (_second, second_events, _cancel) = open_es(&mut app, &workers, es_profile(32, true));
     for id in [31, 32] {
-        let asked = app.link_mut(id).and_then(|link| link.indices.request());
+        let asked = app.link_mut(id).and_then(|link| {
+            link.tree
+                .indices_mut()
+                .and_then(|indices| indices.request())
+        });
         assert!(asked.is_some(), "the tree of {id} asks for its indices");
     }
 
@@ -260,7 +264,13 @@ fn a_listing_failure_reaches_the_tree_of_its_own_connection() {
         .expect("the failure answer");
     app.drain_events();
 
-    let again = |app: &mut App, id| app.link_mut(id).and_then(|link| link.indices.request());
+    let again = |app: &mut App, id| {
+        app.link_mut(id).and_then(|link| {
+            link.tree
+                .indices_mut()
+                .and_then(|indices| indices.request())
+        })
+    };
     assert!(again(&mut app, 32).is_some(), "the failed tree asks again");
     assert!(again(&mut app, 31).is_none(), "the other tree still waits");
 }

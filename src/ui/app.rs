@@ -527,7 +527,7 @@ impl App {
             } => {
                 if self
                     .link_mut(profile_id)
-                    .is_some_and(|link| link.explorer.apply(&event))
+                    .is_some_and(|link| link.tree.apply(&event))
                 {
                     self.databases.insert(
                         profile_id,
@@ -540,7 +540,7 @@ impl App {
             Event::Explored { .. } | Event::ExploreFailed { .. } => {
                 if self
                     .link_mut(profile_id)
-                    .is_some_and(|link| link.explorer.apply(&event))
+                    .is_some_and(|link| link.tree.apply(&event))
                 {
                     return;
                 }
@@ -641,9 +641,7 @@ impl App {
                 self.retire_run_state(profile_id);
                 if let Some(link) = self.link_mut(profile_id) {
                     link.session_set = SessionSet::default();
-                    link.explorer.reset();
-                    link.keys.reset();
-                    link.indices.reset();
+                    link.tree.reset();
                 }
                 self.databases.remove(&profile_id);
                 self.key_kinds.remove(&profile_id);
@@ -726,7 +724,7 @@ impl App {
                     self.note_key_kinds(profile_id, keys);
                 }
                 if let Some(link) = self.link_mut(profile_id) {
-                    link.keys.apply(&event);
+                    link.tree.apply(&event);
                 }
                 return;
             }
@@ -734,7 +732,7 @@ impl App {
             Event::EsListed { .. } | Event::EsListFailed { .. } => {
                 self.index_fields.apply(profile_id, &event);
                 if let Some(link) = self.link_mut(profile_id) {
-                    link.indices.apply(&event);
+                    link.tree.apply(&event);
                 }
                 return;
             }

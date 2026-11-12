@@ -29,8 +29,11 @@ impl App {
         let Some(profile_id) = self.sync_active_tab() else {
             return;
         };
-        let mut pending: VecDeque<String> = match self.link(profile_id) {
-            Some(link) if all_databases => link.explorer.databases().into(),
+        let mut pending: VecDeque<String> = match self.link_mut(profile_id) {
+            Some(link) if all_databases => link
+                .tree
+                .explorer_mut()
+                .map_or_else(VecDeque::new, |explorer| explorer.databases().into()),
             _ => VecDeque::new(),
         };
         let listed = !pending.is_empty();
