@@ -40,6 +40,8 @@ use crate::ui::settings::Settings;
 use crate::ui::tabs::{Tab, Tabs};
 use crate::ui::theme;
 
+use view::{CONNECTIONS_PANEL, SIDE_PANEL};
+
 /// How long the app waits between two looks at the open tabs.
 const TABS_SAVED_AFTER: Duration = Duration::from_secs(30);
 
@@ -1279,7 +1281,6 @@ mod schema_compare;
 mod search;
 mod sort;
 mod view;
-use view::{CONNECTIONS_PANEL, SIDE_PANEL};
 
 #[cfg(test)]
 mod tests;
