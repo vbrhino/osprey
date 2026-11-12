@@ -1,5 +1,6 @@
 //! Binary entry point: opens the `mssql-ui` window.
 
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 use mssql_ui::ui::app::App;
 
 const ICON_PNG: &[u8] = include_bytes!("../assets/icon/icon-256.png");
