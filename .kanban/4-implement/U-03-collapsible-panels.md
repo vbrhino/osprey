@@ -41,3 +41,4 @@ As a user who needs room for results, I want to fold away the connections panel 
 - 2026-11-12 `1-requirement` — from owner feedback and blocked cards on 2026-11-12.
 - 2026-11-12 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-12 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
+- 2026-11-12 09:48 kanban-flow: implement on sonnet
