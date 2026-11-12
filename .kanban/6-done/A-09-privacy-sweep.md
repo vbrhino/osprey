@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [A-08]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -27,9 +27,9 @@ As a user, I want secrets masked and my history bounded, so that the tool never 
 
 ## Acceptance criteria
 
-- [ ] live: `CONFIG GET requirepass` on a read-only profile shows `***`
-- [ ] test: a non-local provider prompt carries no server name or error text by default
-- [ ] test: entries older than the retention are pruned
+- [x] live: `CONFIG GET requirepass` on a read-only profile shows `***`
+- [x] test: a non-local provider prompt carries no server name or error text by default
+- [x] test: entries older than the retention are pruned
 
 ## Artifacts
 
@@ -44,3 +44,4 @@ As a user, I want secrets masked and my history bounded, so that the tool never 
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-12 10:13 kanban-flow: implement on sonnet
 - 2026-11-12 10:22 kanban-flow: facets accept after 2 round(s) on sonnet; merged; functional review: overseer
+- 2026-11-12 11:13 overseer: functional accept — verified 2026-11-12 on build 9ff393a: 1414 unit, live SQL 86 / Redis 30 / ES 13, UAT 13 green; perf suites within budget (editor_type_50k → U-05) → 6-done
