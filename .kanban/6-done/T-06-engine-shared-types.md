@@ -5,10 +5,10 @@ type: build
 complexity: mechanical
 depends_on: [S-10]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -25,9 +25,9 @@ As the developer, I want engines to depend on `engine::*`, not on the SQL module
 
 ## Acceptance criteria
 
-- [ ] `grep -rn 'crate::db\|crate::sql' src/kv src/es` is empty
-- [ ] no file under `tests/`, `examples/` or `src/ui/app/tests/` changes
-- [ ] `.kanban/architecture.md` module tree updated
+- [x] `grep -rn 'crate::db\|crate::sql' src/kv src/es` is empty
+- [x] no file under `tests/`, `examples/` or `src/ui/app/tests/` changes
+- [x] `.kanban/architecture.md` module tree updated
 
 ## Artifacts
 
@@ -48,3 +48,4 @@ As the developer, I want engines to depend on `engine::*`, not on the SQL module
 - 2026-11-12 overseer: block accepted; scope/criterion adjusted in the brief; back to implement.
 - 2026-11-12 09:58 kanban-flow: implement on sonnet
 - 2026-11-12 10:01 kanban-flow: facets accept after 1 round(s) on sonnet; merged; functional review: overseer
+- 2026-11-12 11:13 overseer: functional accept — verified 2026-11-12 on build 9ff393a: 1414 unit, live SQL 86 / Redis 30 / ES 13, UAT 13 green; perf suites within budget (editor_type_50k → U-05) → 6-done
