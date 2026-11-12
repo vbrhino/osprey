@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [F-17]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -25,9 +25,9 @@ As a user, I want keywords, strings and comments coloured, so that scripts are r
 
 ## Acceptance criteria
 
-- [ ] a 50 000-line script scrolls at 60 fps (perf_frames scenario ≤ 16 ms)
-- [ ] a multi-line comment colours correctly when its start is off-screen (tested)
-- [ ] matching bracket highlighted
+- [x] a 50 000-line script scrolls at 60 fps (perf_frames scenario ≤ 16 ms)
+- [x] a multi-line comment colours correctly when its start is off-screen (tested)
+- [x] matching bracket highlighted
 
 ## Artifacts
 
@@ -42,3 +42,4 @@ As a user, I want keywords, strings and comments coloured, so that scripts are r
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-12 10:55 kanban-flow: implement on sonnet
 - 2026-11-12 11:09 kanban-flow: facets accept after 3 round(s) on opus; merged; functional review: overseer
+- 2026-11-12 11:13 overseer: functional accept — verified 2026-11-12 on build 9ff393a: 1414 unit, live SQL 86 / Redis 30 / ES 13, UAT 13 green; perf suites within budget (editor_type_50k → U-05) → 6-done
