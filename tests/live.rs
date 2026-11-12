@@ -12,11 +12,13 @@ use std::time::{Duration, Instant};
 
 use mssql_ui::conn::config::ConnConfig;
 use mssql_ui::db::catalog::{CatalogObject, Item, MatchIn, Node, ObjectKind, TableDetails};
+use mssql_ui::db::count::spawn as count_rows;
 use mssql_ui::db::protocol::{Command, Event};
 use mssql_ui::db::worker::{WorkerHandle, spawn};
 use mssql_ui::diag;
 use mssql_ui::engine::Kind;
 use mssql_ui::model::result::{ColumnMeta, ResultSet};
+use mssql_ui::sql::count::count_query;
 use mssql_ui::sql::script_as::{ScriptAs, ScriptSubject, script};
 use mssql_ui::sql::table_query::{Filter, TableQuery};
 
@@ -1571,6 +1573,39 @@ fn a_query_pauses_at_its_allowance_and_resumes_when_it_grows() {
         rest.last()
     );
     assert_eq!(rows_in(&first) + rows_in(&second) + rows_in(&rest), 50_000);
+}
+
+// Load all asks for the total before it lifts the allowance: the count must come from a connection
+// of its own, give the rows the run would return, and leave the paused stream as it was.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn the_count_of_a_paused_run_runs_on_its_own_connection() {
+    let worker = connected_worker();
+    worker.allowance.store(1_000, Ordering::Relaxed);
+    send_query(&worker, FIFTY_THOUSAND_ROWS, false);
+    let first = collect_until_paused(&worker);
+    let query = count_query(&format!("{FIFTY_THOUSAND_ROWS} ORDER BY 1")).unwrap();
+
+    let total = count_rows(live_server(), query, || {})
+        .recv_timeout(QUERY_WITHIN)
+        .unwrap();
+
+    assert_eq!(total, Ok(50_000));
+    assert_eq!(
+        total.map(|total| total - rows_in(&first) as u64),
+        Ok(49_000),
+        "the question reads 49 000 more"
+    );
+    assert!(
+        matches!(
+            worker.events.recv_timeout(SILENCE),
+            Err(RecvTimeoutError::Timeout)
+        ),
+        "the count disturbed the paused stream"
+    );
+    worker.allowance.store(u64::MAX, Ordering::Relaxed);
+    let rest = collect(&worker, QUERY_WITHIN);
+    assert_eq!(rows_in(&first) + rows_in(&rest), 50_000);
 }
 
 // Stop on a paused run must end it like any cancel and leave a connection that runs the next query:
