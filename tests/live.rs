@@ -852,6 +852,9 @@ fn sequence(events: &[Event]) -> Vec<String> {
             Event::QueryDone { .. } => "done".to_owned(),
             Event::QueryFailed { .. } => "failed".to_owned(),
             Event::Plan { .. } => "plan".to_owned(),
+            // What the server says besides rows has tests of its own; the order of sets, rows and
+            // the end is what this sequence is about.
+            Event::Info { .. } | Event::StatementDone { .. } | Event::BatchError { .. } => continue,
             other => format!("{other:?}"),
         };
         if seen.last().is_none_or(|last| *last != entry) {
