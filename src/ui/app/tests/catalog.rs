@@ -1137,3 +1137,59 @@ fn the_match_is_the_first_occurrence_ignoring_case() {
     assert_eq!(find_ignoring_case("SELECT 1", "needle"), None);
     assert_eq!(find_ignoring_case("SELECT 1", ""), None);
 }
+
+// A script names the database the tree named, not the one queries run in, and opens in a tab of
+// its own: writing it into the buffer the user was typing in loses that buffer.
+#[test]
+fn a_tree_script_as_opens_a_tab_naming_the_tree_database() {
+    use crate::sql::script_as::{ScriptAs, ScriptColumn, ScriptSubject};
+
+    let (mut app, sent, events) = app_on_test_channels();
+    connect_to(&mut app, "example.test", "master");
+    app.tabs.active().editor.set_text("SELECT 1".to_owned());
+    let tabs = app.tabs.ids().count();
+
+    app.apply_explorer_action(
+        APP_PROFILE,
+        ExplorerAction::ScriptAs {
+            database: "reporting".to_owned(),
+            schema: "sales".to_owned(),
+            name: "Orders".to_owned(),
+            kind: ScriptAs::Select,
+        },
+    );
+    let Ok(Command::ScriptSubject {
+        request_id,
+        database,
+        ..
+    }) = sent.try_recv()
+    else {
+        panic!("a script asks for what it is generated from");
+    };
+    assert_eq!(database, "reporting");
+    events
+        .send(Event::ScriptSubject {
+            request_id,
+            subject: Box::new(ScriptSubject::Table {
+                schema: "sales".to_owned(),
+                name: "Orders".to_owned(),
+                is_table: true,
+                columns: vec![ScriptColumn {
+                    name: "id".to_owned(),
+                    type_name: "int".to_owned(),
+                    ..ScriptColumn::default()
+                }],
+                primary_key: None,
+                foreign_keys: Vec::new(),
+            }),
+        })
+        .unwrap();
+    app.drain_events();
+
+    assert_eq!(app.tabs.ids().count(), tabs + 1);
+    assert_eq!(app.tabs.active().title, "SELECT Orders");
+    assert_eq!(
+        app.tabs.active().editor.text,
+        "SELECT [id]\nFROM [reporting].[sales].[Orders];"
+    );
+}
