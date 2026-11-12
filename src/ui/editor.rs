@@ -7,6 +7,7 @@ use crate::db::catalog::CatalogObject;
 use crate::engine::Kind;
 use crate::store::settings::Snippet;
 use crate::ui::complete::{Candidate, complete, identifier_at};
+use crate::ui::theme::{self, Tone};
 
 /// The SQL to run: the selected text if the selection is non-empty, else the whole buffer, trimmed.
 ///
@@ -265,6 +266,8 @@ pub struct Editor {
     stops: Vec<usize>,
     /// Chars in `text` when `stops` last matched it, to move the stops along with what is typed.
     stops_len: usize,
+    /// The coloured layout of `text`, kept until the text, the engine or the width changes.
+    laid_out: Option<LaidOut>,
 }
 
 impl Editor {
@@ -282,6 +285,7 @@ impl Editor {
             snippets: Arc::default(),
             stops: Vec::new(),
             stops_len: 0,
+            laid_out: None,
         }
     }
 
@@ -362,12 +366,46 @@ impl Editor {
         });
         let (run_clicked, explain_clicked, paste_clicked) = buttons.inner;
 
+        let font = egui::TextStyle::Monospace.resolve(ui.style());
+        let kind = self.kind;
+        let laid_out = &mut self.laid_out;
+        let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, wrap_width: f32| {
+            let pixels_per_point = ui.pixels_per_point();
+            let text = text.as_str();
+            let fresh = laid_out.take().filter(|held| {
+                held.kind == kind && held.text == text && held.pixels_per_point == pixels_per_point
+            });
+            let held = match fresh {
+                Some(held) if held.wrap_width == wrap_width => held,
+                other => {
+                    let (text, spans) = other.map_or_else(
+                        || (text.to_owned(), highlight(kind, text)),
+                        |held| (held.text, held.spans),
+                    );
+                    let galley = ui.fonts_mut(|fonts| {
+                        fonts.layout_job(colored_job(&text, &spans, &font, wrap_width))
+                    });
+                    LaidOut {
+                        kind,
+                        text,
+                        pixels_per_point,
+                        wrap_width,
+                        spans,
+                        galley,
+                    }
+                }
+            };
+            let galley = Arc::clone(&held.galley);
+            *laid_out = Some(held);
+            galley
+        };
         let output = egui::TextEdit::multiline(&mut self.text)
             .id(id)
             .code_editor()
             .desired_width(f32::INFINITY)
             .desired_rows(12)
             .hint_text(self.hint)
+            .layouter(&mut layouter)
             .show(ui);
 
         if let Some(index) = self.reveal.take() {
@@ -386,6 +424,11 @@ impl Editor {
         }
 
         let cursor = output.cursor_range.map_or(0, |range| range.primary.index.0);
+        if let Some(laid_out) = &self.laid_out
+            && output.cursor_range.is_some()
+        {
+            paint_bracket_match(ui, &output, laid_out, cursor);
+        }
         let (typed_something, typed_word_char) = typed_chars(ui);
         if keys.dismiss {
             self.completion = None;
@@ -706,6 +749,556 @@ fn show_popup(ui: &egui::Ui, pos: egui::Pos2, candidates: &[Candidate], selected
                     }
                 });
         });
+}
+
+/// The most bytes a bracket search reads before it gives up.
+const BRACKET_REACH: usize = 200_000;
+
+/// The brackets that pair up, as (open, close).
+const BRACKETS: [(u8, u8); 3] = [(b'(', b')'), (b'[', b']'), (b'{', b'}')];
+
+/// A run of the buffer that is not plain text: its byte range and what it is.
+type Span = (Range<usize>, Tone);
+
+/// The colouring and the layout of the buffer, kept while none of what they depend on changes.
+struct LaidOut {
+    kind: Kind,
+    text: String,
+    pixels_per_point: f32,
+    wrap_width: f32,
+    spans: Vec<Span>,
+    galley: Arc<egui::Galley>,
+}
+
+/// T-SQL words drawn as keywords.
+const SQL_KEYWORDS: &[&str] = &[
+    "ADD",
+    "ALL",
+    "ALTER",
+    "AND",
+    "ANY",
+    "AS",
+    "ASC",
+    "BACKUP",
+    "BEGIN",
+    "BETWEEN",
+    "BREAK",
+    "BY",
+    "CASE",
+    "CATCH",
+    "CHECK",
+    "CLOSE",
+    "CLUSTERED",
+    "COLUMN",
+    "COMMIT",
+    "CONSTRAINT",
+    "CONTINUE",
+    "CREATE",
+    "CROSS",
+    "CURSOR",
+    "DATABASE",
+    "DEALLOCATE",
+    "DECLARE",
+    "DEFAULT",
+    "DELETE",
+    "DESC",
+    "DISTINCT",
+    "DROP",
+    "ELSE",
+    "END",
+    "EXEC",
+    "EXECUTE",
+    "EXISTS",
+    "FETCH",
+    "FOREIGN",
+    "FROM",
+    "FULL",
+    "FUNCTION",
+    "GO",
+    "GOTO",
+    "GRANT",
+    "GROUP",
+    "HAVING",
+    "IDENTITY",
+    "IF",
+    "IN",
+    "INDEX",
+    "INNER",
+    "INSERT",
+    "INTERSECT",
+    "INTO",
+    "IS",
+    "JOIN",
+    "KEY",
+    "LEFT",
+    "LIKE",
+    "MERGE",
+    "NOT",
+    "NULL",
+    "OFFSET",
+    "ON",
+    "ONLY",
+    "OPEN",
+    "OPTION",
+    "OR",
+    "ORDER",
+    "OUTER",
+    "OUTPUT",
+    "OVER",
+    "PARTITION",
+    "PERCENT",
+    "PIVOT",
+    "PRIMARY",
+    "PRINT",
+    "PROC",
+    "PROCEDURE",
+    "RAISERROR",
+    "REFERENCES",
+    "RETURN",
+    "REVOKE",
+    "RIGHT",
+    "ROLLBACK",
+    "ROWS",
+    "SELECT",
+    "SET",
+    "TABLE",
+    "THEN",
+    "THROW",
+    "TOP",
+    "TRAN",
+    "TRANSACTION",
+    "TRIGGER",
+    "TRUNCATE",
+    "TRY",
+    "UNION",
+    "UNIQUE",
+    "UNPIVOT",
+    "UPDATE",
+    "USE",
+    "VALUES",
+    "VIEW",
+    "WAITFOR",
+    "WHEN",
+    "WHERE",
+    "WHILE",
+    "WITH",
+];
+
+/// HTTP methods a console request line starts with.
+const METHODS: &[&str] = &["GET", "POST", "PUT", "DELETE", "HEAD", "PATCH"];
+
+/// Whether `word` is one of `list`, whatever its case.
+fn listed(list: &[&str], word: &str) -> bool {
+    list.iter().any(|item| item.eq_ignore_ascii_case(word))
+}
+
+/// The runs of `text` that have a colour, in order, for the language `kind` speaks.
+fn highlight(kind: Kind, text: &str) -> Vec<Span> {
+    match kind {
+        Kind::Mssql => sql_spans(text),
+        Kind::Redis => redis_spans(text),
+        Kind::Elastic => console_spans(text),
+    }
+}
+
+/// The layout of `text` with every span in its colour and everything between in the plain one.
+fn colored_job(
+    text: &str,
+    spans: &[Span],
+    font: &egui::FontId,
+    wrap_width: f32,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob {
+        text: text.to_owned(),
+        ..Default::default()
+    };
+    job.wrap.max_width = wrap_width;
+    let mut section = |range: Range<usize>, tone: Tone| {
+        if !range.is_empty() {
+            job.sections.push(egui::text::LayoutSection {
+                leading_space: 0.0,
+                byte_range: egui::text::ByteIndex(range.start)..egui::text::ByteIndex(range.end),
+                format: egui::TextFormat::simple(font.clone(), theme::tone_color(tone)),
+            });
+        }
+    };
+    let mut end = 0;
+    for (range, tone) in spans {
+        section(end..range.start, Tone::Plain);
+        section(range.clone(), *tone);
+        end = range.end;
+    }
+    section(end..text.len(), Tone::Plain);
+    job
+}
+
+/// Whether `byte` can be part of a T-SQL word; every byte of a non-ASCII character can.
+fn is_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'#' | b'$' | b'@') || byte >= 0x80
+}
+
+/// The index of the first byte at or after `from` that is `\n` or `\r`, or the end.
+fn line_end(bytes: &[u8], from: usize) -> usize {
+    bytes[from..]
+        .iter()
+        .position(|&byte| byte == b'\n' || byte == b'\r')
+        .map_or(bytes.len(), |at| from + at)
+}
+
+/// The index after the block comment whose `/*` ends at `from`, nested ones included; the end of
+/// the buffer when it never closes.
+fn block_comment_end(bytes: &[u8], from: usize) -> usize {
+    let (mut depth, mut at) = (1, from);
+    while at < bytes.len() {
+        match bytes[at..] {
+            [b'/', b'*', ..] => depth += 1,
+            [b'*', b'/', ..] => depth -= 1,
+            _ => {
+                at += 1;
+                continue;
+            }
+        }
+        at += 2;
+        if depth == 0 {
+            return at;
+        }
+    }
+    bytes.len()
+}
+
+/// The index after the quoted run whose opening quote ends at `from`, where a doubled `close` stays
+/// inside it. An unclosed run ends at the end of the buffer, or at its line when `one_line`.
+fn quoted_end(bytes: &[u8], from: usize, close: u8, one_line: bool) -> usize {
+    let mut at = from;
+    while at < bytes.len() {
+        match bytes[at] {
+            byte if byte == close && bytes.get(at + 1) == Some(&close) => at += 1,
+            byte if byte == close => return at + 1,
+            b'\n' if one_line => return at,
+            _ => {}
+        }
+        at += 1;
+    }
+    bytes.len()
+}
+
+/// The index after the run from `from` that `accept` holds for.
+fn run_end(bytes: &[u8], from: usize, accept: impl Fn(u8) -> bool) -> usize {
+    bytes[from..]
+        .iter()
+        .position(|&byte| !accept(byte))
+        .map_or(bytes.len(), |at| from + at)
+}
+
+/// The colour runs of a T-SQL script, tolerant of what is half typed.
+fn sql_spans(text: &str) -> Vec<Span> {
+    let bytes = text.as_bytes();
+    let mut spans = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let start = at;
+        let next = bytes.get(at + 1).copied();
+        let tone = match bytes[at] {
+            b'-' if next == Some(b'-') => {
+                at = line_end(bytes, at);
+                Tone::Comment
+            }
+            b'/' if next == Some(b'*') => {
+                at = block_comment_end(bytes, at + 2);
+                Tone::Comment
+            }
+            b'\'' => {
+                at = quoted_end(bytes, at + 1, b'\'', false);
+                Tone::Str
+            }
+            b'N' | b'n' if next == Some(b'\'') => {
+                at = quoted_end(bytes, at + 2, b'\'', false);
+                Tone::Str
+            }
+            b'[' => {
+                at = quoted_end(bytes, at + 1, b']', true);
+                Tone::Ident
+            }
+            b'"' => {
+                at = quoted_end(bytes, at + 1, b'"', true);
+                Tone::Ident
+            }
+            b'@' => {
+                at = run_end(bytes, at + 1, is_word_byte);
+                Tone::Variable
+            }
+            b'0'..=b'9' => {
+                at = run_end(bytes, at, |byte| {
+                    byte.is_ascii_alphanumeric() || byte == b'.'
+                });
+                Tone::Number
+            }
+            byte if is_word_byte(byte) => {
+                at = run_end(bytes, at, is_word_byte);
+                if listed(SQL_KEYWORDS, &text[start..at]) {
+                    Tone::Keyword
+                } else {
+                    Tone::Plain
+                }
+            }
+            _ => {
+                at += 1;
+                Tone::Plain
+            }
+        };
+        if tone != Tone::Plain {
+            spans.push((start..at, tone));
+        }
+    }
+    spans
+}
+
+/// The index of the line break that ends the line starting at `from`, or the end of the buffer.
+fn newline_after(bytes: &[u8], from: usize) -> usize {
+    bytes[from..]
+        .iter()
+        .position(|&byte| byte == b'\n')
+        .map_or(bytes.len(), |at| from + at)
+}
+
+/// The colour runs of redis-cli lines: the command, quoted arguments and numbers.
+fn redis_spans(text: &str) -> Vec<Span> {
+    let bytes = text.as_bytes();
+    let mut spans = Vec::new();
+    let mut line_start = 0;
+    while line_start < bytes.len() {
+        let end = newline_after(bytes, line_start);
+        let mut at = line_start;
+        let mut first = true;
+        while at < end {
+            if bytes[at].is_ascii_whitespace() {
+                at += 1;
+                continue;
+            }
+            let start = at;
+            let tone = match bytes[at] {
+                quote @ (b'"' | b'\'') => {
+                    at += 1;
+                    while at < end && bytes[at] != quote {
+                        at += if bytes[at] == b'\\' { 2 } else { 1 };
+                    }
+                    at = (at + 1).min(end);
+                    Tone::Str
+                }
+                _ => {
+                    at = run_end(&bytes[..end], at, |byte| !byte.is_ascii_whitespace());
+                    if first {
+                        Tone::Keyword
+                    } else if text[start..at].parse::<f64>().is_ok() {
+                        Tone::Number
+                    } else {
+                        Tone::Plain
+                    }
+                }
+            };
+            first = false;
+            if tone != Tone::Plain {
+                spans.push((start..at, tone));
+            }
+        }
+        line_start = end + 1;
+    }
+    spans
+}
+
+/// The method that opens the console request `line`, if it is one.
+fn request_method(line: &str) -> Option<&'static str> {
+    METHODS.iter().copied().find(|method| {
+        line.get(..method.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(method))
+            && line[method.len()..]
+                .chars()
+                .next()
+                .is_none_or(char::is_whitespace)
+    })
+}
+
+/// The colour runs of an Elasticsearch console: request lines, `#` and `//` comments and the JSON
+/// bodies, whose `"""` literals may span lines.
+fn console_spans(text: &str) -> Vec<Span> {
+    let bytes = text.as_bytes();
+    let mut spans = Vec::new();
+    let mut literal = false;
+    let mut line_start = 0;
+    while line_start < bytes.len() {
+        let end = newline_after(bytes, line_start);
+        let line = &text[line_start..end];
+        let indent = line.len() - line.trim_start().len();
+        let body = line[indent..].trim_end();
+        let at = line_start + indent;
+        if literal {
+            literal = json_spans(&text[..end], line_start, true, &mut spans);
+        } else if body.starts_with('#') || body.starts_with("//") {
+            spans.push((at..at + body.len(), Tone::Comment));
+        } else if let Some(method) = request_method(body) {
+            spans.push((at..at + method.len(), Tone::Keyword));
+            let path = body[method.len()..].trim_start();
+            if !path.is_empty() {
+                let from = at + body.len() - path.len();
+                spans.push((from..from + path.len(), Tone::Variable));
+            }
+        } else {
+            literal = json_spans(&text[..end], line_start, false, &mut spans);
+        }
+        line_start = end + 1;
+    }
+    spans
+}
+
+/// Pushes the colour runs of the JSON on the last line of `text`, which starts at `from`; `inside`
+/// says the line starts inside a `"""` literal. Returns whether the line ends inside one.
+fn json_spans(text: &str, from: usize, inside: bool, spans: &mut Vec<Span>) -> bool {
+    let bytes = text.as_bytes();
+    let mut at = from;
+    if inside {
+        match text[at..].find("\"\"\"") {
+            Some(close) => {
+                spans.push((at..at + close + 3, Tone::Str));
+                at += close + 3;
+            }
+            None => {
+                spans.push((at..bytes.len(), Tone::Str));
+                return true;
+            }
+        }
+    }
+    while at < bytes.len() {
+        let start = at;
+        match bytes[at] {
+            b'"' if text[at..].starts_with("\"\"\"") => match text[at + 3..].find("\"\"\"") {
+                Some(close) => {
+                    at += close + 6;
+                    spans.push((start..at, Tone::Str));
+                }
+                None => {
+                    spans.push((start..bytes.len(), Tone::Str));
+                    return true;
+                }
+            },
+            b'"' => {
+                at += 1;
+                while at < bytes.len() && bytes[at] != b'"' {
+                    at += if bytes[at] == b'\\' { 2 } else { 1 };
+                }
+                at = (at + 1).min(bytes.len());
+                let key = text[at..].trim_start().starts_with(':');
+                spans.push((start..at, if key { Tone::Key } else { Tone::Str }));
+            }
+            b'-' | b'0'..=b'9' => {
+                at = run_end(bytes, at + 1, |byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'+' | b'-')
+                });
+                spans.push((start..at, Tone::Number));
+            }
+            byte if byte.is_ascii_alphabetic() => {
+                at = run_end(bytes, at, |byte| byte.is_ascii_alphabetic());
+                if matches!(&text[start..at], "true" | "false" | "null") {
+                    spans.push((start..at, Tone::Keyword));
+                }
+            }
+            _ => at += 1,
+        }
+    }
+    false
+}
+
+/// What `spans` say the byte at `at` is.
+fn tone_at(spans: &[Span], at: usize) -> Tone {
+    let after = spans.partition_point(|(range, _)| range.end <= at);
+    spans
+        .get(after)
+        .filter(|(range, _)| range.start <= at)
+        .map_or(Tone::Plain, |(_, tone)| *tone)
+}
+
+/// The byte indices of the bracket next to the caret at byte `caret` and of the one it pairs with.
+/// The bracket before the caret wins over the one after it; brackets inside strings, quoted names
+/// and comments do not count.
+fn matching_bracket(text: &str, spans: &[Span], caret: usize) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let counts = |at: usize| {
+        !matches!(
+            tone_at(spans, at),
+            Tone::Str | Tone::Comment | Tone::Ident | Tone::Key
+        )
+    };
+    [caret.checked_sub(1), Some(caret)]
+        .into_iter()
+        .flatten()
+        .filter(|&at| at < bytes.len() && counts(at))
+        .find_map(|at| {
+            let (open, close) = *BRACKETS
+                .iter()
+                .find(|(open, close)| *open == bytes[at] || *close == bytes[at])?;
+            let forward = bytes[at] == open;
+            let (same, other) = if forward {
+                (open, close)
+            } else {
+                (close, open)
+            };
+            let mut depth = 0usize;
+            let mut cursor = at;
+            for _ in 0..BRACKET_REACH {
+                if counts(cursor) {
+                    if bytes[cursor] == same {
+                        depth += 1;
+                    } else if bytes[cursor] == other {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some((at, cursor));
+                        }
+                    }
+                }
+                cursor = if forward {
+                    cursor + 1
+                } else {
+                    cursor.checked_sub(1)?
+                };
+                if cursor >= bytes.len() {
+                    return None;
+                }
+            }
+            None
+        })
+}
+
+/// Washes the bracket next to the caret and the one it pairs with.
+fn paint_bracket_match(
+    ui: &egui::Ui,
+    output: &egui::text_edit::TextEditOutput,
+    laid_out: &LaidOut,
+    cursor: usize,
+) {
+    let text = laid_out.text.as_str();
+    if text != output.galley.text() {
+        return;
+    }
+    let caret = byte_of_char(text, cursor);
+    let Some((first, second)) = matching_bracket(text, &laid_out.spans, caret) else {
+        return;
+    };
+    for byte in [first, second] {
+        let index = text[..byte].chars().count();
+        let from = output
+            .galley
+            .pos_from_cursor(egui::text::CCursor::new(index));
+        let to = output
+            .galley
+            .pos_from_cursor(egui::text::CCursor::new(index + 1));
+        let right = if to.min.y == from.min.y {
+            to.min.x
+        } else {
+            from.min.x + 8.0
+        };
+        let rect = egui::Rect::from_min_max(from.min, egui::pos2(right, from.max.y))
+            .translate(output.galley_pos.to_vec2());
+        ui.painter().rect_filled(rect, 2.0, theme::bracket_fill());
+    }
 }
 
 #[cfg(test)]
