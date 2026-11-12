@@ -613,6 +613,8 @@ mod tests {
         asked: Option<GridAction>,
         copied: String,
         painted: Vec<(String, egui::Pos2)>,
+        /// Where the vertical rules of the column edges were drawn, left to right.
+        rules: Vec<f32>,
     }
 
     impl Drawn {
@@ -663,6 +665,17 @@ mod tests {
                 _ => None,
             })
             .collect();
+        let mut rules: Vec<f32> = out
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::LineSegment { points, .. } if points[0].x == points[1].x => {
+                    Some(points[0].x)
+                }
+                _ => None,
+            })
+            .collect();
+        rules.sort_by(f32::total_cmp);
         let copied = out
             .platform_output
             .commands
@@ -678,6 +691,7 @@ mod tests {
             asked,
             copied,
             painted,
+            rules,
         }
     }
 
@@ -1225,5 +1239,123 @@ mod tests {
         );
         assert_eq!(drawn.selected, Some(Selection { row: 0, col: 1 }));
         assert_eq!(drawn.asked, Some(GridAction::Extend(None)));
+    }
+
+    /// A one-row set of `count` columns named `c0`, `c1`, … whose cells read `v0`, `v1`, ….
+    fn wide(count: usize) -> ResultSet {
+        let names: Vec<String> = (0..count).map(|col| format!("c{col}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let cells: Vec<String> = (0..count).map(|col| format!("v{col}")).collect();
+        let cells: Vec<Option<&str>> = cells.iter().map(|cell| Some(cell.as_str())).collect();
+        table(&names, &cells)
+    }
+
+    /// The grid once a scroll asked for in the frame before has played out: the scroll area moves
+    /// to its target over the next two frames.
+    fn settled(
+        ctx: &egui::Context,
+        rs: &ResultSet,
+        widths: &mut [f32],
+        selected: Option<Selection>,
+    ) -> Drawn {
+        frame(ctx, rs, widths, selected, &[]);
+        frame(ctx, rs, widths, selected, &[])
+    }
+
+    /// An arrow key pressed while the pointer is over the grid.
+    fn arrow(key_pressed: egui::Key) -> Vec<egui::Event> {
+        vec![hover(), key(key_pressed, egui::Modifiers::NONE)]
+    }
+
+    // the width of a dragged column has to live in the caller's widths: a width kept by the table
+    // per laid-out column is lost, or lands on another column, once the visible columns change.
+    #[test]
+    fn a_dragged_width_survives_scrolling_the_column_out_and_back() {
+        let ctx = egui::Context::default();
+        let rs = wide(30);
+        let mut widths = vec![100.0; 30];
+        let at = |row, col| Some(Selection { row, col });
+
+        let drawn = frame(&ctx, &rs, &mut widths, None, &[]);
+        let gap = drawn.center("c1").x - drawn.center("c0").x;
+        let edge = drawn.rules[0];
+        let pressed = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let from = egui::pos2(edge, drawn.center("c0").y);
+        let to = from + egui::vec2(60.0, 0.0);
+        frame(
+            &ctx,
+            &rs,
+            &mut widths,
+            None,
+            &[egui::Event::PointerMoved(from), pressed(from, true)],
+        );
+        frame(
+            &ctx,
+            &rs,
+            &mut widths,
+            None,
+            &[egui::Event::PointerMoved(to)],
+        );
+        frame(&ctx, &rs, &mut widths, None, &[pressed(to, false)]);
+        assert_eq!(widths[0], 160.0, "the drag widened the first column");
+
+        frame(
+            &ctx,
+            &rs,
+            &mut widths,
+            at(0, 28),
+            &arrow(egui::Key::ArrowRight),
+        );
+        let away = settled(&ctx, &rs, &mut widths, at(0, 29));
+        assert!(
+            !away.texts().contains(&"c0"),
+            "the first column scrolled out"
+        );
+
+        frame(
+            &ctx,
+            &rs,
+            &mut widths,
+            at(0, 1),
+            &arrow(egui::Key::ArrowLeft),
+        );
+        let back = settled(&ctx, &rs, &mut widths, at(0, 0));
+        assert_eq!(widths[0], 160.0);
+        assert_eq!(
+            back.center("c1").x - back.center("c0").x,
+            gap + 60.0,
+            "the first column is drawn at its dragged width again"
+        );
+    }
+
+    // an arrow onto a column outside the view must scroll to it: that column is not laid out, so
+    // scrolling to the rect of its cell finds nothing, and the table's own row scroll pulls the
+    // view back to the left edge.
+    #[test]
+    fn an_arrow_to_a_column_out_of_view_scrolls_it_into_view() {
+        let ctx = egui::Context::default();
+        let rs = wide(30);
+        let mut widths = vec![100.0; 30];
+        let start = Some(Selection { row: 0, col: 10 });
+
+        let before = frame(&ctx, &rs, &mut widths, start, &[]);
+        assert!(
+            !before.texts().contains(&"v11"),
+            "column 11 starts out of view"
+        );
+
+        let moved = frame(&ctx, &rs, &mut widths, start, &arrow(egui::Key::ArrowRight)).selected;
+        assert_eq!(moved, Some(Selection { row: 0, col: 11 }));
+        let after = settled(&ctx, &rs, &mut widths, moved);
+        let cell = after.center("v11");
+        assert!(
+            (0.0..1_200.0).contains(&(cell.x + 50.0)),
+            "the whole of column 11 is on screen, its cell is at {cell:?}"
+        );
     }
 }
