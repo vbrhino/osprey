@@ -191,6 +191,10 @@ pub struct App {
     confirm: Option<Question>,
     /// The run a tab asked for while its connection was still opening.
     pending: Option<Pending>,
+    /// The script running on several connections, until every tab of it is done.
+    run_on: Option<run_on::RunOn>,
+    /// The window that picks the connections of a run on several.
+    run_on_picker: Option<run_on::Picker>,
     /// The connection the tab on screen belongs to, as of the last look at the tabs: what the
     /// helpers that only read the app work from, refreshed by [`App::sync_active_tab`].
     active: Option<i64>,
@@ -507,6 +511,8 @@ impl App {
             schema_compare: Default::default(),
             plan_prompt: None,
             param_prompt: None,
+            run_on: None,
+            run_on_picker: None,
             binds_prompt: None,
             param_memory: HashMap::new(),
             query_sql: None,
@@ -840,6 +846,7 @@ impl eframe::App for App {
         self.show_schema_compare(ui.ctx());
         self.show_plan_prompt(ui.ctx());
         self.show_param_prompt(ui.ctx());
+        self.show_run_on_picker(ui.ctx());
         self.show_binds_prompt(ui.ctx());
         self.show_profile_form(ui.ctx());
         self.show_delete_question(ui.ctx());
@@ -877,6 +884,7 @@ mod plan_compare;
 mod plan_file;
 mod refresh;
 mod run;
+mod run_on;
 mod schema_compare;
 mod script_pieces;
 mod search;

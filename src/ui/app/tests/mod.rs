@@ -925,6 +925,7 @@ mod plan;
 mod redis;
 mod refresh;
 mod run;
+mod run_on;
 mod schema_compare;
 mod sort;
 mod table_tabs;

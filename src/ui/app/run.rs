@@ -560,6 +560,9 @@ impl App {
         let Some(profile_id) = self.sync_active_tab() else {
             return;
         };
+        if self.cancel_run_on() {
+            return;
+        }
         if !self
             .link(profile_id)
             .is_some_and(|link| link.session.is_running())

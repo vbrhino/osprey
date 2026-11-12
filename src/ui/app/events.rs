@@ -36,6 +36,7 @@ impl App {
         for profile_id in stopped {
             self.channel_closed(profile_id);
         }
+        self.retire_run_on();
     }
 
     /// Answers one event of `profile_id`: nothing when its link closed earlier in the same frame.
