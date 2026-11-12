@@ -135,9 +135,7 @@ pub fn script(kind: ScriptAs, database: &str, subject: &ScriptSubject) -> Result
                 parameters,
             },
         ) => Ok(exec(database, schema, name, parameters)),
-        (ScriptAs::Exec, ScriptSubject::Table { .. }) => {
-            Err("EXEC needs a procedure".to_owned())
-        }
+        (ScriptAs::Exec, ScriptSubject::Table { .. }) => Err("EXEC needs a procedure".to_owned()),
         (
             _,
             ScriptSubject::Table {
@@ -163,9 +161,7 @@ pub fn script(kind: ScriptAs, database: &str, subject: &ScriptSubject) -> Result
                 ScriptAs::Select => Ok(select(&target, columns)),
                 ScriptAs::Insert => Ok(insert(&target, columns)),
                 ScriptAs::Update => update(&target, columns),
-                ScriptAs::Delete => Ok(format!(
-                    "DELETE FROM {target}\nWHERE <search_condition>;"
-                )),
+                ScriptAs::Delete => Ok(format!("DELETE FROM {target}\nWHERE <search_condition>;")),
                 ScriptAs::Exec => Err("EXEC needs a procedure".to_owned()),
             }
         }
@@ -316,7 +312,11 @@ fn column_line(column: &ScriptColumn) -> String {
     if let Some((seed, increment)) = &column.identity {
         line.push_str(&format!(" IDENTITY({seed},{increment})"));
     }
-    line.push_str(if column.nullable { " NULL" } else { " NOT NULL" });
+    line.push_str(if column.nullable {
+        " NULL"
+    } else {
+        " NOT NULL"
+    });
     if let Some((constraint, expression)) = &column.default {
         line.push_str(&format!(
             " CONSTRAINT {} DEFAULT {expression}",
@@ -411,7 +411,9 @@ mod tests {
              VALUES (<customer_id, int>, <status, nvarchar(20)>, <qty, int>, <price, decimal(18,2)>);"
         );
         let update = script(ScriptAs::Update, "shop", &orders()).unwrap();
-        assert!(!update.contains("[id]") && !update.contains("[total]") && !update.contains("[rv]"));
+        assert!(
+            !update.contains("[id]") && !update.contains("[total]") && !update.contains("[rv]")
+        );
         assert!(update.contains("[qty] = <qty, int>"), "{update}");
     }
 
@@ -429,7 +431,10 @@ mod tests {
         ] {
             assert!(text.contains(part), "{part}: {text}");
         }
-        assert!(!text.contains("[shop]"), "a CREATE must run in any database: {text}");
+        assert!(
+            !text.contains("[shop]"),
+            "a CREATE must run in any database: {text}"
+        );
     }
 
     // A parameter missing from the template is a parameter the caller forgets to pass.

@@ -6,6 +6,7 @@ use crate::conn::config::{ConnConfig, DbKey};
 use crate::db::catalog::{CatalogObject, Item, Node, SearchHit, TableDetails};
 use crate::engine::health::Health;
 use crate::model::result::{ColumnMeta, ResultSet};
+use crate::sql::script_as::ScriptSubject;
 
 /// A request for the DB thread. Not `Debug`: a derived `Debug` would print the password of `ConnConfig`.
 pub enum Command {
@@ -60,6 +61,17 @@ pub enum Command {
         schema: String,
         /// The table itself.
         table: String,
+    },
+    /// Ask for what a script of one object is generated from, answered under `request_id`.
+    ScriptSubject {
+        /// Identifies this request so the UI can match its answer to the script it asked for.
+        request_id: u64,
+        /// The database the object lives in, named the way the server names it.
+        database: String,
+        /// The schema of the object.
+        schema: String,
+        /// The object itself.
+        object: String,
     },
     /// Ask for every place a term occurs in the names, columns and definitions of one database,
     /// answered under `request_id`.
@@ -194,6 +206,20 @@ pub enum Event {
     },
     /// Asking for the details of one table failed.
     TableDetailsFailed {
+        /// Request this answers.
+        request_id: u64,
+        /// Message to show the user.
+        message: String,
+    },
+    /// What a script of one object is generated from.
+    ScriptSubject {
+        /// Request this answers.
+        request_id: u64,
+        /// The columns and keys of the object, or its parameters.
+        subject: Box<ScriptSubject>,
+    },
+    /// Asking for what a script is generated from failed.
+    ScriptSubjectFailed {
         /// Request this answers.
         request_id: u64,
         /// Message to show the user.
