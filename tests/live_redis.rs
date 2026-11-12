@@ -12,12 +12,12 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use mssql_ui::conn::config::DbKey;
-use mssql_ui::db::catalog::Item;
-use mssql_ui::db::protocol::Event;
-use mssql_ui::engine::health::Level;
-use mssql_ui::kv::protocol::{KvCommand, KvConfig};
-use mssql_ui::kv::worker::{KvHandle, spawn};
+use osprey::conn::config::DbKey;
+use osprey::db::catalog::Item;
+use osprey::db::protocol::Event;
+use osprey::engine::health::Level;
+use osprey::kv::protocol::{KvCommand, KvConfig};
+use osprey::kv::worker::{KvHandle, spawn};
 
 /// How long the server may take for one command.
 const QUERY_WITHIN: Duration = Duration::from_secs(10);
@@ -469,8 +469,8 @@ fn a_missing_password_ends_the_connect() {
 #[ignore]
 fn an_account_that_may_not_run_info_still_connects() {
     let admin = connected(|_| {});
-    let reader = "mssql-ui-test-reader";
-    let key = "mssql-ui-test:info-not-allowed:key";
+    let reader = "osprey-test-reader";
+    let key = "osprey-test:info-not-allowed:key";
 
     run(
         &admin,
@@ -517,8 +517,8 @@ fn an_account_that_may_not_run_info_still_connects() {
 #[ignore]
 fn get_and_hgetall_come_back_as_their_own_tables() {
     let worker = connected(|_| {});
-    let key = "mssql-ui-test:get-and-hgetall:name";
-    let hash = "mssql-ui-test:get-and-hgetall:row";
+    let key = "osprey-test:get-and-hgetall:name";
+    let hash = "osprey-test:get-and-hgetall:row";
 
     run(
         &worker,
@@ -565,7 +565,7 @@ fn the_bundled_diagnostics_run_on_a_read_only_profile() {
     let guarded = connected(|cfg| cfg.read_only = true);
 
     let diagnostics = |name: &str| {
-        mssql_ui::diag::load(mssql_ui::engine::Kind::Redis, None)
+        osprey::diag::load(osprey::engine::Kind::Redis, None)
             .into_iter()
             .find(|d| d.title == name)
             .unwrap_or_else(|| panic!("no diagnostic {name}"))
@@ -611,7 +611,7 @@ fn the_bundled_diagnostics_run_on_a_read_only_profile() {
 #[ignore]
 fn a_parse_error_ends_the_query_and_skips_the_rest_of_the_script() {
     let worker = connected(|_| {});
-    let key = "mssql-ui-test:parse-error:key";
+    let key = "osprey-test:parse-error:key";
 
     let lines = outline(&run(
         &worker,
@@ -640,7 +640,7 @@ fn a_parse_error_ends_the_query_and_skips_the_rest_of_the_script() {
 #[ignore]
 fn a_read_only_refusal_skips_the_rest_of_the_script() {
     let worker = connected(|_| {});
-    let key = "mssql-ui-test:read-only-refuses:key";
+    let key = "osprey-test:read-only-refuses:key";
     run(&worker, &format!("SET {key} before"), true);
 
     let guarded = connected(|cfg| cfg.read_only = true);
@@ -671,7 +671,7 @@ fn a_read_only_refusal_skips_the_rest_of_the_script() {
 #[ignore]
 fn a_server_error_skips_the_rest_of_the_script() {
     let worker = connected(|_| {});
-    let key = "mssql-ui-test:server-error:key";
+    let key = "osprey-test:server-error:key";
 
     let lines = outline(&run(
         &worker,
@@ -700,7 +700,7 @@ fn a_server_error_skips_the_rest_of_the_script() {
 #[ignore]
 fn the_write_override_lets_one_set_through() {
     let worker = connected(|cfg| cfg.read_only = true);
-    let key = "mssql-ui-test:write-override:key";
+    let key = "osprey-test:write-override:key";
 
     assert_eq!(
         outline(&run(&worker, &format!("SET {key} written"), true)),
@@ -722,7 +722,7 @@ fn the_write_override_lets_one_set_through() {
 #[ignore]
 fn select_moves_the_session_and_the_context_the_ui_shows() {
     let worker = connected(|_| {});
-    let key = "mssql-ui-test:select:key";
+    let key = "osprey-test:select:key";
 
     let lines = outline(&run_moved(
         &worker,
@@ -830,7 +830,7 @@ fn a_cancelled_script_stops_at_the_line_it_reached() {
 #[ignore]
 fn a_cancelled_scan_reports_scan_failed() {
     let worker = connected(|_| {});
-    let prefix = "mssql-ui-test:cancelled-scan:";
+    let prefix = "osprey-test:cancelled-scan:";
     seed(&worker, prefix, SEED_CANCEL);
 
     // The worker clears the flag when the scan starts, so a single raise can land before that clear
@@ -877,11 +877,11 @@ fn a_cancelled_scan_reports_scan_failed() {
 #[ignore]
 fn scan_lists_a_prefix_with_the_type_of_every_key() {
     let worker = connected(|_| {});
-    let prefix = "mssql-ui-test:scan-of-a-prefix:";
+    let prefix = "osprey-test:scan-of-a-prefix:";
     let hash = format!("{prefix}b-hash");
     let string = format!("{prefix}a-string");
     let list = format!("{prefix}c-list");
-    let sibling = "mssql-ui-test:scan-of-a-prefix-x:outside";
+    let sibling = "osprey-test:scan-of-a-prefix-x:outside";
 
     run(
         &worker,
@@ -920,9 +920,9 @@ fn scan_lists_a_prefix_with_the_type_of_every_key() {
 #[ignore]
 fn a_prefix_holding_a_glob_character_is_matched_literally() {
     let worker = connected(|_| {});
-    let prefix = r"mssql-ui-test:glob-escape:a*:";
+    let prefix = r"osprey-test:glob-escape:a*:";
     let inside = format!("{prefix}x");
-    let neighbour = "mssql-ui-test:glob-escape:ab:x";
+    let neighbour = "osprey-test:glob-escape:ab:x";
 
     run(
         &worker,
@@ -950,7 +950,7 @@ fn a_prefix_holding_a_glob_character_is_matched_literally() {
 #[ignore]
 fn a_binary_key_is_listed_escaped_and_read_by_its_escape() {
     let worker = connected(|_| {});
-    let prefix = "mssql-ui-test:binary:";
+    let prefix = "osprey-test:binary:";
     let escaped = format!("{prefix}\\xff\\xfe");
 
     run(&worker, &format!("SET \"{escaped}\" raw"), true);
@@ -990,7 +990,7 @@ fn a_comment_line_before_ping_runs_ping_on_a_read_only_profile() {
 #[ignore]
 fn a_scan_that_reaches_the_limit_reports_an_incomplete_folder() {
     let worker = connected(|_| {});
-    let prefix = "mssql-ui-test:scan-at-the-limit:";
+    let prefix = "osprey-test:scan-at-the-limit:";
     seed(&worker, prefix, SEED_LIMIT);
 
     let (keys, complete) = scan(&worker, prefix);
@@ -1256,7 +1256,7 @@ fn dbsize(worker: &KvHandle) -> u64 {
 }
 
 /// The result sets of an analysis by their index.
-fn tables(events: Vec<Event>) -> Vec<(usize, mssql_ui::model::result::ResultSet)> {
+fn tables(events: Vec<Event>) -> Vec<(usize, osprey::model::result::ResultSet)> {
     events
         .into_iter()
         .filter_map(|event| match event {
@@ -1275,7 +1275,7 @@ fn tables(events: Vec<Event>) -> Vec<(usize, mssql_ui::model::result::ResultSet)
 #[ignore]
 fn the_largest_key_of_a_test_set_ranks_first_in_the_analysis() {
     let worker = connected(|_| {});
-    let prefix = "mssql-ui-test:analyse:";
+    let prefix = "osprey-test:analyse:";
     let big = format!("{prefix}big");
     let expiring = format!("{prefix}expiring");
     seed(&worker, prefix, 30);
@@ -1305,7 +1305,7 @@ fn the_largest_key_of_a_test_set_ranks_first_in_the_analysis() {
 #[ignore]
 fn a_sample_smaller_than_the_keyspace_is_stated_and_scans_instead_of_keys() {
     let worker = connected(|_| {});
-    let prefix = "mssql-ui-test:sampled:";
+    let prefix = "osprey-test:sampled:";
     seed(&worker, prefix, 30);
     let (scans, keys) = (calls("scan"), calls("keys"));
 
@@ -1331,7 +1331,7 @@ fn a_sample_smaller_than_the_keyspace_is_stated_and_scans_instead_of_keys() {
 #[ignore]
 fn a_cancelled_analysis_reports_cancelled_and_stops_asking() {
     let worker = connected(|_| {});
-    let prefix = "mssql-ui-test:cancelled-analysis:";
+    let prefix = "osprey-test:cancelled-analysis:";
     seed(&worker, prefix, SEED_LIMIT);
     let (scans, weighed) = (calls("scan"), calls("memory|usage"));
 

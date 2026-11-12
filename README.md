@@ -1,4 +1,4 @@
-# mssql-ui
+# Osprey
 
 Desktop client for SQL Server, Elasticsearch and Redis. One native window (egui), no browser, no runtime.
 
@@ -22,34 +22,34 @@ Both scripts download the latest release, verify the checksum, and install for t
 macOS, Linux, WSL:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/OWNER/mssql-ui/main/install.sh | MSSQL_UI_REPO=OWNER/mssql-ui bash
+curl -fsSL https://raw.githubusercontent.com/OWNER/osprey/main/install.sh | OSPREY_REPO=OWNER/osprey bash
 ```
 
 | OS | Installs to |
 |---|---|
-| macOS | `~/Applications/mssql-ui.app`; the quarantine attribute is removed (the app is not notarized) |
-| Linux, WSL | `~/.local/bin/mssql-ui`, `~/.local/share/applications/mssql-ui.desktop`, icon under `~/.local/share/icons` |
+| macOS | `~/Applications/Osprey.app`; the quarantine attribute is removed (the app is not notarized) |
+| Linux, WSL | `~/.local/bin/osprey`, `~/.local/share/applications/osprey.desktop`, icon under `~/.local/share/icons` |
 
 Windows (PowerShell):
 
 ```powershell
-$env:MSSQL_UI_REPO = "OWNER/mssql-ui"
-iwr -UseBasicParsing https://raw.githubusercontent.com/OWNER/mssql-ui/main/install.ps1 | iex
+$env:OSPREY_REPO = "OWNER/osprey"
+iwr -UseBasicParsing https://raw.githubusercontent.com/OWNER/osprey/main/install.ps1 | iex
 ```
 
-Installs to `%LOCALAPPDATA%\Programs\mssql-ui` with a Start-menu shortcut. If the execution policy blocks the script, save it and run `powershell -ExecutionPolicy Bypass -File install.ps1`.
+Installs to `%LOCALAPPDATA%\Programs\Osprey` with a Start-menu shortcut. If the execution policy blocks the script, save it and run `powershell -ExecutionPolicy Bypass -File install.ps1`.
 
-`MSSQL_UI_BASE_URL` points either script at another directory holding the archive and `SHA256SUMS`.
+`OSPREY_BASE_URL` points either script at another directory holding the archive and `SHA256SUMS`.
 
 ### Manual download
 
 1. Download the archive for your platform and `SHA256SUMS` from the latest release.
 2. Check it: `sha256sum -c --ignore-missing SHA256SUMS` (macOS: `shasum -a 256 -c --ignore-missing SHA256SUMS`; Windows: `Get-FileHash`).
-3. Unpack. macOS: move `mssql-ui.app` to `~/Applications` and run `xattr -dr com.apple.quarantine ~/Applications/mssql-ui.app`. Linux: copy `mssql-ui` somewhere on `PATH`. Windows: run `mssql-ui.exe`.
+3. Unpack. macOS: move `Osprey.app` to `~/Applications` and run `xattr -dr com.apple.quarantine ~/Applications/Osprey.app`. Linux: copy `osprey` somewhere on `PATH`. Windows: run `osprey.exe`.
 
 ## WSL
 
-- Windows 11 and current Windows 10 run Linux GUI apps through WSLg; run `mssql-ui` from the WSL shell and the window appears on the Windows desktop.
+- Windows 11 and current Windows 10 run Linux GUI apps through WSLg; run `osprey` from the WSL shell and the window appears on the Windows desktop.
 - WSL has no keychain by default. Saving a password needs a Secret Service provider on the session D-Bus (for example `gnome-keyring` started in the session). Without one, enter the password per session; it is kept in memory only.
 - The Linux build needs the packages listed under "Build from source" at run time as well: `libxkbcommon`, `libwayland`, `libGL`, `libdbus`.
 - On a locked-down laptop where WSL is unavailable, use the native Windows install.
@@ -66,7 +66,7 @@ sudo apt-get install -y libxkbcommon-dev libwayland-dev libgl1-mesa-dev libdbus-
 
 ```sh
 cargo build --release
-./target/release/mssql-ui
+./target/release/osprey
 ```
 
 ## Tests

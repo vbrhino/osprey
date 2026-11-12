@@ -568,7 +568,7 @@ fn a_plan_of_another_tab_leaves_the_results_on_screen() {
 
 /// A path in the temp dir that no other test of this run uses.
 fn plan_path(name: &str) -> std::path::PathBuf {
-    std::env::temp_dir().join(format!("mssql-ui-plan-{}-{name}", std::process::id()))
+    std::env::temp_dir().join(format!("osprey-plan-{}-{name}", std::process::id()))
 }
 
 // a saved plan is the document the server sent: a writer that went through the parsed tree would
@@ -1025,7 +1025,7 @@ fn an_unreadable_file_leaves_the_open_comparison_and_says_why() {
     let compare = app.plan_compare.as_ref().expect("the comparison stays");
     assert_eq!(
         compare.right.0,
-        "mssql-ui-plan-".to_owned() + &format!("{}-kept.sqlplan", std::process::id())
+        "osprey-plan-".to_owned() + &format!("{}-kept.sqlplan", std::process::id())
     );
     assert!(app.plan_error.is_some());
 }

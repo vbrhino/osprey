@@ -1,4 +1,4 @@
-# mssql-ui — architecture
+# Osprey — architecture
 
 Native SQL Server client. Performance first: stream rows, never block the UI, render only visible rows,
 format every cell once. Safety first on shared servers: saved connections keep their passwords in the OS
@@ -132,7 +132,7 @@ command that can change the database. Two profiles (or a tunnel alias) to the sa
 
 ## Local store
 
-One SQLite file `<data dir>/mssql-ui/store.sqlite3`, WAL, `PRAGMA user_version` migrations.
+One SQLite file `<data dir>/osprey/store.sqlite3`, WAL, `PRAGMA user_version` migrations.
 
 | Table | Columns | Key |
 |---|---|---|
@@ -147,7 +147,7 @@ One SQLite file `<data dir>/mssql-ui/store.sqlite3`, WAL, `PRAGMA user_version` 
 | `profiles.color` (v3) | `TEXT` (`#rrggbb`, NULL = environment default) | — |
 | `tabs.profile_id` (v3) | `INTEGER` (NULL = no connection) | — |
 
-Passwords: keychain service `mssql-ui`, account `profile-<id>`. `ConnConfig`'s `Debug` prints `***` for a
+Passwords: keychain service `osprey`, account `profile-<id>`. `ConnConfig`'s `Debug` prints `***` for a
 password, so no panic, log or `{:?}` leaks one.
 
 ## Module tree (each card fills exactly one file unless it says otherwise)
@@ -391,7 +391,7 @@ pub enum StoreError {
 }
 pub struct Store { /* private: rusqlite::Connection */ }
 impl Store {
-    pub fn open_default() -> Result<Self, StoreError>;          // <data dir>/mssql-ui/store.sqlite3, dirs created
+    pub fn open_default() -> Result<Self, StoreError>;          // <data dir>/osprey/store.sqlite3, dirs created
     pub fn open(path: &std::path::Path) -> Result<Self, StoreError>;
     pub fn open_in_memory() -> Result<Self, StoreError>;
     pub(crate) fn conn(&self) -> &rusqlite::Connection;        // for the sibling store modules
@@ -413,7 +413,7 @@ impl Store {
     pub fn delete_profile(&self, id: i64) -> Result<(), StoreError>;
 }
 
-// store/secrets.rs — OS keychain, service "mssql-ui", account "profile-<id>"
+// store/secrets.rs — OS keychain, service "osprey", account "profile-<id>"
 #[derive(Debug, thiserror::Error)]
 #[error("keychain: {0}")]
 pub struct SecretError(pub String);
@@ -1185,11 +1185,11 @@ permission the login lacks shows `n/a (needs …)` instead of failing the rest.
 ### Install and platforms
 
 - Targets: macOS (arm64, x86_64), Linux x86_64 (also under WSL2 with WSLg), Windows x86_64 (native).
-  Release artifacts come from `.github/workflows/release.yml` on a `v*` tag: `mssql-ui-<version>-<target>`
+  Release artifacts come from `.github/workflows/release.yml` on a `v*` tag: `osprey-<version>-<target>`
   archives (macOS `.app` zipped, Linux tar.gz with a `.desktop` file, Windows zip with the `.exe`).
   `.github/workflows/ci.yml` runs fmt, clippy and tests on the three OSes.
 - `install.sh` (macOS, Linux, WSL) and `install.ps1` (Windows) fetch the latest release of the repo given in
-  `MSSQL_UI_REPO` (`owner/name`) into the user's own program dir (no admin rights) and add a launcher.
+  `OSPREY_REPO` (`owner/name`) into the user's own program dir (no admin rights) and add a launcher.
 - Secrets: macOS Keychain, Windows Credential Manager, Linux Secret Service. Where the keychain cannot be
   reached (WSL without a Secret Service), the app says so once, asks the password when a profile connects
   and keeps it in memory for the session only; it never falls back to a file.

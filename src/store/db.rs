@@ -150,15 +150,27 @@ CREATE TABLE app_settings (
 "#,
 ];
 
+/// The file name of the store inside the data dir.
+const STORE_FILE: &str = "store.sqlite3";
+
 /// The local SQLite file holding profiles, query history and favorite tables.
 pub struct Store {
     conn: Connection,
 }
 
 impl Store {
-    /// Opens the store at `<data dir>/mssql-ui/store.sqlite3`, creating the directory.
+    /// Opens the store at `<data dir>/osprey/store.sqlite3`, creating the directory; a data dir of
+    /// the former app name is moved there first.
     pub fn open_default() -> Result<Self, StoreError> {
-        Self::open(&default_path(project_dirs())?)
+        let dirs = project_dirs();
+        let legacy = ProjectDirs::from("", "", LEGACY_APP);
+        if let (Some(dirs), Some(legacy)) = (&dirs, &legacy)
+            && let Err(error) = move_legacy_data(legacy.data_dir(), dirs.data_dir())
+        {
+            eprintln!("{error}");
+            return Err(error.into());
+        }
+        Self::open(&default_path(dirs)?)
     }
 
     /// Opens the store file at `path`, creating it and any missing parent directory.
@@ -190,15 +202,42 @@ impl Store {
     }
 }
 
+/// The app name of the product's former name; its data dir is moved to the current one once.
+const LEGACY_APP: &str = "mssql-ui";
+
+/// Moves everything in the `legacy` data dir into `current`, unless `current` already holds a store.
+/// A move that fails names both dirs and leaves what has not moved in `legacy`.
+fn move_legacy_data(legacy: &Path, current: &Path) -> io::Result<()> {
+    if current.join(STORE_FILE).exists() || !legacy.is_dir() {
+        return Ok(());
+    }
+    let failed = |action: &str, error: io::Error| {
+        io::Error::other(format!(
+            "moving the data of {} to {}: {action}: {error}; what has not moved stays in {}",
+            legacy.display(),
+            current.display(),
+            legacy.display()
+        ))
+    };
+    std::fs::create_dir_all(current).map_err(|error| failed("creating the new dir", error))?;
+    for entry in std::fs::read_dir(legacy).map_err(|error| failed("listing the old dir", error))? {
+        let entry = entry.map_err(|error| failed("listing the old dir", error))?;
+        let name = entry.file_name();
+        std::fs::rename(entry.path(), current.join(&name))
+            .map_err(|error| failed(&format!("moving {}", name.to_string_lossy()), error))?;
+    }
+    std::fs::remove_dir(legacy).map_err(|error| failed("removing the emptied old dir", error))
+}
+
 /// Where this build keeps its store, or None when the system has no data directory for it.
 fn project_dirs() -> Option<ProjectDirs> {
-    ProjectDirs::from("", "", "mssql-ui")
+    ProjectDirs::from("", "", "osprey")
 }
 
 /// The file the store lives in, or why this system has nowhere to keep one.
 fn default_path(dirs: Option<ProjectDirs>) -> Result<PathBuf, StoreError> {
     let dirs = dirs.ok_or(StoreError::NoDataDir)?;
-    Ok(dirs.data_dir().join("store.sqlite3"))
+    Ok(dirs.data_dir().join(STORE_FILE))
 }
 
 /// The settings every connection needs however it was opened, then the migrations it is behind on.
@@ -231,7 +270,7 @@ fn stopped_at(conn: &Connection) -> Result<Option<usize>, StoreError> {
     let done = conn.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))? as usize;
     match done.cmp(&MIGRATIONS.len()) {
         Ordering::Greater => Err(StoreError::Io(io::Error::other(format!(
-            "written by a newer mssql-ui: schema {done}, this build knows {}",
+            "written by a newer osprey: schema {done}, this build knows {}",
             MIGRATIONS.len()
         )))),
         Ordering::Equal => Ok(None),
@@ -255,7 +294,7 @@ mod tests {
         fn new(tag: &str) -> Self {
             static NEXT: AtomicU32 = AtomicU32::new(1);
             let path = std::env::temp_dir().join(format!(
-                "mssql-ui-store-{}-{tag}-{}",
+                "osprey-store-{}-{tag}-{}",
                 std::process::id(),
                 NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             ));
@@ -301,7 +340,7 @@ mod tests {
             path.parent()
                 .and_then(Path::file_name)
                 .and_then(OsStr::to_str),
-            Some("mssql-ui")
+            Some("osprey")
         );
         assert_eq!(
             path.file_name().and_then(OsStr::to_str),
@@ -310,6 +349,47 @@ mod tests {
 
         let error = default_path(None).expect_err("nowhere to keep a store");
         assert!(matches!(error, StoreError::NoDataDir), "{error}");
+    }
+
+    // A rename that only moves store.sqlite3 loses the WAL (unflushed rows) and the user's scripts.
+    #[test]
+    fn a_legacy_data_dir_moves_whole_into_a_missing_current_dir() {
+        let root = TempPath::new("legacy-move");
+        let (legacy, current) = (root.path().join("old"), root.path().join("new"));
+        std::fs::create_dir_all(legacy.join("diagnostics")).expect("legacy dirs");
+        for file in ["store.sqlite3", "store.sqlite3-wal", "diagnostics/x"] {
+            std::fs::write(legacy.join(file), file).expect("legacy file");
+        }
+
+        move_legacy_data(&legacy, &current).expect("move");
+
+        for file in ["store.sqlite3", "store.sqlite3-wal", "diagnostics/x"] {
+            let moved = std::fs::read_to_string(current.join(file)).expect("moved file");
+            assert_eq!(moved, file);
+        }
+        assert!(!legacy.exists(), "the emptied legacy dir is gone");
+    }
+
+    // Moving over a store the user already works in would replace their current profiles with old ones.
+    #[test]
+    fn a_current_store_leaves_the_legacy_data_dir_untouched() {
+        let root = TempPath::new("legacy-keep");
+        let (legacy, current) = (root.path().join("old"), root.path().join("new"));
+        std::fs::create_dir_all(&legacy).expect("legacy dir");
+        std::fs::create_dir_all(&current).expect("current dir");
+        std::fs::write(legacy.join("store.sqlite3"), "old").expect("legacy store");
+        std::fs::write(current.join("store.sqlite3"), "new").expect("current store");
+
+        move_legacy_data(&legacy, &current).expect("no-op");
+
+        assert_eq!(
+            std::fs::read_to_string(legacy.join("store.sqlite3")).expect("old"),
+            "old"
+        );
+        assert_eq!(
+            std::fs::read_to_string(current.join("store.sqlite3")).expect("new"),
+            "new"
+        );
     }
 
     // Pragmas are per connection: without them a second writer hits SQLITE_BUSY and a crash loses rows.
@@ -605,7 +685,7 @@ mod tests {
 
         assert_eq!(
             error.to_string(),
-            "store: written by a newer mssql-ui: schema 99, this build knows 6"
+            "store: written by a newer osprey: schema 99, this build knows 6"
         );
     }
 

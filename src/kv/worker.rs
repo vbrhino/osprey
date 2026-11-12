@@ -802,14 +802,14 @@ mod tests {
             .commands
             .send(KvCommand::Scan {
                 request_id: 4,
-                prefix: "mssql-ui:".to_owned(),
+                prefix: "osprey:".to_owned(),
             })
             .unwrap();
 
         let event = worker.events.recv_timeout(ANSWER_WITHIN).unwrap();
         assert!(
             matches!(event, Event::ScanFailed { request_id: 4, prefix, message }
-                if prefix == "mssql-ui:" && message == NOT_CONNECTED)
+                if prefix == "osprey:" && message == NOT_CONNECTED)
         );
     }
 

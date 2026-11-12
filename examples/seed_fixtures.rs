@@ -8,8 +8,8 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use chrono::{Duration as Span, NaiveDate, NaiveDateTime, NaiveTime};
-use mssql_ui::kv::protocol::KvConfig;
-use mssql_ui::sql::batch::split_batches;
+use osprey::kv::protocol::KvConfig;
+use osprey::sql::batch::split_batches;
 use serde_json::{Value, json};
 use tiberius::{AuthMethod, Client, Config, EncryptionLevel};
 use tokio::net::TcpStream;

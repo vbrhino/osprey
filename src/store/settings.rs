@@ -270,7 +270,7 @@ mod tests {
     // newlines and quotes included, and a later save must replace the list, not add to it.
     #[test]
     fn snippets_survive_a_reopen_and_a_save_replaces_the_list() {
-        let dir = std::env::temp_dir().join(format!("mssql-ui-snippets-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("osprey-snippets-{}", std::process::id()));
         let path = dir.join("store.sqlite3");
         let first = Snippet {
             engine: Kind::Mssql,
@@ -335,7 +335,7 @@ mod tests {
     // the user made unlimited.
     #[test]
     fn the_row_limit_survives_a_reopen_and_zero_stays_zero() {
-        let dir = std::env::temp_dir().join(format!("mssql-ui-row-limit-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("osprey-row-limit-{}", std::process::id()));
         let path = dir.join("store.sqlite3");
         {
             let store = Store::open(&path).expect("open");

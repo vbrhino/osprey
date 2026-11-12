@@ -74,7 +74,7 @@ fn copy_of(app: &mut App, format: Format) -> String {
 
 /// A file in the temporary directory, named so no other test writes to it.
 fn temp_file(name: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("mssql-ui-{}-{name}", std::process::id()))
+    std::env::temp_dir().join(format!("osprey-{}-{name}", std::process::id()))
 }
 
 /// Waits for the export thread to answer, and fails the test if it never does.
@@ -389,7 +389,7 @@ fn an_export_that_cannot_write_says_why() {
     let (mut app, _sent, _events) = app_on_test_channels();
     app.tabs.active().sets = vec![sample_set()];
     let path = std::env::temp_dir()
-        .join("mssql-ui-no-such-directory")
+        .join("osprey-no-such-directory")
         .join("result-1.csv");
 
     app.write_export(&egui::Context::default(), Format::Csv, path);

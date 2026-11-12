@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use mssql_ui::store::profiles::{Environment, Kind, Profile};
+use osprey::store::profiles::{Environment, Kind, Profile};
 
 use crate::support::{Uat, redis_server};
 

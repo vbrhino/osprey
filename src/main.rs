@@ -1,14 +1,14 @@
-//! Binary entry point: opens the `mssql-ui` window.
+//! Binary entry point: opens the `osprey` window.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-use mssql_ui::ui::app::App;
+use osprey::ui::app::App;
 
 const ICON_PNG: &[u8] = include_bytes!("../assets/icon/icon-256.png");
 
 fn main() -> eframe::Result {
     install_crypto_provider();
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("mssql-ui")
+        .with_title("Osprey")
         .with_inner_size([1200.0, 800.0]);
     match eframe::icon_data::from_png_bytes(ICON_PNG) {
         Ok(icon) => viewport = viewport.with_icon(icon),
@@ -18,11 +18,7 @@ fn main() -> eframe::Result {
         viewport,
         ..Default::default()
     };
-    eframe::run_native(
-        "mssql-ui",
-        options,
-        Box::new(|cc| Ok(Box::new(App::new(cc)))),
-    )
+    eframe::run_native("Osprey", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
 }
 
 /// Makes aws-lc-rs the TLS backend of the whole process, before any connection thread starts.
@@ -40,8 +36,8 @@ fn install_crypto_provider() {
 #[cfg(test)]
 mod tests {
     use super::{ICON_PNG, install_crypto_provider};
-    use mssql_ui::db::protocol::Event;
-    use mssql_ui::kv::protocol::{KvCommand, KvConfig};
+    use osprey::db::protocol::Event;
+    use osprey::kv::protocol::{KvCommand, KvConfig};
     use std::io::Write;
     use std::net::TcpListener;
     use std::time::Duration;
@@ -58,7 +54,7 @@ mod tests {
                 let _ = socket.write_all(b"-ERR plain text, no TLS here\r\n");
             }
         });
-        let handle = mssql_ui::kv::worker::spawn(|| {});
+        let handle = osprey::kv::worker::spawn(|| {});
         let cfg = KvConfig {
             host: "127.0.0.1".to_owned(),
             port,

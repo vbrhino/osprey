@@ -3,13 +3,13 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleName</key>
-    <string>mssql-ui</string>
+    <string>Osprey</string>
     <key>CFBundleDisplayName</key>
-    <string>mssql-ui</string>
+    <string>Osprey</string>
     <key>CFBundleIdentifier</key>
-    <string>io.github.mssql-ui</string>
+    <string>io.github.osprey</string>
     <key>CFBundleExecutable</key>
-    <string>mssql-ui</string>
+    <string>osprey</string>
     <key>CFBundleIconFile</key>
     <string>icon.icns</string>
     <key>CFBundlePackageType</key>

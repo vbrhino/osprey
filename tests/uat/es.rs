@@ -3,9 +3,9 @@
 
 use std::time::Duration;
 
-use mssql_ui::conn::config::ConnConfig;
-use mssql_ui::store::profiles::{Environment, Kind, Profile};
-use mssql_ui::ui::icons;
+use osprey::conn::config::ConnConfig;
+use osprey::store::profiles::{Environment, Kind, Profile};
+use osprey::ui::icons;
 
 use crate::support::Uat;
 

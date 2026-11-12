@@ -1,15 +1,15 @@
 //! Live tests against an Elasticsearch cluster named entirely by the environment: run with
 //! `ES_TEST_HOST=<host> ES_TEST_PORT=<port> ES_TEST_PASSWORD=<pw>` in front of
 //! `cargo test --test live_es -- --ignored` (user `elastic`). Every test creates and deletes its own
-//! index `mssql-ui-test-<name>`, so the port has to name a scratch cluster, never the default one.
+//! index `osprey-test-<name>`, so the port has to name a scratch cluster, never the default one.
 
 use std::time::Duration;
 
-use mssql_ui::conn::config::ConnConfig;
-use mssql_ui::db::catalog::Item;
-use mssql_ui::db::protocol::Event;
-use mssql_ui::es::protocol::{EsCommand, EsConfig};
-use mssql_ui::es::worker::{EsHandle, spawn};
+use osprey::conn::config::ConnConfig;
+use osprey::db::catalog::Item;
+use osprey::db::protocol::Event;
+use osprey::es::protocol::{EsCommand, EsConfig};
+use osprey::es::worker::{EsHandle, spawn};
 use ureq::Agent;
 use ureq::http;
 
@@ -55,7 +55,7 @@ impl TestIndex {
                 .build()
                 .new_agent(),
             config: config.clone(),
-            name: format!("mssql-ui-test-{test}"),
+            name: format!("osprey-test-{test}"),
         };
         index.call(http::Method::DELETE, "", None);
         let status = index.call(
@@ -368,7 +368,7 @@ fn diagnostic_sets(title: &str) -> Vec<(Vec<String>, usize, String)> {
     config.read_only = true;
     let _index = TestIndex::new(&config, "diagnostics", &[r#"{"name":"a","total":1}"#]);
     let (worker, _) = connected(&config);
-    let script = mssql_ui::diag::load(mssql_ui::engine::Kind::Elastic, None)
+    let script = osprey::diag::load(osprey::engine::Kind::Elastic, None)
         .into_iter()
         .find(|d| d.title == title)
         .unwrap_or_else(|| panic!("no diagnostic {title}"))

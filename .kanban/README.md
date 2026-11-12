@@ -1,4 +1,4 @@
-# Board — mssql-ui
+# Board — Osprey
 
 Rust SQL Server client, performance first. Target design: `.kanban/architecture.md` (wins over any card
 that disagrees; a card that needs a different interface goes back to the overseer, not around it).
@@ -12,7 +12,7 @@ time). Claude refines, writes the plans and does all reviews. Cards are delibera
 Run:
 ```
 KANBAN_TIER_MECHANICAL=local KANBAN_TIER_STANDARD=local KANBAN_TIER_HARD=local \
-KANBAN_ESCALATE_TIER=local KANBAN_ADVISORY_TIER= kanban-flow --repo ~/Work/mssql-ui
+KANBAN_ESCALATE_TIER=local KANBAN_ADVISORY_TIER= kanban-flow --repo ~/Work/osprey
 ```
 Work branch: `build`. Never `main`.
 

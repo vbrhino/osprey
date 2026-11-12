@@ -4,9 +4,9 @@ use std::borrow::Cow;
 use std::error::Error;
 use std::time::{Duration, Instant};
 
-use mssql_ui::db::protocol::Batcher;
-use mssql_ui::model::cell::write_cell;
-use mssql_ui::model::result::{CapacityError, ColumnMeta, ResultSet};
+use osprey::db::protocol::Batcher;
+use osprey::model::cell::write_cell;
+use osprey::model::result::{CapacityError, ColumnMeta, ResultSet};
 use tiberius::ColumnData;
 
 /// Rows the benchmark ingests.

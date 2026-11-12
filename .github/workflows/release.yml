@@ -44,11 +44,11 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          name="mssql-ui-${TAG}-${TARGET}"
+          name="osprey-${TAG}-${TARGET}"
           mkdir -p "dist/${name}"
-          cp "target/${TARGET}/release/mssql-ui" "dist/${name}/"
-          cp packaging/linux/mssql-ui.desktop "dist/${name}/"
-          cp assets/icon/icon-256.png "dist/${name}/mssql-ui.png"
+          cp "target/${TARGET}/release/osprey" "dist/${name}/"
+          cp packaging/linux/osprey.desktop "dist/${name}/"
+          cp assets/icon/icon-256.png "dist/${name}/osprey.png"
           tar -C dist -czf "${name}.tar.gz" "${name}"
           echo "ASSET=${name}.tar.gz" >> "$GITHUB_ENV"
 
@@ -56,9 +56,9 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: |
-          name="mssql-ui-${TAG}-${TARGET}"
+          name="osprey-${TAG}-${TARGET}"
           mkdir -p "dist/${name}"
-          cp "target/${TARGET}/release/mssql-ui.exe" "dist/${name}/"
+          cp "target/${TARGET}/release/osprey.exe" "dist/${name}/"
           cd dist
           7z a -tzip "../${name}.zip" "${name}"
           echo "ASSET=${name}.zip" >> "$GITHUB_ENV"
@@ -67,10 +67,10 @@ jobs:
         if: runner.os == 'macOS'
         shell: bash
         run: |
-          name="mssql-ui-${TAG}-${TARGET}"
-          app="dist/${name}/mssql-ui.app"
+          name="osprey-${TAG}-${TARGET}"
+          app="dist/${name}/Osprey.app"
           mkdir -p "${app}/Contents/MacOS" "${app}/Contents/Resources"
-          cp "target/${TARGET}/release/mssql-ui" "${app}/Contents/MacOS/"
+          cp "target/${TARGET}/release/osprey" "${app}/Contents/MacOS/"
           sed "s/__VERSION__/${TAG#v}/g" packaging/macos/Info.plist > "${app}/Contents/Info.plist"
           iconset="$(mktemp -d)/icon.iconset"
           mkdir "${iconset}"

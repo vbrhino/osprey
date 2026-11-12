@@ -10,17 +10,17 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use mssql_ui::conn::config::ConnConfig;
-use mssql_ui::db::catalog::{CatalogObject, Item, MatchIn, Node, ObjectKind, TableDetails};
-use mssql_ui::db::count::spawn as count_rows;
-use mssql_ui::db::protocol::{Command, Event};
-use mssql_ui::db::worker::{WorkerHandle, spawn};
-use mssql_ui::diag;
-use mssql_ui::engine::Kind;
-use mssql_ui::model::result::{ColumnMeta, ResultSet};
-use mssql_ui::sql::count::count_query;
-use mssql_ui::sql::script_as::{ScriptAs, ScriptSubject, script};
-use mssql_ui::sql::table_query::{Filter, TableQuery};
+use osprey::conn::config::ConnConfig;
+use osprey::db::catalog::{CatalogObject, Item, MatchIn, Node, ObjectKind, TableDetails};
+use osprey::db::count::spawn as count_rows;
+use osprey::db::protocol::{Command, Event};
+use osprey::db::worker::{WorkerHandle, spawn};
+use osprey::diag;
+use osprey::engine::Kind;
+use osprey::model::result::{ColumnMeta, ResultSet};
+use osprey::sql::count::count_query;
+use osprey::sql::script_as::{ScriptAs, ScriptSubject, script};
+use osprey::sql::table_query::{Filter, TableQuery};
 
 /// How long the server may take for one query, and how long it is given to stay silent.
 const QUERY_WITHIN: Duration = Duration::from_secs(30);
@@ -2409,14 +2409,14 @@ fn an_actual_plan_with_an_implicit_conversion_carries_the_warning() {
 
     let warned = plan_xml(&events)
         .into_iter()
-        .flat_map(|xml| mssql_ui::model::plan::parse_showplan(xml).unwrap())
+        .flat_map(|xml| osprey::model::plan::parse_showplan(xml).unwrap())
         .flat_map(|plan| plan.roots)
         .any(|root| has_warning(&root, "PlanAffectingConvert"));
     assert!(warned, "no PlanAffectingConvert in {events:?}");
 }
 
 /// Whether `node` or an operator below it carries the warning `name`.
-fn has_warning(node: &mssql_ui::model::plan::PlanNode, name: &str) -> bool {
+fn has_warning(node: &osprey::model::plan::PlanNode, name: &str) -> bool {
     node.warnings.iter().any(|warning| warning == name)
         || node.children.iter().any(|child| has_warning(child, name))
 }

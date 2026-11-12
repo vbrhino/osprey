@@ -148,7 +148,7 @@ pub(super) fn copy_of(app: &mut App, format: Format) -> String {
 
 /// A file in the temporary directory, named so no other test writes to it.
 fn temp_file(name: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("mssql-ui-{}-{name}", std::process::id()))
+    std::env::temp_dir().join(format!("osprey-{}-{name}", std::process::id()))
 }
 
 /// Waits for the export thread to answer, and returns the file it wrote.
