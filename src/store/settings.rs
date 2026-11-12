@@ -1,11 +1,35 @@
-//! The stored confirm-before-write setting of a database.
+//! The stored confirm-before-write setting of a database and the folded state of the side panels.
 
 use rusqlite::{OptionalExtension, params};
 
 use crate::conn::config::DbKey;
 use crate::store::db::{Store, StoreError};
 
+/// The `db_settings` server name that marks a row as a panel's, not a database's.
+const PANEL_ROWS: &str = "";
+
 impl Store {
+    /// Whether the panel `name` was left folded away; false = never folded.
+    pub fn panel_collapsed(&self, name: &str) -> Result<bool, StoreError> {
+        Ok(self
+            .confirm_writes(&DbKey {
+                server_name: PANEL_ROWS.into(),
+                database: name.into(),
+            })?
+            .unwrap_or(false))
+    }
+
+    /// Stores whether the panel `name` is folded away.
+    pub fn set_panel_collapsed(&self, name: &str, collapsed: bool) -> Result<(), StoreError> {
+        self.set_confirm_writes(
+            &DbKey {
+                server_name: PANEL_ROWS.into(),
+                database: name.into(),
+            },
+            collapsed,
+        )
+    }
+
     /// The stored confirm-before-write setting of a database; None = never set.
     pub fn confirm_writes(&self, key: &DbKey) -> Result<Option<bool>, StoreError> {
         let setting = self
@@ -154,5 +178,26 @@ mod tests {
             all_settings(&store),
             ["example.test/master=1", "other.example.test/master=0"]
         );
+    }
+
+    // A panel folded before a restart comes back open, or folding one panel folds the other.
+    #[test]
+    fn folded_panels_are_stored_apart_and_default_to_open() {
+        let store = Store::open_in_memory().expect("in memory");
+        assert!(!store.panel_collapsed("connections").expect("never set"));
+
+        store
+            .set_panel_collapsed("connections", true)
+            .expect("fold");
+        store
+            .set_panel_collapsed("connections", true)
+            .expect("fold again");
+
+        assert!(store.panel_collapsed("connections").expect("folded"));
+        assert!(!store.panel_collapsed("side").expect("other panel"));
+        store
+            .set_panel_collapsed("connections", false)
+            .expect("open");
+        assert!(!store.panel_collapsed("connections").expect("open"));
     }
 }

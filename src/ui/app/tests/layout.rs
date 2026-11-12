@@ -12,7 +12,12 @@ struct Probe {
 
 /// An app with a result of three narrow columns, in a window of `width` × 600.
 fn harness(width: f32) -> egui_kittest::Harness<'static, Probe> {
-    let (mut app, _sent, _events) = app_on_test_channels();
+    let (app, _sent, _events) = app_on_test_channels();
+    harness_of(app, width)
+}
+
+/// `harness` on a given `app`.
+fn harness_of(mut app: App, width: f32) -> egui_kittest::Harness<'static, Probe> {
     app.tabs.active().sets.push(chunk(3, 20, "value"));
     egui_kittest::Harness::builder()
         .with_context_setup(crate::ui::theme::install)
@@ -188,4 +193,141 @@ fn a_new_result_fills_the_window_again_after_a_column_was_dragged() {
     let room = harness.state().center;
     let width = grid_width(&harness, "c3");
     assert!(width > room - 70.0, "grid width {width} of {room}");
+}
+
+// a fold that forgets a dragged width strands the user at the default width; folding one panel
+// must leave the other where it was.
+#[test]
+fn a_folded_panel_unfolds_at_the_width_it_was_dragged_to() {
+    for (hide, show, left) in [
+        (HIDE_CONNECTIONS, SHOW_CONNECTIONS, true),
+        (HIDE_SIDE, SHOW_SIDE, false),
+    ] {
+        let mut harness = harness(900.0);
+        harness.run_steps(4);
+        let width = |h: &egui_kittest::Harness<'_, Probe>| {
+            if left {
+                h.state().left
+            } else {
+                h.state().right
+            }
+        };
+        let other = |h: &egui_kittest::Harness<'_, Probe>| {
+            if left {
+                h.state().right
+            } else {
+                h.state().left
+            }
+        };
+        let default = width(&harness);
+        let (edge, by) = if left {
+            (default, 90.0)
+        } else {
+            (900.0 - default, -60.0)
+        };
+        drag(&mut harness, egui::pos2(edge, 300.0), by);
+        let before = width(&harness);
+        assert!(
+            (before - default).abs() > 40.0,
+            "dragged {default} → {before}"
+        );
+        let neighbour = other(&harness);
+        let center = harness.state().center;
+
+        harness.get_by_label(hide).click();
+        harness.run_steps(4);
+        assert!(harness.query_by_label(hide).is_none(), "{hide} still there");
+        assert!(
+            harness.state().center > center + before - 60.0,
+            "centre {center} → {}",
+            harness.state().center
+        );
+        assert!(
+            (other(&harness) - neighbour).abs() < 1.0,
+            "the other panel moved"
+        );
+
+        harness.get_by_label(show).click();
+        harness.run_steps(4);
+        assert!(harness.query_by_label(show).is_none(), "{show} still there");
+        assert!(
+            (width(&harness) - before).abs() < 1.0,
+            "width {before} → {}",
+            width(&harness)
+        );
+    }
+}
+
+// an app that starts without reading the stored state, or reads the other panel's, opens panels the
+// user had folded.
+#[test]
+fn panels_folded_in_the_store_start_folded() {
+    let store = Store::open_in_memory().expect("in memory store");
+    store
+        .set_panel_collapsed(CONNECTIONS_PANEL, true)
+        .expect("fold");
+    let (app, _sent, _events) = app_on_channels(Some(store), None);
+    let mut harness = harness_of(app, 900.0);
+    harness.run_steps(3);
+
+    assert!(harness.query_by_label(SHOW_CONNECTIONS).is_some());
+    assert!(harness.query_by_label(HIDE_CONNECTIONS).is_none());
+    assert!(harness.query_by_label(HIDE_SIDE).is_some());
+    assert!(harness.query_by_label(SHOW_SIDE).is_none());
+}
+
+// a store that refuses the write must not keep the panel from folding, and must say why.
+#[test]
+fn a_fold_that_cannot_be_stored_still_folds_and_says_why() {
+    let store = Store::open_in_memory().expect("in memory store");
+    store_that_takes_no_settings(&store);
+    let (app, _sent, _events) = app_on_channels(Some(store), None);
+    let mut harness = harness_of(app, 900.0);
+    harness.run_steps(2);
+
+    harness.get_by_label(HIDE_CONNECTIONS).click();
+    harness.run_steps(3);
+
+    assert!(harness.state().app.connections_folded);
+    assert!(
+        harness
+            .state()
+            .app
+            .settings_error
+            .as_deref()
+            .is_some_and(|error| error.starts_with("panel state is not saved"))
+    );
+}
+
+// Cmd/Ctrl+B and Cmd/Ctrl+Alt+B each fold their own panel: Alt swallowed by the plain shortcut folds
+// both, and the choice has to reach the store for the next start.
+#[test]
+fn the_shortcuts_fold_one_panel_each_and_the_choice_is_stored() {
+    let mut harness = harness(900.0);
+    harness.run_steps(2);
+
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::B);
+    harness.run_steps(2);
+    assert!(harness.state().app.connections_folded);
+    assert!(!harness.state().app.side_folded);
+
+    harness.key_press_modifiers(
+        egui::Modifiers::COMMAND | egui::Modifiers::ALT,
+        egui::Key::B,
+    );
+    harness.run_steps(2);
+    assert!(harness.state().app.connections_folded);
+    assert!(harness.state().app.side_folded);
+    let app = &harness.state().app;
+    assert!(
+        store(app)
+            .panel_collapsed(CONNECTIONS_PANEL)
+            .expect("stored")
+    );
+    assert!(store(app).panel_collapsed(SIDE_PANEL).expect("stored"));
+
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::B);
+    harness.run_steps(2);
+    assert!(!harness.state().app.connections_folded);
+    assert!(harness.state().app.side_folded);
 }

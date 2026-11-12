@@ -3,6 +3,7 @@
 //! under `target/uat/`.
 
 mod es;
+mod panels;
 mod redis;
 mod sql;
 mod support;
