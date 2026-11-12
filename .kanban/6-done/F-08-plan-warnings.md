@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [F-07]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -25,9 +25,9 @@ As a developer, I want warnings and bad estimates marked on the plan, so that th
 
 ## Acceptance criteria
 
-- [ ] a fixture plan for `WHERE varchar_col = N'x'` shows the conversion warning; a list panel names each warning and selects its operator on click
-- [ ] skew is flagged only on actual plans
-- [ ] live: an actual plan on 14330 with an implicit conversion shows the badge
+- [x] a fixture plan for `WHERE varchar_col = N'x'` shows the conversion warning; a list panel names each warning and selects its operator on click
+- [x] skew is flagged only on actual plans
+- [x] live: an actual plan on 14330 with an implicit conversion shows the badge
 
 ## Artifacts
 
@@ -42,3 +42,4 @@ As a developer, I want warnings and bad estimates marked on the plan, so that th
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-11 23:39 kanban-flow: implement on sonnet
 - 2026-11-11 23:49 kanban-flow: facets accept after 2 round(s) on sonnet; merged; functional review: overseer
+- 2026-11-12 11:13 overseer: functional accept — verified 2026-11-12 on build 9ff393a: 1414 unit, live SQL 86 / Redis 30 / ES 13, UAT 13 green; perf suites within budget (editor_type_50k → U-05) → 6-done
