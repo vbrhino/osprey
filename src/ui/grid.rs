@@ -52,6 +52,15 @@ pub struct Selection {
     pub col: usize,
 }
 
+/// A cell-menu entry that follows the values of several columns of the row somewhere else.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GridLink {
+    /// The columns whose cells carry the link; the entry is in the menu of each of them.
+    pub cols: Vec<usize>,
+    /// The text of the menu entry.
+    pub label: String,
+}
+
 /// How a grid is drawn: in which row order, which column is sorted, and what its menus offer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GridView<'a> {
@@ -63,6 +72,8 @@ pub struct GridView<'a> {
     pub filterable: bool,
     /// The far corner of a block selected from the selected cell; `None` while one cell is selected.
     pub extent: Option<Selection>,
+    /// Entries the cell menus add; one shows only on a row where none of its cells is NULL.
+    pub links: &'a [GridLink],
 }
 
 /// What a click in the grid asks the caller to do.
@@ -78,6 +89,8 @@ pub enum GridAction {
         row: usize,
         exclude: bool,
     },
+    /// The menu entry `links[link]` was clicked on source row `row`.
+    Follow { link: usize, row: usize },
     /// An entry of the `Copy as` menu of a cell in column `col`.
     CopyAs { kind: CopyAs, col: usize },
     /// Shift-click or Shift+arrow moved the far corner of the selected block to this cell; `None`
@@ -298,6 +311,15 @@ pub fn show_grid(
                                         row: source,
                                         exclude: true,
                                     });
+                                    ui.close();
+                                }
+                            }
+                            for (link, entry) in view.links.iter().enumerate() {
+                                if entry.cols.contains(&col)
+                                    && entry.cols.iter().all(|&c| rs.cell(source, c).is_some())
+                                    && ui.button(&entry.label).clicked()
+                                {
+                                    asked = Some(GridAction::Follow { link, row: source });
                                     ui.close();
                                 }
                             }
@@ -979,6 +1001,69 @@ mod tests {
                 })
             );
         }
+    }
+
+    // a key with a NULL in one of its columns points at no row: the entry belongs only to rows
+    // whose every cell of the key has a value.
+    #[test]
+    fn a_link_shows_on_a_row_only_while_none_of_its_cells_is_null() {
+        let rs = table(
+            &["left", "right"],
+            &[Some("one"), Some("uno"), Some("two"), None],
+        );
+        let widths = vec![80.0, 80.0];
+        let links = [GridLink {
+            cols: vec![0, 1],
+            label: "Follow".to_owned(),
+        }];
+        let view = GridView {
+            links: &links,
+            ..GridView::default()
+        };
+
+        let ctx = egui::Context::default();
+        let cell = frame_of(&ctx, &rs, &widths, None, &view, &[]).center("one");
+        frame_of(&ctx, &rs, &widths, None, &view, &right_click_in(cell));
+        let menu = frame_of(&ctx, &rs, &widths, None, &view, &[]);
+        let asked = frame_of(
+            &ctx,
+            &rs,
+            &widths,
+            None,
+            &view,
+            &click_in(menu.center("Follow")),
+        );
+        assert_eq!(asked.asked, Some(GridAction::Follow { link: 0, row: 0 }));
+
+        let ctx = egui::Context::default();
+        let cell = frame_of(&ctx, &rs, &widths, None, &view, &[]).center("two");
+        frame_of(&ctx, &rs, &widths, None, &view, &right_click_in(cell));
+        let menu = frame_of(&ctx, &rs, &widths, None, &view, &[]);
+        assert!(menu.texts().contains(&COPY_AS), "the menu is open");
+        assert!(!menu.texts().contains(&"Follow"));
+    }
+
+    // an entry belongs to the columns of its key: shown in every column's menu it offers a jump
+    // from a cell that is no part of the key.
+    #[test]
+    fn a_link_stays_out_of_the_menu_of_a_column_outside_its_key() {
+        let rs = table(&["left", "right"], &[Some("one"), Some("uno")]);
+        let widths = vec![80.0, 80.0];
+        let links = [GridLink {
+            cols: vec![0],
+            label: "Follow".to_owned(),
+        }];
+        let view = GridView {
+            links: &links,
+            ..GridView::default()
+        };
+
+        let ctx = egui::Context::default();
+        let cell = frame_of(&ctx, &rs, &widths, None, &view, &[]).center("uno");
+        frame_of(&ctx, &rs, &widths, None, &view, &right_click_in(cell));
+        let menu = frame_of(&ctx, &rs, &widths, None, &view, &[]);
+        assert!(menu.texts().contains(&COPY_AS), "the menu is open");
+        assert!(!menu.texts().contains(&"Follow"));
     }
 
     // the header menu names the column it was opened on: report another one and the filter chip
