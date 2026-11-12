@@ -31,12 +31,15 @@ fn column(set: &ResultSet, name: &str) -> Option<usize> {
 }
 
 /// The entry for a set that lists sessions: it has the `session` and `is_me` columns of the
-/// Activity script. It sits in the menu of the `session` cell.
+/// Activity script. It sits in the menu of the `session` cell of every row but the app's own.
 pub(super) fn kill_link(set: &ResultSet) -> Option<GridLink> {
-    column(set, "is_me")?;
+    let me = column(set, "is_me")?;
     Some(GridLink {
         cols: vec![column(set, "session")?],
         label: KILL_SESSION.to_owned(),
+        skip: (0..set.row_count())
+            .filter(|&row| set.cell(row, me).is_some_and(|cell| cell.trim() == "1"))
+            .collect(),
     })
 }
 

@@ -74,6 +74,7 @@ fn add(follows: &mut Follows, set: &ResultSet, key: &ForeignKey, label: &str) {
     follows.grid.push(GridLink {
         cols: pairs.iter().map(|(col, _)| *col).collect(),
         label: text,
+        skip: Vec::new(),
     });
     follows.targets.push(Target {
         schema: schema.to_owned(),

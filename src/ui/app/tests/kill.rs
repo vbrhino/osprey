@@ -1,6 +1,6 @@
 use super::table_tabs::{click_in_results, results_at, right_click_in};
 use super::*;
-use crate::ui::app::kill::{KILL_NEEDS_OVERRIDE, OWN_SESSION};
+use crate::ui::app::kill::{KILL_NEEDS_OVERRIDE, KILL_SESSION, OWN_SESSION};
 
 /// Puts an Activity-shaped result in the tab on screen: session 53 of `ada` and the app's own 54.
 fn activity(app: &mut App) {
@@ -104,6 +104,28 @@ fn the_apps_own_session_is_never_killed() {
     assert!(app.confirm.is_none());
     assert!(no_run_sent(&sent));
     assert!(status_says(&mut app, OWN_SESSION));
+}
+
+// The entry belongs to other sessions only: offered on the row of @@SPID it invites a click
+// that can only be refused.
+#[test]
+fn the_menu_of_the_apps_own_session_offers_no_kill() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    connect_as(&mut app, Environment::Production, false, "master");
+    activity(&mut app);
+    let ctx = egui::Context::default();
+
+    let cell = results_at(&mut app, &ctx, "54");
+    frame_of(|ui| app.show_results(ui), &ctx, right_click_in(cell));
+    let output = ctx.run_ui(window_input(Vec::new()), |ui| app.show_results(ui));
+    let shown = text_of(&output.shapes);
+    output.drop_without_applying_deltas();
+
+    assert!(
+        shown.iter().any(|text| text == "Copy as"),
+        "the menu is open: {shown:?}"
+    );
+    assert!(!shown.iter().any(|text| text == KILL_SESSION));
 }
 
 // A refusal for lack of permission names the grant itself: the Activity script's own hint

@@ -62,6 +62,8 @@ pub struct GridLink {
     pub cols: Vec<usize>,
     /// The text of the menu entry.
     pub label: String,
+    /// Source rows whose menus leave the entry out.
+    pub skip: Vec<usize>,
 }
 
 /// How a grid is drawn: in which row order, which column is sorted, and what its menus offer.
@@ -389,6 +391,7 @@ pub fn show_grid(
                             }
                             for (link, entry) in view.links.iter().enumerate() {
                                 if entry.cols.contains(&col)
+                                    && !entry.skip.contains(&source)
                                     && entry.cols.iter().all(|&c| rs.cell(source, c).is_some())
                                     && ui.button(&entry.label).clicked()
                                 {
@@ -1197,6 +1200,7 @@ mod tests {
         let links = [GridLink {
             cols: vec![0, 1],
             label: "Follow".to_owned(),
+            skip: Vec::new(),
         }];
         let view = GridView {
             links: &links,
@@ -1234,6 +1238,7 @@ mod tests {
         let links = [GridLink {
             cols: vec![0],
             label: "Follow".to_owned(),
+            skip: Vec::new(),
         }];
         let view = GridView {
             links: &links,
