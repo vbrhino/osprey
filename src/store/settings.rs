@@ -10,7 +10,7 @@ const PANEL_ROWS: i64 = 0;
 impl Store {
     /// Whether the panel `name` was left folded away; false = never folded.
     pub fn panel_collapsed(&self, name: &str) -> Result<bool, StoreError> {
-        Ok(self.setting(PANEL_ROWS, name)?.unwrap_or(false))
+        Ok(self.confirm_writes(PANEL_ROWS, name)?.unwrap_or(false))
     }
 
     /// Stores whether the panel `name` is folded away.
@@ -18,13 +18,22 @@ impl Store {
         self.set_confirm_writes(PANEL_ROWS, name, collapsed)
     }
 
-    /// The stored confirm-before-write setting of `database` of profile `profile_id`; None = never set.
+    /// The stored confirm-before-write setting of `database` of profile `profile_id`; None = never
+    /// set. SQL Server names its databases case-insensitively, so does this lookup.
     pub fn confirm_writes(
         &self,
         profile_id: i64,
         database: &str,
     ) -> Result<Option<bool>, StoreError> {
-        self.setting(profile_id, database)
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT confirm_writes FROM db_settings \
+                 WHERE profile_id = ? AND \"database\" = ? COLLATE NOCASE",
+                params![profile_id, database],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()?)
     }
 
     /// Stores whether writes to `database` of profile `profile_id` are confirmed before they run.
@@ -42,19 +51,6 @@ impl Store {
             params![profile_id, database, on],
         )?;
         Ok(())
-    }
-
-    /// The row of `name` under `owner`; SQL Server names its databases case-insensitively.
-    fn setting(&self, owner: i64, name: &str) -> Result<Option<bool>, StoreError> {
-        Ok(self
-            .conn()
-            .query_row(
-                "SELECT confirm_writes FROM db_settings \
-                 WHERE profile_id = ? AND \"database\" = ? COLLATE NOCASE",
-                params![owner, name],
-                |row| row.get::<_, bool>(0),
-            )
-            .optional()?)
     }
 }
 

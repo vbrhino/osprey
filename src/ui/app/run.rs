@@ -187,27 +187,37 @@ impl App {
             return;
         }
         match self.gate_for(profile_id, &sql) {
-            Gate::Run { allow_write } => self.send_run(profile_id, sql, allow_write),
-            Gate::Confirm { kind, reason } => self.ask(profile_id, sql, kind, reason, Asked::Run),
+            (Gate::Run { allow_write }, _) => self.send_run(profile_id, sql, allow_write),
+            (Gate::Confirm { kind, reason }, database) => {
+                self.ask(profile_id, sql, (kind, reason, database), Asked::Run)
+            }
         }
     }
-    /// Which gate a run of `sql` goes through on `profile_id`: the engine classifies its own script.
-    fn gate_for(&self, profile_id: i64, sql: &str) -> Gate {
+    /// Which gate a run of `sql` goes through on `profile_id`, and the database that gate judged:
+    /// the engine classifies its own script.
+    fn gate_for(&self, profile_id: i64, sql: &str) -> (Gate, String) {
         let kind = self.kind(profile_id);
         let read_only = self.read_only(profile_id);
         let override_on = self.override_on(profile_id);
-        let current = self.confirm_writes_on(profile_id);
         let context = self
             .link(profile_id)
             .and_then(|link| link.session.context.as_ref())
-            .map(|context| context.database.as_str());
-        let (Kind::Mssql, Some(context)) = (kind, context) else {
-            return decide(kind, sql, read_only, override_on, current);
+            .map(|context| context.database.clone())
+            .unwrap_or_default();
+        let whole = || {
+            let current = self.confirm_writes_on(profile_id);
+            (
+                decide(kind, sql, read_only, override_on, current),
+                context.clone(),
+            )
         };
+        if kind != Kind::Mssql || context.is_empty() {
+            return whole();
+        }
         // A script that switches database with `USE` is judged piece by piece, each on the setting of
         // the database it runs in; the first piece the gate wants asked about decides.
         let mut first = None;
-        for (database, piece) in database_pieces(sql, context) {
+        for (database, piece) in database_pieces(sql, &context) {
             let gate = decide(
                 kind,
                 &piece,
@@ -216,11 +226,11 @@ impl App {
                 self.confirm_writes_of(profile_id, &database),
             );
             if matches!(gate, Gate::Confirm { .. }) {
-                return gate;
+                return (gate, database);
             }
-            first.get_or_insert(gate);
+            first.get_or_insert((gate, database));
         }
-        first.unwrap_or_else(|| decide(kind, sql, read_only, override_on, current))
+        first.unwrap_or_else(whole)
     }
     /// Starts `sql` as a plan request for the tab on screen. An estimated plan runs nothing, so no
     /// question is asked of it; an actual plan runs the script and goes through the same gate as a
@@ -251,9 +261,9 @@ impl App {
         match self.gate_for(profile_id, &sql) {
             // A plan request carries no `allow_write`: on a read-only connection the worker keeps
             // every plan request inside the backstop transaction.
-            Gate::Run { .. } => self.send_explain(profile_id, sql, true),
-            Gate::Confirm { kind, reason } => {
-                self.ask(profile_id, sql, kind, reason, Asked::ActualPlan)
+            (Gate::Run { .. }, _) => self.send_explain(profile_id, sql, true),
+            (Gate::Confirm { kind, reason }, database) => {
+                self.ask(profile_id, sql, (kind, reason, database), Asked::ActualPlan)
             }
         }
     }
@@ -334,17 +344,12 @@ impl App {
         &mut self,
         profile_id: i64,
         sql: String,
-        kind: ConfirmKind,
-        reason: String,
+        (kind, reason, database): (ConfirmKind, String, String),
         asked: Asked,
     ) {
         if let Some(link) = self.link_mut(profile_id) {
             link.override_on = false;
         }
-        let database = self
-            .link(profile_id)
-            .and_then(|link| link.session.context.as_ref())
-            .map_or(String::new(), |context| context.database.clone());
         self.confirm = Some(Question {
             dialog: ConfirmDialog::new(sql, database, kind, reason),
             asked,
@@ -551,13 +556,9 @@ impl App {
     /// Whether writes to the database the tab on screen runs in are confirmed first: what its
     /// connection holds for it, which is what the bar above it shows.
     pub(super) fn confirm_writes_on(&self, profile_id: i64) -> bool {
-        self.link(profile_id).is_some_and(|link| {
-            link.session.context.as_ref().is_some_and(|context| {
-                link.confirm_writes
-                    .get(&context.database)
-                    .is_some_and(|on| *on)
-            })
-        })
+        self.link(profile_id)
+            .and_then(|link| link.session.context.as_ref())
+            .is_some_and(|context| self.confirm_writes_of(profile_id, &context.database))
     }
     /// Turns confirm-before-write for `database` of `profile_id` over in the store and shows the
     /// tree what it took; a store that refuses leaves the app on what it still holds.

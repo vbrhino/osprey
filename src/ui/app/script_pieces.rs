@@ -75,11 +75,12 @@ fn unquote(quoted: &str) -> String {
 mod tests {
     use super::*;
 
-    fn pieces(script: &str) -> Vec<(&'static str, String)> {
+    fn pieces(script: &str) -> Vec<(String, String)> {
         database_pieces(script, "master")
-            .into_iter()
-            .map(|(database, piece)| (Box::leak(database.into_boxed_str()) as &'static str, piece))
-            .collect()
+    }
+
+    fn piece(database: &str, sql: &str) -> (String, String) {
+        (database.to_owned(), sql.to_owned())
     }
 
     // A script judged wholly on the database it started in confirms (or waves through) a write that
@@ -89,8 +90,8 @@ mod tests {
         assert_eq!(
             pieces("SELECT 1; USE [other]; DELETE FROM t"),
             [
-                ("master", "SELECT 1 ;".to_owned()),
-                ("other", "DELETE FROM t".to_owned())
+                piece("master", "SELECT 1 ;"),
+                piece("other", "DELETE FROM t")
             ]
         );
     }
@@ -100,7 +101,7 @@ mod tests {
     fn the_database_of_a_use_holds_across_go() {
         assert_eq!(
             pieces("USE other\nGO\nDELETE FROM t"),
-            [("other", "DELETE FROM t".to_owned())]
+            [piece("other", "DELETE FROM t")]
         );
     }
 
@@ -109,7 +110,32 @@ mod tests {
     fn a_use_hint_is_no_database_switch() {
         assert_eq!(
             pieces("SELECT 1 OPTION (USE HINT ('X'))"),
-            [("master", "SELECT 1 OPTION ( USE HINT ( 'X' ) )".to_owned())]
+            [piece("master", "SELECT 1 OPTION ( USE HINT ( 'X' ) )")]
+        );
+    }
+
+    // A wrong target name judges the write on a database that does not exist, where the setting is
+    // unset and the write runs unasked.
+    #[test]
+    fn a_quoted_target_loses_its_quotes_and_undoes_doubled_closers() {
+        assert_eq!(pieces("USE [a]]b]; DELETE t")[0].0, "a]b");
+        assert_eq!(pieces("USE \"a\"\"b\"; DELETE t")[0].0, "a\"b");
+        assert_eq!(pieces("use [x]; DELETE t")[0].0, "x");
+    }
+
+    // `USE x;` leaves its semicolon behind as a piece of its own, which the gate refuses as empty.
+    #[test]
+    fn the_semicolon_of_a_use_belongs_to_no_piece() {
+        assert_eq!(pieces("USE x; SELECT 1"), [piece("x", "SELECT 1")]);
+        assert_eq!(pieces("USE x"), [], "a bare USE leaves nothing to judge");
+    }
+
+    // A script the lexer rejects must reach the gate whole, or the gate never sees what it refuses.
+    #[test]
+    fn a_script_that_cannot_be_tokenised_is_one_piece_in_the_starting_database() {
+        assert_eq!(
+            pieces("USE x; SELECT 'open"),
+            [piece("master", "USE x; SELECT 'open")]
         );
     }
 }

@@ -673,3 +673,119 @@ fn a_write_after_use_is_judged_on_the_database_it_switched_to() {
     let (sql, _) = sent_execute(&sent);
     assert_eq!(sql, "USE other; DELETE FROM t", "other's setting is off");
 }
+
+/// Whether the open question names `database` as the one its script runs in.
+fn question_names(app: &mut App, database: &str) -> bool {
+    let wanted = format!("Database: {database}");
+    texts(|ui| app.show_confirm(ui))
+        .iter()
+        .any(|shown| *shown == wanted)
+}
+
+// Defaulting to off for a database nobody has seen lets a write to an unvisited prod database run
+// unasked, and naming the starting database makes the user confirm against the wrong name.
+#[test]
+fn a_write_after_use_on_a_sensitive_profile_asks_by_default_and_names_that_database() {
+    let (mut app, sent, events) = app_on_test_channels();
+    connect_as(&mut app, Environment::Production, false, "master");
+    events
+        .send(Event::ContextChanged(test_key("master")))
+        .unwrap();
+    app.drain_events();
+
+    app.run("USE other; DELETE FROM t".to_owned());
+
+    assert!(no_run_sent(&sent), "an unvisited prod database asks");
+    assert!(question_names(&mut app, "other"), "the dialog names other");
+}
+
+// First Confirm wins: a loop that keeps only the first or last piece lets the master write through
+// after `USE off_db`, or asks for a SELECT after `USE on_db`.
+#[test]
+fn a_mixed_script_asks_for_any_write_on_a_confirming_database_and_only_then() {
+    let (mut app, sent, events) = app_on_test_channels();
+    connect_as(&mut app, Environment::Dev, false, "master");
+    events
+        .send(Event::ContextChanged(test_key("master")))
+        .unwrap();
+    app.drain_events();
+    app.set_confirm_writes(APP_PROFILE, "master", true);
+    store(&app)
+        .set_confirm_writes(APP_PROFILE, "off_db", false)
+        .expect("off");
+    store(&app)
+        .set_confirm_writes(APP_PROFILE, "on_db", true)
+        .expect("on");
+
+    app.run("DELETE FROM t; USE off_db; SELECT 1".to_owned());
+    assert!(no_run_sent(&sent), "the master write asks");
+    assert!(question_names(&mut app, "master"));
+
+    app.confirm = None;
+    app.run("USE on_db; SELECT 1".to_owned());
+    sent_execute(&sent);
+}
+
+// A cached setting wins over the store, whatever case the script spells the database in.
+#[test]
+fn use_judges_a_database_by_the_connections_cached_setting_in_any_case() {
+    let (mut app, sent, events) = app_on_test_channels();
+    connect_as(&mut app, Environment::Dev, false, "master");
+    events
+        .send(Event::ContextChanged(test_key("master")))
+        .unwrap();
+    app.drain_events();
+    link_mut(&mut app)
+        .confirm_writes
+        .insert("prod".to_owned(), true);
+    store(&app)
+        .set_confirm_writes(APP_PROFILE, "prod", false)
+        .expect("the store disagrees");
+
+    app.run("USE PROD; DELETE FROM t".to_owned());
+
+    assert!(no_run_sent(&sent), "the cached setting asks");
+}
+
+// The actual plan runs the script, so `USE other; DELETE` asks on other's setting like a run does.
+#[test]
+fn an_actual_plan_after_use_is_judged_on_the_database_it_switched_to() {
+    let (mut app, sent, events) = app_on_test_channels();
+    connect_as(&mut app, Environment::Dev, false, "master");
+    events
+        .send(Event::ContextChanged(test_key("master")))
+        .unwrap();
+    app.drain_events();
+    store(&app)
+        .set_confirm_writes(APP_PROFILE, "other", true)
+        .expect("other confirms");
+
+    app.explain("USE other; DELETE FROM t".to_owned(), true);
+
+    assert!(no_run_sent(&sent), "the plan waits for an answer");
+    assert!(question_names(&mut app, "other"));
+}
+
+// A default stored once for the server name would leave the second prod profile unconfirmed.
+#[test]
+fn two_production_profiles_with_one_server_name_each_store_their_default() {
+    let (mut app, workers) = app_on_test_workers();
+    for (id, name) in [(75, "first"), (76, "second")] {
+        connect(
+            &mut app,
+            &workers,
+            profile(Some(id), "", name, Environment::Production, false),
+            "reporting",
+        );
+    }
+
+    for id in [75, 76] {
+        assert_eq!(
+            store(&app)
+                .confirm_writes(id, "reporting")
+                .expect("setting"),
+            Some(true),
+            "profile {id} stores its own default"
+        );
+    }
+}
