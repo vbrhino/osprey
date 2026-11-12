@@ -1,5 +1,6 @@
 use super::*;
-use crate::ui::app::params::{INSERT, RUN};
+use crate::ui::app::params::{CANCEL, INSERT, RUN};
+use crate::ui::editor::{EditorAction, PASTE_WITH_BINDS};
 
 /// Clicks `label` in the window `pane` draws.
 fn click(app: &mut App, pane: fn(&mut App, &egui::Context), label: &str) {
@@ -103,4 +104,42 @@ fn paste_with_binds_inserts_the_statement_or_says_why_not() {
 
     assert!(app.binds_prompt.is_none());
     assert_eq!(app.tabs.active().editor.text, "select 1 where a = 'x'");
+}
+
+// Cancel must cost nothing: a script that ran anyway sent text the user backed out of.
+#[test]
+fn cancelling_the_prompt_runs_nothing() {
+    let (mut app, sent, _events) = app_on_test_channels();
+    connect_as(&mut app, Environment::Dev, false, "reporting");
+    app.run_with_parameters("SELECT ?".to_owned());
+
+    click(&mut app, App::show_param_prompt, CANCEL);
+
+    assert!(app.param_prompt.is_none());
+    assert!(no_run_sent(&sent));
+}
+
+// the buttons and the run key must reach the app: a run that skipped the parameters sent marks.
+#[test]
+fn the_editor_button_opens_the_bind_window_and_run_asks_for_values() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    connect_as(&mut app, Environment::Dev, false, "reporting");
+    app.tabs.active().editor.text = "SELECT ?".to_owned();
+    let ctx = egui::Context::default();
+    let mut asked = None;
+    frame_of(|ui| asked = app.show_editor(ui), &ctx, Vec::new());
+    let at = text_center(&ctx, |ui| asked = app.show_editor(ui), "Run");
+    frame_of(
+        |ui| asked = app.show_editor(ui),
+        &ctx,
+        press_and_release(at),
+    );
+    assert_eq!(asked, Some(EditorAction::Run("SELECT ?".to_owned())));
+    let at = text_center(&ctx, |ui| asked = app.show_editor(ui), PASTE_WITH_BINDS);
+    frame_of(
+        |ui| asked = app.show_editor(ui),
+        &ctx,
+        press_and_release(at),
+    );
+    assert_eq!(asked, Some(EditorAction::PasteWithBinds));
 }

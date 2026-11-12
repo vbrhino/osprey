@@ -6,13 +6,12 @@ use std::collections::HashMap;
 use crate::engine::Kind;
 use crate::sql::params::{bind, parameters, paste_binds};
 
+use crate::ui::editor::PASTE_WITH_BINDS;
+
 use super::App;
 
 /// Title of the window that asks for the values of the parameters.
 pub(super) const PARAMETERS_TITLE: &str = "Query parameters";
-
-/// Title of the window that takes a pasted bind log.
-pub(super) const BINDS_TITLE: &str = "Paste with binds";
 
 /// Button of the parameter window that runs the filled-in script.
 pub(super) const RUN: &str = "Run";
@@ -23,7 +22,7 @@ pub(super) const INSERT: &str = "Insert";
 /// Button that closes either window without doing anything.
 pub(super) const CANCEL: &str = "Cancel";
 
-/// Scripts whose values are remembered; the oldest memory goes when the app holds more.
+/// Scripts whose values are remembered; the memory starts over when the app holds more.
 const REMEMBERED: usize = 100;
 
 /// A script waiting for the values of its parameters.
@@ -120,7 +119,7 @@ impl App {
             return;
         };
         let (mut insert, mut cancel) = (false, false);
-        egui::Window::new(BINDS_TITLE).show(ctx, |ui| {
+        egui::Window::new(PASTE_WITH_BINDS).show(ctx, |ui| {
             egui::ScrollArea::vertical()
                 .max_height(320.0)
                 .show(ui, |ui| {

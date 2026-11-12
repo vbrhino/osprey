@@ -18,6 +18,13 @@ const STATEMENT_WORDS: &[&str] = &[
     "EXEC", "EXECUTE", "BEGIN", "END", "RETURN", "MERGE", "CREATE", "ALTER", "DROP", "USE", "GO",
 ];
 
+/// Whether `word` starts a new statement.
+fn is_statement_word(word: &str) -> bool {
+    STATEMENT_WORDS
+        .iter()
+        .any(|statement| statement.eq_ignore_ascii_case(word))
+}
+
 /// The parameters of `sql` in order of first appearance, each once: `?1`, `?2`, … for the bare `?`
 /// marks, `:name`, and the lower-cased `@name` of every variable the script does not declare. Marks
 /// inside strings, comments and quoted names are not parameters.
@@ -92,7 +99,10 @@ pub fn paste_binds(log: &str) -> Result<String, String> {
     let mut at = 0;
     for (position, found) in marks.iter().enumerate() {
         out.push_str(&sql[at..found.span.start]);
-        out.push_str(&binds[&(position + 1)]);
+        let bind = binds
+            .get(&(position + 1))
+            .ok_or_else(|| format!("no bind for parameter {}", position + 1))?;
+        out.push_str(bind);
         at = found.span.end;
     }
     out.push_str(&sql[at..]);
@@ -105,7 +115,7 @@ fn placeholders(sql: &str) -> Vec<Placeholder> {
         return Vec::new();
     };
     let declared = declared_variables(&tokens);
-    let offset = |token: &Token<'_>| token.text.as_ptr() as usize - sql.as_ptr() as usize;
+    let offset = |token: &Token<'_>| token.start_in(sql);
     let mut found = Vec::new();
     let mut marks = 0;
     let mut arguments = false;
@@ -169,9 +179,7 @@ fn starts_arguments(word: &str, was: bool) -> bool {
     if word.eq_ignore_ascii_case("EXEC") || word.eq_ignore_ascii_case("EXECUTE") {
         return true;
     }
-    was && !STATEMENT_WORDS
-        .iter()
-        .any(|statement| statement.eq_ignore_ascii_case(word))
+    was && !is_statement_word(word)
 }
 
 /// Whether `token` is the digits of a JPA ordinal parameter such as the `1` of `?1`.
@@ -202,13 +210,7 @@ fn declared_variables(tokens: &[Token<'_>]) -> HashSet<String> {
             {
                 in_head = true;
             }
-            TokenKind::Word
-                if STATEMENT_WORDS
-                    .iter()
-                    .any(|word| word.eq_ignore_ascii_case(token.text)) =>
-            {
-                in_declare = false;
-            }
+            TokenKind::Word if is_statement_word(token.text) => in_declare = false,
             TokenKind::Variable => {
                 let listed = previous.is_some_and(|p| {
                     p.text.eq_ignore_ascii_case("DECLARE") || (in_declare && p.text == ",")
@@ -218,9 +220,6 @@ fn declared_variables(tokens: &[Token<'_>]) -> HashSet<String> {
                 }
             }
             _ => {}
-        }
-        if token.kind == TokenKind::Word && token.text.eq_ignore_ascii_case("DECLARE") {
-            in_declare = true;
         }
     }
     declared
@@ -258,9 +257,18 @@ fn is_date(text: &str) -> bool {
         .iter()
         .enumerate()
         .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit());
-    all_digits
-        && digits(5..7).is_some_and(|month| (1..=12).contains(&month))
-        && digits(8..10).is_some_and(|day| (1..=31).contains(&day))
+    let month = digits(5..7).filter(|month| (1..=12).contains(month));
+    let year = digits(0..4);
+    let (Some(month), Some(year)) = (month, year) else {
+        return false;
+    };
+    let longest = match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    all_digits && digits(8..10).is_some_and(|day| (1..=longest).contains(&day))
 }
 
 /// `yyyy-mm-dd[ T]hh:mm:ss[.fraction]` as the unambiguous `yyyy-mm-ddThh:mm:ss[.fraction]`.
@@ -480,6 +488,52 @@ mod tests {
                 .contains("2 parameters but 1 binds")
         );
         assert!(paste_binds("  \n").is_err());
+    }
+
+    // 2026-02-31 passed as a date and the server rejected the cast; time and fraction ranges
+    // and the T separator must hold the same line.
+    #[test]
+    fn impossible_dates_and_clocks_stay_text() {
+        let bound = bind(
+            "SELECT ?, ?, ?, ?, ?",
+            &values(&[
+                ("?1", "2026-02-31"),
+                ("?2", "2024-02-29"),
+                ("?3", "2026-11-12T10:30:00"),
+                ("?4", "2026-11-12 25:00:00"),
+                ("?5", "2026-11-12 10:30:00.12345678"),
+            ]),
+        );
+        assert_eq!(
+            bound,
+            "SELECT '2026-02-31', CAST('2024-02-29' AS date), \
+             CAST('2026-11-12T10:30:00' AS datetime2), '2026-11-12 25:00:00', \
+             '2026-11-12 10:30:00.12345678'"
+        );
+    }
+
+    // binds numbered [2] and [3] for two marks indexed a missing key and panicked the UI thread.
+    #[test]
+    fn binds_that_do_not_cover_the_positions_are_refused_not_panicked() {
+        let log = "select 1 where a = ? and b = ?\n\
+                   binding parameter [2] as [INTEGER] - [1]\n\
+                   binding parameter [3] as [INTEGER] - [2]";
+        assert!(paste_binds(log).unwrap_err().contains("parameter 1"));
+    }
+
+    // out of order binds, a `]` in a value, false and an unlisted type each mis-typed a literal.
+    #[test]
+    fn bind_order_brackets_booleans_and_types_are_kept() {
+        let log = "select ? , ?, ?, ?, ?\n\
+                   binding parameter [2] as [VARCHAR] - [a]b]]\n\
+                   binding parameter [1] as [BOOLEAN] - [false]\n\
+                   binding parameter [3] as [NVARCHAR] - [x]\n\
+                   binding parameter [4] as [INTEGER] - [abc]\n\
+                   binding parameter [5] as [DATE] - [2026-11-12]";
+        assert_eq!(
+            paste_binds(log).unwrap(),
+            "select 0 , 'a]b]', N'x', 'abc', CAST('2026-11-12' AS date)"
+        );
     }
 
     // a p6spy line carries the statement with values already in it.
