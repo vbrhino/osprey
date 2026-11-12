@@ -8,7 +8,7 @@ enum Quote {
 }
 
 /// One redis-cli line into arguments: whitespace splits, "…" (with \" \\ \n \t \xHH escapes) and '…' quote.
-pub fn parse_line(line: &str) -> Result<Vec<String>, String> {
+pub fn parse_line(line: &str) -> Result<Vec<Vec<u8>>, String> {
     let input = line.as_bytes();
     let mut args = Vec::new();
     let mut at = 0;
@@ -34,27 +34,51 @@ pub fn quote_arg(arg: &str) -> String {
     if !arg.is_empty() && arg.bytes().all(is_bare_byte) {
         return arg.to_owned();
     }
-    let mut out = String::with_capacity(arg.len() + 2);
-    out.push('"');
-    for ch in arg.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{7}' => out.push_str("\\a"),
-            c if c < ' ' => out.push_str(&format!("\\x{:02x}", c as u32)),
-            c => out.push(c),
+    format!("\"{}\"", escape_bytes(arg.as_bytes()))
+}
+
+/// Bytes as the inside of a double-quoted argument: text stays text, every other byte is `\xHH`.
+pub fn escape_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        for ch in chunk.valid().chars() {
+            match ch {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                '\u{8}' => out.push_str("\\b"),
+                '\u{7}' => out.push_str("\\a"),
+                c if c < ' ' || c == '\u{7f}' => out.push_str(&format!("\\x{:02x}", c as u32)),
+                c => out.push(c),
+            }
+        }
+        for byte in chunk.invalid() {
+            out.push_str(&format!("\\x{byte:02x}"));
         }
     }
-    out.push('"');
     out
 }
 
+/// The bytes an escaped name (as `escape_bytes` writes it) stands for; text that is not a valid
+/// escaped name stands for itself.
+pub(crate) fn unescape(name: &str) -> Vec<u8> {
+    match parse_line(&format!("\"{name}\"")) {
+        Ok(mut args) if args.len() == 1 => args.remove(0),
+        _ => name.as_bytes().to_vec(),
+    }
+}
+
+/// Arguments as words, for the code that looks at keywords only: bytes that are not UTF-8 become U+FFFD.
+pub fn words(args: &[Vec<u8>]) -> Vec<String> {
+    args.iter()
+        .map(|arg| String::from_utf8_lossy(arg).into_owned())
+        .collect()
+}
+
 /// The argument that starts at `at`, advancing `at` past the byte that ended it.
-fn read_arg(input: &[u8], at: &mut usize) -> Result<String, String> {
+fn read_arg(input: &[u8], at: &mut usize) -> Result<Vec<u8>, String> {
     let mut arg = Vec::new();
     let mut quote = None;
     while let Some(&ch) = input.get(*at) {
@@ -74,7 +98,7 @@ fn read_arg(input: &[u8], at: &mut usize) -> Result<String, String> {
                 b'"' => {
                     *at += 1;
                     expect_end_of_arg(input, *at)?;
-                    return text(arg);
+                    return Ok(arg);
                 }
                 b'\\' => match hex_escape(input, *at + 1) {
                     Some((byte, used)) => {
@@ -95,7 +119,7 @@ fn read_arg(input: &[u8], at: &mut usize) -> Result<String, String> {
                 b'\'' => {
                     *at += 1;
                     expect_end_of_arg(input, *at)?;
-                    return text(arg);
+                    return Ok(arg);
                 }
                 b'\\' if input.get(*at + 1) == Some(&b'\'') => {
                     arg.push(b'\'');
@@ -111,7 +135,7 @@ fn read_arg(input: &[u8], at: &mut usize) -> Result<String, String> {
     if quote.is_some() {
         return Err("unterminated quote".to_owned());
     }
-    text(arg)
+    Ok(arg)
 }
 
 /// A closing quote must end the argument: redis-cli refuses `a"b` too, and reading it as one word
@@ -157,11 +181,6 @@ fn escape_of(ch: Option<u8>) -> u8 {
     }
 }
 
-/// The bytes of an argument as text; a `\xHH` pair that is not UTF-8 cannot become an argument.
-fn text(arg: Vec<u8>) -> Result<String, String> {
-    String::from_utf8(arg).map_err(|_| "argument is not valid UTF-8".to_owned())
-}
-
 /// A byte that separates arguments.
 fn is_blank(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | b'\r')
@@ -174,51 +193,74 @@ fn is_bare_byte(b: u8) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_line, quote_arg};
+    use super::{escape_bytes, parse_line, quote_arg, unescape};
+
+    fn texts(line: &str) -> Vec<String> {
+        super::words(&parse_line(line).unwrap())
+    }
 
     // Whitespace is one separator: splitting on every space instead of every run pushes empty arguments.
     #[test]
     fn whitespace_runs_split_once_and_a_blank_line_has_no_arguments() {
-        assert_eq!(parse_line("GET user:1").unwrap(), ["GET", "user:1"]);
-        assert_eq!(parse_line("  SET\ta\r\n  b  ").unwrap(), ["SET", "a", "b"]);
-        assert_eq!(parse_line("").unwrap(), Vec::<String>::new());
-        assert_eq!(parse_line(" \t\n").unwrap(), Vec::<String>::new());
+        assert_eq!(texts("GET user:1"), ["GET", "user:1"]);
+        assert_eq!(texts("  SET\ta\r\n  b  "), ["SET", "a", "b"]);
+        assert_eq!(texts(""), Vec::<String>::new());
+        assert_eq!(texts(" \t\n"), Vec::<String>::new());
     }
 
     // A double-quoted argument keeps its spaces and reads \" \\ \n \t, an escaped quote not ending it.
     #[test]
     fn double_quotes_keep_spaces_and_read_escapes() {
         assert_eq!(
-            parse_line(r#"SET "greeting hello" "a\tb\nc\\d\"e""#).unwrap(),
+            texts(r#"SET "greeting hello" "a\tb\nc\\d\"e""#),
             ["SET", "greeting hello", "a\tb\nc\\d\"e"]
         );
-        assert_eq!(parse_line(r#"SET "a\"""#).unwrap(), ["SET", "a\""]);
+        assert_eq!(texts(r#"SET "a\"""#), ["SET", "a\""]);
     }
 
     // \xHH is one byte, so a pair spells a non-ASCII character, a non-hex \x is literal, and a byte
-    // that is not UTF-8 is refused instead of a replacement character.
+    // that is not UTF-8 stays that byte instead of failing or becoming a replacement character.
     #[test]
     fn hex_escapes_are_bytes() {
-        assert_eq!(parse_line(r#"SET "caf\xc3\xa9""#).unwrap(), ["SET", "café"]);
-        assert_eq!(parse_line(r#"SET "a\xzz""#).unwrap(), ["SET", "axzz"]);
-        assert!(parse_line(r#"SET "\xff""#).is_err());
+        assert_eq!(texts(r#"SET "caf\xc3\xa9""#), ["SET", "café"]);
+        assert_eq!(texts(r#"SET "a\xzz""#), ["SET", "axzz"]);
+        assert_eq!(
+            parse_line(r#"GET "\xff\xfe""#).unwrap(),
+            [b"GET".to_vec(), vec![0xff, 0xfe]]
+        );
+    }
+
+    // A key shown escaped must name the same bytes when typed or scanned back: a lossy display
+    // would open a different key than the one clicked.
+    #[test]
+    fn escaped_bytes_round_trip_through_unescape() {
+        for bytes in [
+            &[0xff, 0xfe][..],
+            b"user:1",
+            "café\u{7f}".as_bytes(),
+            b"a\"b\\c\n",
+            &[b'k', 0xc3],
+        ] {
+            assert_eq!(unescape(&escape_bytes(bytes)), bytes);
+        }
+        assert_eq!(escape_bytes(&[0xff, b'a']), "\\xffa");
     }
 
     // A single-quoted argument is literal: escapes and double quotes inside it mean nothing, only \' counts.
     #[test]
     fn single_quotes_keep_everything_literal_except_an_escaped_apostrophe() {
         assert_eq!(
-            parse_line(r#"ECHO 'a\nb "c" \x41'"#).unwrap(),
+            texts(r#"ECHO 'a\nb "c" \x41'"#),
             ["ECHO", r#"a\nb "c" \x41"#]
         );
-        assert_eq!(parse_line(r"SET 'it\'s'").unwrap(), ["SET", "it's"]);
+        assert_eq!(texts(r"SET 'it\'s'"), ["SET", "it's"]);
     }
 
     // A quote in the middle of a word continues that word: opening a new argument there splits a key.
     #[test]
     fn a_quote_mid_token_continues_the_same_argument() {
         assert_eq!(
-            parse_line(r#"SET user:"name with space""#).unwrap(),
+            texts(r#"SET user:"name with space""#),
             ["SET", "user:name with space"]
         );
     }
@@ -226,8 +268,8 @@ mod tests {
     // An empty quoted argument is still an argument: dropping empty tokens shifts every later one.
     #[test]
     fn an_empty_quoted_argument_stays_an_argument() {
-        assert_eq!(parse_line(r#"SET "" x"#).unwrap(), ["SET", "", "x"]);
-        assert_eq!(parse_line("SET '' x").unwrap(), ["SET", "", "x"]);
+        assert_eq!(texts(r#"SET "" x"#), ["SET", "", "x"]);
+        assert_eq!(texts("SET '' x"), ["SET", "", "x"]);
     }
 
     // A quote that never closes is refused: half a key sent to the server writes the wrong thing.
@@ -278,7 +320,7 @@ mod tests {
             "a\"\"b",
             "'\\''",
         ] {
-            assert_eq!(parse_line(&quote_arg(arg)).unwrap(), [arg]);
+            assert_eq!(texts(&quote_arg(arg)), [arg]);
         }
     }
 }

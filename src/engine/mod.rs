@@ -9,7 +9,7 @@ use std::sync::mpsc::{Receiver, Sender};
 
 use crate::es::console::parse_console;
 use crate::es::readonly::check_read_only as check_es_request;
-use crate::kv::command::{is_comment, parse_line};
+use crate::kv::command::{is_comment, parse_line, words};
 use crate::kv::readonly::check_read_only as check_kv_command;
 use crate::sql::readonly::{Refused, check_read_only as check_sql_script};
 
@@ -171,7 +171,7 @@ fn check_kv_script(script: &str) -> Result<(), Refused> {
             continue;
         }
         match parse_line(line) {
-            Ok(args) => check_kv_command(&args)?,
+            Ok(args) => check_kv_command(&words(&args))?,
             Err(message) => return Err(Refused(message)),
         }
     }

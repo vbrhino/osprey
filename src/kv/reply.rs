@@ -437,7 +437,7 @@ mod tests {
 
     /// The arguments of a command line, as the worker would hand them to `shape`.
     fn args(line: &str) -> Vec<String> {
-        parse_line(line).unwrap()
+        crate::kv::command::words(&parse_line(line).unwrap())
     }
 
     /// A bulk string, the form Redis sends most values in.
