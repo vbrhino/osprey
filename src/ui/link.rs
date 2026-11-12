@@ -89,7 +89,13 @@ impl Backend {
     }
 
     /// Runs `script` as one query under `query_id`; false when the thread has stopped.
-    pub fn execute(&self, query_id: u64, script: String, allow_write: bool) -> bool {
+    pub fn execute(
+        &self,
+        query_id: u64,
+        script: String,
+        allow_write: bool,
+        statistics: bool,
+    ) -> bool {
         match self {
             Backend::Sql(handle) => handle
                 .commands
@@ -97,6 +103,7 @@ impl Backend {
                     query_id,
                     sql: script,
                     allow_write,
+                    statistics,
                 })
                 .is_ok(),
             Backend::Kv(handle) => handle

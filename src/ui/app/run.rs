@@ -399,6 +399,7 @@ impl App {
         if !refresh {
             self.record(profile_id, &sql);
         }
+        let statistics = self.io_time;
         if let Some(link) = self.link_mut(profile_id) {
             link.session_set.apply(&sql);
         }
@@ -411,9 +412,11 @@ impl App {
         } else {
             sql
         };
-        let stopped = self
-            .link(profile_id)
-            .is_some_and(|link| !link.backend.execute(query_id, sent, allow_write));
+        let stopped = self.link(profile_id).is_some_and(|link| {
+            !link
+                .backend
+                .execute(query_id, sent, allow_write, statistics)
+        });
         if stopped {
             self.thread_stopped(profile_id);
         }

@@ -31,6 +31,13 @@ pub struct Token<'a> {
     pub text: &'a str,
 }
 
+impl Token<'_> {
+    /// The byte index in `source` where the token starts; `source` is the text it was tokenized from.
+    pub fn start_in(&self, source: &str) -> usize {
+        self.text.as_ptr() as usize - source.as_ptr() as usize
+    }
+}
+
 /// A construct that starts and never ends, so the script cannot be judged safely.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum LexError {

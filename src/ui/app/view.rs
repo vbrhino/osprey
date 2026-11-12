@@ -17,10 +17,11 @@ use crate::ui::plan_view::show_plan;
 use crate::ui::profiles::profile_color;
 use crate::ui::run_gate::ConfirmKind;
 use crate::ui::session::Status;
-use crate::ui::tabs::{Tab, TabMessage, TabSource};
+use crate::ui::tabs::{Tab, TabSource};
 use crate::ui::theme;
 
 use super::follow::follows_of;
+use super::messages::show_messages;
 use super::now_ms;
 use super::plan_ai::EXPLAIN_WITH_AI;
 use super::plan_file::OPEN_PLAN;
@@ -178,8 +179,11 @@ pub(super) const ANALYSE: &str = "Analyse";
 /// Tab of the results area that shows the execution plans of the query.
 pub(super) const PLAN_TAB: &str = "Plan";
 
-/// Label of the tab that lists the messages of the query.
-const MESSAGES_TAB: &str = "Messages";
+/// Tab of the results area that shows the info messages of the query.
+pub(super) const MESSAGES_TAB: &str = "Messages";
+
+/// Toggle in the editor bar that sends `SET STATISTICS IO, TIME ON` with the next runs.
+pub(super) const IO_TIME: &str = "IO/Time";
 
 /// Label of the tab that shows the details of a table.
 const DETAILS_TAB: &str = "Details";
@@ -415,10 +419,14 @@ impl App {
         let read_only = link.profile.cfg.read_only;
         let running = link.session.is_running();
         let elastic = link.kind() == Kind::Elastic;
-        if !read_only && !running && !elastic {
+        let mssql = link.kind() == Kind::Mssql;
+        if !read_only && !running && !elastic && !mssql {
             return;
         }
         ui.horizontal(|ui| {
+            if mssql {
+                ui.checkbox(&mut self.io_time, IO_TIME);
+            }
             if elastic {
                 ui.checkbox(&mut self.profile_search, PROFILE);
             }
@@ -749,7 +757,10 @@ impl App {
                     self.explain_plan_with_ai(&plan);
                 }
             }
-            ResultsTab::Messages => Self::show_messages(ui, &self.tabs.active().messages),
+            ResultsTab::Messages => {
+                let tab = self.tabs.active();
+                show_messages(ui, &tab.messages, tab.statistics.as_ref())
+            }
             ResultsTab::Details if self.tabs.active().index().is_some() => {
                 self.show_index_details(ui)
             }
@@ -765,25 +776,6 @@ impl App {
             ResultsTab::Set(_) | ResultsTab::Pinned(_) => self.show_slot(ui, self.tab),
         }
     }
-    /// The messages of a query, one line each, in the order the server said them.
-    fn show_messages(ui: &mut egui::Ui, messages: &[TabMessage]) {
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for message in messages {
-                match message {
-                    TabMessage::Info(text) => {
-                        ui.label(text);
-                    }
-                    TabMessage::RowsAffected(rows) => {
-                        ui.label(format!("{rows} rows affected"));
-                    }
-                    TabMessage::Error(text) => {
-                        ui.colored_label(ui.visuals().error_fg_color, text);
-                    }
-                }
-            }
-        });
-    }
-
     /// The chips above the grid of a table or index tab (an index tab with its search box first),
     /// and Apply and Clear beside them: what the bar asks for changes the tab's filters and runs
     /// its query again. A tab whose text is typed by hand has no filters to show.

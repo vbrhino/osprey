@@ -82,10 +82,10 @@ enum ResultsTab {
     Pinned(usize),
     /// The plans of the query the tab ran.
     Plan,
+    /// What the server said besides rows while the query of the tab ran, with the `STATISTICS` summary.
+    Messages,
     /// The details of the table or index the tab browses.
     Details,
-    /// What the server said besides rows while the query of the tab ran.
-    Messages,
 }
 
 /// What the open run-gate question was asked for: a run, or the plan of a run that really happens.
@@ -255,6 +255,8 @@ pub struct App {
     /// Bytes of cell text a set may hold before its query fails: `ARENA_LIMIT`, the largest arena
     /// the grid can read. A test sets a smaller one to reach that failure without filling 4 GiB.
     append_limit: usize,
+    /// Whether the next runs send `SET STATISTICS IO, TIME ON` with the script.
+    io_time: bool,
     /// Why a plan of the tab on screen could not be read.
     plan_error: Option<String>,
     /// The showplan documents behind the plans on screen, and the dialogs of the plan files.
@@ -265,6 +267,12 @@ pub struct App {
     schema_compare: crate::ui::schema_compare::SchemaCompare,
     /// The prompt that explains a plan, shown until the user sends or drops it.
     plan_prompt: Option<plan_ai::PlanPrompt>,
+    /// The script waiting for the values of its parameters.
+    param_prompt: Option<params::ParamPrompt>,
+    /// The window that takes a pasted bind log, while it is open.
+    binds_prompt: Option<params::BindsPrompt>,
+    /// The values typed for the parameters of each script, by script text.
+    param_memory: HashMap<String, HashMap<String, String>>,
     /// The script the result sets of the tab on screen came from; an `INSERT` export names its
     /// table after it.
     query_sql: Option<String>,
@@ -425,6 +433,12 @@ impl App {
             .as_ref()
             .and_then(|store| store.history_retention_days().ok())
             .unwrap_or(DEFAULT_RETENTION_DAYS);
+        settings.set_snippets(
+            store
+                .as_ref()
+                .and_then(|store| store.snippets().ok())
+                .unwrap_or_default(),
+        );
         let results_of = tabs.active().id;
         let mut app = Self {
             links: Vec::new(),
@@ -485,11 +499,15 @@ impl App {
             results_of,
             widths: Vec::new(),
             append_limit: ARENA_LIMIT,
+            io_time: false,
             plan_error: None,
             plan_files: plan_file::PlanFiles::default(),
             plan_compare: None,
             schema_compare: Default::default(),
             plan_prompt: None,
+            param_prompt: None,
+            binds_prompt: None,
+            param_memory: HashMap::new(),
             query_sql: None,
             cell: Vec::new(),
             filter_focus: None,
@@ -808,7 +826,8 @@ impl eframe::App for App {
         self.show_search(ui);
 
         match asked {
-            Some(EditorAction::Run(sql)) => self.run(sql),
+            Some(EditorAction::Run(sql)) => self.run_with_parameters(sql),
+            Some(EditorAction::PasteWithBinds) => self.open_binds_prompt(),
             Some(EditorAction::Explain { sql, actual }) => self.explain(sql, actual),
             Some(EditorAction::GoToDefinition { schema, name }) => {
                 self.go_to_definition(schema.as_deref(), &name);
@@ -819,6 +838,8 @@ impl eframe::App for App {
         self.show_settings(ui);
         self.show_schema_compare(ui.ctx());
         self.show_plan_prompt(ui.ctx());
+        self.show_param_prompt(ui.ctx());
+        self.show_binds_prompt(ui.ctx());
         self.show_profile_form(ui.ctx());
         self.show_delete_question(ui.ctx());
         self.show_password_prompt(ui.ctx());
@@ -846,7 +867,9 @@ mod filter;
 mod follow;
 mod health;
 mod index_details;
+mod messages;
 mod panels;
+mod params;
 mod plan_ai;
 mod plan_compare;
 mod plan_file;

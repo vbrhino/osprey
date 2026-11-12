@@ -116,6 +116,13 @@ pub enum Event {
         /// One showplan XML per statement of the query.
         xml: Vec<String>,
     },
+    /// The info messages a query received, such as `PRINT` output and `STATISTICS` lines.
+    Messages {
+        /// Query these messages belong to.
+        query_id: u64,
+        /// One entry per message, in the order the server sent them.
+        lines: Vec<String>,
+    },
     /// The source of one object.
     Definition {
         /// Request this answers.

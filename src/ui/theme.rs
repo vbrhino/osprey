@@ -44,9 +44,51 @@ const RADIUS: u8 = 6;
 const PILL_ALPHA: u8 = 89;
 /// The accent behind selected text, where the text has to stay readable.
 const SELECTION_ALPHA: u8 = 115;
+/// How much of the accent a matching bracket carries.
+const BRACKET_ALPHA: u8 = 90;
 /// Air between a pill's text and its edge.
 const PILL_PADDING_X: f32 = 8.0;
 const PILL_PADDING_Y: f32 = 3.0;
+
+/// What a run of editor text is, which decides its colour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Tone {
+    /// Anything without a colour of its own.
+    Plain,
+    /// A reserved word, a redis command, an HTTP method, `true`, `false`, `null`.
+    Keyword,
+    /// A string literal.
+    Str,
+    /// A numeric literal.
+    Number,
+    /// A line or block comment.
+    Comment,
+    /// A `@variable`, or the path of a console request.
+    Variable,
+    /// A quoted name: `[name]` or `"name"`.
+    Ident,
+    /// A key of a JSON object.
+    Key,
+}
+
+/// The colour editor text of `tone` is drawn in.
+pub(crate) fn tone_color(tone: Tone) -> Color32 {
+    match tone {
+        Tone::Plain => TEXT,
+        Tone::Keyword => Color32::from_rgb(0x6f, 0xa8, 0xff),
+        Tone::Str => Color32::from_rgb(0xa5, 0xd6, 0x8a),
+        Tone::Number => Color32::from_rgb(0xe5, 0xb5, 0x6b),
+        Tone::Comment => Color32::from_rgb(0x70, 0x78, 0x8a),
+        Tone::Variable => Color32::from_rgb(0xd1, 0x9a, 0xe8),
+        Tone::Ident => Color32::from_rgb(0x7f, 0xd4, 0xd0),
+        Tone::Key => Color32::from_rgb(0x8f, 0xc1, 0xe8),
+    }
+}
+
+/// The wash behind a bracket and the bracket that closes or opens it.
+pub(crate) fn bracket_fill() -> Color32 {
+    Color32::from_rgba_unmultiplied(ACCENT.r(), ACCENT.g(), ACCENT.b(), BRACKET_ALPHA)
+}
 
 /// The fonts of the app: Phosphor first in both families for the icons, then Inter (proportional)
 /// and JetBrains Mono (monospace) for the text.
@@ -518,5 +560,25 @@ mod tests {
                 pill(ui, "prod", Color32::from_rgb(210, 0, 0));
             });
         harness.get_by_role_and_label(egui::Role::Label, "environment prod");
+    }
+
+    // two tones drawn alike would make every colour assertion of the editor pass vacuously.
+    #[test]
+    fn every_tone_has_its_own_colour() {
+        let tones = [
+            Tone::Plain,
+            Tone::Keyword,
+            Tone::Str,
+            Tone::Number,
+            Tone::Comment,
+            Tone::Variable,
+            Tone::Ident,
+            Tone::Key,
+        ];
+        for (index, tone) in tones.iter().enumerate() {
+            for other in &tones[index + 1..] {
+                assert_ne!(tone_color(*tone), tone_color(*other), "{tone:?} {other:?}");
+            }
+        }
     }
 }

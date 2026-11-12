@@ -628,6 +628,38 @@ fn the_retention_reaches_the_store_and_the_start_prunes_with_it() {
     );
 }
 
+// a snippet written in the settings window has to reach the store, and the start has to load it back
+// into the window and the editors, or the snippet is gone after a restart.
+#[test]
+fn a_saved_snippet_is_written_and_loaded_at_the_next_start() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    let snippet = crate::store::settings::Snippet {
+        engine: crate::engine::Kind::Mssql,
+        abbreviation: "mine".to_owned(),
+        template: "SELECT $0".to_owned(),
+    };
+    app.apply_settings_action(SettingsAction::Snippets(vec![snippet.clone()]));
+    assert_eq!(
+        store(&app).snippets().expect("snippets"),
+        std::slice::from_ref(&snippet)
+    );
+
+    let restarted = Store::open_in_memory().expect("store");
+    restarted
+        .set_snippets(std::slice::from_ref(&snippet))
+        .expect("write");
+    let mut harness = egui_kittest::Harness::builder().build_eframe(|cc| {
+        let keychain = Keychain {
+            password: |_| Ok(None),
+            set_password: |_, _| Ok(()),
+            delete_password: |_| Ok(()),
+        };
+        App::with_env(&cc.egui_ctx, restarted, keychain)
+    });
+    harness.run_steps(1);
+    assert_eq!(*harness.state_mut().settings.snippets(), vec![snippet]);
+}
+
 // the error a request is told about belongs to the tab on screen: the last query of the session can
 // be another tab's, and pairing this buffer with that error sends `Fix error` at the wrong script.
 #[test]

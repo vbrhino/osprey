@@ -19,6 +19,8 @@ pub enum Command {
         sql: String,
         /// Single-use read-only override: this one command skips the gate and the backstop.
         allow_write: bool,
+        /// Turn `STATISTICS IO, TIME` on for the script and off again after it.
+        statistics: bool,
     },
     /// Ask for the execution plan of `sql`, reported under `query_id`.
     Explain {
