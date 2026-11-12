@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [A-11, T-13]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -26,9 +26,9 @@ As a developer, I want PRINT output and row counts, so that I see what a script 
 
 ## Acceptance criteria
 
-- [ ] live: `PRINT 'hello'; SELECT 1` shows `hello` in Messages
-- [ ] live: an UPDATE under the override shows `n rows affected`
-- [ ] two errors in one batch both show
+- [x] live: `PRINT 'hello'; SELECT 1` shows `hello` in Messages
+- [x] live: an UPDATE under the override shows `n rows affected`
+- [x] two errors in one batch both show
 
 ## Artifacts
 
@@ -52,3 +52,4 @@ As a developer, I want PRINT output and row counts, so that I see what a script 
 - 2026-11-12 overseer: merge conflict; steered to merge build.
 - 2026-11-12 11:10 kanban-flow: implement on sonnet
 - 2026-11-12 11:14 kanban-flow: facets accept after 1 round(s) on sonnet; merged; functional review: overseer
+- 2026-11-12 11:43 overseer: functional accept — final verification 2026-11-12: 1441 unit, live SQL 99 / Redis 30 / ES 13, UAT 13, perf all within budget (editor_type_50k 79 → 3,1 ms); A-13 needed a flush-order follow-up → 6-done
