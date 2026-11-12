@@ -135,22 +135,77 @@ fn main() -> Result<(), Box<dyn Error>> {
 mod tests {
     use super::*;
 
-    // A failed scenario shows its last screenshot, in step order, and the rerun of a scenario replaces the old one.
+    /// The report of `log`.
+    fn page(log: &str) -> String {
+        render(&parse(log))
+    }
+
+    // A rerun of a scenario must replace the earlier run's steps.
     #[test]
-    fn failed_scenario_is_marked_and_ends_on_its_last_shot() {
-        let log = r#"{"scenario":"a","start":true}
+    fn a_rerun_replaces_the_earlier_run() {
+        let html = page(
+            r#"{"scenario":"a","start":true}
 {"scenario":"a","step":"old","file":"a/01-old.png"}
 {"scenario":"a","passed":true}
 {"scenario":"a","start":true}
-{"scenario":"a","step":"open","file":"a/01-open.png"}
-{"scenario":"a","step":"<run>","file":"a/02-run.png"}
-{"scenario":"a","passed":false}
-"#;
-        let html = render(&parse(log));
+{"scenario":"a","step":"new","file":"a/01-new.png"}
+{"scenario":"a","passed":true}
+"#,
+        );
         assert!(!html.contains("01-old.png"));
-        assert!(html.contains("failed"));
+        assert!(html.contains("01-new.png"));
+        assert!(html.contains("1 scenarios, 0 not passed"));
+    }
+
+    // A failed scenario is marked failed and only its final shot is highlighted, steps in order.
+    #[test]
+    fn a_failed_scenario_ends_on_its_last_shot() {
+        let html = page(
+            r#"{"scenario":"a","start":true}
+{"scenario":"a","step":"open","file":"a/01-open.png"}
+{"scenario":"a","step":"run","file":"a/02-run.png"}
+{"scenario":"a","passed":false}
+"#,
+        );
+        assert!(html.contains("badge fail\">failed"));
         assert!(html.find("01-open.png") < html.find("02-run.png"));
+        assert_eq!(html.matches("shot last").count(), 1);
         assert!(html.contains("shot last\" src=\"a/02-run.png"));
+    }
+
+    // A passed scenario is marked passed and highlights no shot; a scenario that never logged a result
+    // (killed run) counts as not passed and shows its last shot; every scenario of the log is listed.
+    #[test]
+    fn every_scenario_is_listed_with_its_own_result() {
+        let html = page(
+            r#"{"scenario":"a","start":true}
+{"scenario":"b","start":true}
+{"scenario":"a","step":"one","file":"a/01-one.png"}
+{"scenario":"b","step":"two","file":"b/01-two.png"}
+{"scenario":"a","passed":true}
+{"scenario":"c","start":true}
+{"scenario":"c","passed":false}
+"#,
+        );
+        assert!(html.contains("3 scenarios, 2 not passed"));
+        assert!(html.contains("badge pass\">passed"));
+        assert!(html.contains("badge unknown\">no result"));
+        assert!(html.contains("shot\" src=\"a/01-one.png"));
+        assert!(html.contains("shot last\" src=\"b/01-two.png"));
+        assert!(html.contains("badge fail\">failed"));
+    }
+
+    // The page must stay dark, offline and escaped.
+    #[test]
+    fn the_page_is_dark_offline_and_escaped() {
+        let html = page(
+            r#"{"scenario":"a","start":true}
+{"scenario":"a","step":"<run>","file":"a/01-run.png"}
+{"scenario":"a","passed":true}
+"#,
+        );
+        assert!(html.contains("color-scheme:dark"));
+        assert!(html.contains("#0A0F1F"));
         assert!(html.contains("&lt;run&gt;"));
         assert!(!html.contains("http"));
     }

@@ -123,10 +123,17 @@ fn uat_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/uat")
 }
 
-/// Appends one JSON line to `target/uat/steps.jsonl`, the log `examples/uat_report.rs` reads.
+/// Set once the first line of this run emptied the step log.
+static LOG_STARTED: std::sync::Once = std::sync::Once::new();
+
+/// Appends one JSON line to `target/uat/steps.jsonl`, the log `examples/uat_report.rs` reads; the
+/// first line of a run empties the log, so a removed scenario leaves no trace in the report.
 fn log_line(line: &serde_json::Value) {
     let dir = uat_dir();
     std::fs::create_dir_all(&dir).expect("the uat directory");
+    LOG_STARTED.call_once(|| {
+        std::fs::write(dir.join("steps.jsonl"), "").expect("an emptied step log");
+    });
     let mut log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -463,5 +470,17 @@ impl Drop for Uat {
             "scenario": self.scenario,
             "passed": !std::thread::panicking(),
         }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // An absolute path in the log would break the report opened from file://.
+    #[test]
+    fn a_screenshot_is_logged_relative_to_the_uat_directory() {
+        let file = uat_dir().join("scenario").join("01-step.png");
+        assert_eq!(relative(&file), "scenario/01-step.png");
     }
 }
