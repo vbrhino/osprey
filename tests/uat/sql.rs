@@ -284,3 +284,26 @@ fn two_connections_side_by_side() {
     );
     uat.shot("back-to-prod-tab");
 }
+
+// a long query in History has to end in … before its run count and age: a preview that takes the
+// whole row runs into the labels on its right.
+#[test]
+#[ignore]
+fn a_long_history_row_ends_before_its_labels() {
+    let Some(profile) = demo_profile("Demo tst", Environment::Test, false) else {
+        return;
+    };
+    let mut uat = Uat::start("a_long_history_row_ends_before_its_labels", &[profile]);
+    uat.right_click("Demo tst");
+    uat.click("New query");
+    uat.wait_for("Disconnect", ANSWER);
+    uat.wait_for_health(ANSWER);
+
+    uat.click_editor();
+    uat.type_text(&format!("SELECT {} 1 AS one", "1 AS one, ".repeat(30)));
+    uat.click("Run");
+    uat.wait_for("1 rows in", ANSWER);
+    uat.click("History");
+    uat.wait_for("1×", ANSWER);
+    uat.shot("long-history-row");
+}
