@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [A-07]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -26,9 +26,9 @@ As a user with dev and prod containers that share a server name, I want confirm-
 
 ## Acceptance criteria
 
-- [ ] test: two profiles with the same ServerName do not share the setting
-- [ ] test: `USE other; DELETE …` uses `other`'s setting
-- [ ] history and favourites may stay server-keyed (note it in the report)
+- [x] test: two profiles with the same ServerName do not share the setting
+- [x] test: `USE other; DELETE …` uses `other`'s setting
+- [x] history and favourites may stay server-keyed (note it in the report)
 
 ## Artifacts
 
@@ -43,3 +43,4 @@ As a user with dev and prod containers that share a server name, I want confirm-
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-12 10:04 kanban-flow: implement on sonnet
 - 2026-11-12 10:13 kanban-flow: facets accept after 2 round(s) on sonnet; merged; functional review: overseer
+- 2026-11-12 11:13 overseer: functional accept — verified 2026-11-12 on build 9ff393a: 1414 unit, live SQL 86 / Redis 30 / ES 13, UAT 13 green; perf suites within budget (editor_type_50k → U-05) → 6-done
