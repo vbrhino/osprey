@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [V-02]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -25,9 +25,9 @@ As a user about to load a whole table, I want to know how many rows that is befo
 
 ## Acceptance criteria
 
-- [ ] pure fn `count_query(sql) -> Option<String>` (tested): one SELECT → wrapped count with ORDER BY dropped (also `TOP` kept, `ORDER BY` inside OVER() kept); two statements, EXEC, `SELECT … INTO`, a CTE → None
-- [ ] live: Load all on a paused 50 000-row run asks `About 50 000 rows (49 000 more)`; Yes loads all; No keeps the pause
-- [ ] the count runs on its own connection: the paused stream is untouched (live)
+- [x] pure fn `count_query(sql) -> Option<String>` (tested): one SELECT → wrapped count with ORDER BY dropped (also `TOP` kept, `ORDER BY` inside OVER() kept); two statements, EXEC, `SELECT … INTO`, a CTE → None
+- [x] live: Load all on a paused 50 000-row run asks `About 50 000 rows (49 000 more)`; Yes loads all; No keeps the pause
+- [x] the count runs on its own connection: the paused stream is untouched (live)
 
 ## Artifacts
 
@@ -42,3 +42,4 @@ As a user about to load a whole table, I want to know how many rows that is befo
 - 2026-11-12 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-12 16:13 kanban-flow: implement on sonnet
 - 2026-11-12 16:18 kanban-flow: facets accept after 1 round(s) on sonnet; merged; functional review: overseer
+- 2026-11-12 16:21 overseer: functional accept — verified 2026-11-12 16:20: 1457 unit, live SQL 105 (pause, load more, count) / Redis 30 / ES 13, UAT 13 → 6-done
