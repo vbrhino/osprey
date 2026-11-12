@@ -42,3 +42,6 @@ As a user of a protected profile, I want its rows never sent to a cloud AI provi
 - 2026-11-11 22:28 kanban-flow: implement on sonnet
 - 2026-11-12 09:01 kanban-flow: implement on sonnet
 - 2026-11-12 09:02 kanban-flow: STOPPED for the overseer: merge conflict
+- 2026-11-12 overseer: merge conflict with build; steered: merge build and keep both sides.
+- 2026-11-12 09:58 kanban-flow: implement on sonnet
+- 2026-11-12 10:00 kanban-flow: facets accept after 1 round(s) on sonnet; merged; functional review: overseer

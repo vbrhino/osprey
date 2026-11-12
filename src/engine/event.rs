@@ -1,0 +1,231 @@
+//! The vocabulary every engine shares: what a worker sends the UI, one child of a tree node, and a refused script.
+
+use std::time::Duration;
+
+use crate::conn::config::DbKey;
+use crate::db::catalog::{CatalogObject, Node, SchemaObject, SearchHit, TableDetails};
+use crate::engine::health::Health;
+use crate::model::result::{ColumnMeta, ResultSet};
+use crate::sql::script_as::ScriptSubject;
+
+/// Something that happened on the DB thread.
+#[derive(Debug)]
+pub enum Event {
+    /// Connected to a server.
+    Connected {
+        /// Server version line.
+        server: String,
+    },
+    /// Connecting failed.
+    ConnectFailed {
+        /// Message to show the user.
+        message: String,
+    },
+    /// The connection was closed.
+    Disconnected,
+    /// The server and database queries now run in.
+    ContextChanged(DbKey),
+    /// A result set is starting; its columns are known before its first row.
+    ResultStarted {
+        /// Query this set belongs to.
+        query_id: u64,
+        /// Index of this set within the query, counting from 0.
+        set_index: usize,
+        /// Columns of the set.
+        columns: Vec<ColumnMeta>,
+    },
+    /// A chunk of rows of one result set.
+    Rows {
+        /// Query these rows belong to.
+        query_id: u64,
+        /// Index of the result set they belong to.
+        set_index: usize,
+        /// The chunk.
+        rows: ResultSet,
+    },
+    /// Every batch of the query ran.
+    QueryDone {
+        /// Query that finished.
+        query_id: u64,
+        /// Time it took.
+        elapsed: Duration,
+        /// Rows of all its result sets.
+        total_rows: u64,
+    },
+    /// The query failed.
+    QueryFailed {
+        /// Query that failed.
+        query_id: u64,
+        /// Message to show the user.
+        message: String,
+    },
+    /// The children of one catalog node.
+    Explored {
+        /// Request this answers.
+        request_id: u64,
+        /// The node these are the children of.
+        node: Node,
+        /// Its children, in the order the server listed them.
+        items: Vec<Item>,
+    },
+    /// Listing the children of one catalog node failed.
+    ExploreFailed {
+        /// Request this answers.
+        request_id: u64,
+        /// The node whose children could not be listed.
+        node: Node,
+        /// Message to show the user.
+        message: String,
+    },
+    /// The health of the server.
+    Health(Health),
+    /// Reading the server health failed.
+    HealthFailed(String),
+    /// Switching database failed.
+    UseFailed {
+        /// The database that was asked for.
+        database: String,
+        /// Message to show the user.
+        message: String,
+    },
+    /// The execution plans of a query.
+    Plan {
+        /// Query these plans belong to.
+        query_id: u64,
+        /// One showplan XML per statement of the query.
+        xml: Vec<String>,
+    },
+    /// The source of one object.
+    Definition {
+        /// Request this answers.
+        request_id: u64,
+        /// Its source text.
+        text: String,
+    },
+    /// Asking for the source of one object failed.
+    DefinitionFailed {
+        /// Request this answers.
+        request_id: u64,
+        /// Message to show the user.
+        message: String,
+    },
+    /// The details of one table.
+    TableDetails {
+        /// Request this answers.
+        request_id: u64,
+        /// What the server knows of the table.
+        details: Box<TableDetails>,
+    },
+    /// Asking for the details of one table failed.
+    TableDetailsFailed {
+        /// Request this answers.
+        request_id: u64,
+        /// Message to show the user.
+        message: String,
+    },
+    /// What a script of one object is generated from.
+    ScriptSubject {
+        /// Request this answers.
+        request_id: u64,
+        /// The columns and keys of the object, or its parameters.
+        subject: Box<ScriptSubject>,
+    },
+    /// Asking for what a script is generated from failed.
+    ScriptSubjectFailed {
+        /// Request this answers.
+        request_id: u64,
+        /// Message to show the user.
+        message: String,
+    },
+    /// Every object of one database, for schema compare.
+    Schema {
+        /// Request this answers.
+        request_id: u64,
+        /// The objects, ordered by schema and name.
+        objects: Vec<SchemaObject>,
+    },
+    /// Reading the objects of one database for schema compare failed.
+    SchemaFailed {
+        /// Request this answers.
+        request_id: u64,
+        /// Message to show the user.
+        message: String,
+    },
+    /// Where a term occurs in one database.
+    SearchHits {
+        /// Request this answers.
+        request_id: u64,
+        /// The database that was searched.
+        database: String,
+        /// The places the term was found, by schema and object.
+        hits: Vec<SearchHit>,
+    },
+    /// Searching one database failed.
+    SearchFailed {
+        /// Request this answers.
+        request_id: u64,
+        /// The database that could not be searched.
+        database: String,
+        /// Message to show the user.
+        message: String,
+    },
+    /// Every object of a database with its columns.
+    Catalog {
+        /// The database these objects belong to.
+        database: String,
+        /// Its objects, in the order the server listed them.
+        objects: Vec<CatalogObject>,
+    },
+    /// The keys under one prefix of a key-value store.
+    KeysScanned {
+        /// Request this answers.
+        request_id: u64,
+        /// The prefix these keys share.
+        prefix: String,
+        /// The keys, sorted by name; `detail` is the type of the key.
+        keys: Vec<Item>,
+        /// Whether the scan walked the whole keyspace to get here.
+        complete: bool,
+    },
+    /// Listing the keys under one prefix failed.
+    ScanFailed {
+        /// Request this answers.
+        request_id: u64,
+        /// The prefix that could not be listed.
+        prefix: String,
+        /// Message to show the user.
+        message: String,
+    },
+    /// The indices and aliases of a search cluster, or the fields of one of them.
+    EsListed {
+        /// Request this answers.
+        request_id: u64,
+        /// `None` for the indices and aliases, the index or alias for its fields.
+        index: Option<String>,
+        /// Indices and aliases with what they are, or fields by dotted path with their mapping type.
+        items: Vec<Item>,
+    },
+    /// Listing the indices of a search cluster, or the fields of one of them, failed.
+    EsListFailed {
+        /// Request this answers.
+        request_id: u64,
+        /// `None` for the indices and aliases, the index or alias for its fields.
+        index: Option<String>,
+        /// Message to show the user.
+        message: String,
+    },
+}
+
+/// One child of a node: its name and what the server says about it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Item {
+    /// Name of the database, schema, object or column.
+    pub name: String,
+    /// Column type or database state; empty where there is nothing to show.
+    pub detail: String,
+}
+
+/// A script the read-only gate will not send.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[error("read-only connection: {0}")]
+pub struct Refused(pub String);

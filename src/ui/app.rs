@@ -40,6 +40,8 @@ use crate::ui::settings::Settings;
 use crate::ui::tabs::{Tab, Tabs};
 use crate::ui::theme;
 
+use view::{CONNECTIONS_PANEL, SIDE_PANEL};
+
 /// How long the app waits between two looks at the open tabs.
 const TABS_SAVED_AFTER: Duration = Duration::from_secs(30);
 
@@ -204,6 +206,10 @@ pub struct App {
     settings_open: bool,
     /// Which half of the side panel is on screen.
     side: Side,
+    /// Whether the connections panel is folded away to its strip.
+    connections_folded: bool,
+    /// Whether the side panel is folded away to its strip.
+    side_folded: bool,
     /// The quick object search of Ctrl+P.
     palette: Palette,
     /// Where the user's diagnostic scripts live: `<data dir>/diagnostics`; None reads only the
@@ -249,6 +255,8 @@ pub struct App {
     plan_files: plan_file::PlanFiles,
     /// The two plans set side by side in the results area, while a comparison is open.
     plan_compare: Option<plan_compare::Compare>,
+    /// The window that compares the schemas of two databases.
+    schema_compare: crate::ui::schema_compare::SchemaCompare,
     /// The prompt that explains a plan, shown until the user sends or drops it.
     plan_prompt: Option<plan_ai::PlanPrompt>,
     /// The script the result sets of the tab on screen came from; an `INSERT` export names its
@@ -395,6 +403,13 @@ impl App {
         let (mut tabs, tabs_error) = open_tabs(store.as_ref());
         let (ai_providers, ai_error) = open_ai_providers(store.as_ref());
         let saved_tabs = tabs.saved();
+        let folded = |name: &str| {
+            store
+                .as_ref()
+                .and_then(|store| store.panel_collapsed(name).ok())
+                .unwrap_or(false)
+        };
+        let (connections_folded, side_folded) = (folded(CONNECTIONS_PANEL), folded(SIDE_PANEL));
         let results_of = tabs.active().id;
         let mut app = Self {
             links: Vec::new(),
@@ -435,6 +450,8 @@ impl App {
             settings: Settings::new(ai_providers),
             settings_open: false,
             side: Side::default(),
+            connections_folded,
+            side_folded,
             palette: Palette::new(),
             diagnostics_dir: None,
             insert_at: 0,
@@ -455,6 +472,7 @@ impl App {
             plan_error: None,
             plan_files: plan_file::PlanFiles::default(),
             plan_compare: None,
+            schema_compare: Default::default(),
             plan_prompt: None,
             query_sql: None,
             cell: Vec::new(),
@@ -487,14 +505,6 @@ impl App {
         };
         app.reload_profiles();
         app
-    }
-
-    /// Hands every AI answer that arrived since the last frame to the panel, which keeps following
-    /// only the request it started.
-    fn drain_ai_events(&mut self) {
-        while let Ok(event) = self.ai.events.try_recv() {
-            self.ai_panel.apply(&event);
-        }
     }
 
     /// Writes the open tabs to the store when they hold something the store does not; a store that
@@ -790,6 +800,7 @@ impl eframe::App for App {
         }
         self.show_confirm(ui);
         self.show_settings(ui);
+        self.show_schema_compare(ui.ctx());
         self.show_plan_prompt(ui.ctx());
         self.show_profile_form(ui.ctx());
         self.show_delete_question(ui.ctx());
@@ -823,6 +834,7 @@ mod plan_ai;
 mod plan_compare;
 mod plan_file;
 mod run;
+mod schema_compare;
 mod search;
 mod sort;
 mod view;

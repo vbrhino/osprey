@@ -1,12 +1,46 @@
 //! The engines: every difference the app asks about an engine is a method on its kind.
 
+pub mod event;
 pub mod health;
+
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::{Receiver, Sender};
 
 use crate::es::console::parse_console;
 use crate::es::readonly::check_read_only as check_es_request;
 use crate::kv::command::{is_comment, parse_line};
 use crate::kv::readonly::check_read_only as check_kv_command;
 use crate::sql::readonly::{Refused, check_read_only as check_sql_script};
+
+/// The channels to an engine's thread; dropping `commands` ends it, dropping `events` at its next event.
+pub struct Handle<C> {
+    /// Send requests to the engine thread here.
+    pub commands: Sender<C>,
+    /// Read what happened on the engine thread from here.
+    pub events: Receiver<event::Event>,
+    /// Set by the UI to ask the engine thread to cancel the query it is running.
+    pub cancel: Arc<AtomicBool>,
+}
+
+/// The way back to the UI, and the flag it raises to stop the query the engine thread is running.
+#[derive(Clone, Copy)]
+pub(crate) struct Uplink<'a> {
+    pub(crate) events: &'a Sender<event::Event>,
+    pub(crate) notify: &'a dyn Fn(),
+    pub(crate) cancel: &'a AtomicBool,
+}
+
+impl Uplink<'_> {
+    /// Sends one event, then wakes the UI; false when the UI dropped its receiver.
+    pub(crate) fn send(&self, event: event::Event) -> bool {
+        if self.events.send(event).is_err() {
+            return false;
+        }
+        (self.notify)();
+        true
+    }
+}
 
 /// The kind of datasource a profile points at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]

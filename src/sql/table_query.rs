@@ -4,26 +4,8 @@ use std::iter::Peekable;
 use std::str::Chars;
 
 use crate::db::catalog::quote_ident;
-use crate::model::sort::{ValueKind, value_kind};
-
-/// How a filter compares its column to its value.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FilterOp {
-    /// `LIKE '%value%'`.
-    Like,
-    /// `= value`.
-    Equals,
-    /// `<> value`.
-    NotEquals,
-    /// `>= value`.
-    AtLeast,
-    /// `<= value`.
-    AtMost,
-    /// `IS NULL`, whatever value the filter happens to hold.
-    IsNull,
-    /// `IS NOT NULL`, whatever value the filter happens to hold.
-    IsNotNull,
-}
+pub use crate::model::filter::{Filter, FilterOp};
+use crate::model::sort::ValueKind;
 
 impl FilterOp {
     /// The SQL of a filter that has a value; `None` for the null tests, spelled by `Filter::predicate`.
@@ -39,60 +21,7 @@ impl FilterOp {
     }
 }
 
-/// One condition on a column of a table: which column, what kind of value it holds, how and against what.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Filter {
-    /// The column name, unquoted; `predicate` brackets it.
-    pub column: String,
-    /// The kind of values the column holds, which decides how the value is written into SQL.
-    pub kind: ValueKind,
-    /// How the column is compared to the value.
-    pub op: FilterOp,
-    /// The value as typed; empty means the filter is not in the query.
-    pub value: String,
-}
-
 impl Filter {
-    /// A filter on a column of this server type, with that type's default operator and an empty value.
-    pub fn new(column: &str, type_name: &str) -> Self {
-        let kind = value_kind(type_name);
-        let (op, value) = match kind {
-            ValueKind::Text => (FilterOp::Like, String::new()),
-            ValueKind::Date => (FilterOp::AtLeast, String::new()),
-            ValueKind::Bit => (FilterOp::Equals, "1".to_owned()),
-            ValueKind::Number | ValueKind::Other => (FilterOp::Equals, String::new()),
-        };
-        Self {
-            column: column.to_owned(),
-            kind,
-            op,
-            value,
-        }
-    }
-
-    /// A filter for a cell: its value, or the null test when the cell is NULL; `exclude` inverts it.
-    pub fn on_value(column: &str, type_name: &str, value: Option<&str>, exclude: bool) -> Self {
-        let mut filter = Self::new(column, type_name);
-        match value {
-            None => {
-                filter.op = if exclude {
-                    FilterOp::IsNotNull
-                } else {
-                    FilterOp::IsNull
-                }
-            }
-            Some(value) => {
-                filter.op = if exclude {
-                    FilterOp::NotEquals
-                } else {
-                    FilterOp::Equals
-                };
-                filter.value = value.to_owned();
-            }
-        }
-        filter
-    }
-
     /// The predicate, e.g. `[name] LIKE N'%ab''c%'`; Ok(None) for an empty value of a valued operator.
     pub fn predicate(&self) -> Result<Option<String>, String> {
         let column = quote_ident(&self.column);

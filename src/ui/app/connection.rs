@@ -396,12 +396,14 @@ impl App {
         self.finish_tab(profile_id, query_id, Status::Failed(message));
     }
 
-    /// Writes the profile, then its password when the form typed one, and shows the tree again.
+    /// Writes the profile, then its password when the form typed one (a new profile without one
+    /// clears any stale keychain entry), and shows the tree again.
     pub(super) fn save(&mut self, profile: Profile, password: Option<String>) {
         let Some(store) = self.store.as_ref() else {
             self.profile_error = self.store_error.clone();
             return;
         };
+        let is_new = profile.id.is_none();
         let id = match store.save_profile(&profile) {
             Ok(id) => id,
             Err(error) => {
@@ -417,6 +419,10 @@ impl App {
                 .err()
                 .map(|_| PASSWORD_NOT_STORED.to_owned()),
             (Some(_), false) => Some(PASSWORD_NOT_TOUCHED.to_owned()),
+            // A new profile owns no entry yet: whatever sits under its account is a stranger's.
+            (None, true) if is_new => (self.keychain.delete_password)(id)
+                .err()
+                .map(|_| PASSWORD_NOT_STORED.to_owned()),
             (None, _) => None,
         };
         self.reload_profiles();

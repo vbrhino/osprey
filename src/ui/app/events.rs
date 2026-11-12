@@ -3,6 +3,14 @@
 use super::*;
 
 impl App {
+    /// Hands every AI answer that arrived since the last frame to the panel, which keeps following
+    /// only the request it started.
+    pub(super) fn drain_ai_events(&mut self) {
+        while let Ok(event) = self.ai.events.try_recv() {
+            self.ai_panel.apply(&event);
+        }
+    }
+
     /// Hands every event that arrived since the last frame to the link that sent it: the tree first,
     /// then the tab that ran its query and the state of its connection. Every link drains its own
     /// channel, so the rows of a query on one connection are read while another runs its own. A
@@ -91,6 +99,20 @@ impl App {
                 if request_id == self.definition_id {
                     self.definition_error = Some(message);
                 }
+                return;
+            }
+            Event::Schema {
+                request_id,
+                objects,
+            } => {
+                self.schema_compare.file(request_id, Ok(objects));
+                return;
+            }
+            Event::SchemaFailed {
+                request_id,
+                message,
+            } => {
+                self.schema_compare.file(request_id, Err(message));
                 return;
             }
             Event::SearchHits {

@@ -1,8 +1,8 @@
 //! The Elasticsearch read-only gate: a request reaches the cluster only when its method and endpoint
 //! are on the list of reads.
 
+use crate::engine::event::Refused;
 use crate::es::console::{EsRequest, Method};
-use crate::sql::readonly::Refused;
 
 /// Endpoints that only read with GET, HEAD or POST; an entry ending in `/` takes the part after it,
 /// as `_explain/1`.

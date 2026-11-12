@@ -99,14 +99,14 @@ fn a_script_dropped_while_the_app_runs_is_listed_at_the_next_ctrl_p() {
     std::fs::create_dir_all(scratch.0.join("mssql")).unwrap();
     app.diagnostics_dir = Some(scratch.0.clone());
     let ctx = egui::Context::default();
-    choose(&mut app, &ctx, "diag locks");
-    assert_ne!(app.tabs.active().title, "Locks");
+    choose(&mut app, &ctx, "diag mine");
+    assert_ne!(app.tabs.active().title, "Mine");
     frame_of(|ui| app.show_search(ui), &ctx, vec![esc()]);
 
-    let text = "-- title: Locks\nSELECT 1 AS locks;\n";
-    std::fs::write(scratch.0.join("mssql").join("locks.sql"), text).unwrap();
-    choose(&mut app, &ctx, "diag locks");
+    let text = "-- title: Mine\nSELECT 1 AS mine;\n";
+    std::fs::write(scratch.0.join("mssql").join("mine.sql"), text).unwrap();
+    choose(&mut app, &ctx, "diag mine");
 
-    assert_eq!(app.tabs.active().title, "Locks");
+    assert_eq!(app.tabs.active().title, "Mine");
     assert_eq!(sent_execute(&sent), (text.to_owned(), false));
 }

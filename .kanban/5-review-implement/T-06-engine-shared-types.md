@@ -45,3 +45,6 @@ As the developer, I want engines to depend on `engine::*`, not on the SQL module
 - 2026-11-12 overseer: back to implement after the night run stopped (weekly usage limit at ~01:00 made workers end without a report).
 - 2026-11-12 09:17 kanban-flow: implement on sonnet
 - 2026-11-12 09:19 kanban-flow: STOPPED for the overseer: implement ended rc=4 (blocked)
+- 2026-11-12 overseer: block accepted; scope/criterion adjusted in the brief; back to implement.
+- 2026-11-12 09:58 kanban-flow: implement on sonnet
+- 2026-11-12 10:01 kanban-flow: facets accept after 1 round(s) on sonnet; merged; functional review: overseer
