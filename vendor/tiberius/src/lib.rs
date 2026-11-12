@@ -1,7 +1,7 @@
 //! An asynchronous, runtime-independent, pure-rust Tabular Data Stream (TDS)
 //! implementation for Microsoft SQL Server.
 //!
-//! Vendored by mssql-ui with one patch over 0.13.0: [`QueryStream`] yields
+//! Vendored by osprey with one patch over 0.13.0: [`QueryStream`] yields
 //! [`QueryItem::Info`] (INFO tokens, e.g. `PRINT`), [`QueryItem::RowCount`]
 //! (DONE and DONEINPROC with `DONE_COUNT`) and [`QueryItem::Error`]
 //! (every ERROR token) in stream order, instead of skipping them; the stream

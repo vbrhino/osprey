@@ -10,17 +10,17 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use mssql_ui::conn::config::ConnConfig;
-use mssql_ui::db::catalog::{CatalogObject, Item, MatchIn, Node, ObjectKind, TableDetails};
-use mssql_ui::db::count::spawn as count_rows;
-use mssql_ui::db::protocol::{Command, Event};
-use mssql_ui::db::worker::{WorkerHandle, spawn};
-use mssql_ui::diag;
-use mssql_ui::engine::Kind;
-use mssql_ui::model::result::{ColumnMeta, ResultSet};
-use mssql_ui::sql::count::count_query;
-use mssql_ui::sql::script_as::{ScriptAs, ScriptSubject, script};
-use mssql_ui::sql::table_query::{Filter, TableQuery};
+use osprey::conn::config::ConnConfig;
+use osprey::db::catalog::{CatalogObject, Item, MatchIn, Node, ObjectKind, TableDetails};
+use osprey::db::count::spawn as count_rows;
+use osprey::db::protocol::{Command, Event};
+use osprey::db::worker::{WorkerHandle, spawn};
+use osprey::diag;
+use osprey::engine::Kind;
+use osprey::model::result::{ColumnMeta, ResultSet};
+use osprey::sql::count::count_query;
+use osprey::sql::script_as::{ScriptAs, ScriptSubject, script};
+use osprey::sql::table_query::{Filter, TableQuery};
 
 /// How long the server may take for one query, and how long it is given to stay silent.
 const QUERY_WITHIN: Duration = Duration::from_secs(30);
@@ -41,18 +41,18 @@ const CANCEL_WITHIN: Duration = Duration::from_secs(2);
 /// `Execute`, so a flag set before the DB thread got into the query is wiped by that clear.
 const STARTED: Duration = Duration::from_millis(250);
 /// The login the failed-reconnect test disconnects from the server while its query runs.
-const CANCEL_DISCONNECT_LOGIN: &str = "mssql_ui_live_cancel_disconnect";
+const CANCEL_DISCONNECT_LOGIN: &str = "osprey_live_cancel_disconnect";
 /// The login without `VIEW DATABASE STATE` that reads the details of a table.
-const DETAILS_LOGIN: &str = "mssql_ui_live_details";
+const DETAILS_LOGIN: &str = "osprey_live_details";
 /// The login the reconnect test shuts out of the database its query ran in.
-const CANCEL_CONTEXT_LOGIN: &str = "mssql_ui_live_cancel_context";
+const CANCEL_CONTEXT_LOGIN: &str = "osprey_live_cancel_context";
 /// The chunk size the worker batches at, `CHUNK_ROWS` in `db::worker`.
 const CHUNK_ROWS: usize = 2_000;
 /// The database the explorer tests walk: created by the test that needs it, on a server that has
 /// not seen this app before.
-const LIVE_DATABASE: &str = "mssql_ui_live";
+const LIVE_DATABASE: &str = "osprey_live";
 /// A database no server has: the catalog of it can only fail.
-const MISSING_DATABASE: &str = "mssql_ui_live_no_such_database";
+const MISSING_DATABASE: &str = "osprey_live_no_such_database";
 /// One test at a time prepares [`LIVE_DATABASE`]: the tests run in parallel against one server, and
 /// two of them finding it missing leaves the other to fail on it already being there.
 static LIVE_SETUP: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -2084,12 +2084,12 @@ fn exploring_a_database_that_is_not_there_fails_with_the_server_words() {
     let before = database_of(&worker);
 
     let node = Node::Schemas {
-        database: "mssql_ui_no_such_db".to_owned(),
+        database: "osprey_no_such_db".to_owned(),
     };
     let event = explore(&worker, 9, &node);
     assert!(
         matches!(&event, Event::ExploreFailed { request_id: 9, node: failed, message }
-            if *failed == node && message.contains("mssql_ui_no_such_db")),
+            if *failed == node && message.contains("osprey_no_such_db")),
         "the user sees which node failed, in the server's words: {event:?}"
     );
 
@@ -2409,14 +2409,14 @@ fn an_actual_plan_with_an_implicit_conversion_carries_the_warning() {
 
     let warned = plan_xml(&events)
         .into_iter()
-        .flat_map(|xml| mssql_ui::model::plan::parse_showplan(xml).unwrap())
+        .flat_map(|xml| osprey::model::plan::parse_showplan(xml).unwrap())
         .flat_map(|plan| plan.roots)
         .any(|root| has_warning(&root, "PlanAffectingConvert"));
     assert!(warned, "no PlanAffectingConvert in {events:?}");
 }
 
 /// Whether `node` or an operator below it carries the warning `name`.
-fn has_warning(node: &mssql_ui::model::plan::PlanNode, name: &str) -> bool {
+fn has_warning(node: &osprey::model::plan::PlanNode, name: &str) -> bool {
     node.warnings.iter().any(|warning| warning == name)
         || node.children.iter().any(|child| has_warning(child, name))
 }
@@ -2705,7 +2705,7 @@ fn health_reports_uptime_disk_log_recovery_and_blocked_on_master_and_a_user_data
 #[test]
 #[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
 fn a_figure_the_login_may_not_read_says_what_it_needs_and_the_others_still_report() {
-    const LOGIN: &str = "mssql_ui_live_health";
+    const LOGIN: &str = "osprey_live_health";
     let keeper = connected_worker();
     scratch_login(&keeper, LOGIN);
 
@@ -2753,7 +2753,7 @@ fn a_read_only_connection_still_gets_its_health() {
 #[test]
 #[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
 fn an_unreadable_msdb_makes_the_backups_item_name_the_permission() {
-    const LOGIN: &str = "mssql_ui_live_health_msdb";
+    const LOGIN: &str = "osprey_live_health_msdb";
     let keeper = connected_worker();
     scratch_login(&keeper, LOGIN);
     for sql in [
@@ -3041,7 +3041,7 @@ fn disconnecting_a_lost_connection_does_not_reopen_it() {
 }
 
 /// The table the blocking test holds a row lock on.
-const BLOCKING_TABLE: &str = "tempdb.dbo.mssql_ui_live_blocking";
+const BLOCKING_TABLE: &str = "tempdb.dbo.osprey_live_blocking";
 /// How often a diagnostic is run before the session it looks for is given up on.
 const DIAGNOSTIC_TRIES: usize = 10;
 /// How long to wait between two runs of a diagnostic.
@@ -3236,7 +3236,7 @@ fn blocking_puts_the_sleeping_head_blocker_first_and_its_waiter_under_it() {
 }
 
 /// The table the lock and open-transaction tests hold row locks on.
-const LOCKS_TABLE: &str = "tempdb.dbo.mssql_ui_live_locks";
+const LOCKS_TABLE: &str = "tempdb.dbo.osprey_live_locks";
 /// How many rows `hold_row_lock` locks.
 const LOCKED_ROWS: usize = 3;
 
@@ -3320,7 +3320,7 @@ fn locks_list_the_waiting_request_first_and_group_the_holders_row_locks() {
     let first = &rows[0];
     assert_eq!(value(first, "status"), Some("WAIT"));
     assert_eq!(value(first, "session"), Some(blocked_spid.as_str()));
-    assert_eq!(value(first, "object"), Some("mssql_ui_live_locks"));
+    assert_eq!(value(first, "object"), Some("osprey_live_locks"));
     assert_eq!(value(first, "is_me"), Some("0"));
     let row_locks = rows
         .iter()
@@ -3469,9 +3469,9 @@ fn waits_leave_out_the_benign_waits_and_rank_by_wait_time() {
 }
 
 /// The table the missing-index test queries without an index.
-const MISSING_TABLE: &str = "dbo.mssql_ui_live_missing";
+const MISSING_TABLE: &str = "dbo.osprey_live_missing";
 /// The scratch database of the missing-index test: the server records no misses for system databases.
-const SCRATCH_DATABASE: &str = "mssql_ui_live_missing_db";
+const SCRATCH_DATABASE: &str = "osprey_live_missing_db";
 
 // Missing indexes has to compose create_index from the equality column, then the inequality
 // column, then INCLUDE, rank by the improvement measure and give the engine start: a swapped
@@ -3513,7 +3513,7 @@ fn missing_indexes_compose_the_create_index_from_a_seeded_miss() {
         rows = rows_of(&run_query(&reader, &script));
         mine = rows
             .iter()
-            .find(|row| value(row, "table").is_some_and(|t| t.contains("mssql_ui_live_missing")))
+            .find(|row| value(row, "table").is_some_and(|t| t.contains("osprey_live_missing")))
             .cloned();
         if mine.is_some() {
             break;
@@ -3545,7 +3545,7 @@ fn missing_indexes_compose_the_create_index_from_a_seeded_miss() {
     let create = value(&mine, "create_index").expect("a create_index");
     assert!(
         create.starts_with("CREATE INDEX [IX_missing_")
-            && create.ends_with("mssql_ui_live_missing] ([eq], [ineq]) INCLUDE ([payload])"),
+            && create.ends_with("osprey_live_missing] ([eq], [ineq]) INCLUDE ([payload])"),
         "{create}"
     );
     assert!(value(&mine, "engine_started").is_some());
@@ -3572,18 +3572,18 @@ fn index_usage_flags_a_written_never_read_index_and_exempts_keys_and_unique_inde
     run_query(&worker, "USE tempdb");
     run_query(
         &worker,
-        "IF OBJECT_ID('dbo.mssql_ui_live_usage') IS NOT NULL DROP TABLE dbo.mssql_ui_live_usage; \
-         IF OBJECT_ID('dbo.mssql_ui_live_heap') IS NOT NULL DROP TABLE dbo.mssql_ui_live_heap; \
-         CREATE TABLE dbo.mssql_ui_live_usage (id int PRIMARY KEY, v int, w int); \
-         CREATE INDEX ix_unread ON dbo.mssql_ui_live_usage (v); \
-         CREATE UNIQUE INDEX ux_unread ON dbo.mssql_ui_live_usage (w); \
-         CREATE TABLE dbo.mssql_ui_live_heap (id int); \
-         INSERT dbo.mssql_ui_live_usage VALUES (1, 1, 1);",
+        "IF OBJECT_ID('dbo.osprey_live_usage') IS NOT NULL DROP TABLE dbo.osprey_live_usage; \
+         IF OBJECT_ID('dbo.osprey_live_heap') IS NOT NULL DROP TABLE dbo.osprey_live_heap; \
+         CREATE TABLE dbo.osprey_live_usage (id int PRIMARY KEY, v int, w int); \
+         CREATE INDEX ix_unread ON dbo.osprey_live_usage (v); \
+         CREATE UNIQUE INDEX ux_unread ON dbo.osprey_live_usage (w); \
+         CREATE TABLE dbo.osprey_live_heap (id int); \
+         INSERT dbo.osprey_live_usage VALUES (1, 1, 1);",
     );
     let rows = rows_of(&run_query(&worker, &diagnostic("Index usage")));
     run_query(
         &worker,
-        "DROP TABLE dbo.mssql_ui_live_usage; DROP TABLE dbo.mssql_ui_live_heap",
+        "DROP TABLE dbo.osprey_live_usage; DROP TABLE dbo.osprey_live_heap",
     );
 
     assert_eq!(
@@ -3610,22 +3610,22 @@ fn index_usage_flags_a_written_never_read_index_and_exempts_keys_and_unique_inde
             .unwrap_or_else(|| panic!("no row for {table}.{index}"))
     };
     assert_eq!(
-        value(of("mssql_ui_live_usage", "ix_unread"), "unused"),
+        value(of("osprey_live_usage", "ix_unread"), "unused"),
         Some("1")
     );
     assert_eq!(
-        value(of("mssql_ui_live_usage", "ux_unread"), "unused"),
+        value(of("osprey_live_usage", "ux_unread"), "unused"),
         Some("0")
     );
     let key = rows
         .iter()
         .find(|row| {
-            value(row, "table") == Some("mssql_ui_live_usage")
+            value(row, "table") == Some("osprey_live_usage")
                 && value(row, "primary_key") == Some("1")
         })
         .expect("the primary key");
     assert_eq!(value(key, "unused"), Some("0"));
-    let heap = of("mssql_ui_live_heap", "HEAP");
+    let heap = of("osprey_live_heap", "HEAP");
     assert_eq!(value(heap, "unused"), Some("0"));
     assert_eq!(value(heap, "reads"), Some("0"));
 }
@@ -3809,8 +3809,8 @@ fn a_composite_key_across_schemas_leads_to_the_one_row_it_points_at() {
 }
 
 /// The databases the script test builds a table in and recreates it in.
-const SCRIPT_SOURCE: &str = "mssql_ui_live_script_src";
-const SCRIPT_COPY: &str = "mssql_ui_live_script_copy";
+const SCRIPT_SOURCE: &str = "osprey_live_script_src";
+const SCRIPT_COPY: &str = "osprey_live_script_copy";
 
 /// The script `kind` of `[schema].[name]` in `database`, generated from what the server declares.
 fn script_of(
@@ -4437,7 +4437,7 @@ fn query_store_scripts_say_so_in_one_row_when_query_store_is_off() {
 }
 
 /// The scratch database of the Query Store test.
-const QUERY_STORE_DATABASE: &str = "mssql_ui_live_qs";
+const QUERY_STORE_DATABASE: &str = "osprey_live_qs";
 
 // With Query Store on, the scripts must not claim it is off and the top script has to list what ran:
 // an inverted `actual_state > 0` says "off" on every database that records. The statements run

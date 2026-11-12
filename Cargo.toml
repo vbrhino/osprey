@@ -1,9 +1,9 @@
 [package]
-name = "mssql-ui"
+name = "osprey"
 version = "0.1.0"
 edition = "2024"
 description = "Desktop client for SQL Server, Elasticsearch and Redis"
-repository = "https://github.com/OWNER/mssql-ui"
+repository = "https://github.com/OWNER/osprey"
 keywords = ["sql-server", "mssql", "elasticsearch", "gui", "database"]
 categories = ["database", "gui"]
 

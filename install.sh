@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Installs the latest mssql-ui release for the current user (macOS, Linux, WSL). No sudo.
+# Installs the latest Osprey release for the current user (macOS, Linux, WSL). No sudo.
 #
-#   MSSQL_UI_REPO=owner/name ./install.sh
+#   OSPREY_REPO=owner/name ./install.sh
 #
-# MSSQL_UI_BASE_URL overrides the directory the archive and SHA256SUMS are fetched from (tests).
+# OSPREY_BASE_URL overrides the directory the archive and SHA256SUMS are fetched from (tests).
 set -euo pipefail
 
 die() {
@@ -11,7 +11,7 @@ die() {
   exit 1
 }
 
-[ -n "${MSSQL_UI_REPO:-}" ] || die "set MSSQL_UI_REPO=owner/name (the GitHub repository that publishes the releases)"
+[ -n "${OSPREY_REPO:-}" ] || die "set OSPREY_REPO=owner/name (the GitHub repository that publishes the releases)"
 command -v curl >/dev/null 2>&1 || die "curl is required"
 
 case "$(uname -s)-$(uname -m)" in
@@ -21,14 +21,14 @@ case "$(uname -s)-$(uname -m)" in
   *) die "unsupported platform $(uname -s) $(uname -m); build from source (see README.md)" ;;
 esac
 
-base="${MSSQL_UI_BASE_URL:-https://github.com/${MSSQL_UI_REPO}/releases/latest/download}"
+base="${OSPREY_BASE_URL:-https://github.com/${OSPREY_REPO}/releases/latest/download}"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
 echo "Fetching SHA256SUMS from ${base}"
 curl -fsSL "${base}/SHA256SUMS" -o "${work}/SHA256SUMS" || die "cannot download ${base}/SHA256SUMS"
 
-archive="$(awk -v t="$target" '{ n = $2; sub(/^\*/, "", n); if (n ~ ("^mssql-ui-.*-" t "\\.(tar\\.gz|zip)$")) { print n; exit } }' "${work}/SHA256SUMS")"
+archive="$(awk -v t="$target" '{ n = $2; sub(/^\*/, "", n); if (n ~ ("^osprey-.*-" t "\\.(tar\\.gz|zip)$")) { print n; exit } }' "${work}/SHA256SUMS")"
 [ -n "$archive" ] || die "SHA256SUMS lists no archive for ${target}"
 
 echo "Downloading ${archive}"
@@ -54,11 +54,11 @@ case "$target" in
     unzip -q "${work}/${archive}" -d "${work}/x"
     dest="${HOME}/Applications"
     mkdir -p "$dest"
-    rm -rf "${dest}/mssql-ui.app"
-    cp -R "${work}/x/${name}/mssql-ui.app" "${dest}/mssql-ui.app"
-    xattr -dr com.apple.quarantine "${dest}/mssql-ui.app" 2>/dev/null || true
-    echo "Removed the quarantine attribute from ${dest}/mssql-ui.app (the app is not notarized)"
-    echo "Installed ${dest}/mssql-ui.app"
+    rm -rf "${dest}/Osprey.app" "${dest}/mssql-ui.app"
+    cp -R "${work}/x/${name}/Osprey.app" "${dest}/Osprey.app"
+    xattr -dr com.apple.quarantine "${dest}/Osprey.app" 2>/dev/null || true
+    echo "Removed the quarantine attribute from ${dest}/Osprey.app (the app is not notarized)"
+    echo "Installed ${dest}/Osprey.app"
     ;;
   *)
     tar -xzf "${work}/${archive}" -C "$work"
@@ -66,11 +66,12 @@ case "$target" in
     apps="${HOME}/.local/share/applications"
     icons="${HOME}/.local/share/icons/hicolor/256x256/apps"
     mkdir -p "$bin" "$apps" "$icons"
-    install -m 755 "${work}/${name}/mssql-ui" "${bin}/mssql-ui"
-    install -m 644 "${work}/${name}/mssql-ui.png" "${icons}/mssql-ui.png"
-    sed "s|^Exec=.*|Exec=${bin}/mssql-ui|" "${work}/${name}/mssql-ui.desktop" >"${apps}/mssql-ui.desktop"
-    chmod 644 "${apps}/mssql-ui.desktop"
-    echo "Installed ${bin}/mssql-ui and ${apps}/mssql-ui.desktop"
+    rm -f "${bin}/mssql-ui" "${apps}/mssql-ui.desktop" "${icons}/mssql-ui.png"
+    install -m 755 "${work}/${name}/osprey" "${bin}/osprey"
+    install -m 644 "${work}/${name}/osprey.png" "${icons}/osprey.png"
+    sed "s|^Exec=.*|Exec=${bin}/osprey|" "${work}/${name}/osprey.desktop" >"${apps}/osprey.desktop"
+    chmod 644 "${apps}/osprey.desktop"
+    echo "Installed ${bin}/osprey and ${apps}/osprey.desktop"
     case ":${PATH}:" in
       *":${bin}:"*) ;;
       *) echo "Note: ${bin} is not on PATH" ;;

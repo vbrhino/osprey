@@ -95,7 +95,7 @@ fn a_script_dropped_while_the_app_runs_is_listed_at_the_next_ctrl_p() {
     let (mut app, sent, _events) = app_on_test_channels();
     connect_as(&mut app, Environment::Acceptance, true, "master");
     let scratch =
-        Scratch(std::env::temp_dir().join(format!("mssql-ui-app-diag-{}", std::process::id())));
+        Scratch(std::env::temp_dir().join(format!("osprey-app-diag-{}", std::process::id())));
     std::fs::create_dir_all(scratch.0.join("mssql")).unwrap();
     app.diagnostics_dir = Some(scratch.0.clone());
     let ctx = egui::Context::default();

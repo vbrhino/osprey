@@ -200,8 +200,7 @@ pub fn load(engine: Kind, user_dir: Option<&Path>) -> Vec<Diagnostic> {
 /// `<data dir>/diagnostics`, the directory the user drops scripts in; None when the system has no
 /// data directory.
 pub fn user_dir() -> Option<PathBuf> {
-    directories::ProjectDirs::from("", "", "mssql-ui")
-        .map(|dirs| dirs.data_dir().join("diagnostics"))
+    directories::ProjectDirs::from("", "", "osprey").map(|dirs| dirs.data_dir().join("diagnostics"))
 }
 
 /// What a failed run of a script needing `needs` says: `needs <needs>` in front of a server
@@ -475,7 +474,7 @@ mod tests {
         /// A fresh scratch directory named after `test`.
         fn new(test: &str) -> Self {
             let root =
-                std::env::temp_dir().join(format!("mssql-ui-diag-{test}-{}", std::process::id()));
+                std::env::temp_dir().join(format!("osprey-diag-{test}-{}", std::process::id()));
             std::fs::create_dir_all(root.join("mssql")).expect("a scratch dir");
             Self(root)
         }

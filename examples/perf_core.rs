@@ -14,15 +14,15 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-use mssql_ui::db::catalog::{CatalogObject, Item, ObjectKind};
-use mssql_ui::db::protocol::Batcher;
-use mssql_ui::kv::reply::shape;
-use mssql_ui::model::cell::write_cell;
-use mssql_ui::model::export::{Format, export};
-use mssql_ui::model::filter::filter_rows;
-use mssql_ui::model::result::{ColumnMeta, ResultSet};
-use mssql_ui::model::sort::{ValueKind, sort_order};
-use mssql_ui::ui::complete::complete;
+use osprey::db::catalog::{CatalogObject, Item, ObjectKind};
+use osprey::db::protocol::Batcher;
+use osprey::kv::reply::shape;
+use osprey::model::cell::write_cell;
+use osprey::model::export::{Format, export};
+use osprey::model::filter::filter_rows;
+use osprey::model::result::{ColumnMeta, ResultSet};
+use osprey::model::sort::{ValueKind, sort_order};
+use osprey::ui::complete::complete;
 use redis::Value;
 use tiberius::ColumnData;
 
@@ -372,7 +372,7 @@ fn json_line(scenario: &Scenario, stats: &Stats, over: bool) -> String {
 
 /// Streams `rows` generated rows the way the worker does: cells into a [`Batcher`], chunks appended to one set.
 /// Row generation is part of the timed work.
-fn ingest(rows: usize) -> Result<ResultSet, mssql_ui::model::result::CapacityError> {
+fn ingest(rows: usize) -> Result<ResultSet, osprey::model::result::CapacityError> {
     let words = words();
     let mut state = SEED;
     let mut batch = Batcher::new(columns(), MAX_ROWS, MAX_AGE);

@@ -486,7 +486,7 @@ mod tests {
 
     /// A file in the temporary directory, named for the test that uses it.
     fn marker(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("mssql-ui-p27-{name}-{}", std::process::id()))
+        std::env::temp_dir().join(format!("osprey-p27-{name}-{}", std::process::id()))
     }
 
     /// A command that writes `marker` half a second after it starts: the marker staying away is the
@@ -526,14 +526,14 @@ mod tests {
         run_request(
             &ai,
             1,
-            &provider("mssql-ui-no-such-program", &["-p"]),
+            &provider("osprey-no-such-program", &["-p"]),
             "prompt",
         );
 
         let event = ai.events.recv_timeout(ANSWER_WITHIN).unwrap();
         assert!(
             matches!(event, AiEvent::Failed { request_id: 1, ref message }
-                if message.starts_with("cannot start mssql-ui-no-such-program: ")),
+                if message.starts_with("cannot start osprey-no-such-program: ")),
             "the UI shows this message to the user: {event:?}"
         );
     }

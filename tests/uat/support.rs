@@ -8,11 +8,11 @@ use std::time::{Duration, Instant};
 
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
-use mssql_ui::conn::config::ConnConfig;
-use mssql_ui::store::db::Store;
-use mssql_ui::store::profiles::{Kind, Profile};
-use mssql_ui::store::secrets::SecretError;
-use mssql_ui::ui::app::{App, Keychain};
+use osprey::conn::config::ConnConfig;
+use osprey::store::db::Store;
+use osprey::store::profiles::{Kind, Profile};
+use osprey::store::secrets::SecretError;
+use osprey::ui::app::{App, Keychain};
 
 /// The port of a SQL Server tunnel to a real server: no scenario connects to it.
 const FORBIDDEN_PORT: u16 = 1433;
@@ -104,7 +104,7 @@ impl TempDir {
             .map(|elapsed| elapsed.as_nanos())
             .unwrap_or_default();
         let path = std::env::temp_dir().join(format!(
-            "mssql-ui-uat-{scenario}-{}-{nanos}",
+            "osprey-uat-{scenario}-{}-{nanos}",
             std::process::id()
         ));
         std::fs::create_dir_all(&path).expect("a temporary store directory");

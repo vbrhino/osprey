@@ -1,21 +1,21 @@
-# Installs the latest mssql-ui release for the current user (Windows x86_64). No admin rights.
+# Installs the latest Osprey release for the current user (Windows x86_64). No admin rights.
 #
-#   $env:MSSQL_UI_REPO = "owner/name"; .\install.ps1
+#   $env:OSPREY_REPO = "owner/name"; .\install.ps1
 #
-# MSSQL_UI_BASE_URL overrides the directory the archive and SHA256SUMS are fetched from (tests).
+# OSPREY_BASE_URL overrides the directory the archive and SHA256SUMS are fetched from (tests).
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 
-if (-not $env:MSSQL_UI_REPO) {
-    throw "set `$env:MSSQL_UI_REPO = 'owner/name' (the GitHub repository that publishes the releases)"
+if (-not $env:OSPREY_REPO) {
+    throw "set `$env:OSPREY_REPO = 'owner/name' (the GitHub repository that publishes the releases)"
 }
 if (-not [Environment]::Is64BitOperatingSystem -or $env:PROCESSOR_ARCHITECTURE -eq "ARM64") {
     throw "unsupported platform: only Windows x86_64 has a release; build from source (see README.md)"
 }
 
 $target = "x86_64-pc-windows-msvc"
-$base = if ($env:MSSQL_UI_BASE_URL) { $env:MSSQL_UI_BASE_URL } else { "https://github.com/$($env:MSSQL_UI_REPO)/releases/latest/download" }
-$work = Join-Path ([IO.Path]::GetTempPath()) ("mssql-ui-" + [Guid]::NewGuid())
+$base = if ($env:OSPREY_BASE_URL) { $env:OSPREY_BASE_URL } else { "https://github.com/$($env:OSPREY_REPO)/releases/latest/download" }
+$work = Join-Path ([IO.Path]::GetTempPath()) ("osprey-" + [Guid]::NewGuid())
 New-Item -ItemType Directory -Path $work | Out-Null
 
 try {
@@ -25,7 +25,7 @@ try {
 
     $entry = Get-Content $sums |
         ForEach-Object { $f = $_ -split "\s+", 2; [pscustomobject]@{ Hash = $f[0]; Name = $f[1].TrimStart("*").Trim() } } |
-        Where-Object { $_.Name -like "mssql-ui-*-$target.zip" } |
+        Where-Object { $_.Name -like "osprey-*-$target.zip" } |
         Select-Object -First 1
     if (-not $entry) { throw "SHA256SUMS lists no archive for $target" }
 
@@ -40,21 +40,25 @@ try {
     Write-Host "Checksum verified"
 
     Expand-Archive -Path $zip -DestinationPath (Join-Path $work "x")
-    $exe = Get-ChildItem -Path (Join-Path $work "x") -Recurse -Filter "mssql-ui.exe" | Select-Object -First 1
-    if (-not $exe) { throw "the archive holds no mssql-ui.exe" }
+    $exe = Get-ChildItem -Path (Join-Path $work "x") -Recurse -Filter "osprey.exe" | Select-Object -First 1
+    if (-not $exe) { throw "the archive holds no osprey.exe" }
 
-    $dest = Join-Path $env:LOCALAPPDATA "Programs\mssql-ui"
+    $dest = Join-Path $env:LOCALAPPDATA "Programs\Osprey"
     New-Item -ItemType Directory -Force -Path $dest | Out-Null
-    Copy-Item -Force $exe.FullName (Join-Path $dest "mssql-ui.exe")
+    Copy-Item -Force $exe.FullName (Join-Path $dest "osprey.exe")
 
     $menu = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"
     $shell = New-Object -ComObject WScript.Shell
-    $link = $shell.CreateShortcut((Join-Path $menu "mssql-ui.lnk"))
-    $link.TargetPath = Join-Path $dest "mssql-ui.exe"
+    $link = $shell.CreateShortcut((Join-Path $menu "Osprey.lnk"))
+    $link.TargetPath = Join-Path $dest "osprey.exe"
     $link.WorkingDirectory = $dest
     $link.Save()
 
-    Write-Host "Installed $dest\mssql-ui.exe and a Start-menu shortcut"
+    # a previous mssql-ui install: program dir and shortcut
+    Remove-Item -Recurse -Force (Join-Path $env:LOCALAPPDATA "Programs\mssql-ui") -ErrorAction SilentlyContinue
+    Remove-Item -Force (Join-Path $menu "mssql-ui.lnk") -ErrorAction SilentlyContinue
+
+    Write-Host "Installed $dest\osprey.exe and a Start-menu shortcut"
 }
 finally {
     Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
