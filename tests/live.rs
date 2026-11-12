@@ -690,6 +690,108 @@ fn pipe(mut from: TcpStream, mut to: TcpStream) {
     });
 }
 
+/// A proxy to the live server whose connections go half-open on demand: once stalled it still takes
+/// every byte the client sends and keeps every socket open, but forwards nothing and answers nothing,
+/// as a network that dropped the path without telling either end. It stalls itself when a packet from
+/// the client ends in the text of `stall_on`, which it then drops. Returns the port it listens on.
+fn half_open_proxy(stall: Arc<AtomicBool>, stall_on: Option<&str>) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = live_server();
+    let stall_on: Option<Arc<[u8]>> = stall_on.map(|batch| {
+        batch
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>()
+            .into()
+    });
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        while let Ok((client, _)) = listener.accept() {
+            if stall.load(Ordering::Relaxed) {
+                held.push(client);
+                continue;
+            }
+            let upstream = TcpStream::connect((server.host.as_str(), server.port)).unwrap();
+            forward(
+                client.try_clone().unwrap(),
+                upstream.try_clone().unwrap(),
+                &stall,
+                stall_on.clone(),
+            );
+            forward(upstream, client, &stall, None);
+        }
+    });
+    port
+}
+
+/// Copies `from` into `to` on a thread of its own until either side closes; while `stall` is set it
+/// reads and drops what comes. A read that ends in `stall_on` sets `stall` and is dropped.
+fn forward(
+    mut from: TcpStream,
+    mut to: TcpStream,
+    stall: &Arc<AtomicBool>,
+    stall_on: Option<Arc<[u8]>>,
+) {
+    let stall = Arc::clone(stall);
+    std::thread::spawn(move || {
+        let mut buffer = [0; 8192];
+        loop {
+            match from.read(&mut buffer) {
+                Ok(0) | Err(_) => return,
+                Ok(read)
+                    if stall_on
+                        .as_deref()
+                        .is_some_and(|batch| buffer[..read].ends_with(batch)) =>
+                {
+                    stall.store(true, Ordering::Relaxed);
+                }
+                Ok(_) if stall.load(Ordering::Relaxed) => {}
+                Ok(read) => {
+                    if to.write_all(&buffer[..read]).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// A DB thread connected through a [`half_open_proxy`], and the flag that stalls it.
+fn behind_half_open_proxy(read_only: bool) -> (WorkerHandle, Arc<AtomicBool>) {
+    behind_proxy_stalling_on(read_only, None)
+}
+
+/// A DB thread connected through a [`half_open_proxy`] that stalls once the client sends the batch
+/// `stall_on`, and the flag that says it did.
+fn behind_proxy_stalling_on(
+    read_only: bool,
+    stall_on: Option<&str>,
+) -> (WorkerHandle, Arc<AtomicBool>) {
+    let stall = Arc::new(AtomicBool::new(false));
+    let port = half_open_proxy(Arc::clone(&stall), stall_on);
+    let worker = connected(ConnConfig {
+        host: "127.0.0.1".to_owned(),
+        port,
+        read_only,
+        ..live_server()
+    });
+    (worker, stall)
+}
+
+/// Waits until the proxy behind `worker` has stalled on the batch it waits for, then cancels, and
+/// returns when the cancel went in.
+fn cancel_once_stalled(worker: &WorkerHandle, stall: &AtomicBool) -> Instant {
+    let deadline = Instant::now() + QUERY_WITHIN;
+    while !stall.load(Ordering::Relaxed) {
+        assert!(Instant::now() < deadline, "the proxy never saw the batch");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(STARTED);
+    worker.cancel.store(true, Ordering::Relaxed);
+    Instant::now()
+}
+
 /// Makes `login` fresh on the server, with the server's own test password, so no login the server
 /// came with is touched. Each cancel test owns one login: they run in parallel and would otherwise
 /// drop and disable each other's login while its query runs.
@@ -4206,4 +4308,276 @@ fn statistics_run_reports_messages_and_leaves_no_setting_behind() {
             .all(|event| !matches!(event, Event::Messages { .. })),
         "{plain:?}"
     );
+}
+
+// The cancel of a query on a half-open connection has to be reported at once: the connection it
+// reopens runs through the same dead path, and a cancel that waited for that reopen answered only
+// when the connect timed out.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn a_cancel_on_a_half_open_connection_is_reported_within_a_second() {
+    let (worker, stall) = behind_half_open_proxy(false);
+    stall.store(true, Ordering::Relaxed);
+
+    send_query(&worker, "SELECT 1 AS one", false);
+    let (events, took) = cancel_and_collect(&worker);
+
+    assert!(
+        matches!(events.last(), Some(Event::QueryFailed { message, .. }) if message == "cancelled"),
+        "the cancel did not end a query on a half-open connection: {events:?}"
+    );
+    assert!(
+        took < Duration::from_secs(1),
+        "the cancel took {took:?} on a half-open connection"
+    );
+}
+
+// The backstop transaction of a read-only connection opens before the script goes out; a wait on it
+// that ignored the cancel flag held the app until the connection timed out.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn a_cancel_reaches_the_backstop_transaction_of_a_read_only_connection() {
+    let (worker, stall) = behind_half_open_proxy(true);
+    stall.store(true, Ordering::Relaxed);
+
+    send_query(&worker, "SELECT 1 AS one", false);
+    let (events, took) = cancel_and_collect(&worker);
+
+    assert!(
+        matches!(events.last(), Some(Event::QueryFailed { message, .. }) if message == "cancelled"),
+        "the cancel did not end the opening of the backstop transaction: {events:?}"
+    );
+    assert!(
+        took < Duration::from_secs(1),
+        "the cancel took {took:?} to reach the backstop transaction"
+    );
+}
+
+// A tree request waits on the server like a query does; a read that ignored the cancel flag held the
+// explorer, and every command behind it, until the connection timed out.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn a_tree_request_can_be_cancelled() {
+    let (worker, stall) = behind_half_open_proxy(false);
+    stall.store(true, Ordering::Relaxed);
+
+    worker
+        .commands
+        .send(Command::Explore {
+            request_id: 1,
+            node: Node::Databases,
+        })
+        .unwrap();
+    std::thread::sleep(STARTED);
+    let started = Instant::now();
+    worker.cancel.store(true, Ordering::Relaxed);
+    let event = worker.events.recv_timeout(QUERY_WITHIN).unwrap();
+
+    assert!(
+        matches!(&event, Event::ExploreFailed { request_id: 1, message, .. } if message == "cancelled"),
+        "the cancel did not end the tree request: {event:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "the cancel took {:?} to reach the tree request",
+        started.elapsed()
+    );
+}
+
+// A cancel has to end a query on a reader that is already open, not only its first connect, and a
+// cancelled read says nothing of the main connection: it is reported as exactly "cancelled", with no
+// lost connection and no disconnect behind it.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn a_tree_request_on_an_open_reader_can_be_cancelled_without_losing_the_connection() {
+    let (worker, stall) = behind_half_open_proxy(false);
+    assert!(matches!(
+        explore(&worker, 1, &Node::Databases),
+        Event::Explored { .. }
+    ));
+    stall.store(true, Ordering::Relaxed);
+
+    worker
+        .commands
+        .send(Command::Explore {
+            request_id: 2,
+            node: Node::Databases,
+        })
+        .unwrap();
+    std::thread::sleep(STARTED);
+    let started = Instant::now();
+    worker.cancel.store(true, Ordering::Relaxed);
+    let event = worker.events.recv_timeout(QUERY_WITHIN).unwrap();
+
+    assert!(
+        matches!(&event, Event::ExploreFailed { message, .. } if message == "cancelled"),
+        "the cancel did not end a read on an open reader: {event:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_silent(&worker, "the cancelled read");
+}
+
+// A flag left set by a cancel that came too late must not cancel the next request.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn a_stale_cancel_flag_does_not_cancel_the_next_tree_request() {
+    let worker = connected_worker();
+    worker.cancel.store(true, Ordering::Relaxed);
+
+    assert!(matches!(
+        explore(&worker, 1, &Node::Databases),
+        Event::Explored { .. }
+    ));
+}
+
+// Every command that waits on the server has to reach the cancel: one that kept a plain wait holds
+// the app on a half-open connection.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn every_command_that_waits_on_the_server_can_be_cancelled() {
+    let database = "master".to_owned();
+    let commands = vec![
+        Command::Definition {
+            request_id: 1,
+            database: database.clone(),
+            schema: "sys".to_owned(),
+            object: "objects".to_owned(),
+        },
+        Command::TableDetails {
+            request_id: 1,
+            database: database.clone(),
+            schema: "sys".to_owned(),
+            table: "objects".to_owned(),
+        },
+        Command::ScriptSubject {
+            request_id: 1,
+            database: database.clone(),
+            schema: "sys".to_owned(),
+            object: "objects".to_owned(),
+        },
+        Command::Search {
+            request_id: 1,
+            database: database.clone(),
+            term: "obj".to_owned(),
+        },
+        Command::ReadSchema {
+            request_id: 1,
+            database: database.clone(),
+        },
+        Command::LoadCatalog {
+            database: database.clone(),
+        },
+        Command::UseDatabase("tempdb".to_owned()),
+        Command::Health,
+    ];
+    for (at, command) in commands.into_iter().enumerate() {
+        let name = format!("command #{at}");
+        let (worker, stall) = behind_half_open_proxy(false);
+        stall.store(true, Ordering::Relaxed);
+        worker.commands.send(command).unwrap();
+        std::thread::sleep(STARTED);
+        let started = Instant::now();
+        worker.cancel.store(true, Ordering::Relaxed);
+        let event = worker.events.recv_timeout(QUERY_WITHIN).unwrap();
+
+        let message = match event {
+            Event::DefinitionFailed { message, .. }
+            | Event::TableDetailsFailed { message, .. }
+            | Event::ScriptSubjectFailed { message, .. }
+            | Event::SearchFailed { message, .. }
+            | Event::SchemaFailed { message, .. }
+            | Event::UseFailed { message, .. }
+            | Event::HealthFailed(message) => message,
+            other => panic!("{name} was not cancelled: {other:?}"),
+        };
+        assert_eq!(message, "cancelled", "{name}");
+        assert!(started.elapsed() < Duration::from_secs(1), "{name}");
+    }
+}
+
+/// Asserts that `events` end the query with exactly "cancelled", with no plan before it, within a
+/// second of the cancel.
+fn assert_cancelled_at_once(events: &[Event], took: Duration, waiting_on: &str) {
+    assert!(
+        matches!(events.last(), Some(Event::QueryFailed { message, .. }) if message == "cancelled"),
+        "the cancel did not end the wait on {waiting_on}: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, Event::Plan { .. })),
+        "a cancelled query still sent its plan: {events:?}"
+    );
+    assert!(
+        took < Duration::from_secs(1),
+        "the cancel took {took:?} to reach {waiting_on}"
+    );
+}
+
+// The plan request goes out as a batch of its own before the script; a cancel during it that was
+// not recorded ran the script anyway, or reported the stall as a lost connection.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn a_cancel_reaches_the_plan_request() {
+    let (worker, stall) = behind_proxy_stalling_on(false, Some("SET SHOWPLAN_XML ON"));
+
+    send_plan(&worker, "SELECT 1 AS one", false);
+    let started = cancel_once_stalled(&worker, &stall);
+    let events = collect(&worker, QUERY_WITHIN);
+
+    assert_cancelled_at_once(&events, started.elapsed(), "the plan request");
+}
+
+// The plan request is turned off after the script; a cancel there that was not recorded reported the
+// query as done, with its plan, on a connection still out of step with the server.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn a_cancel_reaches_the_plan_request_being_turned_off() {
+    let (worker, stall) = behind_proxy_stalling_on(false, Some("SET STATISTICS XML OFF"));
+
+    send_plan(&worker, "SELECT name FROM sys.objects", true);
+    let started = cancel_once_stalled(&worker, &stall);
+    let events = collect(&worker, QUERY_WITHIN);
+
+    assert_cancelled_at_once(&events, started.elapsed(), "turning the plan request off");
+}
+
+// The backstop transaction is rolled back after the script; a cancel there that was not recorded
+// reported the query as done on a connection whose transaction may still be open.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn a_cancel_reaches_the_rollback_of_the_backstop_transaction() {
+    let (worker, stall) =
+        behind_proxy_stalling_on(true, Some("IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION"));
+
+    send_query(&worker, "SELECT 1 AS one", false);
+    let started = cancel_once_stalled(&worker, &stall);
+    let events = collect(&worker, QUERY_WITHIN);
+
+    assert_cancelled_at_once(&events, started.elapsed(), "the rollback");
+}
+
+// A fixed read that failed asks the main connection whether it still answers; a cancel of that probe
+// that was taken for a living connection kept a client out of step with the server, and one taken for
+// a lost connection told the user the network failed.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn a_cancel_reaches_the_probe_after_a_failed_read() {
+    let (worker, stall) = behind_proxy_stalling_on(false, Some("SELECT 1"));
+
+    worker
+        .commands
+        .send(Command::LoadCatalog {
+            database: MISSING_DATABASE.to_owned(),
+        })
+        .unwrap();
+    let started = cancel_once_stalled(&worker, &stall);
+    let event = worker.events.recv_timeout(QUERY_WITHIN).unwrap();
+
+    assert!(
+        matches!(&event, Event::UseFailed { message, .. }
+            if message.ends_with("; cancelled") && !message.contains(LOST)),
+        "the cancel of the probe was not reported as a cancel: {event:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(1));
 }
