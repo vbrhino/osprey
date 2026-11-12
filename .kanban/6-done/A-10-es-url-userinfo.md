@@ -5,10 +5,10 @@ type: build
 complexity: mechanical
 depends_on: [S-08]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -25,8 +25,8 @@ As a user who pasted `https://user:pass@host`, I want the password moved to the 
 
 ## Acceptance criteria
 
-- [ ] test with `http://u:p@h:9200`: saved host `http://h:9200`, user `u`, password in keychain
-- [ ] test: the DbKey server_name has no `@`
+- [x] test with `http://u:p@h:9200`: saved host `http://h:9200`, user `u`, password in keychain
+- [x] test: the DbKey server_name has no `@`
 
 ## Artifacts
 
@@ -41,3 +41,4 @@ As a user who pasted `https://user:pass@host`, I want the password moved to the 
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-11 22:43 kanban-flow: implement on sonnet
 - 2026-11-11 22:48 kanban-flow: facets accept after 2 round(s) on sonnet; merged; functional review: overseer
+- 2026-11-12 11:13 overseer: functional accept — verified 2026-11-12 on build 9ff393a: 1414 unit, live SQL 86 / Redis 30 / ES 13, UAT 13 green; perf suites within budget (editor_type_50k → U-05) → 6-done
