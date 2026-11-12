@@ -633,14 +633,14 @@ impl App {
         // a grid cell is clicked to be looked at, not selected as text: a selectable label would
         // take the click the grid reads, and copy has its own menu and its own Ctrl+C.
         ui.style_mut().interaction.selectable_labels = false;
-        let flat;
+        let mut flat;
         // Widths are only handed to the grid while they count as many columns as the set on hand:
         // a slot holding the sample of another set would put every cell in the wrong column.
         let widths = if self.widths[index].len() != set.columns().len() {
             flat = vec![MIN_SAMPLED_WIDTH; set.columns().len()];
-            &flat
+            &mut flat
         } else {
-            &self.widths[index]
+            &mut self.widths[index]
         };
         // the arrow in a header marks the order these rows are drawn in: a table or index tab's
         // comes from its query, a free query tab's from the order this set was sorted into.

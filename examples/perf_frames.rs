@@ -228,7 +228,7 @@ fn grid_wide_scroll(
     frames: usize,
 ) -> Result<Vec<Duration>, Box<dyn Error>> {
     let rs = wide_set(rows, columns)?;
-    let widths = column_widths(&rs, SAMPLE_ROWS, CHAR_WIDTH, MIN_WIDTH, MAX_WIDTH);
+    let mut widths = column_widths(&rs, SAMPLE_ROWS, CHAR_WIDTH, MIN_WIDTH, MAX_WIDTH);
     let view = GridView::default();
     let mut harness = Harness::builder().with_size(WINDOW).build_ui_state(
         |ui, scrolling: &mut bool| {
@@ -238,7 +238,7 @@ fn grid_wide_scroll(
                     egui::style::ScrollAnimation::none(),
                 );
             }
-            show_grid(ui, &rs, &widths, None, &view);
+            show_grid(ui, &rs, &mut widths, None, &view);
         },
         false,
     );
@@ -272,10 +272,10 @@ fn grid_big_cells(
             true
         })?;
     }
-    let widths = column_widths(&rs, SAMPLE_ROWS, CHAR_WIDTH, MIN_WIDTH, MAX_WIDTH);
+    let mut widths = column_widths(&rs, SAMPLE_ROWS, CHAR_WIDTH, MIN_WIDTH, MAX_WIDTH);
     let view = GridView::default();
     let mut harness = Harness::builder().with_size(WINDOW).build_ui(|ui| {
-        show_grid(ui, &rs, &widths, None, &view);
+        show_grid(ui, &rs, &mut widths, None, &view);
     });
     harness.step();
     let timings = time_frames(&mut harness, frames);
