@@ -6,10 +6,10 @@ complexity: standard
 tier: opus
 depends_on: [S-07]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -27,9 +27,9 @@ As a user of a hosted Redis over TLS, I want to connect, and when a connection t
 
 ## Acceptance criteria
 
-- [ ] a `rediss://` connect (TLS profile against a TLS-less server is fine: it must end in `ConnectFailed`) never panics the thread (test)
-- [ ] a link whose worker thread ended shows `connection thread stopped` and its running tab fails (test with a dropped fake handle)
-- [ ] SQL TLS and ES https keep working (live suites green)
+- [x] a `rediss://` connect (TLS profile against a TLS-less server is fine: it must end in `ConnectFailed`) never panics the thread (test)
+- [x] a link whose worker thread ended shows `connection thread stopped` and its running tab fails (test with a dropped fake handle)
+- [x] SQL TLS and ES https keep working (live suites green)
 
 ## Artifacts
 
@@ -44,3 +44,4 @@ As a user of a hosted Redis over TLS, I want to connect, and when a connection t
 - 2026-11-11 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-11 22:28 kanban-flow: implement on opus
 - 2026-11-11 22:41 kanban-flow: facets accept after 2 round(s) on opus; merged; functional review: overseer
+- 2026-11-12 11:13 overseer: functional accept — verified 2026-11-12 on build 9ff393a: 1414 unit, live SQL 86 / Redis 30 / ES 13, UAT 13 green; perf suites within budget (editor_type_50k → U-05) → 6-done
