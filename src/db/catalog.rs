@@ -5,6 +5,8 @@ use tiberius::{Client, Row, ToSql};
 use tokio::net::TcpStream;
 use tokio_util::compat::Compat;
 
+pub use crate::engine::event::Item;
+
 /// The kind of object a branch of the object tree lists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ObjectKind {
@@ -59,15 +61,6 @@ pub struct CatalogObject {
     pub kind: ObjectKind,
     /// Columns in declared order; empty for an object that has none.
     pub columns: Vec<Item>,
-}
-
-/// One child of a node: its name and what the server says about it.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Item {
-    /// Name of the database, schema, object or column.
-    pub name: String,
-    /// Column type or database state; empty where there is nothing to show.
-    pub detail: String,
 }
 
 /// Every kind: a schema is worth showing once it holds an object of any of them. A new `ObjectKind`

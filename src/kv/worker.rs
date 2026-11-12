@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use redis::{ConnectionLike, ErrorKind, RedisError, Value};
 
 use crate::conn::config::DbKey;
-use crate::db::catalog::Item;
-use crate::db::protocol::Event;
+use crate::engine::event::Event;
+use crate::engine::event::Item;
 use crate::kv::command::{is_comment, parse_line};
 use crate::kv::health;
 use crate::kv::memory::{self, KeyUsage};

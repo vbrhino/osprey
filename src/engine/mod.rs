@@ -1,5 +1,6 @@
 //! The engines: every difference the app asks about an engine is a method on its kind.
 
+pub mod event;
 pub mod health;
 
 use crate::es::console::parse_console;
