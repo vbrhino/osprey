@@ -203,20 +203,17 @@ fn is_numeric(previous: &ResultSet, current: &ResultSet, col: usize) -> bool {
         set.cell(row, col)
             .map(|text| text.parse::<f64>().is_ok_and(f64::is_finite))
     };
-    let mut seen = false;
     for (set, rows) in [
         (previous, previous.row_count()),
         (current, current.row_count()),
     ] {
         for row in 0..rows {
-            match number(set, row) {
-                Some(false) => return false,
-                Some(true) => seen = true,
-                None => {}
+            if number(set, row) == Some(false) {
+                return false;
             }
         }
     }
-    seen && (0..current.row_count()).any(|row| number(current, row) == Some(true))
+    (0..current.row_count()).any(|row| number(current, row) == Some(true))
 }
 
 #[cfg(test)]
@@ -317,26 +314,55 @@ mod tests {
         );
     }
 
-    // a column of names that happens to be NULL in one run must stay as the later run has it, and
-    // a column that is text in either run must not become a delta.
+    // a NULL reading must stay NULL in both new columns, and a key the first run lacks counts from
+    // zero.
     #[test]
-    fn text_columns_pass_through_and_null_numbers_stay_null() {
+    fn null_numbers_stay_null_and_new_keys_count_from_zero() {
         let columns = ["query_hash", "statement", "reads"];
         let before = set(&columns, &[&["0xA", "select 1", "5"]]);
-        let after = set(&columns, &[&["0xA", "select 1", ""]]);
+        let after = set(&columns, &[&["0xA", "select 1", "9"], &["0xB", "", ""]]);
 
-        let delta = compare(&before, &after, "query_hash", 10.0);
-
-        assert!(delta.is_none(), "no numeric column is left to diff");
-        let after = set(&columns, &[&["0xA", "select 1", "9"], &["0xB", "", "2"]]);
         let delta = compare(&before, &after, "query_hash", 10.0).unwrap();
+
+        assert_eq!(grid(&delta)[1], [Some("0xB".to_owned()), None, None, None]);
+        assert_eq!(grid(&delta)[0][2].as_deref(), Some("4"));
+        let after = set(&columns, &[&["0xB", "x", "2"]]);
+        let delta = compare(&before, &after, "query_hash", 10.0).unwrap();
+        assert_eq!(grid(&delta)[0][2].as_deref(), Some("2"));
+    }
+
+    // a column with no number in the later run leaves nothing to diff.
+    #[test]
+    fn a_set_without_numbers_gives_no_delta() {
+        let columns = ["k", "reads"];
+        let before = set(&columns, &[&["a", "5"]]);
+        let after = set(&columns, &[&["a", ""]]);
+
+        assert!(compare(&before, &after, "k", 10.0).is_none());
+    }
+
+    // fractions must diff without being rounded to whole numbers, and a fraction that fell (a
+    // reset) must not come out negative.
+    #[test]
+    fn fractional_columns_diff_exactly_and_never_go_negative() {
+        let before = set(&["k", "cpu"], &[&["a", "1.5"], &["b", "7.25"]]);
+        let after = set(&["k", "cpu"], &[&["a", "4.0"], &["b", "0.5"]]);
+
+        let delta = compare(&before, &after, "k", 10.0).unwrap();
+
         assert_eq!(
-            grid(&delta)[1],
+            grid(&delta),
             [
-                Some("0xB".to_owned()),
-                None,
-                Some("2".to_owned()),
-                Some("0.2".to_owned())
+                [
+                    Some("a".to_owned()),
+                    Some("2.5".to_owned()),
+                    Some("0.25".to_owned())
+                ],
+                [
+                    Some("b".to_owned()),
+                    Some("0.5".to_owned()),
+                    Some("0.05".to_owned())
+                ],
             ]
         );
     }
@@ -368,5 +394,17 @@ mod tests {
             changed_cells(&before, &after, None),
             [(0, 0), (0, 1), (1, 0), (1, 1), (2, 0), (2, 1)]
         );
+    }
+
+    // an unchanged run has nothing marked, and sets of other columns share no cell.
+    #[test]
+    fn identical_runs_mark_nothing_and_unlike_sets_are_not_compared() {
+        let a = set(&["k", "n"], &[&["a", "1"]]);
+        let same = set(&["k", "n"], &[&["a", "1"]]);
+        let other = set(&["k", "m"], &[&["a", "1"]]);
+
+        assert!(changed_cells(&a, &same, Some("k")).is_empty());
+        assert!(changed_cells(&a, &other, Some("k")).is_empty());
+        assert!(changed_cells(&a, &same, Some("nope")).is_empty());
     }
 }

@@ -24,6 +24,7 @@ use super::follow::follows_of;
 use super::now_ms;
 use super::plan_ai::EXPLAIN_WITH_AI;
 use super::plan_file::OPEN_PLAN;
+use super::refresh::Refresh;
 use super::run::TAB_GONE;
 use super::schema_compare::COMPARE_SCHEMAS;
 use super::sort::{local_sort, order_of};
@@ -857,6 +858,11 @@ impl App {
                 filterable: tab.table().is_some() || tab.index().is_some(),
                 extent: self.extent[index],
                 links: &follows.grid,
+                changed: if slot == ResultsTab::Set(0) {
+                    self.refreshes.get(&tab.id).map_or(&[], Refresh::changed)
+                } else {
+                    &[]
+                },
             },
         );
         self.cell[index] = cell;

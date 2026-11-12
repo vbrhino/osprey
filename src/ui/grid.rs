@@ -77,6 +77,8 @@ pub struct GridView<'a> {
     pub extent: Option<Selection>,
     /// Entries the cell menus add; one shows only on a row where none of its cells is NULL.
     pub links: &'a [GridLink],
+    /// Cells to tint as changed since the last run, as (source row, column).
+    pub changed: &'a [(usize, usize)],
 }
 
 /// What a click in the grid asks the caller to do.
@@ -338,12 +340,22 @@ pub fn show_grid(
                         row.set_selected(
                             selection == Some(cell) || in_block(selection, extent, cell),
                         );
-                        let (_, response) = row.col(|ui| match rs.cell(source, col) {
-                            Some(text) => {
-                                ui.add(egui::Label::new(display_text(text)).truncate());
+                        let is_changed = view.changed.contains(&(source, col));
+                        let (_, response) = row.col(|ui| {
+                            if is_changed {
+                                ui.painter().rect_filled(
+                                    ui.max_rect(),
+                                    0.0,
+                                    ui.visuals().warn_fg_color.gamma_multiply(0.25),
+                                );
                             }
-                            None => {
-                                ui.weak(NULL_TEXT);
+                            match rs.cell(source, col) {
+                                Some(text) => {
+                                    ui.add(egui::Label::new(display_text(text)).truncate());
+                                }
+                                None => {
+                                    ui.weak(NULL_TEXT);
+                                }
                             }
                         });
                         if response.clicked() {

@@ -44,8 +44,10 @@ pub(super) const NOTHING_TO_COMPARE: &str = "no previous run to compare with";
 
 /// The refresh of one tab: the script it runs again, when, and the last two results it saw.
 pub(super) struct Refresh {
-    /// The script that produced the results on screen when the refresh began.
+    /// The script of the tab when the refresh began.
     sql: String,
+    /// The column the script's header diffs by.
+    delta_key: Option<String>,
     /// Seconds between the end of a run and the start of the next.
     every: f64,
     /// The clock time the next run is due.
@@ -62,9 +64,10 @@ pub(super) struct Refresh {
 
 impl Refresh {
     /// A refresh of `sql` every `every` seconds, never fewer than ten, whose first run is due at `now`.
-    fn new(sql: String, every: u64, now: f64) -> Self {
+    fn new(sql: String, delta_key: Option<String>, every: u64, now: f64) -> Self {
         Self {
             sql,
+            delta_key,
             every: (every as f64).max(MIN_EVERY),
             next_at: now,
             awaiting: false,
@@ -74,8 +77,13 @@ impl Refresh {
         }
     }
 
+    /// The cells of the newest result that differ from the run before, as (row, column).
+    pub(super) fn changed(&self) -> &[(usize, usize)] {
+        &self.changed
+    }
+
     /// Takes in the first set of a finished run seen at `now`, and schedules the next run.
-    fn take_in(&mut self, set: Option<&ResultSet>, now: f64, key: Option<&str>) {
+    fn take_in(&mut self, set: Option<&ResultSet>, now: f64) {
         self.awaiting = false;
         self.next_at = now + self.every;
         let Some(set) = set else {
@@ -85,7 +93,7 @@ impl Refresh {
         self.changed = self
             .previous
             .as_ref()
-            .map(|(before, _)| changed_cells(before, set, key))
+            .map(|(before, _)| changed_cells(before, set, self.delta_key.as_deref()))
             .unwrap_or_default();
         self.current = Some((set.clone(), now));
     }
@@ -106,17 +114,17 @@ impl App {
 
     /// One look at the refresh of the tab on screen at clock time `now`: takes in a finished run,
     /// stops on a failed one, and sends the next run when it is due. Returns how long until it
-    /// has to look again. A tab that is not on screen sends nothing, and a tab that was closed loses
-    /// its refresh.
+    /// has to look again. A tab that is not on screen, or was closed, loses its refresh.
     pub(super) fn refresh_step(&mut self, now: f64) -> Option<Duration> {
-        let open: Vec<u64> = self.tabs.ids().collect();
-        self.refreshes.retain(|id, _| open.contains(id));
+        if self.refreshes.is_empty() {
+            return None;
+        }
         let id = self.tabs.active().id;
+        self.refreshes.retain(|tab, _| *tab == id);
         if !self.refreshes.contains_key(&id) {
             return None;
         }
-        let status = self.tabs.active().status.clone();
-        match status {
+        match self.tabs.active().status {
             Status::Failed(_) => {
                 self.refreshes.remove(&id);
                 return None;
@@ -134,16 +142,12 @@ impl App {
 
     /// Files the first set of the run `id` sent as its newest result.
     fn take_in_finished(&mut self, id: u64, now: f64) {
-        self.sync_active_tab();
-        let kind = self.tab_kind();
         let Some(state) = self.refreshes.get_mut(&id) else {
             return;
         };
-        if !state.awaiting {
-            return;
+        if state.awaiting {
+            state.take_in(self.tabs.active().sets.first(), now);
         }
-        let key = diag::parse(&state.sql, "", kind).and_then(|script| script.delta_key);
-        state.take_in(self.tabs.active().sets.first(), now, key.as_deref());
     }
 
     /// Sends the run of `id` that is due, unless the connection, the gate or a busy connection says
@@ -191,28 +195,32 @@ impl App {
         None
     }
 
+    /// Ends the refresh of the tab on screen.
+    pub(super) fn end_refresh(&mut self) {
+        let id = self.tabs.active().id;
+        self.refreshes.remove(&id);
+    }
+
     /// Starts refreshing the tab on screen every `seconds` (never fewer than ten): the first run is
     /// due at once, so both runs a comparison needs come from the loop and are timed by it.
     pub(super) fn start_refresh(&mut self, seconds: u64, now: f64) {
         let tab = self.tabs.active();
         let id = tab.id;
-        let sql = self
-            .query_sql
-            .clone()
-            .unwrap_or_else(|| tab.editor.text.clone());
-        self.refreshes.insert(id, Refresh::new(sql, seconds, now));
+        let sql = tab.editor.text.clone();
+        self.sync_active_tab();
+        let key = diag::parse(&sql, "", self.tab_kind()).and_then(|script| script.delta_key);
+        self.refreshes
+            .insert(id, Refresh::new(sql, key, seconds, now));
     }
 
     /// Pins the difference between the last two runs of the tab on screen as a result of its own.
     pub(super) fn compare_with_previous(&mut self) {
-        self.sync_active_tab();
         let id = self.tabs.active().id;
-        let kind = self.tab_kind();
         let compared = self.refreshes.get(&id).and_then(|state| {
-            let key = diag::parse(&state.sql, "", kind)?.delta_key?;
+            let key = state.delta_key.as_deref()?;
             let (before, before_at) = state.previous.as_ref()?;
             let (now, now_at) = state.current.as_ref()?;
-            compare(before, now, &key, now_at - before_at)
+            compare(before, now, key, now_at - before_at)
         });
         let Some(set) = compared else {
             self.run_error = Some(NOTHING_TO_COMPARE.to_owned());
@@ -229,17 +237,13 @@ impl App {
     pub(super) fn show_refresh_menu(&mut self, ui: &mut egui::Ui) {
         let tab = self.tabs.active();
         let id = tab.id;
-        if tab.profile_id.is_none() || tab.sets.is_empty() && !self.refreshes.contains_key(&id) {
+        if tab.profile_id.is_none() || (tab.sets.is_empty() && !self.refreshes.contains_key(&id)) {
             return;
         }
         let now = ui.ctx().input(|input| input.time);
-        self.sync_active_tab();
-        let kind = self.tab_kind();
         let active = self.refreshes.get(&id);
         let every = active.map(|state| state.every as u64);
-        let keyed = active
-            .and_then(|state| diag::parse(&state.sql, "", kind))
-            .is_some_and(|script| script.delta_key.is_some());
+        let keyed = active.is_some_and(|state| state.delta_key.is_some());
         let comparable = active.is_some_and(|state| state.previous.is_some());
         let changed = active.map(|state| state.changed.len());
         let mut chosen = None;
@@ -276,7 +280,7 @@ impl App {
             self.start_refresh(seconds, now);
         }
         if stop {
-            self.refreshes.remove(&id);
+            self.end_refresh();
         }
         if compare {
             self.compare_with_previous();
