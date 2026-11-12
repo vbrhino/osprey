@@ -338,7 +338,7 @@ mod tests {
 
     // Without user_version the next open runs migration 1 again and dies on CREATE TABLE.
     #[test]
-    fn the_migrations_create_every_table_and_record_version_five() {
+    fn the_migrations_create_every_table_and_record_version_six() {
         let store = Store::open_in_memory().expect("in memory");
 
         assert_eq!(
@@ -349,6 +349,7 @@ mod tests {
             ),
             [
                 "ai_providers",
+                "app_settings",
                 "db_settings",
                 "favorite_tables",
                 "history",
@@ -571,7 +572,7 @@ mod tests {
 
         assert_eq!(
             error.to_string(),
-            "store: written by a newer mssql-ui: schema 99, this build knows 5"
+            "store: written by a newer mssql-ui: schema 99, this build knows 6"
         );
     }
 

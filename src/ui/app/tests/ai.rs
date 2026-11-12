@@ -8,8 +8,8 @@ fn provider(name: &str, program: &str, local: bool) -> AiProvider {
         program: program.to_owned(),
         args: vec!["-p".to_owned()],
         local,
-        share_server: false,
-        share_error: false,
+        share_server: local,
+        share_error: local,
         is_default: false,
     }
 }
@@ -474,6 +474,34 @@ fn the_selection_of_the_buffer_travels_with_the_request() {
     let prompt = asked_prompt(&mut app, &ai_sent, false);
     assert!(
         prompt.contains("```sql\nFROM dbo.Orders\n```"),
+        "the prompt holds {prompt}"
+    );
+}
+
+// a provider that leaves the machine gets neither the server name nor the error text unless the
+// user ticked them: both identify the client's infrastructure.
+#[test]
+fn a_non_local_provider_prompt_carries_no_server_name_or_error_text_by_default() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    let (ai_sent, _ai_events) = hold_ai(&mut app);
+    connect_to(&mut app, "example.test", "reporting");
+    seed_providers(&mut app, &[provider("cloud", "claude", false)]);
+    app.tabs.active().editor.set_text("SELCT 1".to_owned());
+    app.tabs.active().status = Status::Failed("Incorrect syntax near 'SELCT'.".to_owned());
+
+    app.apply_ai_action(ask(&app, "cloud"));
+    let prompt = sent_request(&ai_sent).1;
+
+    assert!(
+        !prompt.contains("example.test"),
+        "the prompt holds {prompt}"
+    );
+    assert!(
+        !prompt.contains("Incorrect syntax near 'SELCT'."),
+        "the prompt holds {prompt}"
+    );
+    assert!(
+        prompt.contains("- database: reporting"),
         "the prompt holds {prompt}"
     );
 }
