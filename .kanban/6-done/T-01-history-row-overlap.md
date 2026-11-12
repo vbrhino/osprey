@@ -5,10 +5,10 @@ type: build
 complexity: mechanical
 depends_on: []
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -25,9 +25,9 @@ As a user, I want a long query in History to end in … before its labels, so th
 
 ## Acceptance criteria
 
-- [ ] a unit test with a 400-character query in a 300-pt panel shows the preview rect ending left of the run-count label
-- [ ] hover text is the full query
-- [ ] a UAT screenshot of a long history row shows no overlap
+- [x] a unit test with a 400-character query in a 300-pt panel shows the preview rect ending left of the run-count label
+- [x] hover text is the full query
+- [x] a UAT screenshot of a long history row shows no overlap
 
 ## Artifacts
 
@@ -45,3 +45,4 @@ As a user, I want a long query in History to end in … before its labels, so th
 - 2026-11-12 overseer: back to implement after the night run stopped (weekly usage limit at ~01:00 made workers end without a report).
 - 2026-11-12 09:05 kanban-flow: implement on sonnet
 - 2026-11-12 09:09 kanban-flow: facets accept after 1 round(s) on sonnet; merged; functional review: overseer
+- 2026-11-12 11:13 overseer: functional accept — verified 2026-11-12 on build 9ff393a: 1414 unit, live SQL 86 / Redis 30 / ES 13, UAT 13 green; perf suites within budget (editor_type_50k → U-05) → 6-done
