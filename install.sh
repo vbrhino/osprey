@@ -69,7 +69,7 @@ case "$target" in
     rm -f "${bin}/mssql-ui" "${apps}/mssql-ui.desktop" "${icons}/mssql-ui.png"
     install -m 755 "${work}/${name}/osprey" "${bin}/osprey"
     install -m 644 "${work}/${name}/osprey.png" "${icons}/osprey.png"
-    sed "s|^Exec=.*|Exec=${bin}/osprey|" "${work}/${name}/osprey.desktop" >"${apps}/osprey.desktop"
+    sed -e "s|^Exec=.*|Exec=${bin}/osprey|" -e "s|^Icon=.*|Icon=${icons}/osprey.png|" "${work}/${name}/osprey.desktop" >"${apps}/osprey.desktop"
     chmod 644 "${apps}/osprey.desktop"
     echo "Installed ${bin}/osprey and ${apps}/osprey.desktop"
     case ":${PATH}:" in

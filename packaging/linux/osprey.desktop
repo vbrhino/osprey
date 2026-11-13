@@ -6,3 +6,4 @@ Exec=osprey
 Icon=osprey
 Terminal=false
 Categories=Development;Database;
+StartupWMClass=osprey

@@ -50,6 +50,14 @@ Installs to `%LOCALAPPDATA%\Programs\Osprey` with a Start-menu shortcut. If the 
 ## WSL
 
 - Windows 11 and current Windows 10 run Linux GUI apps through WSLg; run `osprey` from the WSL shell and the window appears on the Windows desktop.
+- The Windows taskbar shows the Osprey icon only when WSLg reads `~/.local/share/applications`. Add to
+  `%USERPROFILE%\.wslgconfig`, then run `wsl --shutdown`:
+
+  ```ini
+  [system-distro-env]
+  WESTON_RDPRAIL_SHELL_APP_LIST_PATH=/home/<user>/.local/share/applications
+  ```
+
 - WSL has no keychain by default. Saving a password needs a Secret Service provider on the session D-Bus (for example `gnome-keyring` started in the session). Without one, enter the password per session; it is kept in memory only.
 - The Linux build needs the packages listed under "Build from source" at run time as well: `libxkbcommon`, `libwayland`, `libGL`, `libdbus`.
 - On a locked-down laptop where WSL is unavailable, use the native Windows install.
