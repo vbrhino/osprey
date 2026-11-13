@@ -1,5 +1,7 @@
 //! The stored confirm-before-write setting of a database of a profile and the folded state of the side panels.
 
+use std::collections::BTreeMap;
+
 use rusqlite::{OptionalExtension, params};
 
 use crate::engine::Kind;
@@ -209,6 +211,27 @@ impl Store {
              ON CONFLICT (profile_id, \"database\") DO UPDATE SET \
              confirm_writes = excluded.confirm_writes",
             params![profile_id, database, on],
+        )?;
+        Ok(())
+    }
+
+    /// Every stored confirm-before-write setting of profile `profile_id`, by database.
+    pub(crate) fn confirm_writes_of(
+        &self,
+        profile_id: i64,
+    ) -> Result<BTreeMap<String, bool>, StoreError> {
+        let mut statement = self
+            .conn()
+            .prepare("SELECT \"database\", confirm_writes FROM db_settings WHERE profile_id = ?")?;
+        let rows = statement.query_map([profile_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<Result<BTreeMap<String, bool>, rusqlite::Error>>()?)
+    }
+
+    /// Removes every confirm-before-write setting of profile `profile_id`.
+    pub(crate) fn clear_confirm_writes(&self, profile_id: i64) -> Result<(), StoreError> {
+        self.conn().execute(
+            "DELETE FROM db_settings WHERE profile_id = ?",
+            params![profile_id],
         )?;
         Ok(())
     }

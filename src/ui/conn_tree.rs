@@ -37,6 +37,9 @@ const DUPLICATE: &str = "Duplicate";
 /// Profile menu entry that removes it.
 const DELETE: &str = "Delete";
 
+/// Folder and profile menu entry that opens the export dialog with them picked.
+pub(crate) const EXPORT: &str = "Export…";
+
 /// Radius of the dot a profile carries its colour in.
 const DOT_RADIUS: f32 = 4.0;
 
@@ -63,6 +66,8 @@ pub enum TreeAction {
     Duplicate(i64),
     /// Remove this profile.
     Delete(i64),
+    /// Open the export dialog with these profiles picked.
+    Export(Vec<i64>),
     /// What the tree of this profile's connection asked for.
     Tree {
         /// The profile whose connection the tree belongs to.
@@ -111,7 +116,7 @@ pub fn show_tree(
                     .id_salt(("folder", label))
                     .default_open(true)
                     .show(ui, |ui| {
-                        for (id, profile) in members {
+                        for &(id, profile) in &members {
                             show_profile(ui, id, profile, links, failed, &current_db, &mut actions);
                         }
                     });
@@ -120,6 +125,11 @@ pub fn show_tree(
                         actions.push(TreeAction::New {
                             folder: folder.to_owned(),
                         });
+                        ui.close();
+                    }
+                    if ui.button(EXPORT).clicked() {
+                        let ids = members.iter().map(|(id, _)| *id).collect();
+                        actions.push(TreeAction::Export(ids));
                         ui.close();
                     }
                 });
@@ -228,6 +238,10 @@ fn profile_menu(ui: &mut egui::Ui, id: i64, open: bool, actions: &mut Vec<TreeAc
     }
     if ui.button(DUPLICATE).clicked() {
         actions.push(TreeAction::Duplicate(id));
+        ui.close();
+    }
+    if ui.button(EXPORT).clicked() {
+        actions.push(TreeAction::Export(vec![id]));
         ui.close();
     }
     if ui.button(DELETE).clicked() {

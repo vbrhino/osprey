@@ -85,12 +85,12 @@ impl Secrets {
     }
 
     /// The store passwords go to: the choice, else the OS keychain.
-    fn chosen(&self) -> SecretStore {
+    pub(super) fn chosen(&self) -> SecretStore {
         self.store.unwrap_or(SecretStore::Os)
     }
 
     /// Whether passwords live in a vault that is not unlocked yet.
-    fn locked(&self) -> bool {
+    pub(super) fn locked(&self) -> bool {
         self.chosen() == SecretStore::Vault && self.vault.is_none()
     }
 }
@@ -103,6 +103,10 @@ pub(super) enum AfterUnlock {
     Save(i64, Zeroizing<String>),
     /// Move every password out of the vault to this store.
     Switch(SecretStore),
+    /// Export these profiles with their passwords sealed with this export password.
+    Export(Vec<i64>, Zeroizing<String>),
+    /// Save the profiles of the open import dialog with their passwords.
+    Import,
 }
 
 /// A key derivation running on its own thread, and what its vault is for.
@@ -453,6 +457,11 @@ impl App {
             }
             AfterUnlock::Save(id, password) => self.write_password(id, password.to_string()),
             AfterUnlock::Switch(to) => self.switch_store(Some(SecretStore::Vault), to, None),
+            AfterUnlock::Export(ids, password) => {
+                self.write_profiles_file(ids, Some(password));
+                Ok(())
+            }
+            AfterUnlock::Import => self.finish_import(),
         };
         if let Err(error) = done {
             self.profile_error = Some(error);

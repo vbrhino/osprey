@@ -548,6 +548,7 @@ impl App {
                 }
             }
             TreeAction::Delete(id) => self.deleting = Some(id),
+            TreeAction::Export(ids) => self.open_export(ids),
             TreeAction::Tree { profile_id, ask } => match ask {
                 TreeAsk::Objects(action) => self.apply_explorer_action(profile_id, action),
                 TreeAsk::Keys(KeyTreeAction::Send(command)) => self.send_kv(profile_id, command),
