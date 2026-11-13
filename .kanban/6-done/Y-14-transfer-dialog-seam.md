@@ -5,10 +5,10 @@ type: build
 complexity: mechanical
 depends_on: []
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -26,8 +26,8 @@ As the maintainer, I want the transfer tests to be independent, so that a parall
 
 ## Acceptance criteria
 
-- [ ] `cargo test --lib -- --include-ignored tests::transfer` with live SQL env passes 5 times in a row in parallel (default threads)
-- [ ] no `static` path slot remains in src/ui/app/tests/transfer.rs
+- [x] `cargo test --lib -- --include-ignored tests::transfer` with live SQL env passes 5 times in a row in parallel (default threads)
+- [x] no `static` path slot remains in src/ui/app/tests/transfer.rs
 
 ## Artifacts
 
@@ -42,3 +42,4 @@ As the maintainer, I want the transfer tests to be independent, so that a parall
 - 2026-11-13 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-13 18:18 kanban-flow: implement on sonnet
 - 2026-11-13 18:20 kanban-flow: facets accept after 1 round(s) on sonnet; merged; functional review: overseer
+- 2026-11-13 18:25 overseer: functional accept — functional accept: closure dialog seam per App, statics gone; transfer tests 5x green in parallel. → 6-done
