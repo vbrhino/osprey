@@ -42,6 +42,14 @@ const API_KEY_AUTH: &str = "API key";
 /// The Redis choice of a password, with an optional ACL user.
 const PASSWORD_AUTH: &str = "Password";
 
+/// What the TLS box does, on hover.
+const TLS_HOVER: &str =
+    "Encrypt the connection with TLS. Leave it off for a server that speaks plain text.";
+
+/// What the trust box does, on hover.
+const TRUST_HOVER: &str =
+    "Accept any certificate the server presents, without checking who signed it.";
+
 /// The colour of a test that connected.
 const POSITIVE: egui::Color32 = egui::Color32::from_rgb(0x4c, 0xaf, 0x50);
 
@@ -101,6 +109,8 @@ pub struct ProfileForm {
     api_key: bool,
     /// Whether the user picked the authentication themselves, which a pasted address stops guessing.
     auth_picked: bool,
+    /// Whether the user ticked or cleared the TLS box themselves, which the kind and address stop guessing.
+    encrypt_touched: bool,
     /// Why the last Save was refused.
     error: Option<String>,
     /// How the connection test stands.
@@ -120,6 +130,7 @@ impl ProfileForm {
             database,
             api_key,
             auth_picked: false,
+            encrypt_touched: false,
             error: None,
             test: Test::Idle,
             test_wanted: None,
@@ -211,6 +222,7 @@ impl ProfileForm {
                 if self.profile.kind != previous {
                     self.profile.cfg.port =
                         switched_port(self.profile.cfg.port, previous, self.profile.kind);
+                    self.follow_default_encrypt();
                 }
                 ui.end_row();
 
@@ -239,6 +251,7 @@ impl ProfileForm {
                 );
                 if host.changed() {
                     self.guess_auth_from_host();
+                    self.follow_default_encrypt();
                 }
                 ui.end_row();
 
@@ -288,11 +301,21 @@ impl ProfileForm {
                 ui.checkbox(&mut self.profile.cfg.read_only, "Read only");
                 ui.end_row();
 
-                ui.checkbox(&mut self.profile.cfg.trust_cert, "Trust server certificate");
+                let tls = ui
+                    .checkbox(&mut self.profile.cfg.encrypt, labels.tls)
+                    .on_hover_text(TLS_HOVER);
+                if tls.changed() {
+                    self.encrypt_touched = true;
+                }
                 ui.end_row();
 
-                ui.checkbox(&mut self.profile.cfg.encrypt, "Encrypt connection");
-                ui.end_row();
+                if !self.profile.cfg.encrypt {
+                    self.profile.cfg.trust_cert = false;
+                } else {
+                    ui.checkbox(&mut self.profile.cfg.trust_cert, "Trust server certificate")
+                        .on_hover_text(TRUST_HOVER);
+                    ui.end_row();
+                }
 
                 ui.checkbox(&mut self.profile.ai_local_only, "AI: local providers only");
                 ui.end_row();
@@ -451,6 +474,13 @@ impl ProfileForm {
         };
     }
 
+    /// Sets the TLS box to the kind's default while a new profile's box is untouched.
+    fn follow_default_encrypt(&mut self) {
+        if self.profile.id.is_none() && !self.encrypt_touched {
+            self.profile.cfg.encrypt = default_encrypt(self.profile.kind, &self.profile.cfg.host);
+        }
+    }
+
     /// The authentication choice of an Elasticsearch or Redis profile; picking None drops the
     /// user and password the form held.
     fn draw_auth_choice(&mut self, ui: &mut egui::Ui) {
@@ -494,6 +524,8 @@ struct FieldLabels {
     database_hint: &'static str,
     /// The user field's label.
     user: &'static str,
+    /// The TLS checkbox's label.
+    tls: &'static str,
 }
 
 impl FieldLabels {
@@ -505,20 +537,36 @@ impl FieldLabels {
                 database: "Database",
                 database_hint: "the login's default",
                 user: "User",
+                tls: "Encrypt connection (TLS)",
             },
             Kind::Redis => Self {
                 host: "Host",
                 database: "Database index",
                 database_hint: "0",
                 user: "User (ACL, optional)",
+                tls: "TLS",
             },
             Kind::Elastic => Self {
                 host: "Host or URL",
                 database: "Default index (optional)",
                 database_hint: "no default",
                 user: "User",
+                tls: "TLS",
             },
         }
+    }
+}
+
+/// Whether a new profile of `kind` at `host` starts with TLS on: SQL Server always, Elasticsearch
+/// when the address says `https://`, Redis never.
+fn default_encrypt(kind: Kind, host: &str) -> bool {
+    match kind {
+        Kind::Mssql => true,
+        Kind::Redis => false,
+        Kind::Elastic => host
+            .trim_start()
+            .get(..8)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://")),
     }
 }
 
@@ -1107,7 +1155,7 @@ mod tests {
             "Database index",
             "User (ACL, optional)",
             "Trust server certificate",
-            "Encrypt connection",
+            "TLS",
         ] {
             assert!(drawn.contains(&label), "{label} is missing");
         }

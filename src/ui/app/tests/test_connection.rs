@@ -241,7 +241,7 @@ fn editing_a_field_clears_the_shown_result() {
     harness.get_by_label("Test connection").click();
     assert!(shows_in_time(&mut harness, "Connected:"));
 
-    harness.get_by_label("Trust server certificate").click();
+    harness.get_by_label("TLS").click();
     harness.run_steps(2);
 
     assert!(harness.query_by_label_contains("Connected:").is_none());
