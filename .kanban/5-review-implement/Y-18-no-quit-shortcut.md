@@ -40,3 +40,4 @@ As a user on a mis-mapped keyboard, I want no key chord to quit Osprey, so that 
 - 2026-11-13 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-13 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-13 19:08 kanban-flow: implement on sonnet
+- 2026-11-13 19:12 kanban-flow: facets accept after 1 round(s) on sonnet; merged; functional review: overseer
