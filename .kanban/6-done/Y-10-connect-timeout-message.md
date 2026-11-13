@@ -5,10 +5,10 @@ type: build
 complexity: mechanical
 depends_on: []
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -28,9 +28,9 @@ As a user whose connection gets no answer, I want to be told it timed out and wh
 
 ## Acceptance criteria
 
-- [ ] test: a Redis server that accepts TCP and never answers (local listener) gives the No answer message naming host, port and TLS off, not 'os error'
-- [ ] test: Test connection and opening the connection show the same text for that server
-- [ ] test: a refused login still shows the server's error text
+- [x] test: a Redis server that accepts TCP and never answers (local listener) gives the No answer message naming host, port and TLS off, not 'os error'
+- [x] test: Test connection and opening the connection show the same text for that server
+- [x] test: a refused login still shows the server's error text
 
 ## Artifacts
 
@@ -54,3 +54,4 @@ As a user whose connection gets no answer, I want to be told it timed out and wh
 - 2026-11-13 overseer: agent start timed out (Mac load 260 from leaked ce-devbox-hub test shells, now fixed); back to 3-review-plan.
 - 2026-11-13 17:45 kanban-flow: implement on sonnet
 - 2026-11-13 17:51 kanban-flow: STOPPED for the overseer: verify red after merge
+- 2026-11-13 18:25 overseer: functional accept — functional accept: timeouts read 'No answer from <host>:<port> within <n> s' with the TLS hint for Redis; same mapping for SQL/ES; tests green. → 6-done
