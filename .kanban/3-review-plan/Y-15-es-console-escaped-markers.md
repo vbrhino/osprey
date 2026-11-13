@@ -1,0 +1,44 @@
+---
+id: Y-15
+title: ES console shows highlight tags escaped, not as raw private-use chars
+type: build
+complexity: mechanical
+depends_on: []
+reviews:
+  architecture: pending
+  code-guidelines: pending
+  functional: pending
+  test-coverage: pending
+---
+
+## Story
+
+As a user searching an index, I want the request in the console to be readable, so that no tofu boxes show.
+
+## Scope
+
+- console text escapes the highlight tags
+- detection of marks still works
+
+## Out of scope
+
+- match column layout
+- which documents match
+
+## Acceptance criteria
+
+- [ ] UAT `finding_paid_orders_of_one_customer_without_a_query` passes (live ES)
+- [ ] test: the console text of a search contains `\\ue000` and no raw U+E000/U+E001
+- [ ] live ES: the match column still shows the marked range for a keyword field (existing Y-13 test stays green)
+
+## Artifacts
+
+- brief (= plan): `.kanban/briefs/Y-15.md`
+- design: `.kanban/architecture.md`
+- reports: `.kanban/reports/Y-15-*.md`
+
+## Log
+
+- 2026-11-13 `1-requirement` — functional review Y-13 2026-11-13: raw U+E000/U+E001 in the console text (UAT panics on missing glyph).
+- 2026-11-13 `2-plan` — brief written by the overseer (plan = brief).
+- 2026-11-13 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
