@@ -49,3 +49,4 @@ As a user with several PCs, I want to export my connection profiles and import t
 - 2026-11-13 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-13 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-13 17:20 kanban-flow: implement on opus
+- 2026-11-13 17:24 kanban-flow: STOPPED for the overseer: implement ended rc=1 (no report)
