@@ -1,5 +1,7 @@
 use egui_kittest::kittest::Queryable;
 
+use super::es::{es_profile, open_es};
+use super::redis::{answer_first_scan, open_redis, redis_profile};
 use super::*;
 use crate::ui::password_prompt::PasswordPrompt;
 
@@ -36,13 +38,18 @@ fn ctrl_a(harness: &mut Window) {
     harness.run_steps(2);
 }
 
+/// The window still draws its menu bar after the keys: the frames ran and the app did not unwind.
+fn still_drawing(harness: &Window) {
+    assert!(harness.query_by_label("File").is_some());
+}
+
 // Ctrl+A closed the app of the owner: with no widget focused it must do nothing at all.
 #[test]
 fn ctrl_a_with_nothing_focused_leaves_the_app_running() {
     let (app, _sent, _events) = app_on_test_channels();
     let mut harness = window(app);
     ctrl_a(&mut harness);
-    assert!(harness.state().tabs.saved().len() == 1);
+    still_drawing(&harness);
 }
 
 // Ctrl+A in the SQL editor selects its text: a panic in the editor's own key handling would
@@ -50,12 +57,15 @@ fn ctrl_a_with_nothing_focused_leaves_the_app_running() {
 #[test]
 fn ctrl_a_in_the_sql_editor_leaves_the_app_running() {
     let (mut app, _sent, _events) = app_on_test_channels();
-    app.tabs.active().editor.set_text("SELECT 1\nFROM t");
+    app.tabs
+        .active()
+        .editor
+        .set_text("SELECT 1\nFROM t".to_owned());
     let mut harness = window(app);
     harness.get_by_role(egui::Role::MultilineTextInput).click();
     harness.run_steps(2);
     ctrl_a(&mut harness);
-    assert!(harness.state().tabs.saved().len() == 1);
+    still_drawing(&harness);
 }
 
 // Ctrl+A in the filter bar's value box of a table tab.
@@ -71,10 +81,14 @@ fn ctrl_a_in_the_filter_bar_leaves_the_app_running() {
     tab.sets.push(Arc::new(chunk(3, 20, "value")));
     tab.source = crate::ui::tabs::TabSource::Table(table);
     let mut harness = window(app);
-    harness.get_by_role(egui::Role::TextInput).click();
+    harness
+        .get_all_by_role(egui::Role::TextInput)
+        .last()
+        .expect("a value box")
+        .click();
     harness.run_steps(2);
     ctrl_a(&mut harness);
-    assert!(harness.state().tabs.saved().len() == 1);
+    still_drawing(&harness);
 }
 
 // Ctrl+A over a grid with a selected cell.
@@ -83,10 +97,14 @@ fn ctrl_a_on_a_selected_grid_cell_leaves_the_app_running() {
     let (mut app, _sent, _events) = app_on_test_channels();
     app.tabs.active().sets.push(Arc::new(chunk(3, 20, "value")));
     let mut harness = window(app);
-    harness.get_by_label("value").click();
+    harness
+        .get_all_by_label("value")
+        .next()
+        .expect("a cell")
+        .click();
     harness.run_steps(2);
     ctrl_a(&mut harness);
-    assert!(harness.state().tabs.saved().len() == 1);
+    still_drawing(&harness);
 }
 
 // Ctrl+A over the index tree of an Elasticsearch connection, with a node focused.
@@ -95,10 +113,12 @@ fn ctrl_a_in_the_index_tree_leaves_the_app_running() {
     let (mut app, workers) = app_on_es_workers();
     let (_sent, _events, _cancel) = open_es(&mut app, &workers, es_profile(31, true));
     let mut harness = window(app);
-    harness.get_by_label("es").click();
+    harness.get_by_label("\u{e24a} (no folder)").click();
+    harness.run_steps(2);
+    harness.get_by_label("search").click();
     harness.run_steps(2);
     ctrl_a(&mut harness);
-    assert!(harness.state().tabs.saved().len() == 1);
+    still_drawing(&harness);
 }
 
 // Ctrl+A over the key tree of a Redis connection, with a key focused.
@@ -111,7 +131,7 @@ fn ctrl_a_in_the_key_tree_leaves_the_app_running() {
     harness.get_by_label("config").click();
     harness.run_steps(2);
     ctrl_a(&mut harness);
-    assert!(harness.state().tabs.saved().len() == 1);
+    still_drawing(&harness);
 }
 
 // Ctrl+A in the password prompt's field.
