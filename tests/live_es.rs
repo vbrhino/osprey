@@ -218,7 +218,7 @@ fn a_profile_without_credentials_lists_indices_or_is_refused_as_unauthenticated(
         Event::ConnectFailed { message } => {
             let lowered = message.to_lowercase();
             assert!(
-                lowered.contains("401") || lowered.contains("authenticate"),
+                lowered.contains("401") || lowered.contains("authentication"),
                 "{message}"
             );
             assert!(!lowered.contains("keychain"), "{message}");
