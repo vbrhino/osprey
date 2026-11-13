@@ -14,7 +14,7 @@ use ureq::Agent;
 use ureq::http::{self, Response};
 use ureq::tls::TlsConfig;
 
-use crate::conn::config::DbKey;
+use crate::conn::config::{ConnConfig, DbKey};
 use crate::engine::event::Event;
 use crate::engine::event::Item;
 use crate::engine::health::Health;
@@ -191,20 +191,46 @@ fn agent(config: &EsConfig) -> Agent {
         .new_agent()
 }
 
+/// Asks the cluster these settings reach for `GET /` once and returns its product, version and
+/// cluster name; it runs nothing else.
+pub(crate) fn test_connect(cfg: &ConnConfig) -> Result<String, String> {
+    let config = EsConfig::from_conn(cfg);
+    let open = Cluster {
+        agent: agent(&config),
+        config,
+    };
+    let body = root(&open)?;
+    let server = version_text(&body);
+    Ok(match body["cluster_name"].as_str() {
+        Some(name) if !name.is_empty() => format!("{server}, cluster {name}"),
+        _ => server,
+    })
+}
+
+/// The body of `GET /`, the request that tells a wrong password or a wrong address from a cluster
+/// that answers.
+fn root(open: &Cluster) -> Result<Value, String> {
+    let answer = send(open, http::Method::GET, "/", None)?;
+    success_json(&answer)
+}
+
 /// `Elasticsearch <version>` (or `OpenSearch <version>`) from `GET /`, the request that tells a wrong
 /// password or a wrong address from a cluster that answers.
 fn server_version(open: &Cluster) -> Result<String, String> {
-    let answer = send(open, http::Method::GET, "/", None)?;
-    let body = success_json(&answer)?;
+    Ok(version_text(&root(open)?))
+}
+
+/// `Elasticsearch <version>` (or `OpenSearch <version>`) from the body of `GET /`.
+fn version_text(body: &Value) -> String {
     let version = &body["version"];
     let product = match version["distribution"].as_str() {
         Some("opensearch") => "OpenSearch",
         _ => "Elasticsearch",
     };
-    Ok(match version["number"].as_str() {
+    match version["number"].as_str() {
         Some(number) => format!("{product} {number}"),
         None => product.to_owned(),
-    })
+    }
 }
 
 /// Runs every request of one script, each response shaped into its result sets, and reports how the

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use redis::{ConnectionLike, ErrorKind, RedisError, Value};
 
-use crate::conn::config::DbKey;
+use crate::conn::config::{ConnConfig, DbKey};
 use crate::engine::event::Event;
 use crate::engine::event::Item;
 use crate::engine::{Handle, Uplink};
@@ -373,6 +373,17 @@ fn handle(cmd: KvCommand, slot: &mut Slot, uplink: Uplink<'_>) -> bool {
         }
         KvCommand::Shutdown => false,
     }
+}
+
+/// Opens one short-lived connection with these settings, pings it and returns the server's version;
+/// it runs nothing else and closes the connection again.
+pub(crate) fn test_connect(cfg: &ConnConfig) -> Result<String, String> {
+    let config = KvConfig::from_conn(cfg)?;
+    let (mut con, server) = connect(&config)?;
+    redis::cmd("PING")
+        .query::<String>(&mut con)
+        .map_err(|error| error_text(&error))?;
+    Ok(server)
 }
 
 /// Opens a connection with these settings and reads the server's version from it; the message of a

@@ -952,6 +952,22 @@ fn text_of(row: &Row, at: usize) -> Result<String, String> {
         .ok_or_else(|| format!("the context query returned no name for column {at}"))
 }
 
+/// Opens one short-lived connection with these settings, within the connect budget, and returns the
+/// server's version line; it runs nothing else and closes the connection again.
+pub(crate) fn test_connect(cfg: &ConnConfig) -> Result<String, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())?;
+    runtime.block_on(async {
+        match timeout(CONNECT_TIMEOUT, connect(cfg)).await {
+            Ok(Ok((_client, server))) => Ok(server),
+            Ok(Err(error)) => Err(error.to_string()),
+            Err(_) => Err(CONNECT_TIMED_OUT.to_owned()),
+        }
+    })
+}
+
 /// Opens a connection with these settings and reads the server's version line from it.
 pub(super) async fn connect(
     cfg: &ConnConfig,
