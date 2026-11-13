@@ -1,0 +1,47 @@
+---
+id: Y-11
+title: Password prompt: save the password in the chosen store
+type: build
+complexity: standard
+depends_on: []
+reviews:
+  architecture: pending
+  code-guidelines: pending
+  functional: pending
+  test-coverage: pending
+---
+
+## Story
+
+As a user whose profiles have no stored password, I want to save a typed password from the prompt, so that each connection asks only once.
+
+## Scope
+
+- Save in <store> checkbox in the prompt
+- write after a successful connect only
+- locked vault unlocked once per session
+
+## Out of scope
+
+- store choice dialog
+- vault format
+
+## Acceptance criteria
+
+- [ ] kittest: vault store, profile without stored password: type password with Save checked, connect succeeds (live SQL), close and reopen the connection: no prompt; the vault holds the password
+- [ ] kittest: a failed connect with Save checked writes nothing to the store
+- [ ] kittest: with Save unchecked the password is kept for the session only (reopen: no prompt; new App with the same vault: prompt)
+- [ ] kittest: store 'This session only' shows no checkbox
+- [ ] kittest: opening three profiles in a row after one vault unlock never shows the unlock modal again
+
+## Artifacts
+
+- brief (= plan): `.kanban/briefs/Y-11.md`
+- design: `.kanban/architecture.md`
+- reports: `.kanban/reports/Y-11-*.md`
+
+## Log
+
+- 2026-11-13 `1-requirement` — owner feedback 2026-11-13 (WSL): a password is asked every time the connection is switched.
+- 2026-11-13 `2-plan` — brief written by the overseer (plan = brief).
+- 2026-11-13 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
