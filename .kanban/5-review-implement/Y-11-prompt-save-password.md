@@ -48,3 +48,4 @@ As a user whose profiles have no stored password, I want to save a typed passwor
 - 2026-11-13 13:43 kanban-flow: implement on sonnet
 - 2026-11-13 overseer: flow crashed reading a missing review report after round 1 (rework code-guidelines, test-coverage); implementation committed on kanban/Y-11, back to 3-review-plan for a rerun.
 - 2026-11-13 16:29 kanban-flow: implement on sonnet
+- 2026-11-13 16:41 kanban-flow: STOPPED for the overseer: verify red after merge
