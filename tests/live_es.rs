@@ -565,3 +565,76 @@ fn test_connection_shows_the_version_and_the_cluster() {
     assert!(line.starts_with("Connected: Elasticsearch "), "{line}");
     assert!(line.contains(", cluster "), "{line}");
 }
+
+/// The hits set of searching `index` for `text` through the index tab's request.
+fn searched(worker: &EsHandle, index: &str, text: &str) -> osprey::model::result::ResultSet {
+    let mut query = osprey::es::index_query::IndexQuery::new(index);
+    query.search = text.to_owned();
+    let script = query
+        .console(&std::collections::BTreeMap::new())
+        .expect("a search request");
+    let events = run(worker, &script, false);
+    match events.into_iter().find(|e| matches!(e, Event::Rows { .. })) {
+        Some(Event::Rows { rows, .. }) => rows,
+        other => panic!("no rows: {other:?}"),
+    }
+}
+
+/// The first line of the `match` cell of row 0, markers taken out.
+fn first_match(rows: &osprey::model::result::ResultSet) -> String {
+    assert_eq!(rows.columns()[0].name, "match");
+    let cell = rows.cell(0, 0).expect("the hit has a match");
+    cell.lines()
+        .next()
+        .unwrap_or_default()
+        .replace(['\u{1}', '\u{2}'], "")
+}
+
+// A hit that matched only in a field the grid has no column for must still say which field matched.
+#[test]
+#[ignore]
+fn a_match_in_a_field_without_a_column_is_named() {
+    let Some(config) = live_server() else { return };
+    let index = TestIndex::new(&config, "match-hidden", &[]);
+    index.call(http::Method::DELETE, "", None);
+    let status = index.call(
+        http::Method::PUT,
+        "",
+        Some(
+            r#"{"settings":{"number_of_replicas":0},"mappings":{"_source":{"excludes":["secret"]},
+                "properties":{"name":{"type":"keyword"},"secret":{"type":"text","store":true}}}}"#,
+        ),
+    );
+    assert_eq!(status, 200);
+    let status = index.call(
+        http::Method::POST,
+        "/_doc?refresh=true",
+        Some(r#"{"name":"alpha","secret":"the walrus hides here"}"#),
+    );
+    assert_eq!(status, 201);
+    let (worker, _) = connected(&config);
+
+    let rows = searched(&worker, &index.name, "walrus");
+    assert_eq!(rows.row_count(), 1);
+    assert!(rows.columns().iter().all(|column| column.name != "secret"));
+    assert_eq!(first_match(&rows), "secret: the walrus hides here");
+}
+
+// A term after the first line of a value is cut from the cell; the match fragment must show it.
+#[test]
+#[ignore]
+fn a_match_after_the_first_line_shows_in_the_fragment() {
+    let Some(config) = live_server() else { return };
+    let index = TestIndex::new(
+        &config,
+        "match-lines",
+        &[r#"{"name":"alpha","customer":{"city":"first line\nsecond line names zebra"}}"#],
+    );
+    let (worker, _) = connected(&config);
+
+    let rows = searched(&worker, &index.name, "zebra");
+    assert_eq!(rows.row_count(), 1);
+    let line = first_match(&rows);
+    assert!(line.starts_with("customer.city: "), "{line}");
+    assert!(line.contains("zebra"), "{line}");
+}
