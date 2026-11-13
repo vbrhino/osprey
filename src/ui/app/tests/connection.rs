@@ -971,8 +971,11 @@ fn a_connected_link_whose_thread_ended_says_so_without_a_running_query() {
 }
 
 /// An app whose keychain refuses profile `id`, so connecting to it opens the password prompt, in a
-/// window showing that prompt.
-fn prompted(id: i64) -> (egui_kittest::Harness<'static, App>, Workers) {
+/// window showing that prompt; `setup` runs on the app before the prompt opens.
+fn prompted_after(
+    id: i64,
+    setup: impl FnOnce(&mut App, &Workers),
+) -> (egui_kittest::Harness<'static, App>, Workers) {
     let (mut app, workers) = app_on_test_workers();
     BROKEN
         .lock()
@@ -982,6 +985,7 @@ fn prompted(id: i64) -> (egui_kittest::Harness<'static, App>, Workers) {
         &mut app,
         &profile(Some(id), "clients", "example", Environment::Test, true),
     );
+    setup(&mut app, &workers);
     app.apply_tree_action(TreeAction::Connect(id));
     let mut harness = egui_kittest::Harness::builder()
         .with_size(egui::vec2(1200.0, 800.0))
@@ -990,6 +994,11 @@ fn prompted(id: i64) -> (egui_kittest::Harness<'static, App>, Workers) {
         .build_eframe(|_| app);
     harness.run_steps(3);
     (harness, workers)
+}
+
+/// [`prompted_after`] with nothing set up.
+fn prompted(id: i64) -> (egui_kittest::Harness<'static, App>, Workers) {
+    prompted_after(id, |_, _| {})
 }
 
 /// The password the worker of the last connect was asked to open with.
@@ -1036,64 +1045,102 @@ fn clicking_connect_in_the_password_prompt_connects_even_with_an_empty_password(
     assert!(harness.state().password_prompt.is_none());
 }
 
-// Cancel and Esc are the two ways out: either one that connects anyway, or keeps the prompt, traps
+// Cancel is a way out: one that connects anyway, keeps a typed password or keeps the prompt traps
 // the user.
 #[test]
-fn cancel_and_esc_close_the_password_prompt_without_connecting() {
+fn cancel_closes_the_password_prompt_without_connecting() {
     let (mut harness, workers) = prompted(8103);
     harness.event(egui::Event::Text("secret".to_owned()));
     harness.run_steps(2);
+
     harness
         .get_by_label(crate::ui::password_prompt::CANCEL)
         .click();
     harness.run_steps(3);
-    assert!(harness.state().password_prompt.is_none());
-    assert!(connected_with(&workers).is_none());
 
-    let (mut harness, workers) = prompted(8104);
-    harness.key_press(egui::Key::Escape);
-    harness.run_steps(3);
     assert!(harness.state().password_prompt.is_none());
-    assert!(connected_with(&workers).is_none());
     assert!(harness.state().session_passwords.is_empty());
+    assert!(connected_with(&workers).is_none());
 }
 
-// The key that answers the prompt must not also reach the editor behind it: Ctrl+Enter there runs
-// the user's query on another connection while they are typing a password.
+// Esc is the other way out and must behave as Cancel does.
 #[test]
-fn keys_in_the_password_prompt_do_not_run_the_editor_behind_it() {
-    let (mut app, workers) = app_on_test_workers();
-    BROKEN
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .push(8105);
-    save_profile(
-        &mut app,
-        &profile(Some(8105), "clients", "locked", Environment::Test, true),
-    );
-    let (sent, _events) = open_connection(
-        &mut app,
-        &workers,
-        profile(Some(8106), "clients", "open", Environment::Test, true),
-    );
-    app.tabs.active().profile_id = Some(8106);
-    app.tabs.active().editor.set_text("SELECT 1".to_owned());
-    app.apply_tree_action(TreeAction::Connect(8105));
-    let mut harness = egui_kittest::Harness::builder()
-        .with_size(egui::vec2(1200.0, 800.0))
-        .with_accessibility_check(false)
-        .with_context_setup(theme::install)
-        .build_eframe(|_| app);
+fn esc_closes_the_password_prompt_without_connecting() {
+    let (mut harness, workers) = prompted(8104);
+    harness.event(egui::Event::Text("secret".to_owned()));
+    harness.run_steps(2);
+
+    harness.key_press(egui::Key::Escape);
     harness.run_steps(3);
 
+    assert!(harness.state().password_prompt.is_none());
+    assert!(harness.state().session_passwords.is_empty());
+    assert!(connected_with(&workers).is_none());
+}
+
+// The keys of the prompt must not also reach the editor behind it: Ctrl+Enter there runs the
+// user's query on another connection.
+#[test]
+fn ctrl_enter_in_the_password_prompt_does_not_run_the_editor_behind_it() {
+    let mut open = None;
+    let (mut harness, _workers) = prompted_after(8105, |app, workers| {
+        open = Some(open_connection(
+            app,
+            workers,
+            profile(Some(8106), "clients", "open", Environment::Test, true),
+        ));
+        app.tabs.active().profile_id = Some(8106);
+        app.tabs.active().editor.set_text("SELECT 1".to_owned());
+    });
+    let (sent, _events) = open.expect("the other connection is open");
+
+    let before = harness.state_mut().tabs.active().editor.text.clone();
     harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
     harness.run_steps(3);
 
-    let got = sent
+    let ran = sent
         .try_iter()
-        .filter(|c| matches!(c, Command::Execute { .. }))
+        .filter(|command| matches!(command, Command::Execute { .. }))
         .count();
-    assert_eq!(got, 0, "nothing was run");
+    assert_eq!(ran, 0, "nothing was run");
+    assert_eq!(harness.state_mut().tabs.active().editor.text, before);
+}
+
+// A guard that swallows keys for good, or never hands them back, breaks every shortcut or the
+// modal itself: keys pass with no modal open, and come back to the modal when one is.
+#[test]
+fn keys_are_held_only_while_a_modal_is_open_and_handed_back() {
+    let ctx = egui::Context::default();
+    let enter = || {
+        vec![egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]
+    };
+    let seen = |ctx: &egui::Context, events: Vec<egui::Event>| {
+        let mut during = 0;
+        let mut after = 0;
+        let output = ctx.run_ui(window_input(events), |ui| {
+            let held = hold_keys_for_modal(ui.ctx());
+            during = ui.input(|input| input.num_presses(egui::Key::Enter));
+            release_keys(ui.ctx(), held);
+            after = ui.input(|input| input.num_presses(egui::Key::Enter));
+        });
+        output.drop_without_applying_deltas();
+        (during, after)
+    };
+
+    assert_eq!(seen(&ctx, enter()), (1, 1), "no modal: the key passes");
+
+    let output = ctx.run_ui(window_input(Vec::new()), |ui| {
+        egui::Modal::new(egui::Id::unique("held")).show(ui.ctx(), |ui| ui.label("open"));
+    });
+    output.drop_without_applying_deltas();
+
+    assert_eq!(seen(&ctx, enter()), (0, 1), "a modal: held, then returned");
 }
 
 // A wrong password kept for the session is sent again by every reconnect and never asked for

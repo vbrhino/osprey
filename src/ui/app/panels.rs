@@ -23,7 +23,8 @@ use super::{byte_at, cached_objects, editor_caret, named};
 pub(super) const HISTORY_LIMIT: usize = 500;
 
 /// Takes the key presses out of this frame's input while a modal is open, so the panels behind it
-/// read none; [`release_keys`] hands them back to the modal.
+/// read none; [`release_keys`] hands them back to the modal. A modal is known one frame after it
+/// opens, so the key that opened it is not held.
 pub(super) fn hold_keys_for_modal(ctx: &egui::Context) -> Vec<egui::Event> {
     if ctx.memory(|memory| memory.top_modal_layer().is_none()) {
         return Vec::new();

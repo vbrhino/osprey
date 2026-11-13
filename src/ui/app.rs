@@ -43,6 +43,7 @@ use crate::ui::settings::Settings;
 use crate::ui::tabs::{Tab, TabMessage, Tabs};
 use crate::ui::theme;
 
+use panels::{hold_keys_for_modal, release_keys};
 use view::{CONNECTIONS_PANEL, SIDE_PANEL};
 
 /// How long the app waits between two looks at the open tabs.
@@ -900,7 +901,6 @@ mod index_details;
 mod kill;
 mod messages;
 mod panels;
-use panels::{hold_keys_for_modal, release_keys};
 mod params;
 mod passwords;
 mod paused;

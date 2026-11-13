@@ -59,23 +59,18 @@ impl PasswordPrompt {
             if !field.has_focus() && !enter {
                 field.request_focus();
             }
-            let mut answer = enter.then_some(PromptAction::Connect(String::new()));
+            let mut connect = enter;
+            let mut cancel = false;
             ui.horizontal(|ui| {
-                if ui.button(CONNECT).clicked() {
-                    answer = Some(PromptAction::Connect(String::new()));
-                }
-                if ui.button(CANCEL).clicked() {
-                    answer = Some(PromptAction::Cancel);
-                }
+                connect |= ui.button(CONNECT).clicked();
+                cancel = ui.button(CANCEL).clicked();
             });
-            answer
+            (connect, cancel)
         });
         match modal.inner {
-            Some(PromptAction::Connect(_)) => {
-                Some(PromptAction::Connect(std::mem::take(&mut self.input)))
-            }
-            Some(PromptAction::Cancel) => Some(PromptAction::Cancel),
-            None => modal.should_close().then_some(PromptAction::Cancel),
+            (true, _) => Some(PromptAction::Connect(std::mem::take(&mut self.input))),
+            (false, true) => Some(PromptAction::Cancel),
+            (false, false) => modal.should_close().then_some(PromptAction::Cancel),
         }
     }
 }
