@@ -404,8 +404,14 @@ pub(crate) mod tests {
 
         let opened = Vault::unlock(&dir.vault(), "master-a").expect("unlock with A");
         let entries = opened.entries().expect("entries");
-        assert_eq!(entries.0.get("profile-1").map(String::as_str), Some("secret"));
-        assert_eq!(entries.0.get("profile-2").map(String::as_str), Some("other"));
+        assert_eq!(
+            entries.0.get("profile-1").map(String::as_str),
+            Some("secret")
+        );
+        assert_eq!(
+            entries.0.get("profile-2").map(String::as_str),
+            Some("other")
+        );
 
         let refused = Vault::unlock(&dir.vault(), "master-b").expect_err("B is refused");
         assert_eq!(refused, VaultError::WrongMasterPassword);
@@ -421,7 +427,9 @@ pub(crate) mod tests {
         let vault = Vault::create(&dir.vault(), "master-a", CHEAP).expect("create");
         vault.store(&[pair("profile-1", "secret")]).expect("store");
         let first = fs::read(dir.vault()).expect("first");
-        vault.store(&[pair("profile-1", "secret")]).expect("store again");
+        vault
+            .store(&[pair("profile-1", "secret")])
+            .expect("store again");
         let second = fs::read(dir.vault()).expect("second");
 
         assert_eq!(first[..HEADER_LEN], second[..HEADER_LEN]);
@@ -468,7 +476,10 @@ pub(crate) mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = TempDir::new("mode");
         Vault::create(&dir.vault(), "master-a", CHEAP).expect("create");
-        let mode = fs::metadata(dir.vault()).expect("meta").permissions().mode();
+        let mode = fs::metadata(dir.vault())
+            .expect("meta")
+            .permissions()
+            .mode();
         assert_eq!(mode & 0o777, 0o600);
     }
 
@@ -524,6 +535,9 @@ pub(crate) mod tests {
         assert!(shown.contains("profile-1"), "{shown}");
         assert!(!shown.contains("secret"), "{shown}");
         assert!(!shown.contains("master-a"), "{shown}");
-        assert!(!shown.contains(&key_bytes[1..key_bytes.len() - 1]), "{shown}");
+        assert!(
+            !shown.contains(&key_bytes[1..key_bytes.len() - 1]),
+            "{shown}"
+        );
     }
 }

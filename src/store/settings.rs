@@ -242,7 +242,9 @@ mod tests {
         assert_eq!(store.secret_store().expect("unset"), None);
 
         store.set_secret_store(SecretStore::Vault).expect("vault");
-        store.set_secret_store(SecretStore::Session).expect("session");
+        store
+            .set_secret_store(SecretStore::Session)
+            .expect("session");
 
         assert_eq!(
             store.secret_store().expect("set"),

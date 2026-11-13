@@ -5,8 +5,11 @@ use crate::store::profiles::Profile;
 /// Names the modal so its state survives across frames.
 const MODAL: &str = "password-prompt";
 
-/// Tells the user why the app asks and that nothing is saved.
-const NOTE: &str = "Not stored: no keychain on this system";
+/// Tells the user why the app asks and that nothing is saved: the keychain failed.
+pub(crate) const NO_KEYCHAIN: &str = "Not stored: no keychain on this system";
+
+/// Tells the user why the app asks and that nothing is saved: passwords are kept for the session.
+pub(crate) const SESSION_ONLY: &str = "Kept in memory for this session only";
 
 /// What the user did with the prompt in this frame.
 pub(crate) enum PromptAction {
@@ -22,14 +25,17 @@ pub(crate) struct PasswordPrompt {
     pub(crate) profile: Profile,
     /// The password typed so far.
     input: String,
+    /// Why the app asks: [`NO_KEYCHAIN`] or [`SESSION_ONLY`].
+    note: &'static str,
 }
 
 impl PasswordPrompt {
-    /// A prompt for `profile` with nothing typed.
-    pub(crate) fn new(profile: Profile) -> Self {
+    /// A prompt for `profile` with nothing typed, saying `note` on why it asks.
+    pub(crate) fn new(profile: Profile, note: &'static str) -> Self {
         Self {
             profile,
             input: String::new(),
+            note,
         }
     }
 
@@ -37,7 +43,7 @@ impl PasswordPrompt {
     pub(crate) fn show(&mut self, ctx: &egui::Context) -> Option<PromptAction> {
         let modal = egui::Modal::new(egui::Id::unique(MODAL)).show(ctx, |ui| {
             ui.heading(format!("Password for {}", self.profile.name));
-            ui.label(NOTE);
+            ui.label(self.note);
             let field = ui.add(
                 egui::TextEdit::singleline(&mut self.input)
                     .password(true)

@@ -67,6 +67,19 @@ fn gone(deleted: keyring::Result<()>) -> Result<(), SecretError> {
     }
 }
 
+/// The keychain account of profile `profile_id`, also its key in the Osprey vault.
+pub(crate) fn profile_account(profile_id: i64) -> String {
+    account(profile_id)
+}
+
+/// Ok when this system has an OS keychain the app can use; why not otherwise.
+pub(crate) fn os_status() -> Result<(), SecretError> {
+    Entry::store_status()
+        .as_ref()
+        .map(|_| ())
+        .map_err(|error| SecretError(error.to_string()))
+}
+
 /// Stores `password` as the password of profile `profile_id`.
 pub fn set_password(profile_id: i64, password: &str) -> Result<(), SecretError> {
     Keychain
