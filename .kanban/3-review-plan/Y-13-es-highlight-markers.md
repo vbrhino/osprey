@@ -1,0 +1,45 @@
+---
+id: Y-13
+title: ES search match: markers that survive keyword fields
+type: build
+complexity: mechanical
+depends_on: []
+reviews:
+  architecture: pending
+  code-guidelines: pending
+  functional: pending
+  test-coverage: pending
+---
+
+## Story
+
+As a user searching an index, I want the match column filled for keyword fields too, so that I see where every hit matched.
+
+## Scope
+
+- private-use highlight markers
+- marks detection follows the constants
+- stray marker chars in data stripped
+
+## Out of scope
+
+- match column layout
+- which documents match
+
+## Acceptance criteria
+
+- [ ] live ES: searching a keyword field value (index with a keyword field `city` = `Gent`) gives a match cell `city: Gent` with `Gent` as the marked range
+- [ ] live ES: searching a text field word gives a marked range around exactly that word
+- [ ] test: a cell value containing U+E000 outside the match column shows without it
+
+## Artifacts
+
+- brief (= plan): `.kanban/briefs/Y-13.md`
+- design: `.kanban/architecture.md`
+- reports: `.kanban/reports/Y-13-*.md`
+
+## Log
+
+- 2026-11-13 `1-requirement` — functional review Y-08 2026-11-13: match column NULL for keyword fields (ES strips control-char highlight tags).
+- 2026-11-13 `2-plan` — brief written by the overseer (plan = brief).
+- 2026-11-13 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
