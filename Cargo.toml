@@ -14,7 +14,7 @@ tokio-util = { version = "0.7", features = ["compat"] }
 futures-util = "0.3"
 chrono = "0.4"
 thiserror = "2"
-eframe = { version = "=0.37.0", default-features = false, features = ["glow", "default_fonts", "wayland", "x11"] }
+eframe = { version = "=0.37.0", default-features = false, features = ["glow", "default_fonts", "clipboard", "wayland", "x11"] }
 egui = "=0.37.0"
 egui_extras = "=0.37.0"
 keyring = "=4.2.0"
