@@ -909,6 +909,7 @@ mod aggregate;
 mod ai;
 mod catalog;
 mod connection;
+mod ctrl_a;
 mod details;
 mod diag;
 mod env;
