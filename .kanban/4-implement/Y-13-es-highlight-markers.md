@@ -49,3 +49,4 @@ As a user searching an index, I want the match column filled for keyword fields 
 - 2026-11-13 17:24 kanban-flow: implement on sonnet
 - 2026-11-13 17:28 kanban-flow: STOPPED for the overseer: implement ended rc=1 (no report)
 - 2026-11-13 overseer: agent start timed out (Mac load 260 from leaked ce-devbox-hub test shells, now fixed); back to 3-review-plan.
+- 2026-11-13 18:12 kanban-flow: implement on sonnet
