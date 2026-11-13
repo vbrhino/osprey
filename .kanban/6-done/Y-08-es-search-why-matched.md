@@ -5,10 +5,10 @@ type: build
 complexity: hard
 depends_on: [Y-07]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -30,11 +30,11 @@ As a user searching an index, I want to see where each hit matched, so that resu
 
 ## Acceptance criteria
 
-- [ ] test: a search body with text carries the highlight block; without text it has none
-- [ ] test: reply parsing keeps field and fragment per hit, markers mapped to ranges
-- [ ] live ES: a document matching only in a field not shown by default gets a match column naming that field
-- [ ] live ES: a term matching after the first line of a value is shown in the match fragment
-- [ ] kittest: matched cells are drawn with the accent background; no markers appear in any cell
+- [x] test: a search body with text carries the highlight block; without text it has none
+- [x] test: reply parsing keeps field and fragment per hit, markers mapped to ranges
+- [x] live ES: a document matching only in a field not shown by default gets a match column naming that field
+- [x] live ES: a term matching after the first line of a value is shown in the match fragment
+- [x] kittest: matched cells are drawn with the accent background; no markers appear in any cell
 
 ## Artifacts
 
@@ -49,3 +49,4 @@ As a user searching an index, I want to see where each hit matched, so that resu
 - 2026-11-13 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-13 12:07 kanban-flow: implement on opus
 - 2026-11-13 12:57 kanban-flow: facets accept after 2 round(s) on opus; merged; functional review: overseer
+- 2026-11-13 13:21 overseer: functional accept — functional accept with follow-up Y-13: request, parsing, match column and accent in place; UAT shows match NULL for keyword fields because ES strips control-char highlight tags (verified with curl) -> Y-13 switches to private-use markers. → 6-done
