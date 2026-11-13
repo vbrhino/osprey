@@ -175,6 +175,8 @@ pub fn show_grid(
         "one width per column, otherwise cells land in the wrong column"
     );
     let row_height = ui.text_style_height(&egui::TextStyle::Body);
+    // a header button pads its text above and below: a row of one text line would clip it.
+    let header_height = row_height + 2.0 * ui.spacing().button_padding.y;
     // a grid cell is clicked to be selected and to open its menu, not to select its text: a
     // selectable label would take that click.
     ui.style_mut().interaction.selectable_labels = false;
@@ -271,7 +273,7 @@ pub fn show_grid(
 
         let mut header_rects = Vec::with_capacity(shown.len());
         table
-            .header(row_height, |mut header| {
+            .header(header_height, |mut header| {
                 header.col(|ui| {
                     ui.strong("#");
                 });
@@ -727,6 +729,8 @@ mod tests {
         asked: Option<GridAction>,
         copied: String,
         painted: Vec<(String, egui::Pos2)>,
+        /// The texts that reach beyond the clip rect they were painted in.
+        cut: Vec<String>,
         /// Where the vertical rules of the column edges were drawn, left to right.
         rules: Vec<f32>,
     }
@@ -779,6 +783,20 @@ mod tests {
                 _ => None,
             })
             .collect();
+        let cut = out
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text)
+                    if !clipped
+                        .clip_rect
+                        .contains_rect(clipped.shape.visual_bounding_rect()) =>
+                {
+                    Some(text.galley.text().to_owned())
+                }
+                _ => None,
+            })
+            .collect();
         let mut rules: Vec<f32> = out
             .shapes
             .iter()
@@ -805,6 +823,7 @@ mod tests {
             asked,
             copied,
             painted,
+            cut,
             rules,
         }
     }
@@ -1103,6 +1122,17 @@ mod tests {
             Some(GridAction::Sort(1)),
             "the whole header cell answers the click"
         );
+    }
+
+    // a header cell too low for its padded button cuts the column name at about 80% of its height.
+    #[test]
+    fn a_header_label_lies_inside_its_cell() {
+        let ctx = egui::Context::default();
+        let rs = table(&["left", "right"], &[Some("1"), Some("2")]);
+        let mut widths = vec![120.0, 120.0];
+        let drawn = frame(&ctx, &rs, &mut widths, None, &[]);
+        assert!(drawn.texts().contains(&"right"));
+        assert!(drawn.cut.is_empty(), "cut: {:?}", drawn.cut);
     }
 
     // the sorted column carries the arrow of its direction: without it the user cannot tell which
