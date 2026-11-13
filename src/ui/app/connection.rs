@@ -22,6 +22,7 @@ use crate::ui::session::{Session, Status};
 use crate::ui::tree::Tree;
 use crate::ui::tree::TreeAsk;
 
+use super::passwords::{AfterUnlock, Lookup};
 use super::{NO_PROFILE, link_id};
 
 /// Shown when a keychain write would land on another store's profile: an in-memory store numbers
@@ -30,7 +31,7 @@ pub(super) const PASSWORD_NOT_TOUCHED: &str =
     "the password is not touched: the store is not the file on disk";
 
 /// Said when a typed password could not go to the keychain.
-const PASSWORD_NOT_STORED: &str = "Password not stored: no keychain on this system";
+pub(super) const PASSWORD_NOT_STORED: &str = "Password not stored: no keychain on this system";
 
 /// The port a new profile starts on, before the user says what it points at; the same the profile
 /// form pre-fills for a SQL Server connection.
@@ -172,11 +173,17 @@ impl App {
             Some(id) if self.session_passwords.contains_key(&id) => {
                 self.session_passwords[&id].clone()
             }
-            Some(id) => match (self.keychain.password)(id) {
-                Ok(password) => password.unwrap_or_default(),
-                Err(error) => {
-                    self.profile_error = Some(error.to_string());
-                    self.password_prompt = Some(PasswordPrompt::new(profile));
+            Some(id) => match self.read_password(id) {
+                Lookup::Found(password) => password.unwrap_or_default(),
+                Lookup::Ask { note, error } => {
+                    if error.is_some() {
+                        self.profile_error = error;
+                    }
+                    self.password_prompt = Some(PasswordPrompt::new(profile, note));
+                    return false;
+                }
+                Lookup::Locked => {
+                    self.ask_unlock(AfterUnlock::Connect(profile));
                     return false;
                 }
             },
@@ -424,16 +431,15 @@ impl App {
             _ if profile.auth == Auth::None => {
                 self.session_passwords.remove(&id);
                 if self.store_error.is_none() {
-                    let _ = (self.keychain.delete_password)(id);
+                    let _ = self.erase_password(id);
                 }
                 None
             }
-            (Some(password), true) => (self.keychain.set_password)(id, &password)
-                .err()
-                .map(|_| PASSWORD_NOT_STORED.to_owned()),
+            (Some(password), true) => self.write_password(id, password).err(),
             (Some(_), false) => Some(PASSWORD_NOT_TOUCHED.to_owned()),
             // A new profile owns no entry yet: whatever sits under its account is a stranger's.
-            (None, true) if is_new => (self.keychain.delete_password)(id)
+            (None, true) if is_new => self
+                .erase_password(id)
                 .err()
                 .map(|_| PASSWORD_NOT_STORED.to_owned()),
             (None, _) => None,
@@ -464,9 +470,7 @@ impl App {
             self.password_prompt = None;
         }
         let keychain = if self.store_error.is_none() {
-            (self.keychain.delete_password)(id)
-                .err()
-                .map(|error| error.to_string())
+            self.erase_password(id).err()
         } else {
             Some(PASSWORD_NOT_TOUCHED.to_owned())
         };

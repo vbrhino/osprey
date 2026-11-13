@@ -10,6 +10,7 @@ use crate::ui::link::Backend;
 use crate::ui::run_gate::Gate;
 
 use super::App;
+use super::passwords::Lookup;
 use super::run_on::STOPPED;
 
 /// Button of the paused bar that lifts the allowance for good.
@@ -238,7 +239,10 @@ impl App {
             Some(id) if self.session_passwords.contains_key(&id) => {
                 self.session_passwords[&id].clone()
             }
-            Some(id) => (self.keychain.password)(id).ok()?.unwrap_or_default(),
+            Some(id) => match self.read_password(id) {
+                Lookup::Found(password) => password.unwrap_or_default(),
+                Lookup::Ask { .. } | Lookup::Locked => return None,
+            },
             None => String::new(),
         };
         if let Some(context) = &link.session.context {

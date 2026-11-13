@@ -40,8 +40,8 @@ impl Vault for Keychain {
     }
 }
 
-/// The keychain account of a profile's password.
-fn account(profile_id: i64) -> String {
+/// The keychain account of a profile's password, also its key in the Osprey vault.
+pub(crate) fn account(profile_id: i64) -> String {
     format!("profile-{profile_id}")
 }
 
@@ -65,6 +65,14 @@ fn gone(deleted: keyring::Result<()>) -> Result<(), SecretError> {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
         Err(error) => Err(keychain_error(error)),
     }
+}
+
+/// Ok when this system has an OS keychain the app can use; why not otherwise.
+pub(crate) fn os_status() -> Result<(), SecretError> {
+    Entry::store_status()
+        .as_ref()
+        .map(|_| ())
+        .map_err(|error| SecretError(error.to_string()))
 }
 
 /// Stores `password` as the password of profile `profile_id`.

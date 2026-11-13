@@ -6,11 +6,17 @@ use crate::engine::Kind;
 use crate::store::ai::AiProvider;
 use crate::store::history::DEFAULT_RETENTION_DAYS;
 use crate::store::settings::DEFAULT_ROW_LIMIT;
-use crate::store::settings::Snippet;
+use crate::store::settings::{SecretStore, Snippet};
 use crate::ui::icons;
 
 /// Width of the text fields in the provider form.
 const FIELD_WIDTH: f32 = 260.0;
+
+/// The button that opens the password storage dialog.
+pub(crate) const PASSWORD_STORAGE: &str = "Password storage";
+
+/// The button that changes the master password of the vault.
+pub(crate) const CHANGE_MASTER: &str = "Change master password";
 
 /// The commands the form offers as examples under its command field.
 const EXAMPLES: [&str; 3] = ["claude -p", "qwen", "ollama run qwen3"];
@@ -32,6 +38,10 @@ pub enum SettingsAction {
     RowLimit(u64),
     /// Keep exactly these snippets as the user's own.
     Snippets(Vec<Snippet>),
+    /// Open the password storage dialog to choose another store.
+    PasswordStorage,
+    /// Open the modal that changes the master password of the vault.
+    ChangeMasterPassword,
 }
 
 /// The provider being edited: `command` is the one line the user types, program and args come from it.
@@ -63,6 +73,8 @@ pub struct Settings {
     pub history_retention_days: u32,
     /// Rows a run reads before it pauses; 0 reads without a pause.
     pub row_limit: u64,
+    /// Where passwords are kept, as the app last chose; None before the first choice.
+    pub secret_store: Option<SecretStore>,
     providers: Vec<AiProvider>,
     form: Option<Form>,
     snippets: Arc<Vec<Snippet>>,
@@ -75,6 +87,7 @@ impl Settings {
             server_health: true,
             history_retention_days: DEFAULT_RETENTION_DAYS,
             row_limit: DEFAULT_ROW_LIMIT,
+            secret_store: None,
             providers,
             form: None,
             snippets: Arc::default(),
@@ -207,6 +220,7 @@ impl Settings {
                 action = Some(SettingsAction::RowLimit(self.row_limit));
             }
         });
+        action = self.show_password_storage(ui).or(action);
         action = self.show_snippets(ui).or(action);
         ui.separator();
         ui.columns(2, |columns| {
@@ -214,6 +228,25 @@ impl Settings {
             action = self.show_form(&mut columns[1]).or(action.take());
         });
         action
+    }
+
+    /// Where passwords are kept, with the buttons that change the store and the vault's master password.
+    fn show_password_storage(&self, ui: &mut egui::Ui) -> Option<SettingsAction> {
+        ui.horizontal(|ui| {
+            let store = match self.secret_store {
+                Some(SecretStore::Os) => "OS keychain",
+                Some(SecretStore::Vault) => "Osprey vault",
+                Some(SecretStore::Session) => "this session only",
+                None => "not chosen",
+            };
+            ui.label(format!("Passwords: {store}"));
+            if ui.button(PASSWORD_STORAGE).clicked() {
+                return Some(SettingsAction::PasswordStorage);
+            }
+            (self.secret_store == Some(SecretStore::Vault) && ui.button(CHANGE_MASTER).clicked())
+                .then_some(SettingsAction::ChangeMasterPassword)
+        })
+        .inner
     }
 
     /// The list of providers with the New and Delete buttons under it.

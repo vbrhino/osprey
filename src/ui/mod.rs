@@ -28,3 +28,5 @@ pub mod settings;
 pub mod tabs;
 pub mod theme;
 pub mod tree;
+pub(crate) mod unlock;
+pub(crate) mod welcome;

@@ -12,6 +12,7 @@ use osprey::conn::config::ConnConfig;
 use osprey::store::db::Store;
 use osprey::store::profiles::{Kind, Profile};
 use osprey::store::secrets::SecretError;
+use osprey::store::settings::SecretStore;
 use osprey::ui::app::{App, Keychain};
 
 /// The port of a SQL Server tunnel to a real server: no scenario connects to it.
@@ -171,6 +172,10 @@ impl Uat {
     fn start_in(dir: PathBuf, scenario: &str, profiles: &[Profile]) -> Self {
         let store_dir = TempDir::new(scenario);
         let store = Store::open(&store_dir.0.join("store.sqlite")).expect("a temporary store");
+        // The scenarios run on the keychain stand-in: the store choice is made, no welcome dialog.
+        store
+            .set_secret_store(SecretStore::Os)
+            .expect("the store choice");
         let mut passwords = HashMap::new();
         for profile in profiles {
             let id = store.save_profile(profile).expect("a saved profile");

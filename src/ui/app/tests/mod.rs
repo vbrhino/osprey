@@ -924,6 +924,7 @@ mod layout;
 mod messages;
 mod panels;
 mod params;
+mod passwords;
 mod paused;
 mod plan;
 mod redis;

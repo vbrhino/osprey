@@ -8,3 +8,4 @@ pub mod profiles;
 pub mod secrets;
 pub mod settings;
 pub mod tabs;
+pub(crate) mod vault;

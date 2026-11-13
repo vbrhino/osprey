@@ -166,6 +166,8 @@ pub struct App {
     /// Why the last run or plan request was refused.
     run_error: Option<String>,
     keychain: Keychain,
+    /// The store the user chose for passwords, the vault and the dialogs around them.
+    secrets: passwords::Secrets,
     /// The saved connections, as the store holds them: what the tree on the left lists.
     profiles: Vec<Profile>,
     /// Why a profile could not be read, saved, deleted or connected.
@@ -405,6 +407,7 @@ impl App {
             keychain,
         );
         app.diagnostics_dir = crate::diag::user_dir();
+        app.welcome_if_unchosen();
         app
     }
 
@@ -453,6 +456,8 @@ impl App {
                 .and_then(|store| store.snippets().ok())
                 .unwrap_or_default(),
         );
+        let secrets = passwords::Secrets::new(store.as_ref(), store_error.is_some());
+        settings.secret_store = secrets.store;
         let results_of = tabs.active().id;
         let mut app = Self {
             links: Vec::new(),
@@ -465,6 +470,7 @@ impl App {
             store_error,
             history_error: None,
             keychain,
+            secrets,
             profiles: Vec::new(),
             profile_error: None,
             profile_form: None,
@@ -864,6 +870,7 @@ impl eframe::App for App {
         self.show_profile_form(ui.ctx());
         self.show_delete_question(ui.ctx());
         self.show_password_prompt(ui.ctx());
+        self.show_secret_dialogs(ui.ctx());
     }
 
     /// Ends every open connection's DB thread, so a window that closes leaves no thread behind.
@@ -892,6 +899,7 @@ mod kill;
 mod messages;
 mod panels;
 mod params;
+mod passwords;
 mod paused;
 mod plan_ai;
 mod plan_compare;

@@ -8,6 +8,7 @@ use crate::store::db::Store;
 use crate::ui::ai_panel::AiAction;
 use crate::ui::session::Status;
 use crate::ui::settings::SettingsAction;
+use crate::ui::unlock::ChangeMaster;
 
 use super::{App, chars_between, link_id, objects_of};
 
@@ -217,6 +218,17 @@ impl App {
     /// Writes what the settings window asked to the store, then shows the window and the panel what
     /// the store took; a store that refuses says so in the status line.
     pub(super) fn apply_settings_action(&mut self, action: SettingsAction) {
+        match action {
+            SettingsAction::PasswordStorage => {
+                self.open_welcome();
+                return;
+            }
+            SettingsAction::ChangeMasterPassword => {
+                self.secrets.change_master = Some(ChangeMaster::new());
+                return;
+            }
+            _ => {}
+        }
         let written = match (self.store.as_ref(), &action) {
             (Some(store), SettingsAction::Save(provider)) => {
                 Some(store.save_ai_provider(provider).map(|_| ()))
@@ -227,7 +239,8 @@ impl App {
             }
             (Some(store), SettingsAction::RowLimit(rows)) => Some(store.set_row_limit(*rows)),
             (Some(store), SettingsAction::Snippets(snippets)) => Some(store.set_snippets(snippets)),
-            (None, _) => None,
+            (_, SettingsAction::PasswordStorage | SettingsAction::ChangeMasterPassword)
+            | (None, _) => None,
         };
         self.reload_ai_providers();
         if let Some(Err(error)) = written {
