@@ -92,6 +92,18 @@ fn run(
 struct Cluster {
     agent: Agent,
     config: EsConfig,
+    timeout: Duration,
+}
+
+impl Cluster {
+    /// A cluster reached with these settings, each request given `timeout`.
+    fn new(config: EsConfig, timeout: Duration) -> Self {
+        Self {
+            agent: agent(&config, timeout),
+            config,
+            timeout,
+        }
+    }
 }
 
 /// One HTTP answer: its status and its body as read, within [`BODY_LIMIT`].
@@ -107,10 +119,7 @@ fn handle(cmd: EsCommand, cluster: &mut Option<Cluster>, uplink: Uplink<'_>) -> 
         // UI, which was told it failed, could still run a command on.
         EsCommand::Connect(config) => {
             *cluster = None;
-            let open = Cluster {
-                agent: agent(&config),
-                config,
-            };
+            let open = Cluster::new(config, TIMEOUT);
             let server = match server_version(&open) {
                 Ok(server) => server,
                 Err(message) => return uplink.send(Event::ConnectFailed { message }),
@@ -178,9 +187,9 @@ fn handle(cmd: EsCommand, cluster: &mut Option<Cluster>, uplink: Uplink<'_>) -> 
 
 /// The HTTP agent for these settings: one budget per request, statuses read as answers, the
 /// certificate check off when the profile trusts any certificate.
-fn agent(config: &EsConfig) -> Agent {
+fn agent(config: &EsConfig, timeout: Duration) -> Agent {
     Agent::config_builder()
-        .timeout_global(Some(TIMEOUT))
+        .timeout_global(Some(timeout))
         .http_status_as_error(false)
         .tls_config(
             TlsConfig::builder()
@@ -194,11 +203,12 @@ fn agent(config: &EsConfig) -> Agent {
 /// Asks the cluster these settings reach for `GET /` once and returns its product, version and
 /// cluster name; it runs nothing else.
 pub(crate) fn test_connect(cfg: &ConnConfig) -> Result<String, String> {
-    let config = EsConfig::from_conn(cfg);
-    let open = Cluster {
-        agent: agent(&config),
-        config,
-    };
+    test_connect_within(EsConfig::from_conn(cfg), TIMEOUT)
+}
+
+/// [`test_connect`] with each request given `timeout`.
+fn test_connect_within(config: EsConfig, timeout: Duration) -> Result<String, String> {
+    let open = Cluster::new(config, timeout);
     let body = root(&open)?;
     let server = version_text(&body);
     Ok(match body["cluster_name"].as_str() {
@@ -533,7 +543,14 @@ fn send(
             open.agent.run(request)
         }
     };
-    let mut response: Response<ureq::Body> = sent.map_err(|error| error.to_string())?;
+    let mut response: Response<ureq::Body> = sent.map_err(|error| match error {
+        ureq::Error::Timeout(_) => format!(
+            "No answer from {} within {} s",
+            open.config.base_url,
+            open.timeout.as_secs()
+        ),
+        other => other.to_string(),
+    })?;
     let status = response.status().as_u16();
     let body = response
         .body_mut()
@@ -1546,5 +1563,20 @@ mod tests {
             "OpenSearch 2.11.0"
         );
         assert_eq!(version(r#"{"version":{}}"#), "Elasticsearch");
+    }
+
+    // A cluster that accepts TCP and never answers must name the URL and the seconds waited, not
+    // leak the raw transport error.
+    #[test]
+    fn a_silent_cluster_gets_the_no_answer_text() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let config = EsConfig {
+            base_url: base_url.clone(),
+            ..EsConfig::default()
+        };
+        let message = test_connect_within(config, Duration::from_secs(1)).unwrap_err();
+        drop(listener);
+        assert_eq!(message, format!("No answer from {base_url} within 1 s"));
     }
 }

@@ -378,26 +378,43 @@ fn handle(cmd: KvCommand, slot: &mut Slot, uplink: Uplink<'_>) -> bool {
 /// Opens one short-lived connection with these settings, pings it and returns the server's version;
 /// it runs nothing else and closes the connection again.
 pub(crate) fn test_connect(cfg: &ConnConfig) -> Result<String, String> {
-    let config = KvConfig::from_conn(cfg)?;
-    let (mut con, server) = connect(&config)?;
+    test_connect_within(&KvConfig::from_conn(cfg)?, CONNECT_TIMEOUT, READ_TIMEOUT)
+}
+
+/// [`test_connect`] with the two time budgets given.
+fn test_connect_within(
+    config: &KvConfig,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+) -> Result<String, String> {
+    let (mut con, server) = connect_within(config, connect_timeout, read_timeout)?;
     redis::cmd("PING")
         .query::<String>(&mut con)
-        .map_err(|error| error_text(&error))?;
+        .map_err(|error| connect_text(config, read_timeout, &error))?;
     Ok(server)
 }
 
 /// Opens a connection with these settings and reads the server's version from it; the message of a
 /// failure is what the UI shows the user.
 fn connect(cfg: &KvConfig) -> Result<(redis::Connection, String), String> {
+    connect_within(cfg, CONNECT_TIMEOUT, READ_TIMEOUT)
+}
+
+/// [`connect`] with the two time budgets given.
+fn connect_within(
+    cfg: &KvConfig,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+) -> Result<(redis::Connection, String), String> {
     let client = redis::Client::open(cfg.url()).map_err(|error| error_text(&error))?;
     let mut con = client
-        .get_connection_with_timeout(CONNECT_TIMEOUT)
-        .map_err(|error| error_text(&error))?;
+        .get_connection_with_timeout(connect_timeout)
+        .map_err(|error| connect_text(cfg, connect_timeout, &error))?;
     // The handshake timeout is over; from here a command that never gets an answer is what this
     // budget says goodbye to, rather than a thread the UI waits on forever.
-    con.set_read_timeout(Some(READ_TIMEOUT))
+    con.set_read_timeout(Some(read_timeout))
         .map_err(|error| error_text(&error))?;
-    let server = server_version(&mut con)?;
+    let server = server_version(&mut con, cfg, read_timeout)?;
     Ok((con, server))
 }
 
@@ -407,13 +424,19 @@ fn connect(cfg: &KvConfig) -> Result<(redis::Connection, String), String> {
 /// `INFO` itself sits in the ACL categories `@slow` and `@dangerous`, so an account that may read
 /// every key is refused it — that is no reason to refuse the connection, and a server that says
 /// nothing about its version is still a connection: the version only fills the status bar.
-fn server_version(con: &mut redis::Connection) -> Result<String, String> {
+fn server_version(
+    con: &mut redis::Connection,
+    cfg: &KvConfig,
+    read_timeout: Duration,
+) -> Result<String, String> {
     match redis::cmd("INFO").arg("server").query::<String>(con) {
         Ok(info) => Ok(match redis_version(&info) {
             Some(version) => format!("Redis {version}"),
             None => UNVERSIONED.to_owned(),
         }),
-        Err(error) if refused_login(&error) => Err(error_text(&error)),
+        Err(error) if refused_login(&error) || error.is_timeout() => {
+            Err(connect_text(cfg, read_timeout, &error))
+        }
         Err(_) => Ok(UNVERSIONED.to_owned()),
     }
 }
@@ -752,6 +775,21 @@ fn error_text(error: &RedisError) -> String {
     }
 }
 
+/// What the UI shows for a failed connect step: a server that never answered names host, port, the
+/// seconds waited and the profile's TLS flag; any other error keeps [`error_text`].
+fn connect_text(cfg: &KvConfig, waited: Duration, error: &RedisError) -> String {
+    if !error.is_timeout() {
+        return error_text(error);
+    }
+    let tls = if cfg.tls { "on" } else { "off" };
+    format!(
+        "No answer from {}:{} within {} s. Check TLS: this profile connects with TLS {tls}; Azure Cache for Redis needs TLS on port 6380.",
+        cfg.host,
+        cfg.port,
+        waited.as_secs()
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -957,5 +995,74 @@ mod tests {
             worker.events.recv_timeout(ANSWER_WITHIN),
             Err(RecvTimeoutError::Disconnected)
         ));
+    }
+
+    /// A local listener on a free port and a config pointing at it.
+    fn silent_server() -> (std::net::TcpListener, KvConfig) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        (listener, config_to(port))
+    }
+
+    // A server that accepts TCP and stays silent (TLS mismatch) must not leak `os error 11`, and the
+    // Test button and the real connect must word it the same.
+    #[test]
+    fn a_silent_server_gets_the_same_no_answer_text_from_test_and_connect() {
+        let (listener, config) = silent_server();
+        let budget = Duration::from_secs(1);
+        let tested = test_connect_within(&config, budget, budget).unwrap_err();
+        let opened = connect_within(&config, budget, budget)
+            .map(|_| ())
+            .unwrap_err();
+        drop(listener);
+        assert_eq!(tested, opened);
+        assert_eq!(
+            tested,
+            format!(
+                "No answer from 127.0.0.1:{} within 1 s. Check TLS: this profile connects with TLS off; Azure Cache for Redis needs TLS on port 6380.",
+                config.port
+            )
+        );
+        assert!(!tested.contains("os error"));
+    }
+
+    // The hint must report the profile's TLS flag, not a fixed "off".
+    #[test]
+    fn a_silent_server_names_tls_on_for_a_tls_profile() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let (listener, config) = silent_server();
+        let config = KvConfig {
+            tls: true,
+            ..config
+        };
+        let budget = Duration::from_secs(1);
+        let message = test_connect_within(&config, budget, budget).unwrap_err();
+        drop(listener);
+        assert!(
+            message.contains("this profile connects with TLS on;"),
+            "{message}"
+        );
+    }
+
+    // A refused login must keep the server's own words, not be taken for a timeout.
+    #[test]
+    fn a_refused_login_keeps_the_servers_text() {
+        use std::io::{Read, Write};
+        let (listener, config) = silent_server();
+        std::thread::spawn(move || {
+            if let Ok((mut socket, _)) = listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = socket.read(&mut buf);
+                // The client may pipeline several commands at connect; refuse every one.
+                let _ =
+                    socket.write_all(b"-NOAUTH Authentication required.\r\n".repeat(4).as_slice());
+                let _ = socket.read(&mut buf);
+            }
+        });
+        let budget = Duration::from_secs(2);
+        let message = connect_within(&config, budget, budget)
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(message, "NOAUTH Authentication required.");
     }
 }
