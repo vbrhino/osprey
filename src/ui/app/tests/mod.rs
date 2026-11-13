@@ -936,4 +936,5 @@ mod sort;
 mod table_tabs;
 mod tabs;
 mod test_connection;
+mod transfer;
 mod tree;
