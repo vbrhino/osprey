@@ -1,5 +1,7 @@
 //! The result grid: column widths, a table that draws only visible rows and columns, and the selected cell.
 
+use std::collections::BTreeSet;
+
 use egui::RichText;
 
 use crate::model::copy_as::CopyAs;
@@ -21,6 +23,15 @@ const DISPLAY_CHARS: usize = 256;
 
 /// What a caller that passes `None` keeps its selection in between frames.
 const SELECTION_ID: &str = "result grid selection";
+
+/// What the whole rows picked through the row-number column are kept under between frames.
+const ROW_PICK_ID: &str = "result grid row pick";
+
+/// Menu entry that copies the picked rows or block.
+const COPY: &str = "Copy";
+
+/// Menu entry that copies the picked rows or block with the header line first.
+const COPY_WITH_HEADER: &str = "Copy with header";
 
 /// What the fit of a grid's column widths to its window is kept under between frames.
 const FIT_ID: &str = "result grid fit";
@@ -129,6 +140,41 @@ pub fn column_widths(
         .collect()
 }
 
+/// The whole rows picked through the row-number column, as display rows.
+#[derive(Clone, Default)]
+struct RowPick {
+    /// The row a Shift-click extends from: the last row clicked without Shift.
+    anchor: usize,
+    /// The picked rows.
+    rows: BTreeSet<usize>,
+    /// Row count, column count and sort of the grid the rows were picked in: another grid or
+    /// order gives the display rows another meaning, so the pick is dropped.
+    shape: (usize, usize, Option<(usize, bool)>),
+}
+
+impl RowPick {
+    /// Applies a click on the row-number cell of display row `row`: Shift extends from the anchor,
+    /// Ctrl/Cmd toggles the row, a plain click picks only this row.
+    fn click(&mut self, row: usize, modifiers: egui::Modifiers) {
+        if modifiers.shift {
+            let (from, to) = (self.anchor.min(row), self.anchor.max(row));
+            if !modifiers.command {
+                self.rows.clear();
+            }
+            self.rows.extend(from..=to);
+        } else if modifiers.command {
+            if !self.rows.remove(&row) {
+                self.rows.insert(row);
+            }
+            self.anchor = row;
+        } else {
+            self.rows.clear();
+            self.rows.insert(row);
+            self.anchor = row;
+        }
+    }
+}
+
 /// What the grid remembers about the widths the caller passed, to tell a window that grew from a
 /// column the user dragged.
 #[derive(Clone, Default)]
@@ -194,13 +240,27 @@ pub fn show_grid(
         .extent
         .filter(|cell| cell.row < rows && cell.col < cols);
 
+    let pick_id = ui.make_persistent_id(ROW_PICK_ID);
+    let shape = (rows, cols, view.sorted);
+    let mut pick = ui
+        .ctx()
+        .data(|data| data.get_temp::<RowPick>(pick_id))
+        .filter(|pick| pick.shape == shape)
+        .unwrap_or(RowPick {
+            shape,
+            ..RowPick::default()
+        });
+
     let mut moved = None;
     let mut asked = None;
     if ui.rect_contains_pointer(ui.available_rect_before_wrap())
-        && let Some(current) = selection
+        && (selection.is_some() || !pick.rows.is_empty())
     {
-        let step = ui.input_mut(|input| arrow_move(input, current, extent, rows, cols));
+        let step = selection.and_then(|current| {
+            ui.input_mut(|input| arrow_move(input, current, extent, rows, cols))
+        });
         if let Some((target, extend)) = step {
+            pick.rows.clear();
             moved = Some(target);
             if extend {
                 asked = Some(GridAction::Extend(Some(target)));
@@ -211,16 +271,11 @@ pub fn show_grid(
                 }
             }
         }
-        if let Some(current) = selection {
-            let source = Selection {
-                row: source_row(view.order, current.row),
-                col: current.col,
-            };
-            copy_shortcut(ui, rs, source);
-        }
+        copy_shortcut(ui, rs, view.order, selection, extent, &pick);
     }
 
-    let shift_held = ui.input(|input| input.modifiers.shift);
+    let modifiers = ui.input(|input| input.modifiers);
+    let shift_held = modifiers.shift;
     // columns nobody dragged fill the window: they are widened with it and given their width again.
     let fit_id = ui.make_persistent_id(FIT_ID);
     let mut fit = ui
@@ -332,9 +387,17 @@ pub fn show_grid(
                 body.rows(row_height, rows, |mut row| {
                     let display = row.index();
                     let source = source_row(view.order, display);
-                    row.set_selected(false);
-                    row.col(|ui| {
+                    row.set_selected(pick.rows.contains(&display));
+                    let (_, number) = row.col(|ui| {
                         ui.weak((display + 1).to_string());
+                    });
+                    if number.clicked() {
+                        pick.click(display, modifiers);
+                    }
+                    number.context_menu(|ui| {
+                        if pick.rows.contains(&display) {
+                            copy_menu(ui, rs, view.order, &pick, selection, extent);
+                        }
                     });
                     if leading.is_some() {
                         row.col(|_| {});
@@ -342,7 +405,9 @@ pub fn show_grid(
                     for col in shown.clone() {
                         let cell = Selection { row: display, col };
                         row.set_selected(
-                            selection == Some(cell) || in_block(selection, extent, cell),
+                            pick.rows.contains(&display)
+                                || selection == Some(cell)
+                                || in_block(selection, extent, cell),
                         );
                         let is_changed = view.changed.contains(&(source, col));
                         let (_, response) = row.col(|ui| {
@@ -363,6 +428,7 @@ pub fn show_grid(
                             }
                         });
                         if response.clicked() {
+                            pick.rows.clear();
                             if shift_held && selection.is_some() {
                                 asked = Some(GridAction::Extend(Some(cell)));
                             } else {
@@ -373,6 +439,9 @@ pub fn show_grid(
                             }
                         }
                         response.context_menu(|ui| {
+                            if pick.rows.contains(&display) || in_block(selection, extent, cell) {
+                                copy_menu(ui, rs, view.order, &pick, selection, extent);
+                            }
                             if view.filterable {
                                 if ui.button(FILTER_ON_VALUE).clicked() {
                                     asked = Some(GridAction::FilterValue {
@@ -446,6 +515,7 @@ pub fn show_grid(
         };
     }
     ui.ctx().data_mut(|data| data.insert_temp(fit_id, fit));
+    ui.ctx().data_mut(|data| data.insert_temp(pick_id, pick));
     if selected.is_none() {
         ui.ctx()
             .data_mut(|data| data.insert_temp(state_id, selection));
@@ -535,14 +605,98 @@ fn resize_handle(ui: &mut egui::Ui, col: usize, rect: egui::Rect, spacing: f32) 
 
 /// TSV of one row (no header), for Ctrl+C on a row.
 pub fn row_tsv(rs: &ResultSet, row: usize) -> String {
+    tsv_lines(rs, None, row..row + 1)
+        .into_iter()
+        .nth(1)
+        .unwrap_or_default()
+}
+
+/// The TSV lines of display rows `rows` under `order`, the header line first; the one place that
+/// builds TSV, through the export.
+fn tsv_lines(rs: &ResultSet, order: Option<&[u32]>, rows: std::ops::Range<usize>) -> Vec<String> {
     let mut out = Vec::new();
-    if export(rs, Some(row..row + 1), None, Format::Tsv, "", &mut out).is_err() {
-        return String::new();
+    if export(rs, Some(rows), order, Format::Tsv, "", &mut out).is_err() {
+        return Vec::new();
     }
-    let text = String::from_utf8(out).unwrap_or_default();
-    // a TSV field never holds a line break, so the first line is the header and the second the row.
-    let (_, line) = text.split_once('\n').unwrap_or(("", ""));
-    line.strip_suffix('\n').unwrap_or(line).to_owned()
+    // a TSV field never holds a line break, so one line is one row.
+    String::from_utf8(out)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// TSV of the display rows `rows` (ascending), restricted to the columns `cols`, in the order the
+/// grid shows them; with the header line first when `header`.
+fn picked_tsv(
+    rs: &ResultSet,
+    order: Option<&[u32]>,
+    rows: &[usize],
+    cols: std::ops::Range<usize>,
+    header: bool,
+) -> String {
+    let mut lines = tsv_lines(rs, order, 0..0);
+    lines.truncate(usize::from(header));
+    for run in rows.chunk_by(|a, b| a + 1 == *b) {
+        let (first, last) = (run[0], run[run.len() - 1]);
+        lines.extend(tsv_lines(rs, order, first..last + 1).into_iter().skip(1));
+    }
+    let all = cols.start == 0 && cols.end >= rs.columns().len();
+    lines
+        .into_iter()
+        .map(|line| {
+            if all {
+                line
+            } else {
+                line.split('\t')
+                    .skip(cols.start)
+                    .take(cols.len())
+                    .collect::<Vec<_>>()
+                    .join("\t")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// What a copy takes: the picked rows (with header), else the block from `selection` to `extent`
+/// (no header); `None` when no rows are picked and no block extends from the selected cell.
+fn picked_text(
+    rs: &ResultSet,
+    order: Option<&[u32]>,
+    pick: &RowPick,
+    selection: Option<Selection>,
+    extent: Option<Selection>,
+    header: Option<bool>,
+) -> Option<String> {
+    if !pick.rows.is_empty() {
+        let rows: Vec<usize> = pick.rows.iter().copied().collect();
+        let header = header.unwrap_or(true);
+        return Some(picked_tsv(rs, order, &rows, 0..rs.columns().len(), header));
+    }
+    let (a, b) = (selection?, extent?);
+    let rows: Vec<usize> = (a.row.min(b.row)..=a.row.max(b.row)).collect();
+    let cols = a.col.min(b.col)..a.col.max(b.col) + 1;
+    Some(picked_tsv(rs, order, &rows, cols, header.unwrap_or(false)))
+}
+
+/// The `Copy` and `Copy with header` entries of a menu over the picked rows or block.
+fn copy_menu(
+    ui: &mut egui::Ui,
+    rs: &ResultSet,
+    order: Option<&[u32]>,
+    pick: &RowPick,
+    selection: Option<Selection>,
+    extent: Option<Selection>,
+) {
+    for (label, header) in [(COPY, false), (COPY_WITH_HEADER, true)] {
+        if ui.button(label).clicked() {
+            if let Some(text) = picked_text(rs, order, pick, selection, extent, Some(header)) {
+                ui.ctx().copy_text(text);
+            }
+            ui.close();
+        }
+    }
 }
 
 /// Whether `cell` lies in the block between the corners `a` and `b`, both ends included.
@@ -582,9 +736,17 @@ fn arrow_move(
     None
 }
 
-/// Ctrl+C copies the text of the selected cell, Ctrl+Shift+C its whole row; both read the row of
-/// the set under the row on screen.
-fn copy_shortcut(ui: &mut egui::Ui, rs: &ResultSet, source: Selection) {
+/// Ctrl+C copies the picked rows with their header, else the selected block, else the text of the
+/// selected cell; Ctrl+Shift+C copies the whole row of the selected cell. Rows on screen are mapped
+/// to rows of the set through `order`.
+fn copy_shortcut(
+    ui: &mut egui::Ui,
+    rs: &ResultSet,
+    order: Option<&[u32]>,
+    selection: Option<Selection>,
+    extent: Option<Selection>,
+    pick: &RowPick,
+) {
     let row = ui.input_mut(|input| {
         input.consume_shortcut(&egui::KeyboardShortcut::new(
             egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
@@ -592,16 +754,20 @@ fn copy_shortcut(ui: &mut egui::Ui, rs: &ResultSet, source: Selection) {
         ))
     });
     // a focused text edit owns Ctrl+C: it has already copied its selection this frame.
-    let cell = !row && !ui.ctx().text_edit_focused() && ui.input_mut(take_copy);
+    let copy = !row && !ui.ctx().text_edit_focused() && ui.input_mut(take_copy);
 
     if row {
-        ui.ctx().copy_text(row_tsv(rs, source.row));
-    } else if cell {
-        ui.ctx().copy_text(
-            rs.cell(source.row, source.col)
-                .unwrap_or_default()
-                .to_owned(),
-        );
+        if let Some(current) = selection {
+            let text = picked_tsv(rs, order, &[current.row], 0..rs.columns().len(), false);
+            ui.ctx().copy_text(text);
+        }
+    } else if copy {
+        if let Some(text) = picked_text(rs, order, pick, selection, extent, None) {
+            ui.ctx().copy_text(text);
+        } else if let Some(current) = selection {
+            let cell = rs.cell(source_row(order, current.row), current.col);
+            ui.ctx().copy_text(cell.unwrap_or_default().to_owned());
+        }
     }
 }
 
@@ -1611,5 +1777,288 @@ mod tests {
             right_edge.is_some_and(|x| x <= 1_200.0),
             "the right edge of column 11 is on screen, its edge rule is at {right_edge:?}"
         );
+    }
+
+    /// Cells `a1 b1 a2 b2 …` of `rows` rows, for a table with the columns `a` and `b`.
+    fn two_columns(rows: usize) -> ResultSet {
+        let names: Vec<String> = (1..=rows)
+            .flat_map(|row| [format!("a{row}"), format!("b{row}")])
+            .collect();
+        let cells: Vec<Option<&str>> = names.iter().map(|name| Some(name.as_str())).collect();
+        table(&["a", "b"], &cells)
+    }
+
+    /// A click on the row-number cell showing `number`, with `modifiers` held; returns the frame
+    /// that drew the grid before the click, then clicks, so a later frame sees the result.
+    fn click_number(
+        ctx: &egui::Context,
+        rs: &ResultSet,
+        view: &GridView<'_>,
+        number: &str,
+        modifiers: egui::Modifiers,
+    ) {
+        let mut widths = vec![40.0, 40.0];
+        let at = frame_of(ctx, rs, &mut widths, None, view, &[]).center(number);
+        let mut events = vec![egui::Event::ModifiersChanged(modifiers)];
+        events.extend(click_in(at));
+        frame_of(ctx, rs, &mut widths, None, view, &events);
+        frame_of(
+            ctx,
+            rs,
+            &mut widths,
+            None,
+            view,
+            &[egui::Event::ModifiersChanged(egui::Modifiers::NONE)],
+        );
+    }
+
+    /// What Ctrl+C copies now, with the pointer over the grid.
+    fn copy_now(ctx: &egui::Context, rs: &ResultSet, view: &GridView<'_>) -> String {
+        let mut widths = vec![40.0, 40.0];
+        frame_of(
+            ctx,
+            rs,
+            &mut widths,
+            None,
+            view,
+            &[hover(), egui::Event::Copy],
+        )
+        .copied
+    }
+
+    // a click on the number cell picks the row and Shift-click the range to it; Ctrl+C then copies
+    // the header and exactly those rows: copying the cell, or leaving the header out, loses what the
+    // user asked for.
+    #[test]
+    fn number_clicks_pick_a_range_that_copies_with_its_header() {
+        let ctx = egui::Context::default();
+        let rs = two_columns(5);
+        let view = GridView::default();
+        click_number(&ctx, &rs, &view, "2", egui::Modifiers::NONE);
+        click_number(&ctx, &rs, &view, "4", egui::Modifiers::SHIFT);
+        assert_eq!(copy_now(&ctx, &rs, &view), "a\tb\na2\tb2\na3\tb3\na4\tb4");
+    }
+
+    // Ctrl-click adds a row and a second Ctrl-click removes it again: a toggle that only adds keeps
+    // rows the user dropped, and a plain click after it must start over.
+    #[test]
+    fn command_click_toggles_a_row_in_and_out() {
+        let ctx = egui::Context::default();
+        let rs = two_columns(5);
+        let view = GridView::default();
+        click_number(&ctx, &rs, &view, "2", egui::Modifiers::NONE);
+        click_number(&ctx, &rs, &view, "4", egui::Modifiers::COMMAND);
+        assert_eq!(copy_now(&ctx, &rs, &view), "a\tb\na2\tb2\na4\tb4");
+        click_number(&ctx, &rs, &view, "2", egui::Modifiers::COMMAND);
+        assert_eq!(copy_now(&ctx, &rs, &view), "a\tb\na4\tb4");
+        click_number(&ctx, &rs, &view, "1", egui::Modifiers::NONE);
+        assert_eq!(copy_now(&ctx, &rs, &view), "a\tb\na1\tb1");
+    }
+
+    // picked rows are display rows: on a grid sorted descending the copy must hold the rows as
+    // shown, not the stored rows with the same numbers.
+    #[test]
+    fn copying_picked_rows_under_an_order_copies_what_is_shown() {
+        let ctx = egui::Context::default();
+        let rs = two_columns(3);
+        let order = [2, 1, 0];
+        let view = GridView {
+            order: Some(&order),
+            sorted: Some((0, true)),
+            ..GridView::default()
+        };
+        click_number(&ctx, &rs, &view, "1", egui::Modifiers::NONE);
+        click_number(&ctx, &rs, &view, "2", egui::Modifiers::SHIFT);
+        assert_eq!(copy_now(&ctx, &rs, &view), "a\tb\na3\tb3\na2\tb2");
+    }
+
+    // a block copies only its own cells and no header, and one cell only its text: a block that
+    // copies whole rows, or a cell that copies the row, pastes more than was selected.
+    #[test]
+    fn a_block_copies_its_cells_without_header_and_a_cell_only_its_text() {
+        let ctx = egui::Context::default();
+        let names: Vec<String> = (1..=2)
+            .flat_map(|row| ["a", "b", "c"].map(|col| format!("{col}{row}")))
+            .collect();
+        let cells: Vec<Option<&str>> = names.iter().map(|name| Some(name.as_str())).collect();
+        let rs = table(&["a", "b", "c"], &cells);
+        let mut widths = vec![40.0; 3];
+        let first = Selection { row: 0, col: 1 };
+        let events = [hover(), egui::Event::Copy];
+
+        let view = GridView {
+            extent: Some(Selection { row: 1, col: 2 }),
+            ..GridView::default()
+        };
+        let block = frame_of(&ctx, &rs, &mut widths, Some(first), &view, &events).copied;
+        assert_eq!(block, "b1\tc1\nb2\tc2");
+
+        let cell = frame_of(
+            &ctx,
+            &rs,
+            &mut widths,
+            Some(first),
+            &GridView::default(),
+            &events,
+        )
+        .copied;
+        assert_eq!(cell, "b1");
+    }
+
+    // a focused text edit owns Ctrl+C: a grid that also answers overwrites what the edit copied
+    // with a cell the user never meant to copy.
+    #[test]
+    fn a_focused_text_edit_keeps_ctrl_c() {
+        let ctx = egui::Context::default();
+        let rs = two_columns(2);
+        let mut widths = vec![40.0, 40.0];
+        let mut text = String::new();
+        let edit = egui::Id::unique("edit");
+        let mut run = |events: Vec<egui::Event>, focus: bool| {
+            let out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_max(
+                        egui::Pos2::ZERO,
+                        egui::pos2(1_200.0, 800.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.add(egui::TextEdit::singleline(&mut text).id(edit));
+                    if focus {
+                        ui.memory_mut(|memory| memory.request_focus(edit));
+                    }
+                    show_grid(
+                        ui,
+                        &rs,
+                        &mut widths,
+                        Some(Selection { row: 0, col: 0 }),
+                        &GridView::default(),
+                    );
+                },
+            );
+            let copies = out
+                .platform_output
+                .commands
+                .iter()
+                .filter(|command| matches!(command, egui::OutputCommand::CopyText(_)))
+                .count();
+            out.drop_without_applying_deltas();
+            copies
+        };
+        run(Vec::new(), true);
+        run(Vec::new(), false);
+        assert_eq!(run(vec![hover_grid(), egui::Event::Copy], false), 0);
+    }
+
+    /// A click on the cell showing `text`.
+    fn click_cell(ctx: &egui::Context, rs: &ResultSet, view: &GridView<'_>, text: &str) {
+        let mut widths = vec![40.0, 40.0];
+        let at = frame_of(ctx, rs, &mut widths, None, view, &[]).center(text);
+        frame_of(ctx, rs, &mut widths, None, view, &click_in(at));
+    }
+
+    // a plain Shift-click replaces the range from the anchor, Ctrl+Shift-click adds to the pick, and
+    // a Ctrl-click moves the anchor: an accumulating Shift range, a Ctrl+Shift that replaces or a
+    // stale anchor copies rows the user did not pick.
+    #[test]
+    fn shift_replaces_ctrl_shift_adds_and_ctrl_click_moves_the_anchor() {
+        let ctx = egui::Context::default();
+        let rs = two_columns(7);
+        let view = GridView::default();
+        let rows = |picked: &[usize]| {
+            let mut lines = vec!["a\tb".to_owned()];
+            lines.extend(picked.iter().map(|row| format!("a{row}\tb{row}")));
+            lines.join("\n")
+        };
+
+        click_number(&ctx, &rs, &view, "2", egui::Modifiers::NONE);
+        click_number(&ctx, &rs, &view, "4", egui::Modifiers::SHIFT);
+        click_number(&ctx, &rs, &view, "1", egui::Modifiers::SHIFT);
+        assert_eq!(copy_now(&ctx, &rs, &view), rows(&[1, 2]));
+
+        click_number(&ctx, &rs, &view, "5", egui::Modifiers::NONE);
+        click_number(&ctx, &rs, &view, "1", egui::Modifiers::COMMAND);
+        let both = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+        click_number(&ctx, &rs, &view, "3", both);
+        assert_eq!(copy_now(&ctx, &rs, &view), rows(&[1, 2, 3, 5]));
+    }
+
+    // a click on a cell or an arrow key ends the row pick: Ctrl+C would otherwise copy rows the
+    // user no longer sees selected, instead of the cell they just chose.
+    #[test]
+    fn a_cell_click_or_an_arrow_key_drops_the_row_pick() {
+        let ctx = egui::Context::default();
+        let rs = two_columns(3);
+        let view = GridView::default();
+        let mut widths = vec![40.0, 40.0];
+
+        click_cell(&ctx, &rs, &view, "a1");
+        click_number(&ctx, &rs, &view, "2", egui::Modifiers::NONE);
+        click_cell(&ctx, &rs, &view, "b3");
+        assert_eq!(copy_now(&ctx, &rs, &view), "b3");
+
+        click_number(&ctx, &rs, &view, "2", egui::Modifiers::NONE);
+        frame_of(
+            &ctx,
+            &rs,
+            &mut widths,
+            None,
+            &view,
+            &[hover(), key(egui::Key::ArrowUp, egui::Modifiers::NONE)],
+        );
+        assert_eq!(copy_now(&ctx, &rs, &view), "b2");
+    }
+
+    // a pick is a set of display rows: after a re-sort they are other rows, so it must be gone
+    // rather than copy rows nobody picked.
+    #[test]
+    fn a_pick_does_not_survive_a_new_sort() {
+        let ctx = egui::Context::default();
+        let rs = two_columns(3);
+        click_number(&ctx, &rs, &GridView::default(), "2", egui::Modifiers::NONE);
+        let order = [2, 1, 0];
+        let sorted = GridView {
+            order: Some(&order),
+            sorted: Some((0, true)),
+            ..GridView::default()
+        };
+        assert_eq!(copy_now(&ctx, &rs, &sorted), "");
+    }
+
+    // the menu's Copy leaves the header out and Copy with header puts it first, for the picked rows.
+    #[test]
+    fn the_row_menu_copies_with_and_without_header() {
+        let ctx = egui::Context::default();
+        let rs = two_columns(3);
+        let view = GridView::default();
+        let mut widths = vec![40.0, 40.0];
+        click_number(&ctx, &rs, &view, "2", egui::Modifiers::NONE);
+        click_number(&ctx, &rs, &view, "3", egui::Modifiers::SHIFT);
+
+        for (entry, expected) in [
+            ("Copy", "a2\tb2\na3\tb3"),
+            ("Copy with header", "a\tb\na2\tb2\na3\tb3"),
+        ] {
+            let number = frame_of(&ctx, &rs, &mut widths, None, &view, &[]).center("2");
+            frame_of(&ctx, &rs, &mut widths, None, &view, &right_click_in(number));
+            let menu = frame_of(&ctx, &rs, &mut widths, None, &view, &[]);
+            let copied = frame_of(
+                &ctx,
+                &rs,
+                &mut widths,
+                None,
+                &view,
+                &click_in(menu.center(entry)),
+            )
+            .copied;
+            assert_eq!(copied, expected, "{entry}");
+        }
+    }
+
+    /// The pointer over the grid's body, below the text edit.
+    fn hover_grid() -> egui::Event {
+        egui::Event::PointerMoved(egui::pos2(20.0, 60.0))
     }
 }
