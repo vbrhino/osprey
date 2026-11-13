@@ -5,10 +5,10 @@ type: build
 complexity: mechanical
 depends_on: []
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -25,8 +25,8 @@ As a user on a mis-mapped keyboard, I want no key chord to quit Osprey, so that 
 
 ## Acceptance criteria
 
-- [ ] kittest: COMMAND+Q (logical key Q) in the App sends no ViewportCommand::Close and the app keeps drawing
-- [ ] test: the App's egui options have no quit shortcut
+- [x] kittest: COMMAND+Q (logical key Q) in the App sends no ViewportCommand::Close and the app keeps drawing
+- [x] test: the App's egui options have no quit shortcut
 
 ## Artifacts
 
@@ -41,3 +41,4 @@ As a user on a mis-mapped keyboard, I want no key chord to quit Osprey, so that 
 - 2026-11-13 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-13 19:08 kanban-flow: implement on sonnet
 - 2026-11-13 19:12 kanban-flow: facets accept after 1 round(s) on sonnet; merged; functional review: overseer
+- 2026-11-13 19:14 overseer: functional accept — functional accept: quit_shortcuts cleared at startup; COMMAND+Q kittest sends no Close; lib green. → 6-done
