@@ -1010,8 +1010,8 @@ fn connected_with(workers: &Workers) -> Option<String> {
     }
 }
 
-// Enter in the prompt did nothing: a focus request ahead of the lost-focus read clears the
-// lost-focus the Enter is read from, so the typed password never reached a connect.
+// Enter in the prompt must connect with the typed password; a prompt whose Enter is lost leaves the
+// profile unreachable. (The focus-request ordering behind the original bug does not reproduce here.)
 #[test]
 fn enter_in_the_password_prompt_connects_with_the_typed_password() {
     let (mut harness, workers) = prompted(8101);
@@ -1106,8 +1106,8 @@ fn ctrl_enter_in_the_password_prompt_does_not_run_the_editor_behind_it() {
     assert_eq!(harness.state_mut().tabs.active().editor.text, before);
 }
 
-// Enter on a focused tree row clicks it, which connects that profile: under the prompt the same
-// Enter must connect the prompted profile only.
+// Under the prompt, Enter connects the prompted profile once and nothing else. (kittest gives a
+// tree row no key focus, so the tree half of the modal key guard is covered by the editor test.)
 #[test]
 fn enter_in_the_password_prompt_does_not_click_the_focused_tree_row_behind_it() {
     let (mut app, workers) = app_on_test_workers();
