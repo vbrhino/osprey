@@ -43,3 +43,4 @@ As a user whose connection gets no answer, I want to be told it timed out and wh
 - 2026-11-13 `1-requirement` — owner feedback 2026-11-13 (WSL): Redis Test connection shows 'Resource temporarily unavailable (os error 11)'.
 - 2026-11-13 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-13 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
+- 2026-11-13 13:34 kanban-flow: implement on sonnet
