@@ -50,3 +50,4 @@ As a user on WSL or another system without a usable OS keychain, I want Osprey t
 - 2026-11-13 `1-requirement` — owner feedback 2026-11-13 from the WSL laptop (ES without password; keychain missing on WSL).
 - 2026-11-13 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-13 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
+- 2026-11-13 08:01 kanban-flow: implement on opus
