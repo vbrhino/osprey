@@ -153,13 +153,17 @@ impl IndexTree {
         let row_height = ui.text_style_height(&egui::TextStyle::Body);
         let mut toggled = None;
         let mut opened = None;
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show_rows(ui, row_height, rows.len(), |ui, range| {
-                for row in &rows[range] {
-                    show_row(ui, row, row_height, &mut toggled, &mut opened);
-                }
-            });
+        let pitch = row_height + ui.spacing().item_spacing.y;
+        let view = ui.clip_rect();
+        let first =
+            (((view.min.y - ui.cursor().min.y) / pitch).floor().max(0.0) as usize).min(rows.len());
+        let last = (((view.max.y - ui.cursor().min.y) / pitch).ceil().max(0.0) as usize + 1)
+            .clamp(first, rows.len());
+        ui.add_space(first as f32 * pitch);
+        for row in &rows[first..last] {
+            show_row(ui, row, row_height, &mut toggled, &mut opened);
+        }
+        ui.add_space((rows.len() - last) as f32 * pitch);
         drop(rows);
 
         if let Some(name) = toggled

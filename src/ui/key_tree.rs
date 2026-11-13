@@ -232,6 +232,7 @@ impl KeyTree {
         // The tree is drawn over an immutable view of what is known, so a folder can open a folder
         // of its own; what it still needs is asked for once the frame is over.
         let mut wanted = Vec::new();
+        let view = ui.clip_rect();
         let mut frame = Frame {
             wanted: &mut wanted,
             actions: &mut actions,
@@ -239,19 +240,11 @@ impl KeyTree {
             open: &mut self.open,
             #[cfg(test)]
             cuts: &mut self.cuts,
-            visible: egui::Rangef::EVERYTHING,
+            visible: egui::Rangef::new(view.min.y, view.max.y),
             row: None,
             header: None,
         };
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show_viewport(ui, |ui, viewport| {
-                // The viewport is where the scroll area looks at its content, measured from the top
-                // of that content; content y is ui y `top + y`.
-                let top = ui.max_rect().top();
-                frame.visible = egui::Rangef::new(top + viewport.min.y, top + viewport.max.y);
-                show_level(ui, &self.scans, &self.root, &mut frame);
-            });
+        show_level(ui, &self.scans, &self.root, &mut frame);
         for prefix in wanted {
             actions.extend(self.request(&prefix).map(KeyTreeAction::Send));
         }

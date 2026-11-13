@@ -210,9 +210,7 @@ impl Explorer {
                 .hint_text("filter objects")
                 .desired_width(f32::INFINITY),
         );
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| self.show_root(ui, &mut frame));
+        self.show_root(ui, &mut frame);
 
         actions
     }

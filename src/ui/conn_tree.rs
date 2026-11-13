@@ -43,9 +43,8 @@ pub(crate) const EXPORT: &str = "Export…";
 /// Radius of the dot a profile carries its colour in.
 const DOT_RADIUS: f32 = 4.0;
 
-/// How tall the object tree of an open connection is drawn: enough for the databases of a server,
-/// and enough air that the profiles below it stay on screen.
-const TREE_HEIGHT: f32 = 240.0;
+/// How far the edge hints reach into the panel, and how tall their fade is.
+const HINT_HEIGHT: f32 = 20.0;
 
 /// What the connections panel asks the app to do.
 pub enum TreeAction {
@@ -105,7 +104,8 @@ pub fn show_tree(
         );
     });
 
-    egui::ScrollArea::vertical()
+    ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+    let scrolled = egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
             for (label, members) in listed(profiles, filter) {
@@ -135,8 +135,57 @@ pub fn show_tree(
                 });
             }
         });
+    edge_hints(ui, &scrolled);
 
     actions
+}
+
+/// A fade and a caret on the top edge of the scroll area when it is scrolled down, and on the
+/// bottom edge while content continues below.
+fn edge_hints(ui: &egui::Ui, scrolled: &egui::scroll_area::ScrollAreaOutput<()>) {
+    let view = scrolled.inner_rect;
+    let hidden_below = scrolled.content_size.y - scrolled.state.offset.y - view.height();
+    if scrolled.state.offset.y > 0.5 {
+        edge_hint(ui, view, true);
+    }
+    if hidden_below > 0.5 {
+        edge_hint(ui, view, false);
+    }
+}
+
+/// One edge hint: a fade from the panel colour and a caret, on the top or the bottom of `view`.
+fn edge_hint(ui: &egui::Ui, view: egui::Rect, top: bool) {
+    let painter = ui.painter().with_clip_rect(view);
+    let solid = ui.visuals().panel_fill;
+    let clear = solid.gamma_multiply(0.0);
+    let height = HINT_HEIGHT.min(view.height());
+    let (band, caret, edge, from, to) = if top {
+        let band = egui::Rect::from_min_size(view.min, egui::vec2(view.width(), height));
+        (band, icons::CARET_UP, band.center_top(), solid, clear)
+    } else {
+        let band = egui::Rect::from_min_max(egui::pos2(view.min.x, view.max.y - height), view.max);
+        (band, icons::CARET_DOWN, band.center_bottom(), clear, solid)
+    };
+    let mut fade = egui::Mesh::default();
+    fade.colored_vertex(band.left_top(), from);
+    fade.colored_vertex(band.right_top(), from);
+    fade.colored_vertex(band.right_bottom(), to);
+    fade.colored_vertex(band.left_bottom(), to);
+    fade.add_triangle(0, 1, 2);
+    fade.add_triangle(0, 2, 3);
+    painter.add(fade);
+    let anchor = if top {
+        egui::Align2::CENTER_TOP
+    } else {
+        egui::Align2::CENTER_BOTTOM
+    };
+    painter.text(
+        edge,
+        anchor,
+        caret,
+        egui::TextStyle::Body.resolve(ui.style()),
+        ui.visuals().weak_text_color(),
+    );
 }
 
 /// One profile: its colour, name, environment, lock and plugs; expanded, the object tree of a SQL
@@ -178,25 +227,22 @@ fn show_profile(
         let Some(link) = links.iter_mut().find(|link| link_profile(link) == Some(id)) else {
             return;
         };
-        let width = ui.available_width();
-        ui.allocate_ui(egui::vec2(width, TREE_HEIGHT), |ui| {
-            let Link {
-                tree,
-                favorites,
-                confirm_writes,
-                ..
-            } = link;
-            let current = current_db(id);
-            let ctx = TreeCtx {
-                current_db: current.as_deref(),
-                favorites,
-                confirm_writes,
-            };
-            actions.extend(tree.show(ui, &ctx).into_iter().map(|ask| TreeAction::Tree {
-                profile_id: id,
-                ask,
-            }));
-        });
+        let Link {
+            tree,
+            favorites,
+            confirm_writes,
+            ..
+        } = link;
+        let current = current_db(id);
+        let ctx = TreeCtx {
+            current_db: current.as_deref(),
+            favorites,
+            confirm_writes,
+        };
+        actions.extend(tree.show(ui, &ctx).into_iter().map(|ask| TreeAction::Tree {
+            profile_id: id,
+            ask,
+        }));
     });
 
     // Why a connection the user asked for did not open, under the row that asked for it.
