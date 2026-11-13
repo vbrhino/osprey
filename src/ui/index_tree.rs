@@ -153,13 +153,17 @@ impl IndexTree {
         let row_height = ui.text_style_height(&egui::TextStyle::Body);
         let mut toggled = None;
         let mut opened = None;
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show_rows(ui, row_height, rows.len(), |ui, range| {
-                for row in &rows[range] {
-                    show_row(ui, row, row_height, &mut toggled, &mut opened);
-                }
-            });
+        let pitch = row_height + ui.spacing().item_spacing.y;
+        let view = ui.clip_rect();
+        let first =
+            (((view.min.y - ui.cursor().min.y) / pitch).floor().max(0.0) as usize).min(rows.len());
+        let last = (((view.max.y - ui.cursor().min.y) / pitch).ceil().max(0.0) as usize + 1)
+            .clamp(first, rows.len());
+        ui.add_space(first as f32 * pitch);
+        for row in &rows[first..last] {
+            show_row(ui, row, row_height, &mut toggled, &mut opened);
+        }
+        ui.add_space((rows.len() - last) as f32 * pitch);
         drop(rows);
 
         if let Some(name) = toggled
@@ -362,6 +366,14 @@ fn name_and_detail(ui: &mut egui::Ui, height: f32, name: &str, full: &str, detai
 mod tests {
     use super::*;
 
+    /// What the panel wraps every tree in: the one scroll area the tree's rows are laid out in.
+    fn in_panel_scroll<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, add)
+            .inner
+    }
+
     /// An index, alias or field with its detail.
     fn item(name: &str, detail: &str) -> Item {
         Item {
@@ -454,7 +466,7 @@ mod tests {
                 events,
                 ..Default::default()
             },
-            |ui| actions = tree.show(ui),
+            |ui| actions = in_panel_scroll(ui, |ui| tree.show(ui)),
         );
         let painted = output
             .shapes
@@ -526,7 +538,7 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                tree.show(ui);
+                in_panel_scroll(ui, |ui| tree.show(ui));
             },
         );
         let names: Vec<String> = output
@@ -570,7 +582,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    tree.show(ui);
+                    in_panel_scroll(ui, |ui| tree.show(ui));
                 },
             );
             hovered = output
@@ -604,7 +616,7 @@ mod tests {
             })
             .build_ui_state(
                 |ui, tree: &mut IndexTree| {
-                    tree.show(ui);
+                    in_panel_scroll(ui, |ui| tree.show(ui));
                 },
                 tree,
             );

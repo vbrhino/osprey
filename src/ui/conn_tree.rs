@@ -43,9 +43,8 @@ pub(crate) const EXPORT: &str = "Export…";
 /// Radius of the dot a profile carries its colour in.
 const DOT_RADIUS: f32 = 4.0;
 
-/// How tall the object tree of an open connection is drawn: enough for the databases of a server,
-/// and enough air that the profiles below it stay on screen.
-const TREE_HEIGHT: f32 = 240.0;
+/// How far the edge hints reach into the panel, and how tall their fade is.
+const HINT_HEIGHT: f32 = 20.0;
 
 /// What the connections panel asks the app to do.
 pub enum TreeAction {
@@ -105,7 +104,8 @@ pub fn show_tree(
         );
     });
 
-    egui::ScrollArea::vertical()
+    ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+    let scrolled = egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
             for (label, members) in listed(profiles, filter) {
@@ -135,8 +135,57 @@ pub fn show_tree(
                 });
             }
         });
+    edge_hints(ui, &scrolled);
 
     actions
+}
+
+/// A fade and a caret on the top edge of the scroll area when it is scrolled down, and on the
+/// bottom edge while content continues below.
+fn edge_hints(ui: &egui::Ui, scrolled: &egui::scroll_area::ScrollAreaOutput<()>) {
+    let view = scrolled.inner_rect;
+    let hidden_below = scrolled.content_size.y - scrolled.state.clamped_offset().y - view.height();
+    if scrolled.state.clamped_offset().y > 0.5 {
+        edge_hint(ui, view, true);
+    }
+    if hidden_below > 0.5 {
+        edge_hint(ui, view, false);
+    }
+}
+
+/// One edge hint: a fade from the panel colour and a caret, on the top or the bottom of `view`.
+fn edge_hint(ui: &egui::Ui, view: egui::Rect, top: bool) {
+    let painter = ui.painter().with_clip_rect(view);
+    let solid = ui.visuals().panel_fill;
+    let clear = solid.gamma_multiply(0.0);
+    let height = HINT_HEIGHT.min(view.height());
+    let (band, caret, edge, from, to) = if top {
+        let band = egui::Rect::from_min_size(view.min, egui::vec2(view.width(), height));
+        (band, icons::CARET_UP, band.center_top(), solid, clear)
+    } else {
+        let band = egui::Rect::from_min_max(egui::pos2(view.min.x, view.max.y - height), view.max);
+        (band, icons::CARET_DOWN, band.center_bottom(), clear, solid)
+    };
+    let mut fade = egui::Mesh::default();
+    fade.colored_vertex(band.left_top(), from);
+    fade.colored_vertex(band.right_top(), from);
+    fade.colored_vertex(band.right_bottom(), to);
+    fade.colored_vertex(band.left_bottom(), to);
+    fade.add_triangle(0, 1, 2);
+    fade.add_triangle(0, 2, 3);
+    painter.add(fade);
+    let anchor = if top {
+        egui::Align2::CENTER_TOP
+    } else {
+        egui::Align2::CENTER_BOTTOM
+    };
+    painter.text(
+        edge,
+        anchor,
+        caret,
+        egui::TextStyle::Body.resolve(ui.style()),
+        ui.visuals().weak_text_color(),
+    );
 }
 
 /// One profile: its colour, name, environment, lock and plugs; expanded, the object tree of a SQL
@@ -178,25 +227,22 @@ fn show_profile(
         let Some(link) = links.iter_mut().find(|link| link_profile(link) == Some(id)) else {
             return;
         };
-        let width = ui.available_width();
-        ui.allocate_ui(egui::vec2(width, TREE_HEIGHT), |ui| {
-            let Link {
-                tree,
-                favorites,
-                confirm_writes,
-                ..
-            } = link;
-            let current = current_db(id);
-            let ctx = TreeCtx {
-                current_db: current.as_deref(),
-                favorites,
-                confirm_writes,
-            };
-            actions.extend(tree.show(ui, &ctx).into_iter().map(|ask| TreeAction::Tree {
-                profile_id: id,
-                ask,
-            }));
-        });
+        let Link {
+            tree,
+            favorites,
+            confirm_writes,
+            ..
+        } = link;
+        let current = current_db(id);
+        let ctx = TreeCtx {
+            current_db: current.as_deref(),
+            favorites,
+            confirm_writes,
+        };
+        actions.extend(tree.show(ui, &ctx).into_iter().map(|ask| TreeAction::Tree {
+            profile_id: id,
+            ask,
+        }));
     });
 
     // Why a connection the user asked for did not open, under the row that asked for it.
@@ -317,11 +363,15 @@ mod tests {
 
     use super::*;
     use crate::conn::config::ConnConfig;
-    use crate::db::catalog::Node;
-    use crate::db::protocol::Command;
+    use crate::db::catalog::{Item, Node};
+    use crate::db::protocol::{Command, Event};
     use crate::db::worker::WorkerHandle;
+    use crate::es::protocol::EsCommand;
+    use crate::kv::protocol::KvCommand;
     use crate::store::profiles::{Auth, Environment, Kind};
     use crate::ui::explorer::ExplorerAction;
+    use crate::ui::index_tree::IndexTreeAction;
+    use crate::ui::key_tree::KeyTreeAction;
     use crate::ui::link::Backend;
     use crate::ui::link::HealthPoll;
     use crate::ui::profiles::environment_color;
@@ -379,11 +429,15 @@ mod tests {
         }
     }
 
+    /// The width of the handle of a solid scroll bar.
+    const SOLID_BAR_WIDTH: f32 = 6.0;
+
     /// What one frame of the panel did: what it asked for, and what it painted where.
     struct Drawn {
         actions: Vec<TreeAction>,
         painted: Vec<(String, egui::Rect)>,
         dots: Vec<(egui::Rect, egui::Color32)>,
+        bars: Vec<egui::Rect>,
     }
 
     impl Drawn {
@@ -507,13 +561,29 @@ mod tests {
         ctx: &egui::Context,
         events: Vec<egui::Event>,
     ) -> Drawn {
+        frame_in(
+            egui::vec2(400.0, 600.0),
+            profiles,
+            links,
+            filter,
+            ctx,
+            events,
+        )
+    }
+
+    /// `frame` in a window of `size`.
+    fn frame_in(
+        size: egui::Vec2,
+        profiles: &[Profile],
+        links: &mut [Link],
+        filter: &mut String,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> Drawn {
         let mut actions = Vec::new();
         let output = ctx.run_ui(
             egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(400.0, 600.0),
-                )),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
                 focused: true,
                 events,
                 ..Default::default()
@@ -546,11 +616,24 @@ mod tests {
                 _ => None,
             })
             .collect();
+        let bars = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect)
+                    if rect.fill.a() > 0 && (rect.rect.width() - SOLID_BAR_WIDTH).abs() < 0.5 =>
+                {
+                    Some(rect.rect)
+                }
+                _ => None,
+            })
+            .collect();
         output.drop_without_applying_deltas();
         Drawn {
             actions,
             painted,
             dots,
+            bars,
         }
     }
 
@@ -1101,5 +1184,163 @@ mod tests {
         let drawn = frame(&profiles, &mut [], &mut filter, &ctx, Vec::new());
         assert!(!drawn.texts().contains(&"Databases"), "nothing to show yet");
         assert!(drawn.actions.is_empty(), "an open branch asks for nothing");
+    }
+
+    /// Answers what the trees in `drawn` asked for with `rows` rows named `item-0000`…: one
+    /// database and schema for a SQL tree, the keys of the root for Redis, the indices for
+    /// Elasticsearch.
+    fn answer_asks(links: &mut [Link], drawn: &Drawn, rows: usize) {
+        let items: Vec<Item> = (0..rows)
+            .map(|row| Item {
+                name: format!("item-{row:04}"),
+                detail: String::new(),
+            })
+            .collect();
+        let named = |name: &str| {
+            vec![Item {
+                name: name.to_owned(),
+                detail: String::new(),
+            }]
+        };
+        for action in &drawn.actions {
+            let TreeAction::Tree { profile_id, ask } = action else {
+                continue;
+            };
+            let Some(link) = links
+                .iter_mut()
+                .find(|link| link_profile(link) == Some(*profile_id))
+            else {
+                continue;
+            };
+            let answer = match ask {
+                TreeAsk::Objects(ExplorerAction::Send(Command::Explore { request_id, node })) => {
+                    Event::Explored {
+                        request_id: *request_id,
+                        node: node.clone(),
+                        items: match node {
+                            Node::Databases => named("Sales"),
+                            Node::Schemas { .. } => named("dbo"),
+                            Node::Objects { .. } => items.clone(),
+                            Node::Columns { .. } => Vec::new(),
+                        },
+                    }
+                }
+                TreeAsk::Keys(KeyTreeAction::Send(KvCommand::Scan { request_id, prefix })) => {
+                    Event::KeysScanned {
+                        request_id: *request_id,
+                        prefix: prefix.clone(),
+                        keys: items.clone(),
+                        complete: true,
+                    }
+                }
+                TreeAsk::Indices(IndexTreeAction::Send(EsCommand::ListIndices { request_id })) => {
+                    Event::EsListed {
+                        request_id: *request_id,
+                        index: None,
+                        items: items.clone(),
+                    }
+                }
+                _ => continue,
+            };
+            link.tree.apply(&answer);
+        }
+    }
+
+    /// The panel of one open connection of `kind` in an 800 px window, listing `rows` rows; for
+    /// SQL, opened down to the tables of `dbo`.
+    fn long_panel(kind: Kind, rows: usize) -> (egui::Context, [Profile; 1], [Link; 1], Drawn) {
+        let ctx = ctx_without_animation();
+        let mut one = profile(1, "clients", "alpha", Environment::Test);
+        one.kind = kind;
+        let profiles = [one.clone()];
+        let mut links = [Link {
+            tree: Tree::new(kind),
+            ..link(&one)
+        }];
+        let mut filter = String::new();
+        let size = egui::vec2(400.0, 800.0);
+        let mut drawn = frame_in(size, &profiles, &mut links, &mut filter, &ctx, Vec::new());
+        answer_asks(&mut links, &drawn, rows);
+        if kind == Kind::Mssql {
+            for header in ["Sales", "dbo", "Tables"] {
+                drawn = frame_in(size, &profiles, &mut links, &mut filter, &ctx, Vec::new());
+                let at = drawn.center(header);
+                drawn = frame_in(size, &profiles, &mut links, &mut filter, &ctx, click_at(at));
+                answer_asks(&mut links, &drawn, rows);
+            }
+        }
+        for _ in 0..2 {
+            drawn = frame_in(size, &profiles, &mut links, &mut filter, &ctx, Vec::new());
+            answer_asks(&mut links, &drawn, rows);
+        }
+        drawn = frame_in(size, &profiles, &mut links, &mut filter, &ctx, Vec::new());
+        (ctx, profiles, links, drawn)
+    }
+
+    // an object tree that sits in a scroll area of its own is cut at that area's height: the rows
+    // must run down to the bottom edge of the panel on every engine, and a list of 100,000 must
+    // draw a screenful, not every row.
+    #[test]
+    fn a_long_tree_fills_the_panel_down_to_its_bottom_edge_and_stays_virtualised() {
+        for (kind, rows) in [
+            (Kind::Mssql, 200),
+            (Kind::Elastic, 5_000),
+            (Kind::Redis, 100_000),
+        ] {
+            let (_ctx, _profiles, _links, drawn) = long_panel(kind, rows);
+            let bottoms: Vec<f32> = drawn
+                .painted
+                .iter()
+                .filter(|(text, _)| text.contains("item-"))
+                .map(|(_, rect)| rect.bottom())
+                .collect();
+            let last = bottoms.iter().copied().fold(0.0, f32::max);
+            assert!(
+                last > 800.0 - 26.0,
+                "{kind:?}: the last row ends at {last}, short of the panel bottom"
+            );
+            assert!(
+                bottoms.len() < 200,
+                "{kind:?}: {} rows drawn",
+                bottoms.len()
+            );
+        }
+    }
+
+    // a list longer than the panel looks complete when nothing says more follows: the bar must be
+    // drawn without a hover, the hint under the list must show while rows continue below, and
+    // the hint over it once the list is scrolled down.
+    #[test]
+    fn a_list_longer_than_the_panel_shows_its_bar_and_hints_where_it_continues() {
+        let (ctx, profiles, mut links, drawn) = long_panel(Kind::Mssql, 200);
+        assert!(!drawn.bars.is_empty(), "the scroll bar is drawn unhovered");
+        assert!(drawn.texts().contains(&icons::CARET_DOWN), "more below");
+        assert!(!drawn.texts().contains(&icons::CARET_UP), "nothing above");
+
+        let size = egui::vec2(400.0, 800.0);
+        let mut filter = String::new();
+        let at = egui::pos2(100.0, 400.0);
+        let mut moved = vec![egui::Event::PointerMoved(at)];
+        let mut end = drawn;
+        for _ in 0..30 {
+            moved.push(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -2_000.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: egui::Modifiers::NONE,
+            });
+            end = frame_in(size, &profiles, &mut links, &mut filter, &ctx, moved);
+            moved = Vec::new();
+        }
+        for _ in 0..5 {
+            end = frame_in(size, &profiles, &mut links, &mut filter, &ctx, Vec::new());
+        }
+
+        assert!(
+            !end.texts().contains(&icons::CARET_DOWN),
+            "the end is reached"
+        );
+        assert!(end.texts().contains(&icons::CARET_UP), "scrolled down");
     }
 }
