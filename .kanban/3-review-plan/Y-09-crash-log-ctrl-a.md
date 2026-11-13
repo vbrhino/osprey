@@ -48,3 +48,4 @@ As a user, I want the app not to die on Ctrl+A, and a crash to leave a log, so t
 - 2026-11-13 overseer: worker died without output after 4 min (no edits); worktree reset, back to 3-review-plan for a retry.
 - 2026-11-13 13:05 kanban-flow: implement on sonnet
 - 2026-11-13 13:34 kanban-flow: STOPPED for the overseer: implement ended rc=1 (no report)
+- 2026-11-13 overseer: session hit the 25-min timeout (escalation died at once); WIP committed on kanban/Y-09, back to 3-review-plan, rerun with KANBAN_TIMEOUT_MIN=60.
