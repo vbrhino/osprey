@@ -343,6 +343,8 @@ pub struct App {
     export_options: ExportOptions,
     /// Why a copy did not put the set on the clipboard.
     copy_error: Option<String>,
+    /// The export and import of profiles files.
+    transfer: transfer::Transfer,
 }
 
 impl App {
@@ -566,6 +568,7 @@ impl App {
             dialog: export::Dialog::default(),
             export_options: ExportOptions::default(),
             copy_error: None,
+            transfer: transfer::Transfer::default(),
         };
         app.reload_profiles();
         app
@@ -876,6 +879,7 @@ impl eframe::App for App {
         self.show_profile_form(ui.ctx());
         self.show_delete_question(ui.ctx());
         self.show_password_prompt(ui.ctx());
+        self.show_transfer_dialogs(ui.ctx());
         self.show_secret_dialogs(ui.ctx());
     }
 
@@ -917,6 +921,7 @@ mod schema_compare;
 mod script_pieces;
 mod search;
 mod sort;
+mod transfer;
 mod view;
 
 #[cfg(test)]

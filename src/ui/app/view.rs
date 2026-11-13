@@ -30,6 +30,7 @@ use super::run::TAB_GONE;
 use super::run_on::RUN_ON;
 use super::schema_compare::COMPARE_SCHEMAS;
 use super::sort::{local_sort, order_of};
+use super::transfer::{EXPORT_PROFILES, IMPORT_PROFILES};
 use super::{App, Asked, ResultsTab, Side, link_id, set_of, slot_count, slot_index};
 
 /// Rows of a result set sampled once for its column widths.
@@ -315,7 +316,8 @@ impl App {
         );
     }
 
-    /// The menu bar: File, with the entry that opens a plan file.
+    /// The menu bar: File, with the entries that open a plan file, compare schemas, and export or
+    /// import profiles.
     pub(super) fn show_menu(&mut self, ui: &mut egui::Ui) {
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("File", |ui| {
@@ -326,6 +328,15 @@ impl App {
                 if ui.button(COMPARE_SCHEMAS).clicked() {
                     ui.close();
                     self.open_schema_compare();
+                }
+                ui.separator();
+                if ui.button(EXPORT_PROFILES).clicked() {
+                    ui.close();
+                    self.open_export(Vec::new());
+                }
+                if ui.button(IMPORT_PROFILES).clicked() {
+                    ui.close();
+                    self.open_import();
                 }
             });
         });
@@ -1062,6 +1073,9 @@ impl App {
             ui.colored_label(color, error);
         }
         self.show_export_status(ui);
+        if let Some(notice) = &self.transfer.notice {
+            ui.label(notice);
+        }
         if let Some(text) = self.aggregate_text() {
             ui.label(text);
         }
