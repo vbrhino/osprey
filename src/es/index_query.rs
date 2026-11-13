@@ -95,6 +95,9 @@ impl IndexQuery {
         }
         let body = serde_json::to_string_pretty(&Value::Object(body))
             .map_err(|error| format!("search body: {error}"))?;
+        let body = body
+            .replace(MATCH_START, "\\ue000")
+            .replace(MATCH_END, "\\ue001");
         Ok(format!("GET /{}/_search\n{body}", self.index))
     }
 
@@ -276,6 +279,16 @@ mod tests {
             body_of(&request),
             json!({"size": 1000, "track_total_hits": true, "query": {"match_all": {}}})
         );
+    }
+
+    // Raw private-use tags in the console text render as tofu (and panic kittest); they must be JSON escapes.
+    #[test]
+    fn console_escapes_the_highlight_tags() {
+        let mut query = IndexQuery::new("orders");
+        query.search = "paid".to_owned();
+        let request = query.console(&BTreeMap::new()).unwrap();
+        assert!(request.contains("\\ue000") && request.contains("\\ue001"));
+        assert!(!request.contains(MATCH_START) && !request.contains(MATCH_END));
     }
 
     // Each operator must land in the clause and bucket the architecture table names for its type.
