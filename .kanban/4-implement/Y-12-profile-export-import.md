@@ -48,3 +48,4 @@ As a user with several PCs, I want to export my connection profiles and import t
 - 2026-11-13 `1-requirement` — owner request 2026-11-13: share/move connection profiles between PCs, passwords re-entered or unlocked.
 - 2026-11-13 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-13 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
+- 2026-11-13 17:20 kanban-flow: implement on opus
