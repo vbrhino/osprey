@@ -52,3 +52,4 @@ As a user with several PCs, I want to export my connection profiles and import t
 - 2026-11-13 17:24 kanban-flow: STOPPED for the overseer: implement ended rc=1 (no report)
 - 2026-11-13 overseer: agent start timed out (Mac load 260 from leaked ce-devbox-hub test shells, now fixed); back to 3-review-plan.
 - 2026-11-13 17:51 kanban-flow: implement on opus
+- 2026-11-13 18:12 kanban-flow: STOPPED for the overseer: verify red after merge
