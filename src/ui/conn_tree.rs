@@ -112,12 +112,11 @@ pub fn show_tree(
                 let folder = members
                     .first()
                     .map_or("", |(_, profile)| profile.folder.as_str());
-                let ids: Vec<i64> = members.iter().map(|(id, _)| *id).collect();
                 let response = egui::CollapsingHeader::new(format!("{} {label}", icons::FOLDER))
                     .id_salt(("folder", label))
                     .default_open(true)
                     .show(ui, |ui| {
-                        for (id, profile) in members {
+                        for &(id, profile) in &members {
                             show_profile(ui, id, profile, links, failed, &current_db, &mut actions);
                         }
                     });
@@ -129,7 +128,8 @@ pub fn show_tree(
                         ui.close();
                     }
                     if ui.button(EXPORT).clicked() {
-                        actions.push(TreeAction::Export(ids.clone()));
+                        let ids = members.iter().map(|(id, _)| *id).collect();
+                        actions.push(TreeAction::Export(ids));
                         ui.close();
                     }
                 });

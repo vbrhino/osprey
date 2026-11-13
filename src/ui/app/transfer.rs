@@ -359,13 +359,17 @@ impl App {
     }
 
     /// Writes or erases the passwords of the imported profiles in the chosen store: an unlocked
-    /// vault in one write. Returns what failed, by profile name.
+    /// vault in one write. A password typed this session yields to the one written or erased, as a
+    /// saved profile's does. Returns what failed, by profile name.
     fn store_imported_passwords(&mut self, applied: Vec<Applied>) -> Vec<String> {
         let mut failed = Vec::new();
         let mut writes = Vec::new();
         for Applied { id, name, password } in applied {
             match password {
-                PasswordChange::Write(password) => writes.push((id, name, password)),
+                PasswordChange::Write(password) => {
+                    self.session_passwords.remove(&id);
+                    writes.push((id, name, password));
+                }
                 PasswordChange::Keep => {}
                 PasswordChange::Erase => {
                     if let Err(error) = self.erase_password(id) {
@@ -373,6 +377,9 @@ impl App {
                     }
                 }
             }
+        }
+        if writes.is_empty() {
+            return failed;
         }
         let vault = self
             .secrets
@@ -403,9 +410,10 @@ impl App {
 /// What the status line says after an export: how many profiles went where, and which went
 /// without the password they were asked to carry.
 fn exported_text(count: usize, path: &Path, without: &[String]) -> String {
-    let mut text = format!("exported {count} profiles to {}", path.display());
-    if !without.is_empty() {
-        text.push_str(&format!("; without password: {}", without.join(", ")));
+    let text = format!("exported {count} profiles to {}", path.display());
+    if without.is_empty() {
+        text
+    } else {
+        format!("{text}; without password: {}", without.join(", "))
     }
-    text
 }

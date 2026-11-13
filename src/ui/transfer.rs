@@ -188,7 +188,10 @@ impl ExportDialog {
             return None;
         }
         self.error = None;
-        let password = self.include_passwords.then(|| self.password.clone());
+        let password = self.include_passwords.then(|| {
+            self.repeat = Zeroizing::new(String::new());
+            std::mem::replace(&mut self.password, Zeroizing::new(String::new()))
+        });
         Some(ExportAction::Export {
             ids: self.picked.iter().copied().collect(),
             password,

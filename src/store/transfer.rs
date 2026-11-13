@@ -7,9 +7,8 @@
 //! profile opens no password.
 
 use std::collections::BTreeMap;
-use std::fmt;
+use std::fmt::{self, Write as _};
 
-use rusqlite::params;
 use serde_json::{Map, Value, json};
 use zeroize::Zeroizing;
 
@@ -72,17 +71,10 @@ impl Entry {
         profile: &Profile,
         password: Option<Zeroizing<String>>,
     ) -> Result<Self, StoreError> {
-        let mut confirm_writes = BTreeMap::new();
-        if let Some(id) = profile.id {
-            let mut statement = store.conn().prepare(
-                "SELECT \"database\", confirm_writes FROM db_settings WHERE profile_id = ?",
-            )?;
-            let rows = statement.query_map([id], |row| Ok((row.get(0)?, row.get(1)?)))?;
-            for row in rows {
-                let (database, on): (String, bool) = row?;
-                confirm_writes.insert(database, on);
-            }
-        }
+        let confirm_writes = match profile.id {
+            Some(id) => store.confirm_writes_of(id)?,
+            None => BTreeMap::new(),
+        };
         let mut profile = profile.clone();
         profile.id = None;
         profile.cfg.password.clear();
@@ -276,7 +268,7 @@ pub(crate) enum PasswordChange {
     Write(Zeroizing<String>),
     /// Leave whatever is stored.
     Keep,
-    /// Remove the stored one: it belonged to the server the replaced profile pointed at.
+    /// Remove the stored one: it belongs to another server, or to no profile of this file.
     Erase,
 }
 
@@ -307,31 +299,33 @@ pub(crate) fn apply(
             confirm_writes,
             password,
         } = entry;
-        let same = same_name(&saved, &profile).cloned();
-        let password = match (same, choice) {
+        let same = same_name(&saved, &profile).map(|old| (old.id, same_server(old, &profile)));
+        // A stored password stays only for a replaced profile that still reaches the same server;
+        // a new profile owns no entry yet, so whatever sits under its account is a stranger's.
+        let keeps = match (same, choice) {
             (_, Choice::Skip) => continue,
-            (Some(old), Choice::Replace) => {
-                profile.id = old.id;
-                match password {
-                    Some(password) => PasswordChange::Write(password),
-                    None if same_server(&old, &profile) => PasswordChange::Keep,
-                    None => PasswordChange::Erase,
-                }
+            (Some((id, same_server)), Choice::Replace) => {
+                profile.id = id;
+                same_server
             }
             (Some(_), Choice::KeepBoth) => {
                 profile.id = None;
                 profile.name = free_name(&saved, &profile);
-                password.map_or(PasswordChange::Keep, PasswordChange::Write)
+                false
             }
             (None, _) => {
                 profile.id = None;
-                password.map_or(PasswordChange::Keep, PasswordChange::Write)
+                false
             }
         };
+        let password = match password {
+            _ if profile.auth == Auth::None => PasswordChange::Erase,
+            Some(password) => PasswordChange::Write(password),
+            None if keeps => PasswordChange::Keep,
+            None => PasswordChange::Erase,
+        };
         let id = store.save_profile(&profile)?;
-        store
-            .conn()
-            .execute("DELETE FROM db_settings WHERE profile_id = ?", params![id])?;
+        store.clear_confirm_writes(id)?;
         for (database, on) in &confirm_writes {
             store.set_confirm_writes(id, database, *on)?;
         }
@@ -366,14 +360,17 @@ fn same_server(old: &Profile, new: &Profile) -> bool {
 
 /// `<name> (2)`, or the first of ` (3)`, ` (4)`, … no profile in the folder of `profile` has.
 fn free_name(saved: &[Profile], profile: &Profile) -> String {
-    (2u32..)
-        .map(|number| format!("{} ({number})", profile.name))
-        .find(|name| {
-            !saved
-                .iter()
-                .any(|other| other.folder == profile.folder && &other.name == name)
-        })
-        .unwrap_or_default()
+    let mut number = 2u32;
+    loop {
+        let name = format!("{} ({number})", profile.name);
+        let taken = saved
+            .iter()
+            .any(|other| other.folder == profile.folder && other.name == name);
+        if !taken {
+            return name;
+        }
+        number += 1;
+    }
 }
 
 /// One entry of `profiles` as the file holds it.
@@ -464,7 +461,11 @@ fn seal_failed(error: impl fmt::Display) -> TransferError {
 
 /// `bytes` as lower-case hexadecimal.
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    let mut text = String::with_capacity(2 * bytes.len());
+    for byte in bytes {
+        let _ = write!(text, "{byte:02x}");
+    }
+    text
 }
 
 /// The bytes hexadecimal `text` spells; None for an odd length or another character.
