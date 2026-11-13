@@ -1,0 +1,45 @@
+---
+id: Y-10
+title: Readable connect-timeout message (Redis TLS hint)
+type: build
+complexity: mechanical
+depends_on: []
+reviews:
+  architecture: pending
+  code-guidelines: pending
+  functional: pending
+  test-coverage: pending
+---
+
+## Story
+
+As a user whose connection gets no answer, I want to be told it timed out and what to check, so that I can fix the profile.
+
+## Scope
+
+- timeout errors mapped to a readable message with host, port, seconds
+- Redis: TLS hint with the profile's TLS flag
+- same mapping for SQL and ES timeouts
+
+## Out of scope
+
+- changing timeouts
+- auto-detecting TLS
+
+## Acceptance criteria
+
+- [ ] test: a Redis server that accepts TCP and never answers (local listener) gives the No answer message naming host, port and TLS off, not 'os error'
+- [ ] test: Test connection and opening the connection show the same text for that server
+- [ ] test: a refused login still shows the server's error text
+
+## Artifacts
+
+- brief (= plan): `.kanban/briefs/Y-10.md`
+- design: `.kanban/architecture.md`
+- reports: `.kanban/reports/Y-10-*.md`
+
+## Log
+
+- 2026-11-13 `1-requirement` — owner feedback 2026-11-13 (WSL): Redis Test connection shows 'Resource temporarily unavailable (os error 11)'.
+- 2026-11-13 `2-plan` — brief written by the overseer (plan = brief).
+- 2026-11-13 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
