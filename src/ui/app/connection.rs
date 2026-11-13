@@ -185,7 +185,8 @@ impl App {
                     if error.is_some() {
                         self.profile_error = error;
                     }
-                    self.password_prompt = Some(PasswordPrompt::new(profile, note));
+                    self.password_prompt =
+                        Some(PasswordPrompt::new(profile, note, self.save_offer()));
                     return false;
                 }
                 Lookup::Locked => {
@@ -231,6 +232,20 @@ impl App {
         self.close_link(profile_id);
     }
 
+    /// Writes the password typed for `profile_id` to the chosen store once its connection opened,
+    /// so a wrong password is never stored; a write error shows in the status line.
+    pub(super) fn save_typed_password(&mut self, profile_id: i64) {
+        if !self.save_when_open.remove(&profile_id) {
+            return;
+        }
+        let Some(password) = self.session_passwords.get(&profile_id).cloned() else {
+            return;
+        };
+        if let Err(error) = self.write_password(profile_id, password) {
+            self.profile_error = Some(error);
+        }
+    }
+
     /// Shows a tab of `profile_id`: the tab on screen when it belongs to that connection or to none
     /// yet, a new tab bound to it when the tab on screen runs on another connection.
     pub(super) fn focus_link(&mut self, profile_id: i64) {
@@ -250,6 +265,7 @@ impl App {
         if let Some(index) = self.link_index(profile_id) {
             self.links.remove(index);
         }
+        self.save_when_open.remove(&profile_id);
         self.tabs.disconnected(profile_id);
         self.drop_question_of(profile_id);
         // What the window says about this connection describes a server the user is no longer on.
@@ -612,10 +628,13 @@ impl App {
             return;
         };
         self.profile_error = None;
-        if let PromptAction::Connect(password) = answer
+        if let PromptAction::Connect(password, save) = answer
             && let Some(id) = prompt.profile.id
         {
             self.session_passwords.insert(id, password);
+            if save {
+                self.save_when_open.insert(id);
+            }
             self.connect(prompt.profile);
         }
     }

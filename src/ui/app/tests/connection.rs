@@ -252,7 +252,7 @@ fn a_keychain_that_fails_asks_the_password_and_keeps_it_for_reconnects() {
     let prompt = app.password_prompt.as_ref().expect("the user is asked");
     assert_eq!(prompt.profile.id, Some(703));
 
-    app.answer_password(PromptAction::Connect("secret".to_owned()));
+    app.answer_password(PromptAction::Connect("secret".to_owned(), false));
 
     let (sent, _events) = workers
         .last()
@@ -1204,4 +1204,29 @@ fn a_login_failure_after_the_prompt_drops_the_typed_password_and_asks_again() {
     assert!(app.session_passwords.is_empty(), "the wrong one is gone");
     app.apply_tree_action(TreeAction::Connect(8107));
     assert!(app.password_prompt.is_some(), "the next click asks again");
+}
+
+// A refused write must be told while the connection stays open, or the user believes it was saved.
+#[test]
+fn a_failing_keychain_write_shows_in_the_status_line_and_keeps_the_connection() {
+    let (mut harness, workers) = prompted(8120);
+    harness.event(egui::Event::Text("secret".to_owned()));
+    harness.run_steps(2);
+    harness.key_press(egui::Key::Enter);
+    harness.run_steps(3);
+    let (_sent, events) = workers.last().expect("a worker opened");
+
+    events
+        .send(Event::Connected {
+            server: "Microsoft SQL Server 2022".to_owned(),
+        })
+        .expect("worker alive");
+    harness.run_steps(2);
+
+    let app = harness.state_mut();
+    assert!(status_says(
+        app,
+        crate::ui::app::connection::PASSWORD_NOT_STORED
+    ));
+    assert!(!app.links.is_empty());
 }
