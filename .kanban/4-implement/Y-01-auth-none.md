@@ -45,3 +45,4 @@ As a user of an Elasticsearch or Redis without authentication, I want to save an
 - 2026-11-13 `1-requirement` — owner feedback 2026-11-13 from the WSL laptop (ES without password; keychain missing on WSL).
 - 2026-11-13 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-13 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
+- 2026-11-13 07:46 kanban-flow: implement on sonnet
