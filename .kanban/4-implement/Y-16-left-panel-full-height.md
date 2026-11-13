@@ -43,3 +43,4 @@ As a user with many objects, indices or keys, I want the left panel to use its f
 - 2026-11-13 `1-requirement` — owner feedback 2026-11-13 (WSL): left panel list cut at a fixed height; TLS checkbox for Redis not findable.
 - 2026-11-13 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-13 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
+- 2026-11-13 18:51 kanban-flow: implement on sonnet
