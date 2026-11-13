@@ -997,7 +997,7 @@ mod tests {
         ));
     }
 
-    /// A listener that accepts and never answers, plus the keep-alive of its sockets.
+    /// A local listener on a free port and a config pointing at it.
     fn silent_server() -> (std::net::TcpListener, KvConfig) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1035,7 +1035,9 @@ mod tests {
             if let Ok((mut socket, _)) = listener.accept() {
                 let mut buf = [0u8; 512];
                 let _ = socket.read(&mut buf);
-                let _ = socket.write_all(b"-NOAUTH Authentication required.\r\n");
+                // The client may pipeline several commands at connect; refuse every one.
+                let _ =
+                    socket.write_all(b"-NOAUTH Authentication required.\r\n".repeat(4).as_slice());
                 let _ = socket.read(&mut buf);
             }
         });
