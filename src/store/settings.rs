@@ -14,6 +14,39 @@ pub const DEFAULT_ROW_LIMIT: u64 = 100_000;
 /// The `app_settings` name of the row limit.
 const ROW_LIMIT_SETTING: &str = "row_limit";
 
+/// The `app_settings` name of the credential store choice.
+const SECRET_STORE_SETTING: &str = "secret_store";
+
+/// Where profile passwords are kept, as the user chose in the welcome dialog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SecretStore {
+    /// The OS keychain: macOS Keychain, Windows Credential Manager, Linux Secret Service.
+    Os,
+    /// The Osprey vault file, sealed with a master password.
+    Vault,
+    /// Memory only: every password is asked once per app session.
+    Session,
+}
+
+impl SecretStore {
+    /// Every choice, in the order the welcome dialog lists them.
+    pub const ALL: [SecretStore; 3] = [SecretStore::Os, SecretStore::Vault, SecretStore::Session];
+
+    /// The stored text: "os", "vault", "session".
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Os => "os",
+            Self::Vault => "vault",
+            Self::Session => "session",
+        }
+    }
+
+    /// The choice stored as `label`; None for any other text.
+    pub fn parse(label: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|store| store.label() == label)
+    }
+}
+
 /// A template the editor expands when its abbreviation is typed and Tab is pressed.
 ///
 /// `$1`..`$9` in the template are tab stops visited in that order, `$0` is the last one.
@@ -62,6 +95,29 @@ impl Store {
             "INSERT INTO app_settings (name, value) VALUES (?, ?) \
              ON CONFLICT (name) DO UPDATE SET value = excluded.value",
             params![ROW_LIMIT_SETTING, rows.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Where passwords are kept; None until the user chose, or when the stored text is unknown.
+    pub fn secret_store(&self) -> Result<Option<SecretStore>, StoreError> {
+        let stored = self
+            .conn()
+            .query_row(
+                "SELECT value FROM app_settings WHERE name = ?",
+                [SECRET_STORE_SETTING],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(stored.as_deref().and_then(SecretStore::parse))
+    }
+
+    /// Stores where passwords are kept.
+    pub fn set_secret_store(&self, store: SecretStore) -> Result<(), StoreError> {
+        self.conn().execute(
+            "INSERT INTO app_settings (name, value) VALUES (?, ?) \
+             ON CONFLICT (name) DO UPDATE SET value = excluded.value",
+            params![SECRET_STORE_SETTING, store.label()],
         )?;
         Ok(())
     }
@@ -176,6 +232,22 @@ mod tests {
             .expect("rows")
             .collect::<Result<Vec<String>, _>>()
             .expect("settings")
+    }
+
+    // A choice that does not read back, or a never-made choice that reads as one, shows the welcome
+    // dialog every start or never.
+    #[test]
+    fn the_secret_store_reads_none_until_chosen_and_then_the_last_choice() {
+        let store = Store::open_in_memory().expect("in memory");
+        assert_eq!(store.secret_store().expect("unset"), None);
+
+        store.set_secret_store(SecretStore::Vault).expect("vault");
+        store.set_secret_store(SecretStore::Session).expect("session");
+
+        assert_eq!(
+            store.secret_store().expect("set"),
+            Some(SecretStore::Session)
+        );
     }
 
     // Reading a database that was never set as off loses the difference the app acts on:

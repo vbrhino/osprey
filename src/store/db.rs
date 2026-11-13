@@ -203,6 +203,12 @@ impl Store {
     pub(crate) fn conn(&self) -> &Connection {
         &self.conn
     }
+
+    /// The directory of the store file; None for a store in memory.
+    pub(crate) fn dir(&self) -> Option<PathBuf> {
+        let file = self.conn.path().filter(|path| !path.is_empty())?;
+        Path::new(file).parent().map(Path::to_path_buf)
+    }
 }
 
 /// The app name of the product's former name; its data dir is moved to the current one once.
