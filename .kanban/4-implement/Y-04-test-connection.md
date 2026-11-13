@@ -46,3 +46,4 @@ As a user creating or editing a connection, I want to test it before saving, so 
 - 2026-11-13 `1-requirement` — owner feedback 2026-11-13: Enter in the password prompt does nothing; test connection is a must.
 - 2026-11-13 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-13 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
+- 2026-11-13 08:42 kanban-flow: implement on sonnet
