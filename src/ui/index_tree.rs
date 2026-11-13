@@ -8,6 +8,7 @@ use crate::db::catalog::Item;
 use crate::db::protocol::Event;
 use crate::es::protocol::EsCommand;
 use crate::ui::icons;
+use crate::ui::text_fit::{elide_middle, text_width};
 use crate::ui::theme;
 
 /// Hint in the box that narrows the indices.
@@ -19,8 +20,8 @@ const LOADING: &str = "loading…";
 /// Shown under an index whose mapping has no fields.
 const NO_FIELDS: &str = "no fields";
 
-/// The share of a row's width its name keeps; the detail gets the rest.
-const NAME_SHARE: f32 = 0.6;
+/// Points a name keeps free beyond its measured width, so a width rounded down never cuts its last glyph.
+const NAME_SLACK: f32 = 2.0;
 
 /// What the app should do because of what the user did in the index tree.
 pub enum IndexTreeAction {
@@ -325,28 +326,33 @@ fn show_row(
     }
 }
 
-/// A name cut at its share of the row and the detail in weak text behind it; true when the name
-/// was clicked. `full` is what the cut name shows on hover.
+/// A name with the room it needs, cut in the middle where the row is too narrow, and the detail in
+/// weak text behind it, cut first; true when the name was clicked. `full` is what the name shows on hover.
 fn name_and_detail(ui: &mut egui::Ui, height: f32, name: &str, full: &str, detail: &str) -> bool {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let room = ui.available_width();
     let name_width = if detail.is_empty() {
-        ui.available_width()
+        room
     } else {
-        ui.available_width() * NAME_SHARE
+        (text_width(ui, &font, name) + NAME_SLACK).min(room)
     };
     let mut clicked = false;
     ui.allocate_ui_with_layout(
         egui::vec2(name_width, height),
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
+            let shown = elide_middle(name, name_width - NAME_SLACK, |text| {
+                text_width(ui, &font, text)
+            });
             let response = ui.add(
-                egui::Label::new(name)
+                egui::Label::new(shown.as_ref())
                     .truncate()
                     .sense(egui::Sense::click()),
             );
             clicked = response.on_hover_text(full).clicked();
         },
     );
-    if !detail.is_empty() {
+    if !detail.is_empty() && ui.available_width() > NAME_SLACK {
         ui.add(egui::Label::new(egui::RichText::new(detail).weak()).truncate());
     }
     clicked
@@ -500,8 +506,46 @@ mod tests {
         (tree, ctx, drawn)
     }
 
-    // a name cut to its share of the row is readable only through its hover text: it must be the
-    // bare name, without the row's icon.
+    // names that share a long prefix are told apart only when the cut keeps their ends.
+    #[test]
+    fn names_sharing_a_prefix_differ_in_a_narrow_tree() {
+        let prefix = "calendar-timespend-command-connect_acl";
+        let ctx = ctx_without_animation();
+        let mut tree = IndexTree::new();
+        let id = list_id(tree.request());
+        let first = format!("{prefix}-backsync-link");
+        let second = format!("{prefix}-backsync-assigned-schedules");
+        assert!(tree.apply(&indices_answer(id, &[item(&first, ""), item(&second, "")])));
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(200.0, 400.0),
+                )),
+                focused: true,
+                ..Default::default()
+            },
+            |ui| {
+                tree.show(ui);
+            },
+        );
+        let names: Vec<String> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .filter(|text| text.contains("calendar") && text.contains('…'))
+            .collect();
+        output.drop_without_applying_deltas();
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert_ne!(names[0], names[1]);
+        assert!(names.iter().any(|name| name.ends_with("-link")));
+        assert!(names.iter().any(|name| name.ends_with("-schedules")));
+    }
+
+    // a cut name is readable only through its hover text: it must be the bare name, without the row's icon.
     #[test]
     fn hovering_a_row_shows_the_full_name() {
         let (mut tree, ctx, drawn) = listed(&[item("shop-orders-2026", "index · 12 docs · green")]);

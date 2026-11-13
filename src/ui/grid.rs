@@ -8,6 +8,7 @@ use crate::model::copy_as::CopyAs;
 use crate::model::export::{Format, export};
 use crate::model::result::ResultSet;
 use crate::ui::icons;
+use crate::ui::text_fit::{elide_middle, text_width};
 
 /// Text shown for a NULL cell; its length is also what a NULL contributes to a column width.
 const NULL_TEXT: &str = "NULL";
@@ -20,6 +21,9 @@ const ROW_NUMBER_WIDTH: f32 = 48.0;
 
 /// Longest text a cell draws, in characters; the rest stays in the set for copy, viewer and export.
 const DISPLAY_CHARS: usize = 256;
+
+/// How many rows a double-clicked column edge measures to fit its column.
+const FIT_SAMPLE_ROWS: usize = 200;
 
 /// What a caller that passes `None` keeps its selection in between frames.
 const SELECTION_ID: &str = "result grid selection";
@@ -296,7 +300,9 @@ pub fn show_grid(
     } else {
         stretched(widths, room)
     };
+    let font = egui::TextStyle::Body.resolve(ui.style());
     let mut drag = None;
+    let mut fitted = None;
     egui::ScrollArea::horizontal().show(ui, |ui| {
         let spacing = ui.spacing().item_spacing.x;
         let lefts = column_lefts(&given, spacing);
@@ -420,7 +426,12 @@ pub fn show_grid(
                             }
                             match rs.cell(source, col) {
                                 Some(text) => {
-                                    ui.add(egui::Label::new(display_text(text)).truncate());
+                                    let shown = display_text(text);
+                                    let fitted = elide_middle(&shown, ui.available_width(), |t| {
+                                        text_width(ui, &font, t)
+                                    });
+                                    ui.add(egui::Label::new(fitted.as_ref()).truncate())
+                                        .on_hover_text(shown.as_ref());
                                 }
                                 None => {
                                     ui.weak(NULL_TEXT);
@@ -488,9 +499,12 @@ pub fn show_grid(
             });
 
         for (col, rect) in header_rects {
-            let delta = resize_handle(ui, col, rect, spacing);
+            let (delta, double_clicked) = resize_handle(ui, col, rect, spacing);
             if delta != 0.0 {
                 drag = Some((col, delta));
+            }
+            if double_clicked {
+                fitted = Some(col);
             }
         }
         // the target column may lie outside the columns laid out this frame, so its place comes
@@ -509,6 +523,23 @@ pub fn show_grid(
     if let Some((col, delta)) = drag {
         widths.copy_from_slice(&given);
         widths[col] = drawn_width(widths[col] + delta);
+        fit = GridFit {
+            base: widths.to_vec(),
+            dragged: true,
+        };
+    }
+    // a double click on the edge fits the column to its widest sampled text, up to the window.
+    if let Some(col) = fitted {
+        let char_width = text_width(ui, &font, "0");
+        let fit_to = column_widths(
+            rs,
+            FIT_SAMPLE_ROWS,
+            char_width,
+            MIN_COLUMN_WIDTH,
+            room.max(MIN_COLUMN_WIDTH),
+        )[col];
+        widths.copy_from_slice(&given);
+        widths[col] = fit_to;
         fit = GridFit {
             base: widths.to_vec(),
             dragged: true,
@@ -575,15 +606,15 @@ fn visible_columns(lefts: &[f32], view: egui::Rangef) -> std::ops::Range<usize> 
 }
 
 /// The drag handle on the right edge of the header cell `rect` of column `col`; returns how far it
-/// was dragged this frame.
-fn resize_handle(ui: &mut egui::Ui, col: usize, rect: egui::Rect, spacing: f32) -> f32 {
+/// was dragged this frame and whether it was double-clicked.
+fn resize_handle(ui: &mut egui::Ui, col: usize, rect: egui::Rect, spacing: f32) -> (f32, bool) {
     let x = rect.right() + spacing * 0.5;
     let grab = ui.style().interaction.resize_grab_radius_side;
     let handle = egui::Rect::from_x_y_ranges(x - grab..=x + grab, rect.y_range());
     let response = ui.interact(
         handle,
         ui.make_persistent_id(("grid column resize", col)),
-        egui::Sense::drag(),
+        egui::Sense::click_and_drag(),
     );
     let stroke = if response.dragged() {
         ui.visuals().widgets.active.bg_stroke
@@ -596,11 +627,12 @@ fn resize_handle(ui: &mut egui::Ui, col: usize, rect: egui::Rect, spacing: f32) 
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeColumn);
     }
     ui.painter().vline(x, rect.y_range(), stroke);
-    if response.dragged() {
+    let delta = if response.dragged() {
         response.drag_delta().x
     } else {
         0.0
-    }
+    };
+    (delta, response.double_clicked())
 }
 
 /// TSV of one row (no header), for Ctrl+C on a row.
@@ -1094,8 +1126,13 @@ mod tests {
             Some(Selection { row: 0, col: 0 }),
             &events,
         );
-        let cut = format!("{}…", "é".repeat(256));
-        assert!(drawn.texts().contains(&cut.as_str()));
+        assert!(
+            drawn.texts().iter().any(|text| text.starts_with('é')
+                && text.contains('…')
+                && text.chars().count() < 257),
+            "{:?}",
+            drawn.texts()
+        );
         assert!(drawn.texts().contains(&"short…"));
         assert_eq!(drawn.copied, long);
         assert!(row_tsv(&rs, 0).starts_with(&"é".repeat(300)));
@@ -1710,6 +1747,41 @@ mod tests {
         let mut widths = vec![100.0; 3];
         drag_first_edge(&ctx, &rs, &mut widths, -1000.0);
         assert_eq!(widths[0], MIN_COLUMN_WIDTH);
+    }
+
+    // a double click that only sorts, or fits to the stretched width, leaves a long value cut.
+    #[test]
+    fn double_clicking_the_header_edge_widens_the_column_to_its_longest_value() {
+        let ctx = egui::Context::default();
+        let long = "calendar-timespend-command-connect_acl-backsync-link";
+        let rs = table(&["c0", "c1"], &[Some(long), Some("x")]);
+        let mut widths = vec![100.0; 2];
+        drag_first_edge(&ctx, &rs, &mut widths, -1000.0);
+        let narrow = frame(&ctx, &rs, &mut widths, None, &[]);
+        assert!(!narrow.texts().contains(&long), "cut: {:?}", narrow.texts());
+        let edge = egui::pos2(narrow.rules[0], narrow.center("c0").y);
+        let click = |pressed| egui::Event::PointerButton {
+            pos: edge,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(
+            &ctx,
+            &rs,
+            &mut widths,
+            None,
+            &[
+                egui::Event::PointerMoved(edge),
+                click(true),
+                click(false),
+                click(true),
+                click(false),
+            ],
+        );
+        assert!(widths[0] > MIN_COLUMN_WIDTH, "{widths:?}");
+        let fitted = frame(&ctx, &rs, &mut widths, None, &[]);
+        assert!(fitted.texts().contains(&long), "{:?}", fitted.texts());
     }
 
     // a width kept by the table per laid-out column is lost once the visible columns change.

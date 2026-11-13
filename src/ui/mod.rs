@@ -26,6 +26,7 @@ pub mod schema_compare;
 pub mod session;
 pub mod settings;
 pub mod tabs;
+pub mod text_fit;
 pub mod theme;
 pub mod tree;
 pub(crate) mod unlock;
