@@ -33,6 +33,12 @@ pub(super) const PASSWORD_NOT_TOUCHED: &str =
 /// Said when a typed password could not go to the keychain.
 pub(super) const PASSWORD_NOT_STORED: &str = "Password not stored: no keychain on this system";
 
+/// What a connection test says when the store holds no password to try and none was typed.
+const NO_STORED_PASSWORD: &str = "Type the password: the store cannot give the stored one.";
+
+/// What a connection test says when the vault holds the stored password and is locked.
+const LOCKED_VAULT: &str = "Unlock the vault, or type the password.";
+
 /// The port a new profile starts on, before the user says what it points at; the same the profile
 /// form pre-fills for a SQL Server connection.
 const DEFAULT_PORT: u16 = 1433;
@@ -545,13 +551,49 @@ impl App {
         let Some(form) = self.profile_form.as_mut() else {
             return;
         };
-        match form.show(ctx) {
+        let action = form.show(ctx);
+        if let Some((profile, typed)) = form.take_test_request() {
+            self.start_test(ctx, &profile, typed);
+        }
+        match action {
             Some(FormAction::Save { profile, password }) => {
                 self.profile_form = None;
                 self.save(profile, password);
             }
             Some(FormAction::Cancel) => self.profile_form = None,
             None => {}
+        }
+    }
+    /// Starts the connection test of the open form: with the typed password, else the stored one of
+    /// a saved profile, and with no credentials on None the credential store is not asked at all.
+    fn start_test(&mut self, ctx: &egui::Context, profile: &Profile, typed: Option<String>) {
+        let password = match (typed, profile.id) {
+            _ if profile.auth == Auth::None => Ok(String::new()),
+            (Some(typed), _) => Ok(typed),
+            (None, None) => Ok(String::new()),
+            (None, Some(id)) => self.stored_password(id),
+        };
+        let Some(form) = self.profile_form.as_mut() else {
+            return;
+        };
+        match password {
+            Ok(password) => form.run_test(ctx, profile, password),
+            Err(message) => form.fail_test(message),
+        }
+    }
+
+    /// The password stored for profile `id`, empty when the store holds none; the error is why the
+    /// store could not serve it.
+    fn stored_password(&self, id: i64) -> Result<String, String> {
+        if let Some(password) = self.session_passwords.get(&id) {
+            return Ok(password.clone());
+        }
+        match self.read_password(id) {
+            Lookup::Found(password) => Ok(password.unwrap_or_default()),
+            Lookup::Ask { error, .. } => {
+                Err(error.unwrap_or_else(|| NO_STORED_PASSWORD.to_owned()))
+            }
+            Lookup::Locked => Err(LOCKED_VAULT.to_owned()),
         }
     }
     /// The password question of a profile the keychain could not serve: Enter or Connect keeps the
