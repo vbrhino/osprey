@@ -1,7 +1,7 @@
 //! The profile form, the folders profiles are grouped in, and their colours.
 
 use crate::conn::config::ConnConfig;
-use crate::store::profiles::{Environment, Kind, Profile};
+use crate::store::profiles::{Auth, Environment, Kind, Profile};
 use crate::ui::connect;
 use crate::ui::theme;
 
@@ -25,6 +25,18 @@ const FORM: &str = "profile-form";
 
 /// The highest database index a Redis server numbers its databases up to.
 const LAST_DATABASE_INDEX: u8 = 15;
+
+/// The authentication choice that sends no credentials.
+const NO_AUTH: &str = "None";
+
+/// The Elasticsearch choice of a user and a password.
+const BASIC_AUTH: &str = "Basic (user + password)";
+
+/// The Elasticsearch choice of an API key, sent as the password of an empty user.
+const API_KEY_AUTH: &str = "API key";
+
+/// The Redis choice of a password, with an optional ACL user.
+const PASSWORD_AUTH: &str = "Password";
 
 /// What the profile form answered.
 #[derive(Clone, PartialEq)]
@@ -59,6 +71,10 @@ pub struct ProfileForm {
     password: String,
     /// The database field as it is typed; empty saves no database, the server's default.
     database: String,
+    /// Whether an Elasticsearch profile on password authentication is an API key: no user.
+    api_key: bool,
+    /// Whether the user picked the authentication themselves, which a pasted address stops guessing.
+    auth_picked: bool,
     /// Why the last Save was refused.
     error: Option<String>,
 }
@@ -67,10 +83,13 @@ impl ProfileForm {
     /// A form on `profile`, without a typed password and without an error.
     pub fn new(profile: Profile) -> Self {
         let database = profile.cfg.database.clone().unwrap_or_default();
+        let api_key = profile.id.is_some() && profile.cfg.user.is_empty();
         Self {
             profile,
             password: String::new(),
             database,
+            api_key,
+            auth_picked: false,
             error: None,
         }
     }
@@ -148,10 +167,13 @@ impl ProfileForm {
                 ui.end_row();
 
                 ui.label(labels.host);
-                ui.add(
+                let host = ui.add(
                     egui::TextEdit::singleline(&mut self.profile.cfg.host)
                         .desired_width(FIELD_WIDTH),
                 );
+                if host.changed() {
+                    self.guess_auth_from_host();
+                }
                 ui.end_row();
 
                 ui.label("Port");
@@ -165,22 +187,37 @@ impl ProfileForm {
                         .hint_text(labels.database_hint),
                 );
                 ui.end_row();
-                ui.label(labels.user);
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.profile.cfg.user)
-                        .desired_width(FIELD_WIDTH),
-                );
-                ui.end_row();
 
-                ui.label("Password");
-                let mut password = egui::TextEdit::singleline(&mut self.password)
-                    .password(true)
-                    .desired_width(FIELD_WIDTH);
-                if editing {
-                    password = password.hint_text("keeps the stored password");
+                if self.profile.kind != Kind::Mssql {
+                    ui.label("Authentication");
+                    self.draw_auth_choice(ui);
+                    ui.end_row();
                 }
-                ui.add(password);
-                ui.end_row();
+
+                if self.profile.auth == Auth::Password || self.profile.kind == Kind::Mssql {
+                    if !(self.profile.kind == Kind::Elastic && self.api_key) {
+                        ui.label(labels.user);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.profile.cfg.user)
+                                .desired_width(FIELD_WIDTH),
+                        );
+                        ui.end_row();
+                    }
+
+                    ui.label(if self.profile.kind == Kind::Elastic && self.api_key {
+                        "API key"
+                    } else {
+                        "Password"
+                    });
+                    let mut password = egui::TextEdit::singleline(&mut self.password)
+                        .password(true)
+                        .desired_width(FIELD_WIDTH);
+                    if editing {
+                        password = password.hint_text("keeps the stored password");
+                    }
+                    ui.add(password);
+                    ui.end_row();
+                }
 
                 ui.checkbox(&mut self.profile.cfg.read_only, "Read only");
                 ui.end_row();
@@ -220,6 +257,15 @@ impl ProfileForm {
             if ui.button("Save").clicked() {
                 let typed = self.database.trim().to_owned();
                 self.profile.cfg.database = (!typed.is_empty()).then_some(typed);
+                if self.profile.kind == Kind::Mssql {
+                    self.profile.auth = Auth::Password;
+                }
+                if self.profile.auth == Auth::None {
+                    self.profile.cfg.user.clear();
+                    self.password.clear();
+                } else if self.profile.kind == Kind::Elastic && self.api_key {
+                    self.profile.cfg.user.clear();
+                }
                 self.error = validate(&self.profile).err();
                 if self.error.is_none() {
                     let mut profile = self.profile.clone();
@@ -246,6 +292,57 @@ impl ProfileForm {
             ui.colored_label(color, error);
         }
         answer
+    }
+}
+
+impl ProfileForm {
+    /// A new Elasticsearch or Redis form whose host was typed as a bare `http(s)://` address starts
+    /// on None, and on a password once the address carries userinfo; a picked choice is left alone.
+    fn guess_auth_from_host(&mut self) {
+        if self.profile.id.is_some() || self.auth_picked || self.profile.kind == Kind::Mssql {
+            return;
+        }
+        let host = self.profile.cfg.host.trim().to_ascii_lowercase();
+        if !(host.starts_with("http://") || host.starts_with("https://")) {
+            return;
+        }
+        self.profile.auth = if split_userinfo(&host).is_some() {
+            Auth::Password
+        } else {
+            Auth::None
+        };
+    }
+
+    /// The authentication choice of an Elasticsearch or Redis profile; picking None drops the
+    /// user and password the form held.
+    fn draw_auth_choice(&mut self, ui: &mut egui::Ui) {
+        let elastic = self.profile.kind == Kind::Elastic;
+        let selected = match (self.profile.auth, elastic, self.api_key) {
+            (Auth::None, _, _) => NO_AUTH,
+            (Auth::Password, true, true) => API_KEY_AUTH,
+            (Auth::Password, true, false) => BASIC_AUTH,
+            (Auth::Password, false, _) => PASSWORD_AUTH,
+        };
+        egui::ComboBox::from_id_salt("profile-auth")
+            .selected_text(selected)
+            .show_ui(ui, |ui| {
+                if ui.selectable_label(selected == NO_AUTH, NO_AUTH).clicked() {
+                    self.profile.auth = Auth::None;
+                    self.auth_picked = true;
+                }
+                let choices: &[&str] = if elastic {
+                    &[BASIC_AUTH, API_KEY_AUTH]
+                } else {
+                    &[PASSWORD_AUTH]
+                };
+                for choice in choices {
+                    if ui.selectable_label(selected == *choice, *choice).clicked() {
+                        self.profile.auth = Auth::Password;
+                        self.api_key = *choice == API_KEY_AUTH;
+                        self.auth_picked = true;
+                    }
+                }
+            });
     }
 }
 
@@ -281,7 +378,7 @@ impl FieldLabels {
                 host: "Host or URL",
                 database: "Default index (optional)",
                 database_hint: "no default",
-                user: "User (empty = API key in password)",
+                user: "User",
             },
         }
     }
@@ -441,6 +538,7 @@ mod tests {
             },
             kind: Kind::Mssql,
             color: None,
+            auth: Auth::Password,
         }
     }
 
@@ -1071,6 +1169,7 @@ mod tests {
             Some(FormAction::Save {
                 profile: Profile {
                     color: Some([0x12, 0x34, 0x56]),
+                    auth: Auth::Password,
                     ..stored
                 },
                 password: None,

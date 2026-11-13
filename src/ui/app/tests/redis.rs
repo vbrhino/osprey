@@ -25,6 +25,7 @@ fn redis_profile(id: i64, read_only: bool, database: &str) -> Profile {
         },
         kind: Kind::Redis,
         color: None,
+        auth: Auth::Password,
     }
 }
 

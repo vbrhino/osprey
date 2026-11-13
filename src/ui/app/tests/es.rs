@@ -20,6 +20,7 @@ pub(super) fn es_profile(id: i64, read_only: bool) -> Profile {
         },
         kind: Kind::Elastic,
         color: None,
+        auth: Auth::Password,
     }
 }
 

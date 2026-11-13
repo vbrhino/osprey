@@ -56,6 +56,35 @@ impl Environment {
     }
 }
 
+/// How a profile proves who it is to its server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Auth {
+    /// No credentials: the credential store is never read for this profile.
+    None,
+    /// A user and a password, the password kept in the credential store.
+    #[default]
+    Password,
+}
+
+impl Auth {
+    /// The label the authentication is stored under.
+    pub fn label(self) -> &'static str {
+        match self {
+            Auth::None => "none",
+            Auth::Password => "password",
+        }
+    }
+
+    /// The authentication a label names; an unknown label is the safe `Password`.
+    pub fn parse(label: &str) -> Self {
+        if label == Auth::None.label() {
+            Auth::None
+        } else {
+            Auth::Password
+        }
+    }
+}
+
 /// A saved connection: where it sits in the folder tree and how to reach its server.
 /// `cfg.password` is never stored; the password belongs to the keychain entry of the profile's id.
 #[derive(Clone, Debug, PartialEq)]
@@ -76,6 +105,8 @@ pub struct Profile {
     pub kind: Kind,
     /// Pill colour of the profile, None for the colour of its environment.
     pub color: Option<[u8; 3]>,
+    /// Whether the profile has a password at all.
+    pub auth: Auth,
 }
 
 impl Store {
@@ -83,7 +114,7 @@ impl Store {
     pub fn profiles(&self) -> Result<Vec<Profile>, StoreError> {
         let mut statement = self.conn().prepare(
             "SELECT id, folder, name, environment, host, port, \"database\", \"user\", \
-             trust_cert, encrypt, read_only, ai_local_only, kind, color FROM profiles",
+             trust_cert, encrypt, read_only, ai_local_only, kind, color, auth FROM profiles",
         )?;
         let mut profiles = statement
             .query_map([], row_to_profile)?
@@ -110,7 +141,7 @@ impl Store {
                  \"database\" = excluded.\"database\", \"user\" = excluded.\"user\", \
                  trust_cert = excluded.trust_cert, encrypt = excluded.encrypt, \
                  read_only = excluded.read_only, ai_local_only = excluded.ai_local_only, \
-                 kind = excluded.kind, color = excluded.color",
+                 kind = excluded.kind, color = excluded.color, auth = excluded.auth",
             params![
                 profile.id,
                 profile.folder,
@@ -126,6 +157,7 @@ impl Store {
                 profile.ai_local_only,
                 profile.kind.label(),
                 color_text(profile.color),
+                profile.auth.label(),
             ],
         )?;
         Ok(profile
@@ -168,6 +200,7 @@ fn row_to_profile(row: &Row<'_>) -> rusqlite::Result<Profile> {
             .get::<_, Option<String>>(13)?
             .as_deref()
             .and_then(parse_color),
+        auth: Auth::parse(row.get_ref(14)?.as_str()?),
     })
 }
 
@@ -227,6 +260,7 @@ mod tests {
             },
             kind: Kind::Mssql,
             color: None,
+            auth: Auth::Password,
         }
     }
 
@@ -308,6 +342,7 @@ mod tests {
             },
             kind: Kind::Redis,
             color: Some([0x12, 0x34, 0x56]),
+            auth: Auth::None,
         };
         assert_eq!(store.save_profile(&edited).expect("update"), first);
 
@@ -356,6 +391,7 @@ mod tests {
             },
             kind: Kind::Redis,
             color: Some([0xff, 0x08, 0x00]),
+            auth: Auth::None,
         };
         let without_database = Profile {
             id: None,
@@ -375,6 +411,7 @@ mod tests {
             },
             kind: Kind::Mssql,
             color: None,
+            auth: Auth::Password,
         };
 
         let first = store.save_profile(&with_database).expect("save");

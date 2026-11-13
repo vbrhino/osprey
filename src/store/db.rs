@@ -148,6 +148,9 @@ CREATE TABLE app_settings (
     value TEXT NOT NULL
 );
 "#,
+    r#"
+ALTER TABLE profiles ADD COLUMN auth TEXT NOT NULL DEFAULT 'password';
+"#,
 ];
 
 /// The file name of the store inside the data dir.
@@ -281,7 +284,7 @@ fn stopped_at(conn: &Connection) -> Result<Option<usize>, StoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::profiles::Kind;
+    use crate::store::profiles::{Auth, Kind};
     use crate::store::tabs::SavedTab;
     use std::ffi::OsStr;
     use std::path::PathBuf;
@@ -448,7 +451,7 @@ mod tests {
 
     // Without user_version the next open runs migration 1 again and dies on CREATE TABLE.
     #[test]
-    fn the_migrations_create_every_table_and_record_version_six() {
+    fn the_migrations_create_every_table_and_record_version_seven() {
         let store = Store::open_in_memory().expect("in memory");
 
         assert_eq!(
@@ -479,7 +482,7 @@ mod tests {
             .conn()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("user_version");
-        assert_eq!(version, 6);
+        assert_eq!(version, 7);
     }
 
     // A migration that only runs on a fresh file, or a NOT NULL column without a default,
@@ -511,7 +514,7 @@ mod tests {
             .conn()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("user_version");
-        assert_eq!(version, 6);
+        assert_eq!(version, 7);
         assert_eq!(
             names(
                 store.conn(),
@@ -555,6 +558,37 @@ mod tests {
         );
     }
 
+    // A default other than 'password', or a column the old rows cannot get, would turn every saved
+    // profile into one that skips its keychain password.
+    #[test]
+    fn a_version_six_file_keeps_its_profiles_on_password_auth() {
+        let file = TempPath::new("v6");
+        {
+            let other = Connection::open(file.path()).expect("older build opens");
+            for script in &MIGRATIONS[..6] {
+                other.execute_batch(script).expect("older migration");
+            }
+            other
+                .pragma_update(None, "user_version", 6u32)
+                .expect("older version");
+            other
+                .execute(
+                    "INSERT INTO profiles \
+                     (folder, name, environment, host, port, \"database\", \"user\", \
+                      trust_cert, encrypt, read_only) \
+                     VALUES ('', 'local', 'local', 'example.test', 1433, 'master', 'sa', 0, 1, 1)",
+                    [],
+                )
+                .expect("profile of the older build");
+        }
+
+        let store = Store::open(file.path()).expect("open a version six store");
+
+        let profiles = store.profiles().expect("profiles");
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].auth, Auth::Password);
+    }
+
     // A column added only to the fresh-file script, or a NOT NULL kind the older rows cannot get,
     // leaves a version two store unopenable or its profile and tab gone on the next start.
     #[test]
@@ -592,7 +626,7 @@ mod tests {
             .conn()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("user_version");
-        assert_eq!(version, 6);
+        assert_eq!(version, 7);
         let profiles = store.profiles().expect("profiles of the older build");
         assert_eq!(
             profiles
@@ -731,7 +765,7 @@ mod tests {
             .conn()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("user_version");
-        assert_eq!(version, 6);
+        assert_eq!(version, 7);
     }
 
     // A migration that renumbers profiles strands their keychain entries `profile-<id>`, and one
