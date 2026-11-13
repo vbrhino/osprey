@@ -580,14 +580,16 @@ fn searched(worker: &EsHandle, index: &str, text: &str) -> osprey::model::result
     }
 }
 
-/// The first line of the `match` cell of row 0, markers taken out.
-fn first_match(rows: &osprey::model::result::ResultSet) -> String {
+/// The first line of the `match` cell of row 0, markers kept.
+fn first_marked_match(rows: &osprey::model::result::ResultSet) -> String {
     assert_eq!(rows.columns()[0].name, "match");
     let cell = rows.cell(0, 0).expect("the hit has a match");
-    cell.lines()
-        .next()
-        .unwrap_or_default()
-        .replace(['\u{1}', '\u{2}'], "")
+    cell.lines().next().unwrap_or_default().to_owned()
+}
+
+/// The first line of the `match` cell of row 0, markers taken out.
+fn first_match(rows: &osprey::model::result::ResultSet) -> String {
+    first_marked_match(rows).replace(['\u{E000}', '\u{E001}'], "")
 }
 
 // A hit that matched only in a field the grid has no column for must still say which field matched.
@@ -637,4 +639,52 @@ fn a_match_after_the_first_line_shows_in_the_fragment() {
     let line = first_match(&rows);
     assert!(line.starts_with("customer.city: "), "{line}");
     assert!(line.contains("zebra"), "{line}");
+}
+
+// ES drops control characters used as highlight tags on a keyword field: the match must survive there.
+#[test]
+#[ignore]
+fn a_match_on_a_keyword_field_is_marked() {
+    let Some(config) = live_server() else { return };
+    let index = TestIndex::new(&config, "match-keyword", &[]);
+    index.call(http::Method::DELETE, "", None);
+    let status = index.call(
+        http::Method::PUT,
+        "",
+        Some(
+            r#"{"settings":{"number_of_replicas":0},"mappings":{"properties":{"city":{"type":"keyword"}}}}"#,
+        ),
+    );
+    assert_eq!(status, 200);
+    let status = index.call(
+        http::Method::POST,
+        "/_doc?refresh=true",
+        Some(r#"{"city":"Gent"}"#),
+    );
+    assert_eq!(status, 201);
+    let (worker, _) = connected(&config);
+
+    let rows = searched(&worker, &index.name, "Gent");
+    assert_eq!(rows.row_count(), 1);
+    assert_eq!(first_marked_match(&rows), "city: \u{E000}Gent\u{E001}");
+}
+
+// A text field loses the pre tag when it is a control character: the marked range must be the word.
+#[test]
+#[ignore]
+fn a_match_on_a_text_field_marks_exactly_the_word() {
+    let Some(config) = live_server() else { return };
+    let index = TestIndex::new(
+        &config,
+        "match-text",
+        &[r#"{"customer":{"city":"Klant 1"}}"#],
+    );
+    let (worker, _) = connected(&config);
+
+    let rows = searched(&worker, &index.name, "Klant");
+    assert_eq!(rows.row_count(), 1);
+    assert_eq!(
+        first_marked_match(&rows),
+        "customer.city: \u{E000}Klant\u{E001} 1"
+    );
 }

@@ -305,18 +305,18 @@ mod tests {
     }
 
     // the match markers of a search hit are for the grid only: a copy or an export that keeps them
-    // puts invisible control characters (or `\u0001` escapes) in the clipboard and in files.
+    // puts invisible control characters (or `\uE000` escapes) in the clipboard and in files.
     #[test]
     fn copies_and_exports_leave_the_match_markers_out() {
         use crate::model::result::MATCH_TYPE;
         let rs = set(
             &[("match", MATCH_TYPE), ("note", "keyword")],
-            &[&[Some("note: \u{1}paid\u{2} in full"), Some("paid")]],
+            &[&[Some("note: \u{E000}paid\u{E001} in full"), Some("paid")]],
         );
         for kind in CopyAs::ALL {
             let copied = text(&rs, None, kind, 0);
             assert!(
-                !copied.contains(['\u{1}', '\u{2}']) && !copied.contains("\\u000"),
+                !copied.contains(['\u{E000}', '\u{E001}']) && !copied.contains("\\uE00"),
                 "{kind:?}: {copied:?}"
             );
             assert!(

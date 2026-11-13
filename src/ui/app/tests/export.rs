@@ -543,7 +543,7 @@ fn the_viewer_shows_a_match_cell_without_markers() {
     };
     let hits = serde_json::json!({"hits": {"hits": [
         {"_index": "orders", "_id": "1", "_source": {"note": "paid"},
-         "highlight": {"note": ["\u{1}paid\u{2} in full"]}}
+         "highlight": {"note": ["\u{E000}paid\u{E001} in full"]}}
     ]}});
     let (mut app, _sent, _events) = app_on_test_channels();
     app.tabs.active().sets = crate::es::reply::shape(&req, &hits)
@@ -555,7 +555,9 @@ fn the_viewer_shows_a_match_cell_without_markers() {
     let drawn = viewer(&mut app);
     assert!(names(&drawn, "note: paid in full"), "{drawn:?}");
     assert!(
-        drawn.iter().all(|text| !text.contains(['\u{1}', '\u{2}'])),
+        drawn
+            .iter()
+            .all(|text| !text.contains(['\u{E000}', '\u{E001}'])),
         "{drawn:?}"
     );
 }

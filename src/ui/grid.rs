@@ -2321,10 +2321,10 @@ mod tests {
             &serde_json::json!({"hits": {"hits": [
                 {"_index": "orders", "_id": "1", "_score": 1.0,
                  "_source": {"city": "Ghent", "note": "first\nthen paid"},
-                 "highlight": {"note": ["first\nthen \u{1}paid\u{2}"]}},
+                 "highlight": {"note": ["first\nthen \u{E000}paid\u{E001}"]}},
                 {"_index": "orders", "_id": "2", "_score": 1.0,
                  "_source": {"city": "paid", "note": "x"},
-                 "highlight": {"city.keyword": ["\u{1}paid\u{2}"]}}
+                 "highlight": {"city.keyword": ["\u{E000}paid\u{E001}"]}}
             ]}}),
         )
         .remove(0)
