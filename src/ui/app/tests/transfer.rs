@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use egui_kittest::kittest::Queryable;
@@ -26,40 +26,6 @@ const EXPORT_SECRET: &str = "export-secret";
 
 /// How long a test waits for a thread of the app.
 const WAIT: Duration = Duration::from_secs(20);
-
-/// Where the save dialog of the export dialog test points.
-static EXPORT_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
-
-/// Where the save dialog of the locked-vault export test points.
-static LOCKED_EXPORT_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
-
-/// Which file the open dialog of the vault import picks.
-static IMPORT_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
-
-/// What `slot` holds.
-fn path_in(slot: &Mutex<Option<PathBuf>>) -> Option<PathBuf> {
-    slot.lock().unwrap_or_else(PoisonError::into_inner).clone()
-}
-
-/// Points `slot` at `path`.
-fn point(slot: &Mutex<Option<PathBuf>>, path: &Path) {
-    *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(path.to_owned());
-}
-
-/// The save dialog of the export dialog test.
-fn export_path(_: &str) -> Option<PathBuf> {
-    path_in(&EXPORT_PATH)
-}
-
-/// The save dialog of the locked-vault export test.
-fn locked_export_path(_: &str) -> Option<PathBuf> {
-    path_in(&LOCKED_EXPORT_PATH)
-}
-
-/// The open dialog of the vault import.
-fn import_path() -> Option<PathBuf> {
-    path_in(&IMPORT_PATH)
-}
 
 /// Runs frames until `done` holds for the app, failing after [`WAIT`].
 fn run_until(harness: &mut egui_kittest::Harness<'_, App>, done: impl Fn(&App) -> bool) {
@@ -139,10 +105,10 @@ fn the_export_dialog_with_passwords_asks_the_export_password_twice_and_refuses_a
     );
     seed_password(4901, "secret");
     let file = dir.0.join("out.osprey-profiles");
-    point(&EXPORT_PATH, &file);
     let (mut app, _workers) = app_on_workers(Some(store), None);
     app.secrets.cost = CHEAP;
-    app.transfer.dialog.save_file = export_path;
+    let saved = file.clone();
+    app.transfer.dialog.save_file = Box::new(move |_| Some(saved.clone()));
     app.reload_profiles();
     app.apply_tree_action(TreeAction::Export(vec![4901]));
     let mut harness = harness_on(app);
@@ -192,10 +158,10 @@ fn an_export_with_passwords_from_a_locked_vault_unlocks_it_first() {
         .store(&[(&account(4905), "vault-secret")])
         .expect("password");
     let file = dir.0.join("out.osprey-profiles");
-    point(&LOCKED_EXPORT_PATH, &file);
     let (mut app, _workers) = app_on_workers(Some(store), None);
     app.secrets.cost = CHEAP;
-    app.transfer.dialog.save_file = locked_export_path;
+    let saved = file.clone();
+    app.transfer.dialog.save_file = Box::new(move |_| Some(saved.clone()));
     app.reload_profiles();
     app.open_export(vec![4905]);
 
@@ -329,14 +295,14 @@ fn import_into_vault(
     let name = server.name.clone();
     let file = dir.0.join("in.osprey-profiles");
     write_file(&file, &[entry(server, Some(password))]);
-    point(&IMPORT_PATH, &file);
 
+    let picked = file.clone();
     let mut harness = egui_kittest::Harness::builder()
         .with_size(egui::vec2(1200.0, 800.0))
         .build_eframe(move |cc| {
             let mut app = App::with_env(&cc.egui_ctx, store, fake_keychain());
             app.secrets.cost = CHEAP;
-            app.transfer.dialog.open_file = import_path;
+            app.transfer.dialog.open_file = Box::new(move || Some(picked.clone()));
             app
         });
     harness.run_steps(2);

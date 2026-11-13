@@ -26,29 +26,32 @@ pub(super) const IMPORT_PROFILES: &str = "Import profiles…";
 /// Said when the thread working on the export password ended without an answer.
 const STOPPED: &str = "profiles file: the work on the export password stopped";
 
+/// A save dialog suggesting a file name.
+type SaveFile = Box<dyn Fn(&str) -> Option<PathBuf>>;
+
 /// The file dialogs of the profiles files; the app tests replace them with fixed answers.
 pub(super) struct Dialog {
     /// The open dialog: None when the user closes it.
-    pub(super) open_file: fn() -> Option<PathBuf>,
+    pub(super) open_file: Box<dyn Fn() -> Option<PathBuf>>,
     /// The save dialog, suggesting `name`: None when the user closes it.
-    pub(super) save_file: fn(&str) -> Option<PathBuf>,
+    pub(super) save_file: SaveFile,
 }
 
 impl Default for Dialog {
     /// The native dialogs, which is what every app started by `App::new` shows.
     fn default() -> Self {
         Self {
-            open_file: || {
+            open_file: Box::new(|| {
                 rfd::FileDialog::new()
                     .add_filter("Osprey profiles", &[EXTENSION])
                     .pick_file()
-            },
-            save_file: |name| {
+            }),
+            save_file: Box::new(|name| {
                 rfd::FileDialog::new()
                     .set_file_name(name)
                     .add_filter("Osprey profiles", &[EXTENSION])
                     .save_file()
-            },
+            }),
         }
     }
 }
