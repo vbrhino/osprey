@@ -71,7 +71,86 @@ fn object_sets(body: &Value, fields: &Map<String, Value>) -> Vec<ResultSet> {
     sets
 }
 
-/// One row per hit: `_index`, `_id`, `_score`, then every `_source` leaf in first-seen order.
+/// Opens a matched part of a highlight fragment; a control character no document text carries.
+pub(crate) const MATCH_START: char = '\u{1}';
+/// Closes a matched part of a highlight fragment.
+pub(crate) const MATCH_END: char = '\u{2}';
+/// The type name of the `match` column, which the grid draws as fragments with marked parts.
+pub(crate) const MATCH_TYPE: &str = "es_highlight";
+
+/// One line of a `match` cell: the field that matched and its fragment, the markers taken out.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct MatchLine<'a> {
+    /// The highlighted field, a dotted path, possibly a sub-field such as `name.keyword`.
+    pub(crate) field: &'a str,
+    /// The fragment as shown.
+    pub(crate) text: String,
+    /// The matched parts, as byte ranges of `text`.
+    pub(crate) marked: Vec<std::ops::Range<usize>>,
+}
+
+/// The lines of a `match` cell, one per highlighted field.
+pub(crate) fn match_lines(cell: &str) -> Vec<MatchLine<'_>> {
+    cell.lines()
+        .filter_map(|line| line.split_once(": "))
+        .map(|(field, fragment)| {
+            let mut text = String::with_capacity(fragment.len());
+            let mut marked = Vec::new();
+            let mut start = None;
+            for ch in fragment.chars() {
+                match ch {
+                    MATCH_START => start = Some(text.len()),
+                    MATCH_END => {
+                        if let Some(start) = start.take() {
+                            marked.push(start..text.len());
+                        }
+                    }
+                    other => text.push(other),
+                }
+            }
+            MatchLine {
+                field,
+                text,
+                marked,
+            }
+        })
+        .collect()
+}
+
+/// The `match` cell of one hit: `field: fragment` per highlighted field, markers kept, line breaks
+/// inside a fragment flattened; a sub-field is left out when its parent field is highlighted too.
+/// None when the hit carries no fragment marked with [`MATCH_START`].
+fn match_cell(hit: &Value) -> Option<String> {
+    let fields = hit.get("highlight")?.as_object()?;
+    let mut cell = String::new();
+    for (field, fragments) in fields {
+        let parent_too = field
+            .rsplit_once('.')
+            .is_some_and(|(parent, _)| fields.contains_key(parent));
+        let joined = fragments
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(" … ");
+        if parent_too || !joined.contains(MATCH_START) {
+            continue;
+        }
+        if !cell.is_empty() {
+            cell.push('\n');
+        }
+        let _ = write!(cell, "{field}: ");
+        cell.extend(joined.chars().map(|ch| match ch {
+            '\n' | '\r' | '\t' => ' ',
+            other => other,
+        }));
+    }
+    (!cell.is_empty()).then_some(cell)
+}
+
+/// One row per hit: `_index`, `_id`, `_score`, then every `_source` leaf in first-seen order; a
+/// search that asked for marked highlights puts the `match` column first.
 fn hits_set(hits: &[Value]) -> ResultSet {
     let mut names: Vec<String> = Vec::new();
     let mut kinds: Vec<JsonKind> = Vec::new();
@@ -80,11 +159,17 @@ fn hits_set(hits: &[Value]) -> ResultSet {
         source_leaves(hit, &mut leaves);
         note(&mut names, &mut kinds, &leaves);
     }
-    let mut columns = vec![
+    let matches: Vec<Option<String>> = hits.iter().map(match_cell).collect();
+    let matched = matches.iter().any(Option::is_some);
+    let mut columns = Vec::new();
+    if matched {
+        columns.push(meta("match", MATCH_TYPE));
+    }
+    columns.extend([
         meta("_index", "keyword"),
         meta("_id", "keyword"),
         meta("_score", "double"),
-    ];
+    ]);
     columns.extend(
         names
             .iter()
@@ -93,8 +178,17 @@ fn hits_set(hits: &[Value]) -> ResultSet {
     );
 
     let mut set = ResultSet::new(columns);
-    for hit in hits {
+    for (hit, cell) in hits.iter().zip(&matches) {
         source_leaves(hit, &mut leaves);
+        if matched {
+            let _ = set.push_cell(|out| match cell {
+                Some(cell) => {
+                    out.push_str(cell);
+                    true
+                }
+                None => false,
+            });
+        }
         push_cell(&mut set, hit.get("_index"));
         push_cell(&mut set, hit.get("_id"));
         push_cell(&mut set, hit.get("_score"));
@@ -438,6 +532,51 @@ mod tests {
         assert_eq!(set.cell(1, 3), None);
         assert_eq!(set.cell(1, 5), Some("3.5"));
         assert_eq!(set.cell(1, 7), Some("x"));
+    }
+
+    // A hit must keep each highlighted field with its fragment, flattened to one line so a match past
+    // the first line of a value still shows, with the markers turned into ranges of what is shown.
+    #[test]
+    fn highlights_become_a_match_column_with_marked_ranges() {
+        let sets = shaped(json!({"hits": {"hits": [
+            {"_index": "orders", "_id": "1", "_source": {"note": "x"},
+             "highlight": {
+                 "note": ["first line\nthen \u{1}paid\u{2} in \u{1}full\u{2}"],
+                 "note.keyword": ["\u{1}first line\u{2}"],
+                 "ref": ["\u{1}A-1\u{2}"]
+             }},
+            {"_index": "orders", "_id": "2", "_source": {"note": "y"}}
+        ]}}));
+        let set = &sets[0];
+        assert_eq!(names(set)[0], ("match", MATCH_TYPE));
+        assert_eq!(set.cell(1, 0), None);
+        assert_eq!(set.cell(0, 2), Some("1"), "the hit's own cells follow");
+        let lines = match_lines(set.cell(0, 0).unwrap());
+        assert_eq!(
+            lines,
+            [
+                MatchLine {
+                    field: "note",
+                    text: "first line then paid in full".to_owned(),
+                    marked: vec![16..20, 24..28],
+                },
+                MatchLine {
+                    field: "ref",
+                    text: "A-1".to_owned(),
+                    marked: vec![0..3],
+                },
+            ]
+        );
+    }
+
+    // Highlights a user asked for with their own tags carry no markers: no match column then.
+    #[test]
+    fn highlights_without_markers_add_no_match_column() {
+        let sets = shaped(json!({"hits": {"hits": [
+            {"_index": "orders", "_id": "1", "_source": {"note": "x"},
+             "highlight": {"note": ["<em>x</em>"]}}
+        ]}}));
+        assert_eq!(names(&sets[0])[0], ("_index", "keyword"));
     }
 
     // Bucket keys prefer key_as_string; sub-aggregation values become columns; the empty hits of size 0 add no set.

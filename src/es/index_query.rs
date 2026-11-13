@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Number, Value, json};
 
+use crate::es::reply::{MATCH_END, MATCH_START};
 use crate::model::filter::{Filter, FilterOp};
 use crate::model::sort::ValueKind;
 
@@ -72,6 +73,19 @@ impl IndexQuery {
             json!({"bool": parts})
         };
         body.insert("query".to_owned(), query);
+        if !self.search.is_empty() {
+            body.insert(
+                "highlight".to_owned(),
+                json!({
+                    "fields": {"*": {}},
+                    "require_field_match": false,
+                    "fragment_size": 80,
+                    "number_of_fragments": 1,
+                    "pre_tags": [MATCH_START.to_string()],
+                    "post_tags": [MATCH_END.to_string()],
+                }),
+            );
+        }
         if let Some((field, descending)) = &self.order {
             let direction = if *descending { "desc" } else { "asc" };
             body.insert(
@@ -431,6 +445,29 @@ mod tests {
         query.search.clear();
         let body = body_of(&query.console(&BTreeMap::new()).unwrap());
         assert_eq!(body["query"], json!({"match_all": {}}));
+    }
+
+    // Without the highlight block a hit cannot say where it matched; with it on an empty search
+    // every document would carry a pointless match column.
+    #[test]
+    fn only_a_search_text_asks_for_highlights() {
+        let mut query = IndexQuery::new("orders");
+        query.search = "paid".to_owned();
+        let body = body_of(&query.console(&BTreeMap::new()).unwrap());
+        assert_eq!(
+            body["highlight"],
+            json!({
+                "fields": {"*": {}},
+                "require_field_match": false,
+                "fragment_size": 80,
+                "number_of_fragments": 1,
+                "pre_tags": ["\u{1}"],
+                "post_tags": ["\u{2}"],
+            })
+        );
+        query.search.clear();
+        let body = body_of(&query.console(&BTreeMap::new()).unwrap());
+        assert!(body.get("highlight").is_none(), "{body}");
     }
 
     // Spliced text would break the body or inject clauses; the value must survive as one string.
