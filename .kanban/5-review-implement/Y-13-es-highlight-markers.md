@@ -44,3 +44,4 @@ As a user searching an index, I want the match column filled for keyword fields 
 - 2026-11-13 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-13 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-13 16:41 kanban-flow: implement on sonnet
+- 2026-11-13 16:46 kanban-flow: STOPPED for the overseer: implement ended rc=1 (no report)
