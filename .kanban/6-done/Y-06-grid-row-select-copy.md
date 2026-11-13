@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [Y-05]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -28,11 +28,11 @@ As a user, I want to select one or more rows and copy them, so that I can paste 
 
 ## Acceptance criteria
 
-- [ ] kittest: click # of row 2, Shift-click # of row 4, Ctrl+C: clipboard holds header + rows 2-4 as TSV
-- [ ] kittest: Ctrl-click # toggles a row in and out of the selection
-- [ ] kittest: on a grid sorted descending, copying selected rows yields the rows as shown, not as stored
-- [ ] kittest: a selected block of cells copies as TSV without header; one cell copies only its text
-- [ ] kittest: with a text edit focused, Ctrl+C does not overwrite the clipboard with grid content
+- [x] kittest: click # of row 2, Shift-click # of row 4, Ctrl+C: clipboard holds header + rows 2-4 as TSV
+- [x] kittest: Ctrl-click # toggles a row in and out of the selection
+- [x] kittest: on a grid sorted descending, copying selected rows yields the rows as shown, not as stored
+- [x] kittest: a selected block of cells copies as TSV without header; one cell copies only its text
+- [x] kittest: with a text edit focused, Ctrl+C does not overwrite the clipboard with grid content
 
 ## Artifacts
 
@@ -47,3 +47,4 @@ As a user, I want to select one or more rows and copy them, so that I can paste 
 - 2026-11-13 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-13 11:47 kanban-flow: implement on sonnet
 - 2026-11-13 11:59 kanban-flow: facets accept after 2 round(s) on sonnet; merged; functional review: overseer
+- 2026-11-13 13:20 overseer: functional accept — functional accept: row select via # (click/shift/ctrl), Ctrl+C rows with header or block TSV, sorted grid copies display order; kittests green. → 6-done
