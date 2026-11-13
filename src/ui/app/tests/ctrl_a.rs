@@ -22,7 +22,7 @@ fn window(app: App) -> Window {
 /// owner's keyboard: the physical key of an AZERTY `A`, plus the control character as text.
 fn ctrl_a(harness: &mut Window) {
     harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
-    harness.run_steps(2);
+    run_without_close(harness, 2);
     let key = |pressed| egui::Event::Key {
         key: egui::Key::A,
         physical_key: Some(egui::Key::Q),
@@ -35,7 +35,21 @@ fn ctrl_a(harness: &mut Window) {
     harness.event(egui::Event::Text("\u{1}".to_owned()));
     harness.event(key(false));
     harness.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
-    harness.run_steps(2);
+    run_without_close(harness, 2);
+}
+
+/// Runs `steps` frames one by one; none may ask the window to close.
+fn run_without_close(harness: &mut Window, steps: usize) {
+    for _ in 0..steps {
+        harness.step();
+        let closing = harness.output().viewport_output.values().any(|viewport| {
+            viewport
+                .commands
+                .iter()
+                .any(|command| matches!(command, egui::ViewportCommand::Close))
+        });
+        assert!(!closing, "Ctrl+A asked the window to close");
+    }
 }
 
 /// The window still draws its menu bar after the keys: the frames ran and the app did not unwind.
@@ -148,6 +162,7 @@ fn ctrl_a_in_the_password_prompt_leaves_the_app_running() {
     harness.event(egui::Event::Text("secret".to_owned()));
     harness.run_steps(2);
     ctrl_a(&mut harness);
+    still_drawing(&harness);
     assert!(harness.state().password_prompt.is_some());
 }
 
@@ -166,5 +181,6 @@ fn ctrl_a_in_the_profile_form_leaves_the_app_running() {
     harness.get_by_role(egui::Role::PasswordInput).click();
     harness.run_steps(2);
     ctrl_a(&mut harness);
+    still_drawing(&harness);
     assert!(harness.state().profile_form.is_some());
 }

@@ -135,19 +135,17 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("osprey-crash-{}", std::process::id()));
         let log = dir.join("crash.log");
         let _ = std::fs::remove_dir_all(&dir);
+        let previous = std::panic::take_hook();
         install_panic_hook(Some(log.clone()));
         for message in ["first boom", "second boom"] {
             let _ = std::thread::spawn(move || panic!("{message}")).join();
         }
-        let _ = std::panic::take_hook();
+        std::panic::set_hook(previous);
         let text = std::fs::read_to_string(&log).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(text.contains("panic: first boom"), "{text}");
         assert!(text.contains("panic: second boom"), "{text}");
         assert!(text.contains("src/main.rs"), "location: {text}");
-        assert!(
-            text.contains("stack backtrace") || text.contains("0:"),
-            "backtrace: {text}"
-        );
+        assert!(text.contains("   0: "), "backtrace: {text}");
     }
 }
