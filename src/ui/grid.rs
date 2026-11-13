@@ -1,5 +1,7 @@
 //! The result grid: column widths, a table that draws only visible rows and columns, and the selected cell.
 
+use std::collections::BTreeSet;
+
 use egui::RichText;
 
 use crate::model::copy_as::CopyAs;
@@ -144,7 +146,7 @@ struct RowPick {
     /// The row a Shift-click extends from: the last row clicked without Shift.
     anchor: usize,
     /// The picked rows.
-    rows: std::collections::BTreeSet<usize>,
+    rows: BTreeSet<usize>,
     /// Row count, column count and sort of the grid the rows were picked in: another grid or
     /// order gives the display rows another meaning, so the pick is dropped.
     shape: (usize, usize, Option<(usize, bool)>),
@@ -658,7 +660,7 @@ fn picked_tsv(
 }
 
 /// What a copy takes: the picked rows (with header), else the block from `selection` to `extent`
-/// (no header); `None` when neither is more than one cell.
+/// (no header); `None` when no rows are picked and no block extends from the selected cell.
 fn picked_text(
     rs: &ResultSet,
     order: Option<&[u32]>,
@@ -1948,6 +1950,111 @@ mod tests {
         run(Vec::new(), true);
         run(Vec::new(), false);
         assert_eq!(run(vec![hover_grid(), egui::Event::Copy], false), 0);
+    }
+
+    /// A click on the cell showing `text`.
+    fn click_cell(ctx: &egui::Context, rs: &ResultSet, view: &GridView<'_>, text: &str) {
+        let mut widths = vec![40.0, 40.0];
+        let at = frame_of(ctx, rs, &mut widths, None, view, &[]).center(text);
+        frame_of(ctx, rs, &mut widths, None, view, &click_in(at));
+    }
+
+    // a plain Shift-click replaces the range from the anchor, Ctrl+Shift-click adds to the pick, and
+    // a Ctrl-click moves the anchor: an accumulating Shift range, a Ctrl+Shift that replaces or a
+    // stale anchor copies rows the user did not pick.
+    #[test]
+    fn shift_replaces_ctrl_shift_adds_and_ctrl_click_moves_the_anchor() {
+        let ctx = egui::Context::default();
+        let rs = two_columns(7);
+        let view = GridView::default();
+        let rows = |picked: &[usize]| {
+            let mut lines = vec!["a\tb".to_owned()];
+            lines.extend(picked.iter().map(|row| format!("a{row}\tb{row}")));
+            lines.join("\n")
+        };
+
+        click_number(&ctx, &rs, &view, "2", egui::Modifiers::NONE);
+        click_number(&ctx, &rs, &view, "4", egui::Modifiers::SHIFT);
+        click_number(&ctx, &rs, &view, "1", egui::Modifiers::SHIFT);
+        assert_eq!(copy_now(&ctx, &rs, &view), rows(&[1, 2]));
+
+        click_number(&ctx, &rs, &view, "5", egui::Modifiers::NONE);
+        click_number(&ctx, &rs, &view, "1", egui::Modifiers::COMMAND);
+        let both = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+        click_number(&ctx, &rs, &view, "3", both);
+        assert_eq!(copy_now(&ctx, &rs, &view), rows(&[1, 2, 3, 5]));
+    }
+
+    // a click on a cell or an arrow key ends the row pick: Ctrl+C would otherwise copy rows the
+    // user no longer sees selected, instead of the cell they just chose.
+    #[test]
+    fn a_cell_click_or_an_arrow_key_drops_the_row_pick() {
+        let ctx = egui::Context::default();
+        let rs = two_columns(3);
+        let view = GridView::default();
+        let mut widths = vec![40.0, 40.0];
+
+        click_cell(&ctx, &rs, &view, "a1");
+        click_number(&ctx, &rs, &view, "2", egui::Modifiers::NONE);
+        click_cell(&ctx, &rs, &view, "b3");
+        assert_eq!(copy_now(&ctx, &rs, &view), "b3");
+
+        click_number(&ctx, &rs, &view, "2", egui::Modifiers::NONE);
+        frame_of(
+            &ctx,
+            &rs,
+            &mut widths,
+            None,
+            &view,
+            &[hover(), key(egui::Key::ArrowUp, egui::Modifiers::NONE)],
+        );
+        assert_eq!(copy_now(&ctx, &rs, &view), "b2");
+    }
+
+    // a pick is a set of display rows: after a re-sort they are other rows, so it must be gone
+    // rather than copy rows nobody picked.
+    #[test]
+    fn a_pick_does_not_survive_a_new_sort() {
+        let ctx = egui::Context::default();
+        let rs = two_columns(3);
+        click_number(&ctx, &rs, &GridView::default(), "2", egui::Modifiers::NONE);
+        let order = [2, 1, 0];
+        let sorted = GridView {
+            order: Some(&order),
+            sorted: Some((0, true)),
+            ..GridView::default()
+        };
+        assert_eq!(copy_now(&ctx, &rs, &sorted), "");
+    }
+
+    // the menu's Copy leaves the header out and Copy with header puts it first, for the picked rows.
+    #[test]
+    fn the_row_menu_copies_with_and_without_header() {
+        let ctx = egui::Context::default();
+        let rs = two_columns(3);
+        let view = GridView::default();
+        let mut widths = vec![40.0, 40.0];
+        click_number(&ctx, &rs, &view, "2", egui::Modifiers::NONE);
+        click_number(&ctx, &rs, &view, "3", egui::Modifiers::SHIFT);
+
+        for (entry, expected) in [
+            ("Copy", "a2\tb2\na3\tb3"),
+            ("Copy with header", "a\tb\na2\tb2\na3\tb3"),
+        ] {
+            let number = frame_of(&ctx, &rs, &mut widths, None, &view, &[]).center("2");
+            frame_of(&ctx, &rs, &mut widths, None, &view, &right_click_in(number));
+            let menu = frame_of(&ctx, &rs, &mut widths, None, &view, &[]);
+            let copied = frame_of(
+                &ctx,
+                &rs,
+                &mut widths,
+                None,
+                &view,
+                &click_in(menu.center(entry)),
+            )
+            .copied;
+            assert_eq!(copied, expected, "{entry}");
+        }
     }
 
     /// The pointer over the grid's body, below the text edit.
