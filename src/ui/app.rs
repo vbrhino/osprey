@@ -383,6 +383,7 @@ impl App {
         keychain: Keychain,
     ) -> Self {
         theme::install(ctx);
+        ctx.options_mut(|options| options.quit_shortcuts.clear());
         let worker_ctx = ctx.clone();
         let kv_ctx = ctx.clone();
         let es_ctx = ctx.clone();
