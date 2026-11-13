@@ -4829,3 +4829,26 @@ fn a_cancel_reaches_the_probe_after_a_failed_read() {
     );
     assert!(started.elapsed() < Duration::from_secs(1));
 }
+
+// Test connection reports the version the server gives, and a wrong password its login error, each
+// from one connection that is not kept.
+#[test]
+#[ignore]
+fn test_connection_shows_the_version_or_the_login_error() {
+    use osprey::conn::probe::test_connection;
+    use osprey::store::profiles::Kind;
+
+    let line = test_connection(Kind::Mssql, &live_server()).expect("the test server answers");
+    assert!(
+        line.starts_with("Connected: Microsoft SQL Server"),
+        "{line}"
+    );
+    assert!(line.ends_with(" ms"), "{line}");
+
+    let wrong = ConnConfig {
+        password: "not-the-password".to_owned(),
+        ..live_server()
+    };
+    let error = test_connection(Kind::Mssql, &wrong).expect_err("a wrong password is refused");
+    assert!(error.contains("Login failed"), "{error}");
+}

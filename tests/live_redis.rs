@@ -1391,3 +1391,25 @@ fn an_analysis_on_a_dropped_connection_marks_it_lost_and_the_next_one_reopens_it
         "the analysis after the network came back did not reopen the connection: {events:?}"
     );
 }
+
+// Test connection to a Redis server shows the version its INFO reports.
+#[test]
+#[ignore]
+fn test_connection_shows_the_version() {
+    use osprey::conn::config::ConnConfig;
+    use osprey::conn::probe::test_connection;
+    use osprey::store::profiles::Kind;
+
+    let server = live_server();
+    let line = test_connection(
+        Kind::Redis,
+        &ConnConfig {
+            host: server.host,
+            port: server.port,
+            password: server.password,
+            ..ConnConfig::default()
+        },
+    )
+    .expect("the test server answers");
+    assert!(line.starts_with("Connected: Redis "), "{line}");
+}
