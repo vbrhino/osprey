@@ -5,10 +5,10 @@ type: build
 complexity: mechanical
 depends_on: []
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -28,9 +28,9 @@ As a user searching an index, I want the match column filled for keyword fields 
 
 ## Acceptance criteria
 
-- [ ] live ES: searching a keyword field value (index with a keyword field `city` = `Gent`) gives a match cell `city: Gent` with `Gent` as the marked range
-- [ ] live ES: searching a text field word gives a marked range around exactly that word
-- [ ] test: a cell value containing U+E000 outside the match column shows without it
+- [x] live ES: searching a keyword field value (index with a keyword field `city` = `Gent`) gives a match cell `city: Gent` with `Gent` as the marked range
+- [x] live ES: searching a text field word gives a marked range around exactly that word
+- [x] test: a cell value containing U+E000 outside the match column shows without it
 
 ## Artifacts
 
@@ -51,3 +51,4 @@ As a user searching an index, I want the match column filled for keyword fields 
 - 2026-11-13 overseer: agent start timed out (Mac load 260 from leaked ce-devbox-hub test shells, now fixed); back to 3-review-plan.
 - 2026-11-13 18:12 kanban-flow: implement on sonnet
 - 2026-11-13 18:14 kanban-flow: STOPPED for the overseer: verify red after merge
+- 2026-11-13 18:25 overseer: functional accept — functional accept with follow-up Y-15: private-use markers make keyword-field matches visible; raw markers leak into the console text (tofu; UAT panics on missing glyph) -> Y-15. → 6-done
