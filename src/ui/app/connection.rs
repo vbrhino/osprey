@@ -229,7 +229,6 @@ impl App {
         self.profile_error = Some(message.clone());
         self.connect_error.insert(profile_id, message);
         self.session_passwords.remove(&profile_id);
-        self.save_when_open.remove(&profile_id);
         self.close_link(profile_id);
     }
 
@@ -266,6 +265,7 @@ impl App {
         if let Some(index) = self.link_index(profile_id) {
             self.links.remove(index);
         }
+        self.save_when_open.remove(&profile_id);
         self.tabs.disconnected(profile_id);
         self.drop_question_of(profile_id);
         // What the window says about this connection describes a server the user is no longer on.

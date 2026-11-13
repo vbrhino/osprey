@@ -594,3 +594,57 @@ fn three_profiles_in_a_row_unlock_the_vault_once() {
         assert!(app.secrets.unlock.is_none(), "profile {id} asks nothing");
     }
 }
+
+/// A harness showing the password prompt of profile `id` in a vault app, `password` typed.
+fn vault_prompt(dir: &TempDir, id: i64) -> egui_kittest::Harness<'static, App> {
+    let (mut app, _workers) = vault_app(dir, id);
+    app.apply_tree_action(TreeAction::Connect(id));
+    let mut harness = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(1200.0, 800.0))
+        .with_accessibility_check(false)
+        .with_context_setup(theme::install)
+        .build_eframe(|_| app);
+    harness.run_steps(3);
+    harness.event(egui::Event::Text("secret".to_owned()));
+    harness.run_steps(2);
+    harness
+}
+
+// A checkbox not wired to the answer saves against the user's choice or never saves.
+#[test]
+fn the_save_checkbox_decides_whether_the_prompt_asks_for_a_save() {
+    let dir = TempDir::new("save-checkbox");
+    let mut checked = vault_prompt(&dir, 4809);
+    checked
+        .get_by_label(crate::ui::password_prompt::CONNECT)
+        .click();
+    checked.run_steps(3);
+    assert!(checked.state().save_when_open.contains(&4809));
+
+    let mut unchecked = vault_prompt(&dir, 4810);
+    unchecked.get_by_label("Save in Osprey vault").click();
+    unchecked.run_steps(2);
+    unchecked
+        .get_by_label(crate::ui::password_prompt::CONNECT)
+        .click();
+    unchecked.run_steps(3);
+    assert!(unchecked.state().save_when_open.is_empty());
+}
+
+// A vault locked between prompt and connect must unlock once and then still take the password.
+#[test]
+fn a_vault_locked_when_the_connection_opens_is_unlocked_once_and_then_written() {
+    let dir = TempDir::new("save-locked");
+    let (mut app, workers) = vault_app(&dir, 4811);
+    let events = connect_typing(&mut app, &workers, 4811, true);
+    app.secrets.vault = None;
+
+    opened(&mut app, &events);
+    assert!(app.secrets.unlock.is_some(), "the unlock modal asks");
+    app.answer_unlock(UnlockAction::Unlock(master(MASTER_PASSWORD)));
+    finish_derive(&mut app);
+
+    assert_eq!(in_vault(&dir, 4811).as_deref(), Some("secret"));
+    assert!(app.secrets.unlock.is_none());
+    assert!(!app.links.is_empty(), "the connection stays open");
+}
