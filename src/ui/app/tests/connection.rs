@@ -252,7 +252,7 @@ fn a_keychain_that_fails_asks_the_password_and_keeps_it_for_reconnects() {
     let prompt = app.password_prompt.as_ref().expect("the user is asked");
     assert_eq!(prompt.profile.id, Some(703));
 
-    app.answer_password(PromptAction::Connect("secret".to_owned()));
+    app.answer_password(PromptAction::Connect("secret".to_owned(), false));
 
     let (sent, _events) = workers
         .last()

@@ -1,6 +1,6 @@
 //! The application window: the panes, the connections it keeps open, and the threads behind them.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -179,6 +179,8 @@ pub struct App {
     password_prompt: Option<PasswordPrompt>,
     /// Passwords typed this run for profiles the keychain could not serve; never written anywhere.
     session_passwords: HashMap<i64, String>,
+    /// Profiles whose typed password goes to the chosen store once their connection opened.
+    save_when_open: HashSet<i64>,
     /// The profile whose delete the app is asking about.
     deleting: Option<i64>,
     /// The filter box of the connections tree, kept by the app so it survives the frames.
@@ -477,6 +479,7 @@ impl App {
             profile_form: None,
             password_prompt: None,
             session_passwords: HashMap::new(),
+            save_when_open: HashSet::new(),
             deleting: None,
             tree_filter: String::new(),
             index_fields: search::IndexFields::default(),

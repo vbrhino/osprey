@@ -11,6 +11,9 @@ pub(crate) const NO_KEYCHAIN: &str = "Not stored: no keychain on this system";
 /// Tells the user why the app asks and that nothing is saved: passwords are kept for the session.
 pub(crate) const SESSION_ONLY: &str = "Kept in memory for this session only";
 
+/// The start of the checkbox label that saves the password; the store's name follows.
+pub(crate) const SAVE_IN: &str = "Save in";
+
 /// The label of the default button, which Enter presses.
 pub(crate) const CONNECT: &str = "Connect";
 
@@ -19,8 +22,8 @@ pub(crate) const CANCEL: &str = "Cancel";
 
 /// What the user did with the prompt in this frame.
 pub(crate) enum PromptAction {
-    /// Enter or Connect: connect with this password.
-    Connect(String),
+    /// Enter or Connect: connect with this password; true when it is to be saved in the store.
+    Connect(String, bool),
     /// Esc or Cancel: leave the profile unconnected.
     Cancel,
 }
@@ -33,15 +36,22 @@ pub(crate) struct PasswordPrompt {
     input: String,
     /// Why the app asks: [`NO_KEYCHAIN`] or [`SESSION_ONLY`].
     note: &'static str,
+    /// The name of the store the password can be saved in; None when there is none to offer.
+    store: Option<&'static str>,
+    /// Whether the password is saved in `store` once the connection opened.
+    save: bool,
 }
 
 impl PasswordPrompt {
-    /// A prompt for `profile` with nothing typed, saying `note` on why it asks.
-    pub(crate) fn new(profile: Profile, note: &'static str) -> Self {
+    /// A prompt for `profile` with nothing typed, saying `note` on why it asks and offering to save
+    /// the password in `store`, checked.
+    pub(crate) fn new(profile: Profile, note: &'static str, store: Option<&'static str>) -> Self {
         Self {
             profile,
             input: String::new(),
             note,
+            store,
+            save: true,
         }
     }
 
@@ -59,6 +69,9 @@ impl PasswordPrompt {
             if !field.has_focus() && !enter {
                 field.request_focus();
             }
+            if let Some(store) = self.store {
+                ui.checkbox(&mut self.save, format!("{SAVE_IN} {store}"));
+            }
             let mut connect = enter;
             let mut cancel = false;
             ui.horizontal(|ui| {
@@ -68,7 +81,10 @@ impl PasswordPrompt {
             (connect, cancel)
         });
         match modal.inner {
-            (true, _) => Some(PromptAction::Connect(std::mem::take(&mut self.input))),
+            (true, _) => Some(PromptAction::Connect(
+                std::mem::take(&mut self.input),
+                self.store.is_some() && self.save,
+            )),
             (false, true) => Some(PromptAction::Cancel),
             (false, false) => modal.should_close().then_some(PromptAction::Cancel),
         }

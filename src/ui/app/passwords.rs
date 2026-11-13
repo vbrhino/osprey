@@ -20,8 +20,7 @@ use crate::ui::unlock::{ChangeAction, ChangeMaster, Unlock, UnlockAction};
 use crate::ui::welcome::{Welcome, WelcomeAction};
 
 /// Said by the password prompt of a profile the vault holds no password for.
-pub(super) const NOT_IN_VAULT: &str =
-    "Not in the vault: kept for this session; edit the profile to save it there";
+pub(super) const NOT_IN_VAULT: &str = "Not in the vault: kept for this session";
 
 /// Said after the vault was reset.
 pub(super) const VAULT_RESET: &str =
@@ -180,6 +179,15 @@ impl App {
                     },
                 },
             },
+        }
+    }
+
+    /// The name of the store the password prompt offers to save in; None for the session store.
+    pub(super) fn save_offer(&self) -> Option<&'static str> {
+        match self.secrets.chosen() {
+            SecretStore::Os => Some("OS keychain"),
+            SecretStore::Vault => Some("Osprey vault"),
+            SecretStore::Session => None,
         }
     }
 

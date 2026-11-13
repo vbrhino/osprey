@@ -9,7 +9,7 @@ use crate::store::settings::SecretStore;
 use crate::store::vault::Vault;
 use crate::store::vault::tests::{CHEAP, TempDir};
 use crate::ui::app::passwords::{AfterUnlock, Lookup, VAULT_RESET};
-use crate::ui::password_prompt::SESSION_ONLY;
+use crate::ui::password_prompt::{PromptAction, SAVE_IN, SESSION_ONLY};
 use crate::ui::unlock::{ChangeAction, UNLOCK_TITLE, UnlockAction};
 use crate::ui::welcome::{CONTINUE, MASTER, REPEAT, TITLE, WelcomeAction};
 
@@ -460,4 +460,137 @@ fn switching_to_the_session_store_keeps_the_passwords_in_memory_and_asks_on_conn
             error: None
         }
     ));
+}
+
+/// An app on a vault store in `dir` whose vault is open and holds nothing, for profile `id`.
+fn vault_app(dir: &TempDir, id: i64) -> (App, Workers) {
+    let store = chosen_store(dir, &[id], SecretStore::Vault);
+    vault_with(dir, &[]);
+    let (mut app, workers) = app_on(store);
+    app.secrets.vault = Some(Vault::unlock(&dir.vault(), MASTER_PASSWORD).expect("vault opens"));
+    (app, workers)
+}
+
+/// Answers the prompt of profile `id` with "secret", saving it or not, and returns the event
+/// channel of the worker that opened.
+fn connect_typing(app: &mut App, workers: &Workers, id: i64, save: bool) -> Sender<Event> {
+    app.apply_tree_action(TreeAction::Connect(id));
+    app.answer_password(PromptAction::Connect("secret".to_owned(), save));
+    workers
+        .last()
+        .expect("the typed password opened a worker")
+        .1
+}
+
+/// Tells the app that the connection of the worker behind `events` opened.
+fn opened(app: &mut App, events: &Sender<Event>) {
+    events
+        .send(Event::Connected {
+            server: "Microsoft SQL Server 2022".to_owned(),
+        })
+        .expect("worker alive");
+    app.drain_events();
+}
+
+// A typed password that is saved before the server accepted it stores a wrong one for good, and one
+// that never reaches the vault leaves the owner typing it for every connection.
+#[test]
+fn a_saved_password_reaches_the_vault_only_after_the_connection_opened() {
+    let dir = TempDir::new("save-after-connect");
+    let (mut app, workers) = vault_app(&dir, 4801);
+
+    let events = connect_typing(&mut app, &workers, 4801, true);
+    assert_eq!(
+        in_vault(&dir, 4801),
+        None,
+        "nothing is stored before the server answered"
+    );
+    opened(&mut app, &events);
+
+    assert_eq!(in_vault(&dir, 4801).as_deref(), Some("secret"));
+    app.disconnect_link(4801);
+    app.apply_tree_action(TreeAction::Connect(4801));
+    assert!(app.password_prompt.is_none(), "the reopen asks nothing");
+}
+
+// A refused login must leave the store as it was: a wrong password in the vault is asked for no
+// more, so the user could never correct it from the prompt.
+#[test]
+fn a_failed_connect_stores_nothing_even_when_save_was_checked() {
+    let dir = TempDir::new("save-failed");
+    let (mut app, workers) = vault_app(&dir, 4802);
+
+    let events = connect_typing(&mut app, &workers, 4802, true);
+    events
+        .send(Event::ConnectFailed {
+            message: "login failed".to_owned(),
+        })
+        .expect("worker alive");
+    app.drain_events();
+
+    assert_eq!(in_vault(&dir, 4802), None);
+    assert!(app.save_when_open.is_empty());
+}
+
+// An unchecked box is a promise: the password lives for this run only, and a new session asks again.
+#[test]
+fn an_unchecked_save_keeps_the_password_for_the_session_only() {
+    let dir = TempDir::new("save-unchecked");
+    let (mut app, workers) = vault_app(&dir, 4803);
+
+    let events = connect_typing(&mut app, &workers, 4803, false);
+    opened(&mut app, &events);
+    app.disconnect_link(4803);
+    app.apply_tree_action(TreeAction::Connect(4803));
+
+    assert!(app.password_prompt.is_none(), "the session copy answers");
+    assert_eq!(in_vault(&dir, 4803), None);
+    let (mut fresh, _workers) = vault_app(&dir, 4803);
+    fresh.apply_tree_action(TreeAction::Connect(4803));
+    assert!(fresh.password_prompt.is_some(), "a new session asks again");
+}
+
+// The session store has nowhere to save to: a checkbox there promises something that never happens.
+#[test]
+fn the_session_store_offers_no_save_checkbox_and_a_vault_does() {
+    let dir = TempDir::new("save-offer");
+    let (mut app, _workers) = app_on(chosen_store(&dir, &[4804], SecretStore::Session));
+    app.apply_tree_action(TreeAction::Connect(4804));
+    let mut harness = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(1200.0, 800.0))
+        .with_accessibility_check(false)
+        .with_context_setup(theme::install)
+        .build_eframe(|_| app);
+    harness.run_steps(3);
+    assert!(harness.query_by_label_contains(SAVE_IN).is_none());
+
+    let (mut app, _workers) = vault_app(&TempDir::new("save-offer-vault"), 4805);
+    app.apply_tree_action(TreeAction::Connect(4805));
+    let mut harness = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(1200.0, 800.0))
+        .with_accessibility_check(false)
+        .with_context_setup(theme::install)
+        .build_eframe(|_| app);
+    harness.run_steps(3);
+    assert!(toggled(&harness, "Save in Osprey vault"));
+}
+
+// Unlocking once must be enough: a modal on every profile of the session makes the owner type the
+// master password again and again.
+#[test]
+fn three_profiles_in_a_row_unlock_the_vault_once() {
+    let dir = TempDir::new("unlock-once");
+    let store = chosen_store(&dir, &[4806, 4807, 4808], SecretStore::Vault);
+    vault_with(&dir, &[(4806, "a"), (4807, "b"), (4808, "c")]);
+    let (mut app, _workers) = app_on(store);
+
+    app.apply_tree_action(TreeAction::Connect(4806));
+    assert!(app.secrets.unlock.is_some(), "the first one asks");
+    app.answer_unlock(UnlockAction::Unlock(master(MASTER_PASSWORD)));
+    finish_derive(&mut app);
+
+    for id in [4807, 4808] {
+        app.apply_tree_action(TreeAction::Connect(id));
+        assert!(app.secrets.unlock.is_none(), "profile {id} asks nothing");
+    }
 }

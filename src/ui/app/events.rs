@@ -226,6 +226,7 @@ impl App {
                 self.index_fields.forget(profile_id);
                 self.index_details.forget(profile_id);
                 self.request_databases(profile_id);
+                self.save_typed_password(profile_id);
             }
             Event::Disconnected => {
                 self.profile_error = None;
