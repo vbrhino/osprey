@@ -6,7 +6,7 @@ use serde_json::{Map, Value};
 
 use crate::es::console::EsRequest;
 use crate::es::profile::{asks_profile, profile_set};
-use crate::model::result::{ColumnMeta, MATCH_END, MATCH_START, MATCH_TYPE, ResultSet};
+use crate::model::result::{ColumnMeta, MATCH_START, MATCH_TYPE, ResultSet, unmarked};
 
 /// The JSON response to `req` as result sets: hits, one set per aggregation, `_cat` arrays,
 /// SQL / ES|QL columnar answers, else `path`,`value` leaves.
@@ -431,14 +431,11 @@ fn write_value(out: &mut String, value: &Value) -> bool {
     match value {
         Value::Null => false,
         Value::String(text) => {
-            out.extend(
-                text.chars()
-                    .filter(|ch| ![MATCH_START, MATCH_END].contains(ch)),
-            );
+            out.push_str(&unmarked(text));
             true
         }
         other => {
-            let _ = write!(out, "{other}");
+            out.push_str(&unmarked(&other.to_string()));
             true
         }
     }
@@ -544,6 +541,35 @@ mod tests {
             {"_index": "orders", "_id": "1", "_source": {"note": "a\u{E000}b\u{E001}c"}}
         ]}}));
         assert_eq!(sets[0].cell(0, 3), Some("abc"));
+    }
+
+    // Strings nested in arrays and objects are data too: they show without the markers.
+    #[test]
+    fn nested_data_cells_drop_the_match_markers() {
+        let sets = shaped(json!({"hits": {"hits": [
+            {"_index": "orders", "_id": "1", "_source": {"tags": ["a\u{E000}b"]}}
+        ]}}));
+        assert_eq!(sets[0].cell(0, 3), Some(r#"["ab"]"#));
+    }
+
+    // A request naming the marker as the raw char or a lowercase escape still asks for marks.
+    #[test]
+    fn marks_are_detected_as_raw_char_and_lowercase_escape() {
+        for body in [
+            "{\"pre_tags\": [\"\u{E000}\"]}",
+            r#"{"pre_tags": ["\ue000"]}"#,
+        ] {
+            let req = EsRequest {
+                method: Method::Get,
+                path: "/orders/_search".to_owned(),
+                body: Some(body.to_owned()),
+            };
+            let sets = shape(
+                &req,
+                &json!({"hits": {"hits": [{"_index": "orders", "_id": "1", "_source": {}}]}}),
+            );
+            assert_eq!(names(&sets[0])[0], ("match", MATCH_TYPE), "{body}");
+        }
     }
 
     // Highlights a user asked for with their own tags carry no markers: no match column then.
