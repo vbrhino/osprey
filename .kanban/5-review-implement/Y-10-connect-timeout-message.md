@@ -53,3 +53,4 @@ As a user whose connection gets no answer, I want to be told it timed out and wh
 - 2026-11-13 17:20 kanban-flow: STOPPED for the overseer: implement ended rc=1 (no report)
 - 2026-11-13 overseer: agent start timed out (Mac load 260 from leaked ce-devbox-hub test shells, now fixed); back to 3-review-plan.
 - 2026-11-13 17:45 kanban-flow: implement on sonnet
+- 2026-11-13 17:51 kanban-flow: STOPPED for the overseer: verify red after merge
