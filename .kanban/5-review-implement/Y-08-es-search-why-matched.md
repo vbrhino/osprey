@@ -48,3 +48,4 @@ As a user searching an index, I want to see where each hit matched, so that resu
 - 2026-11-13 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-13 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-13 12:07 kanban-flow: implement on opus
+- 2026-11-13 12:57 kanban-flow: facets accept after 2 round(s) on opus; merged; functional review: overseer
