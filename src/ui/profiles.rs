@@ -992,11 +992,7 @@ mod tests {
 
         let (_, shapes) = frame(&mut form, &ctx, []);
         let drawn = texts(&shapes);
-        for label in [
-            "Host or URL",
-            "Default index (optional)",
-            "User (empty = API key in password)",
-        ] {
+        for label in ["Host or URL", "Default index (optional)", "Authentication"] {
             assert!(drawn.contains(&label), "{label} is missing");
         }
     }
@@ -1255,5 +1251,48 @@ mod tests {
         drag(&mut form, &ctx, red, 40.0);
 
         assert!(form.profile.color.is_some(), "the picker wrote a colour");
+    }
+
+    // A None that only hides the fields keeps the typed user and password in the saved profile and
+    // sends them to a server that wants none.
+    #[test]
+    fn choosing_none_hides_user_and_password_and_saves_no_credentials() {
+        let mut elastic = profile("", "search", Environment::Test);
+        elastic.kind = Kind::Elastic;
+        elastic.cfg.user = "elastic".into();
+        let (mut form, ctx) = open(elastic);
+
+        pick_kind(&mut form, &ctx, "Basic (user + password)", "None");
+
+        let (_, shapes) = frame(&mut form, &ctx, []);
+        let drawn = texts(&shapes);
+        assert!(!drawn.contains(&"User"), "the user field is hidden");
+        assert!(!drawn.contains(&"Password"), "the password field is hidden");
+        let Some(FormAction::Save { profile, password }) = press(&mut form, &ctx, "Save") else {
+            panic!("a profile without credentials saves");
+        };
+        assert_eq!(profile.auth, Auth::None);
+        assert_eq!(profile.cfg.user, "");
+        assert_eq!(password, None);
+    }
+
+    // A pasted address without userinfo is a server without a login; one with userinfo is not.
+    #[test]
+    fn a_new_form_with_a_bare_url_starts_on_none() {
+        let mut fresh = profile("", "search", Environment::Test);
+        fresh.id = None;
+        fresh.kind = Kind::Elastic;
+        fresh.cfg.host = String::new();
+        let (mut form, ctx) = open(fresh);
+
+        let (_, shapes) = frame(&mut form, &ctx, []);
+        let field = center(&shapes, "Host or URL") + egui::vec2(150.0, 0.0);
+        frame(&mut form, &ctx, click(field));
+        let typed: Vec<egui::Event> = "http://example.test:9200"
+            .chars()
+            .map(|letter| egui::Event::Text(letter.to_string()))
+            .collect();
+        frame(&mut form, &ctx, typed);
+        assert_eq!(form.profile.auth, Auth::None);
     }
 }

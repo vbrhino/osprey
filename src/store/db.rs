@@ -749,7 +749,7 @@ mod tests {
 
         assert_eq!(
             error.to_string(),
-            "store: written by a newer osprey: schema 99, this build knows 6"
+            "store: written by a newer osprey: schema 99, this build knows 7"
         );
     }
 

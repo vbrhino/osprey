@@ -87,6 +87,32 @@ fn an_es_profile_opens_on_an_es_thread_with_its_settings() {
     assert!(cfg.read_only);
 }
 
+// A profile without authentication must connect on a system whose keychain cannot be read: any read
+// of it ends in the password prompt and the profile never connects.
+#[test]
+fn an_es_profile_without_auth_connects_without_touching_the_keychain() {
+    let (mut app, workers) = app_on_es_workers();
+    BROKEN
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(3207);
+    seed_password(3207, "stale");
+    let profile = Profile {
+        auth: Auth::None,
+        ..es_profile(3207, true)
+    };
+    save_profile(&mut app, &profile);
+    app.connect(profile);
+
+    assert!(app.password_prompt.is_none(), "nothing is asked");
+    assert!(app.profile_error.is_none(), "no keychain error is shown");
+    let (sent, _events, _cancel) = workers.last().expect("the profile connects");
+    let Ok(EsCommand::Connect(cfg)) = sent.try_recv() else {
+        panic!("an Elasticsearch connection starts with Connect");
+    };
+    assert_eq!(cfg.auth, None, "no Authorization header");
+}
+
 // A console request sent to another thread runs nothing, and one filed under a SQL key is a run the
 // user never finds back in the log of this cluster. A read on a read-only connection must not be
 // classified by the SQL gate, which refuses `GET` as a statement.

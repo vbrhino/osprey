@@ -133,8 +133,8 @@ impl Store {
         self.conn().execute(
             "INSERT INTO profiles \
                  (id, folder, name, environment, host, port, \"database\", \"user\", \
-                  trust_cert, encrypt, read_only, ai_local_only, kind, color) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                  trust_cert, encrypt, read_only, ai_local_only, kind, color, auth) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
                  ON CONFLICT (id) DO UPDATE SET \
                  folder = excluded.folder, name = excluded.name, \
                  environment = excluded.environment, host = excluded.host, port = excluded.port, \
