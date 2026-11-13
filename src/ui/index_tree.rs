@@ -366,6 +366,14 @@ fn name_and_detail(ui: &mut egui::Ui, height: f32, name: &str, full: &str, detai
 mod tests {
     use super::*;
 
+    /// What the panel wraps every tree in: the one scroll area the tree's rows are laid out in.
+    fn in_panel_scroll<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, add)
+            .inner
+    }
+
     /// An index, alias or field with its detail.
     fn item(name: &str, detail: &str) -> Item {
         Item {
@@ -458,7 +466,7 @@ mod tests {
                 events,
                 ..Default::default()
             },
-            |ui| actions = tree.show(ui),
+            |ui| actions = in_panel_scroll(ui, |ui| tree.show(ui)),
         );
         let painted = output
             .shapes
@@ -530,7 +538,7 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                tree.show(ui);
+                in_panel_scroll(ui, |ui| tree.show(ui));
             },
         );
         let names: Vec<String> = output
@@ -574,7 +582,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    tree.show(ui);
+                    in_panel_scroll(ui, |ui| tree.show(ui));
                 },
             );
             hovered = output
@@ -608,7 +616,7 @@ mod tests {
             })
             .build_ui_state(
                 |ui, tree: &mut IndexTree| {
-                    tree.show(ui);
+                    in_panel_scroll(ui, |ui| tree.show(ui));
                 },
                 tree,
             );

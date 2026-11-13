@@ -808,6 +808,14 @@ pub fn select_top_sql(database: &str, table: &TableRef) -> String {
 mod tests {
     use super::*;
 
+    /// What the panel wraps every tree in: the one scroll area the tree's rows are laid out in.
+    fn in_panel_scroll<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, add)
+            .inner
+    }
+
     /// The request id and node of what `request` returned.
     fn explore(command: Option<Command>) -> (u64, Node) {
         let Some(Command::Explore { request_id, node }) = command else {
@@ -886,7 +894,11 @@ mod tests {
                 events,
                 ..Default::default()
             },
-            |ui| actions = explorer.show(ui, None, favorites, &BTreeMap::new()),
+            |ui| {
+                actions = in_panel_scroll(ui, |ui| {
+                    explorer.show(ui, None, favorites, &BTreeMap::new())
+                })
+            },
         );
         let painted = output
             .shapes

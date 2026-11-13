@@ -478,6 +478,14 @@ fn folder_label(ui: &egui::Ui, name: &str, count: usize) -> egui::WidgetText {
 mod tests {
     use super::*;
 
+    /// What the panel wraps every tree in: the one scroll area the tree's rows are laid out in.
+    fn in_panel_scroll<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, add)
+            .inner
+    }
+
     /// A key with the type the server reported for it.
     fn key(name: &str, kind: &str) -> Item {
         Item {
@@ -558,7 +566,7 @@ mod tests {
                 events,
                 ..Default::default()
             },
-            |ui| actions = tree.show(ui),
+            |ui| actions = in_panel_scroll(ui, |ui| tree.show(ui)),
         );
         let painted = output
             .shapes
