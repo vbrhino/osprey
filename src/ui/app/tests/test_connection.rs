@@ -8,9 +8,24 @@ use super::*;
 /// What the Redis stub says `INFO server` is.
 const INFO: &str = "# Server\r\nredis_version:7.2.4\r\n";
 
-/// A Redis server on a loopback port of its own: it records every command it is sent, and answers
-/// `PING` and `INFO server` like a server, or never answers when `silent`. Dropping it ends the
-/// connections it holds.
+/// What the stub does with the commands it is sent.
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    /// Answers like a server.
+    Serve,
+    /// Answers `PING` only after [`SLOW`].
+    Slow,
+    /// Refuses every command as a wrong login.
+    WrongPass,
+    /// Accepts connections and never answers.
+    Silent,
+}
+
+/// How long a slow stub holds back its `PING` answer.
+const SLOW: Duration = Duration::from_millis(600);
+
+/// A Redis server on a loopback port of its own: it records every command it is sent and answers by
+/// its [`Mode`]. Dropping it ends the connections it holds.
 struct Stub {
     port: u16,
     commands: Arc<Mutex<Vec<Vec<String>>>>,
@@ -18,7 +33,7 @@ struct Stub {
 }
 
 impl Stub {
-    fn start(silent: bool) -> Self {
+    fn start(mode: Mode) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("loopback port");
         let port = listener.local_addr().expect("address").port();
         let commands = Arc::new(Mutex::new(Vec::new()));
@@ -26,12 +41,12 @@ impl Stub {
         let recorded = Arc::clone(&commands);
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                if silent {
+                if mode == Mode::Silent {
                     let _ = released.recv();
                     return;
                 }
                 let recorded = Arc::clone(&recorded);
-                std::thread::spawn(move || serve(stream, &recorded));
+                std::thread::spawn(move || serve(stream, mode, &recorded));
             }
         });
         Self {
@@ -51,17 +66,23 @@ impl Stub {
 }
 
 /// Answers the commands of one connection until the client hangs up.
-fn serve(stream: TcpStream, recorded: &Mutex<Vec<Vec<String>>>) {
+fn serve(stream: TcpStream, mode: Mode, recorded: &Mutex<Vec<Vec<String>>>) {
     let Ok(mut writer) = stream.try_clone() else {
         return;
     };
     let mut reader = BufReader::new(stream);
     while let Some(words) = read_command(&mut reader) {
+        if mode == Mode::Slow && words[0].eq_ignore_ascii_case("PING") {
+            std::thread::sleep(SLOW);
+        }
         let reply = match words
             .first()
             .map(|word| word.to_ascii_uppercase())
             .as_deref()
         {
+            _ if mode == Mode::WrongPass => {
+                "-WRONGPASS invalid username-password pair\r\n".to_owned()
+            }
             Some("PING") => "+PONG\r\n".to_owned(),
             Some("INFO") => format!("${}\r\n{INFO}\r\n", INFO.len()),
             _ => "+OK\r\n".to_owned(),
@@ -133,6 +154,35 @@ fn editing(profile: Profile) -> egui_kittest::Harness<'static, App> {
     harness
 }
 
+/// A window showing the form of a new, unsaved `profile`, on an app that stores nothing.
+fn creating(profile: Profile) -> egui_kittest::Harness<'static, App> {
+    let (mut app, _workers) = app_on_test_workers();
+    app.profile_form = Some(ProfileForm::new(profile));
+    let mut harness = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(1200.0, 800.0))
+        .with_accessibility_check(false)
+        .with_context_setup(theme::install)
+        .build_eframe(|_| app);
+    harness.run_steps(3);
+    harness
+}
+
+/// Types `text` into the password field of the open form.
+fn type_password(harness: &mut egui_kittest::Harness<'static, App>, text: &str) {
+    harness.get_by_role(egui::Role::PasswordInput).click();
+    harness.run_steps(1);
+    harness.event(egui::Event::Text(text.to_owned()));
+    harness.run_steps(2);
+}
+
+/// How many commands named `name` the stub received.
+fn count(stub: &Stub, name: &str) -> usize {
+    stub.received()
+        .iter()
+        .filter(|words| words[0].eq_ignore_ascii_case(name))
+        .count()
+}
+
 /// Frames until the form shows a line containing `text`; false when none does within five seconds.
 fn shows_in_time(harness: &mut egui_kittest::Harness<'static, App>, text: &str) -> bool {
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -150,7 +200,7 @@ fn shows_in_time(harness: &mut egui_kittest::Harness<'static, App>, text: &str) 
 // wants a password, for exactly the profiles the user edits to check.
 #[test]
 fn an_empty_password_field_tests_with_the_stored_password() {
-    let stub = Stub::start(false);
+    let stub = Stub::start(Mode::Serve);
     seed_password(8301, "stored-secret");
     let mut harness = editing(redis_on(&stub, 8301, Auth::Password));
 
@@ -170,7 +220,7 @@ fn an_empty_password_field_tests_with_the_stored_password() {
 // secret it never needed: here the store refuses the profile, so any call shows as an error.
 #[test]
 fn a_profile_without_authentication_never_asks_the_credential_store() {
-    let stub = Stub::start(false);
+    let stub = Stub::start(Mode::Serve);
     BROKEN
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -186,7 +236,7 @@ fn a_profile_without_authentication_never_asks_the_credential_store() {
 // A result that stays on screen after a field changed describes details the form no longer holds.
 #[test]
 fn editing_a_field_clears_the_shown_result() {
-    let stub = Stub::start(false);
+    let stub = Stub::start(Mode::Serve);
     let mut harness = editing(redis_on(&stub, 8303, Auth::None));
     harness.get_by_label("Test connection").click();
     assert!(shows_in_time(&mut harness, "Connected:"));
@@ -201,7 +251,7 @@ fn editing_a_field_clears_the_shown_result() {
 // form that opens next.
 #[test]
 fn closing_the_form_while_a_test_runs_drops_its_result() {
-    let stub = Stub::start(true);
+    let stub = Stub::start(Mode::Silent);
     let mut harness = editing(redis_on(&stub, 8304, Auth::None));
     harness.get_by_label("Test connection").click();
     harness.run_steps(3);
@@ -219,5 +269,188 @@ fn closing_the_form_while_a_test_runs_drops_its_result() {
     assert!(harness.state().profile_form.is_some());
     assert!(harness.query_by_label_contains("Testing").is_none());
     assert!(harness.query_by_label_contains("Connected:").is_none());
-    assert!(harness.query_by_label_contains("error").is_none());
+
+    harness.get_by_label("Test connection").click();
+    harness.run_steps(3);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while harness.query_by_label_contains("Testing").is_some() && Instant::now() < deadline {
+        harness.run_steps(1);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        harness.query_by_label_contains("Testing").is_none(),
+        "the reopened form's own test ended"
+    );
+    assert!(harness.query_by_label_contains("Connected:").is_none());
+}
+
+// A typed password must win over the stored one: testing a changed password against the old one
+// reports a failure for details that are right.
+#[test]
+fn a_typed_password_beats_the_stored_one_and_nothing_is_saved() {
+    let stub = Stub::start(Mode::Serve);
+    seed_password(8305, "stored-secret");
+    let mut harness = editing(redis_on(&stub, 8305, Auth::Password));
+    type_password(&mut harness, "typed-secret");
+    let before = store(harness.state()).profiles().expect("profiles").len();
+
+    harness.get_by_label("Test connection").click();
+
+    assert!(shows_in_time(&mut harness, "Connected:"));
+    let auth = stub
+        .received()
+        .into_iter()
+        .find(|words| words[0].eq_ignore_ascii_case("AUTH"))
+        .expect("the stub saw a login");
+    assert_eq!(auth.last().map(String::as_str), Some("typed-secret"));
+    assert_eq!(stored_password(8305).as_deref(), Some("stored-secret"));
+    let saved = store(harness.state()).profiles().expect("profiles");
+    assert_eq!(saved.len(), before, "no profile was added: {saved:?}");
+    assert!(
+        harness.state().profile_form.is_some(),
+        "the form stays open"
+    );
+}
+
+// A store that cannot give the stored password must say so, not test with an empty one.
+#[test]
+fn a_store_that_cannot_answer_fails_the_test_without_connecting() {
+    let stub = Stub::start(Mode::Serve);
+    BROKEN
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(8306);
+    let mut harness = editing(redis_on(&stub, 8306, Auth::Password));
+
+    harness.get_by_label("Test connection").click();
+    harness.run_steps(3);
+
+    assert!(
+        harness
+            .query_by_label_contains("cannot unlock the keychain")
+            .is_some()
+    );
+    assert!(harness.query_by_label_contains("Connected:").is_none());
+    assert!(stub.received().is_empty(), "nothing connected");
+}
+
+// A locked vault holds the stored password: the test says to unlock it instead of trying without.
+#[test]
+fn a_locked_vault_fails_the_test_without_connecting() {
+    let stub = Stub::start(Mode::Serve);
+    let (mut app, _workers) = app_on_test_workers();
+    save_profile(&mut app, &redis_on(&stub, 8307, Auth::Password));
+    app.secrets.store = Some(crate::store::settings::SecretStore::Vault);
+    app.apply_tree_action(TreeAction::Edit(8307));
+    let mut harness = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(1200.0, 800.0))
+        .with_accessibility_check(false)
+        .with_context_setup(theme::install)
+        .build_eframe(|_| app);
+    harness.run_steps(3);
+
+    harness.get_by_label("Test connection").click();
+    harness.run_steps(3);
+
+    assert!(
+        harness
+            .query_by_label_contains("Unlock the vault")
+            .is_some()
+    );
+    assert!(stub.received().is_empty(), "nothing connected");
+}
+
+// A profile that was never saved has no stored password: it tests with the field, here empty, and
+// needs no name to do so, while Save still refuses it.
+#[test]
+fn a_new_nameless_profile_tests_but_does_not_save() {
+    let stub = Stub::start(Mode::Serve);
+    let mut profile = redis_on(&stub, 8308, Auth::Password);
+    profile.id = None;
+    profile.name.clear();
+    let mut harness = creating(profile);
+
+    harness.get_by_label("Test connection").click();
+    assert!(shows_in_time(&mut harness, "Connected:"));
+    assert_eq!(count(&stub, "AUTH"), 0, "an empty password sends no login");
+
+    harness.get_by_label("Save").click();
+    harness.run_steps(3);
+    assert!(harness.state().profile_form.is_some());
+    assert!(
+        harness
+            .query_by_label_contains("Enter a name for this connection.")
+            .is_some()
+    );
+}
+
+// A form that cannot name a server has nothing to test: the reason shows and no connection is tried.
+#[test]
+fn a_blank_host_shows_its_reason_instead_of_connecting() {
+    let stub = Stub::start(Mode::Serve);
+    let mut profile = redis_on(&stub, 8309, Auth::None);
+    profile.cfg.host.clear();
+    let mut harness = editing(profile);
+
+    harness.get_by_label("Test connection").click();
+    harness.run_steps(3);
+
+    assert!(
+        harness
+            .query_by_label_contains("Enter a host name or address.")
+            .is_some()
+    );
+    assert!(stub.received().is_empty());
+}
+
+// A refused login shows the server's words in the error colour and leaves the form open with what
+// was typed; a form that closed on failure would make the user retype everything.
+#[test]
+fn a_refused_login_shows_the_error_and_keeps_the_form() {
+    let stub = Stub::start(Mode::WrongPass);
+    let mut harness = editing(redis_on(&stub, 8310, Auth::Password));
+    type_password(&mut harness, "wrong");
+
+    harness.get_by_label("Test connection").click();
+
+    assert!(shows_in_time(
+        &mut harness,
+        "Password authentication failed"
+    ));
+    assert!(harness.query_by_label_contains("Connected:").is_none());
+    let app = harness.state();
+    assert!(app.profile_form.is_some());
+    assert!(
+        harness.query_by_label("cache").is_some(),
+        "the name is still there"
+    );
+}
+
+// Typing in the password field changes what the result describes just as a checkbox does.
+#[test]
+fn typing_a_password_clears_the_shown_result() {
+    let stub = Stub::start(Mode::Serve);
+    seed_password(8311, "stored-secret");
+    let mut harness = editing(redis_on(&stub, 8311, Auth::Password));
+    harness.get_by_label("Test connection").click();
+    assert!(shows_in_time(&mut harness, "Connected:"));
+
+    type_password(&mut harness, "x");
+
+    assert!(harness.query_by_label_contains("Connected:").is_none());
+}
+
+// A second click while the first test runs must not open a second connection.
+#[test]
+fn the_button_is_off_while_a_test_runs() {
+    let stub = Stub::start(Mode::Slow);
+    let mut harness = editing(redis_on(&stub, 8312, Auth::None));
+
+    harness.get_by_label("Test connection").click();
+    harness.run_steps(3);
+    harness.get_by_label("Test connection").click();
+    harness.run_steps(3);
+
+    assert!(shows_in_time(&mut harness, "Connected:"));
+    assert_eq!(count(&stub, "PING"), 1, "{:?}", stub.received());
 }

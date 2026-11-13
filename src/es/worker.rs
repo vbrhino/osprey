@@ -1531,4 +1531,20 @@ mod tests {
             Err(RecvTimeoutError::Disconnected)
         ));
     }
+
+    // An OpenSearch cluster named Elasticsearch, or a version without a number, misleads the user
+    // about what the test reached.
+    #[test]
+    fn the_version_text_names_the_product_and_number() {
+        let version = |body: &str| version_text(&serde_json::from_str(body).unwrap());
+        assert_eq!(
+            version(r#"{"version":{"number":"8.13.0"}}"#),
+            "Elasticsearch 8.13.0"
+        );
+        assert_eq!(
+            version(r#"{"version":{"distribution":"opensearch","number":"2.11.0"}}"#),
+            "OpenSearch 2.11.0"
+        );
+        assert_eq!(version(r#"{"version":{}}"#), "Elasticsearch");
+    }
 }
