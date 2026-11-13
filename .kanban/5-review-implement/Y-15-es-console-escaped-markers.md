@@ -43,3 +43,4 @@ As a user searching an index, I want the request in the console to be readable, 
 - 2026-11-13 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-13 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-13 18:25 kanban-flow: implement on sonnet
+- 2026-11-13 18:28 kanban-flow: facets accept after 1 round(s) on sonnet; merged; functional review: overseer
