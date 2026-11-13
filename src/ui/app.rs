@@ -457,10 +457,7 @@ impl App {
                 .unwrap_or_default(),
         );
         let secrets = passwords::Secrets::new(store.as_ref(), store_error.is_some());
-        settings.secret_store = store
-            .as_ref()
-            .filter(|_| store_error.is_none())
-            .and_then(|store| store.secret_store().ok().flatten());
+        settings.secret_store = secrets.store;
         let results_of = tabs.active().id;
         let mut app = Self {
             links: Vec::new(),

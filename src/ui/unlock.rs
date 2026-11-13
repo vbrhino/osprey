@@ -5,7 +5,7 @@ use std::fmt;
 
 use zeroize::Zeroizing;
 
-use crate::ui::welcome::{MASTER, REPEAT, new_master_problem, password_field};
+use crate::ui::welcome::{MASTER, REPEAT, new_master_problem, password_field, working};
 
 /// Names the unlock modal so its state survives across frames.
 const UNLOCK_MODAL: &str = "vault-unlock";
@@ -94,9 +94,15 @@ impl Unlock {
         self.error = Some(error);
     }
 
-    /// Draws the modal; the answer once the user unlocked, reset or cancelled.
-    pub(crate) fn show(&mut self, ctx: &egui::Context) -> Option<UnlockAction> {
+    /// Draws the modal, its buttons off while `busy` derives the key; the answer once the user
+    /// unlocked, reset or cancelled.
+    pub(crate) fn show(&mut self, ctx: &egui::Context, busy: bool) -> Option<UnlockAction> {
         let modal = egui::Modal::new(egui::Id::unique(UNLOCK_MODAL)).show(ctx, |ui| {
+            if busy {
+                ui.heading(UNLOCK_TITLE);
+                working(ui);
+                return None;
+            }
             if self.confirm_reset {
                 return self.reset_confirm(ui);
             }
@@ -134,7 +140,7 @@ impl Unlock {
         if modal.inner.is_some() {
             return modal.inner;
         }
-        modal.should_close().then_some(UnlockAction::Cancel)
+        (modal.should_close() && !busy).then_some(UnlockAction::Cancel)
     }
 
     /// The confirm before the vault file is deleted.
@@ -217,8 +223,9 @@ impl ChangeMaster {
         self.error = Some(error);
     }
 
-    /// Draws the modal; the answer once the user pressed Change or Cancel.
-    pub(crate) fn show(&mut self, ctx: &egui::Context) -> Option<ChangeAction> {
+    /// Draws the modal, its buttons off while `busy` derives the keys; the answer once the user
+    /// pressed Change or Cancel.
+    pub(crate) fn show(&mut self, ctx: &egui::Context, busy: bool) -> Option<ChangeAction> {
         let modal = egui::Modal::new(egui::Id::unique(CHANGE_MODAL)).show(ctx, |ui| {
             ui.heading("Change master password");
             password_field(ui, CURRENT, &mut self.current);
@@ -226,6 +233,10 @@ impl ChangeMaster {
             password_field(ui, REPEAT, &mut self.repeat);
             if let Some(error) = &self.error {
                 ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+            if busy {
+                working(ui);
+                return None;
             }
             ui.horizontal(|ui| {
                 if ui.button(CHANGE).clicked() {
@@ -238,7 +249,7 @@ impl ChangeMaster {
         if modal.inner.is_some() {
             return modal.inner;
         }
-        modal.should_close().then_some(ChangeAction::Cancel)
+        (modal.should_close() && !busy).then_some(ChangeAction::Cancel)
     }
 
     /// The typed passwords, when the new one is acceptable; else the error says why not.
@@ -260,22 +271,20 @@ impl ChangeMaster {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::settings::SecretStore;
-    use crate::ui::welcome::Welcome;
 
     // A derived Debug on a dialog holding a typed master password prints it into any log or panic
     // message that formats the dialog.
     #[test]
-    fn the_debug_of_the_password_dialogs_shows_no_typed_password() {
+    fn the_debug_of_the_vault_modals_shows_no_typed_password() {
         let mut unlock = Unlock::new(true);
         *unlock.master = "master-secret".to_owned();
         *unlock.repeat = "master-secret".to_owned();
         let mut change = ChangeMaster::new();
         *change.current = "master-old".to_owned();
         *change.new = "master-secret".to_owned();
-        let welcome = Welcome::new(Err("no store".to_owned()), None, true, false);
+        *change.repeat = "master-secret".to_owned();
 
-        let shown = format!("{unlock:?} {change:?} {welcome:?} {:?}", SecretStore::Vault);
+        let shown = format!("{unlock:?} {change:?}");
 
         assert!(!shown.contains("master-secret"), "{shown}");
         assert!(!shown.contains("master-old"), "{shown}");

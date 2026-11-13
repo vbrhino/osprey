@@ -214,14 +214,17 @@ impl Vault {
 
     /// The password under `account`; None when the vault holds none.
     pub(crate) fn password(&self, account: &str) -> Result<Option<String>, VaultError> {
-        Ok(self.entries()?.0.get(account).cloned())
+        Ok(self.entries()?.0.remove(account))
     }
 
     /// Stores every `(account, password)` of `passwords` in one write: all of them or none.
-    pub(crate) fn store(&self, passwords: &[(String, String)]) -> Result<(), VaultError> {
+    pub(crate) fn store(&self, passwords: &[(&str, &str)]) -> Result<(), VaultError> {
         let mut entries = self.entries()?;
         for (account, password) in passwords {
-            if let Some(mut old) = entries.0.insert(account.clone(), password.clone()) {
+            if let Some(mut old) = entries
+                .0
+                .insert((*account).to_owned(), (*password).to_owned())
+            {
                 old.zeroize();
             }
         }
@@ -387,10 +390,6 @@ pub(crate) mod tests {
         }
     }
 
-    fn pair(account: &str, password: &str) -> (String, String) {
-        (account.to_owned(), password.to_owned())
-    }
-
     // A vault that opens with any password, or reports a bad one as a broken file, or rewrites the
     // file on a failed unlock, would either leak or lose every password.
     #[test]
@@ -398,7 +397,7 @@ pub(crate) mod tests {
         let dir = TempDir::new("master");
         let vault = Vault::create(&dir.vault(), "master-a", CHEAP).expect("create");
         vault
-            .store(&[pair("profile-1", "secret"), pair("profile-2", "other")])
+            .store(&[("profile-1", "secret"), ("profile-2", "other")])
             .expect("store");
         let before = fs::read(dir.vault()).expect("file");
 
@@ -425,10 +424,10 @@ pub(crate) mod tests {
     fn every_write_seals_under_a_fresh_nonce_and_no_password_is_in_the_file() {
         let dir = TempDir::new("nonce");
         let vault = Vault::create(&dir.vault(), "master-a", CHEAP).expect("create");
-        vault.store(&[pair("profile-1", "secret")]).expect("store");
+        vault.store(&[("profile-1", "secret")]).expect("store");
         let first = fs::read(dir.vault()).expect("first");
         vault
-            .store(&[pair("profile-1", "secret")])
+            .store(&[("profile-1", "secret")])
             .expect("store again");
         let second = fs::read(dir.vault()).expect("second");
 
@@ -450,10 +449,10 @@ pub(crate) mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = TempDir::new("torn");
         let vault = Vault::create(&dir.vault(), "master-a", CHEAP).expect("create");
-        vault.store(&[pair("profile-1", "secret")]).expect("store");
+        vault.store(&[("profile-1", "secret")]).expect("store");
 
         fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o500)).expect("read-only dir");
-        let failed = vault.store(&[pair("profile-1", "changed")]);
+        let failed = vault.store(&[("profile-1", "changed")]);
         fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o700)).expect("writable dir");
 
         assert!(matches!(failed, Err(VaultError::Io(_))));
@@ -489,7 +488,7 @@ pub(crate) mod tests {
     fn a_changed_master_password_opens_the_same_passwords_and_the_old_one_no_longer_does() {
         let dir = TempDir::new("change");
         let mut vault = Vault::create(&dir.vault(), "master-a", CHEAP).expect("create");
-        vault.store(&[pair("profile-1", "secret")]).expect("store");
+        vault.store(&[("profile-1", "secret")]).expect("store");
         let old_salt = fs::read(dir.vault()).expect("file")[16..HEADER_LEN].to_vec();
 
         vault.change_master("master-b").expect("change");
@@ -512,14 +511,19 @@ pub(crate) mod tests {
     fn a_file_asking_for_an_unbounded_cost_is_not_a_vault() {
         let dir = TempDir::new("cost");
         Vault::create(&dir.vault(), "master-a", CHEAP).expect("create");
-        let mut file = fs::read(dir.vault()).expect("file");
-        file[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
-        fs::write(dir.vault(), &file).expect("tamper");
+        let good = fs::read(dir.vault()).expect("file");
+        // memory, passes, lanes: too much memory, and passes or lanes of 0 or above the bound
+        for (at, value) in [(4, u32::MAX), (8, 0), (8, 17), (12, 0), (12, 17)] {
+            let mut file = good.clone();
+            file[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            fs::write(dir.vault(), &file).expect("tamper");
 
-        assert_eq!(
-            Vault::unlock(&dir.vault(), "master-a").expect_err("refused"),
-            VaultError::NotAVault
-        );
+            assert_eq!(
+                Vault::unlock(&dir.vault(), "master-a").expect_err("refused"),
+                VaultError::NotAVault,
+                "byte {at} = {value}"
+            );
+        }
     }
 
     // A `{:?}` in a log or panic message must not print the key or a stored password.
@@ -527,7 +531,7 @@ pub(crate) mod tests {
     fn the_debug_of_a_vault_and_its_entries_shows_no_secret() {
         let dir = TempDir::new("debug");
         let vault = Vault::create(&dir.vault(), "master-a", CHEAP).expect("create");
-        vault.store(&[pair("profile-1", "secret")]).expect("store");
+        vault.store(&[("profile-1", "secret")]).expect("store");
         let key_bytes = format!("{:?}", &vault.key.0[..4]);
 
         let shown = format!("{vault:?} {:?}", vault.entries().expect("entries"));

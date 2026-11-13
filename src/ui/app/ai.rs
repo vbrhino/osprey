@@ -220,7 +220,7 @@ impl App {
     pub(super) fn apply_settings_action(&mut self, action: SettingsAction) {
         match action {
             SettingsAction::PasswordStorage => {
-                self.open_welcome(Some(self.secrets.store));
+                self.open_welcome();
                 return;
             }
             SettingsAction::ChangeMasterPassword => {

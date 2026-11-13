@@ -250,6 +250,16 @@ mod tests {
             store.secret_store().expect("set"),
             Some(SecretStore::Session)
         );
+
+        // a choice written by a later build reads as no choice, so the dialog asks again
+        store
+            .conn()
+            .execute(
+                "UPDATE app_settings SET value = 'cloud' WHERE name = 'secret_store'",
+                [],
+            )
+            .expect("unknown text");
+        assert_eq!(store.secret_store().expect("unknown"), None);
     }
 
     // Reading a database that was never set as off loses the difference the app acts on:

@@ -2,17 +2,19 @@
 //! this session only), the dialogs that choose and unlock it, and moving passwords between stores.
 //! The rest of the app reads, writes and erases passwords through [`App::read_password`],
 //! [`App::write_password`] and [`App::erase_password`] without knowing which store is behind them.
+//! Deriving a vault key takes long, so it runs on a thread of its own; the dialogs wait for it.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use super::App;
 use crate::store::db::Store;
 use crate::store::profiles::{Auth, Profile};
-use crate::store::secrets::{self, SecretError, profile_account};
+use crate::store::secrets::{self, SecretError, account};
 use crate::store::settings::SecretStore;
-use crate::store::vault::{self, Cost, VAULT_FILE, Vault};
+use crate::store::vault::{self, Cost, VAULT_FILE, Vault, VaultError};
 use crate::ui::password_prompt::{NO_KEYCHAIN, SESSION_ONLY};
 use crate::ui::unlock::{ChangeAction, ChangeMaster, Unlock, UnlockAction};
 use crate::ui::welcome::{Welcome, WelcomeAction};
@@ -28,11 +30,14 @@ pub(super) const VAULT_RESET: &str =
 /// Said when the vault is chosen but there is no data folder to keep it in.
 const NO_VAULT_DIR: &str = "vault: the store is not a file, so there is no folder for a vault";
 
+/// Said when the thread deriving the key ended without an answer.
+const DERIVE_STOPPED: &str = "vault: the key derivation stopped";
+
 /// The password store of the app and the dialogs around it.
 pub(super) struct Secrets {
-    /// Where passwords are kept.
-    pub(super) store: SecretStore,
-    /// The vault file, next to the store file; None for a store in memory.
+    /// Where passwords are kept; None until the user chose, which reads as the OS keychain.
+    pub(super) store: Option<SecretStore>,
+    /// The vault file, next to the store file; None for a store in memory or not on disk.
     pub(super) vault_path: Option<PathBuf>,
     /// The vault once unlocked in this session.
     pub(super) vault: Option<Vault>,
@@ -42,28 +47,27 @@ pub(super) struct Secrets {
     pub(super) erase_on_unlock: Vec<i64>,
     /// Whether this system has a usable OS keychain; the welcome dialog shows the answer.
     pub(super) os_probe: fn() -> Result<(), SecretError>,
+    /// The first-start dialog opens on the next frame; the probe runs only then.
+    pub(super) welcome_due: bool,
     /// The password storage dialog, while it is open.
     pub(super) welcome: Option<Welcome>,
     /// The unlock modal and what waits for the vault, while it is open.
     pub(super) unlock: Option<(Unlock, AfterUnlock)>,
     /// The change of the master password, while its modal is open.
     pub(super) change_master: Option<ChangeMaster>,
+    /// The key derivation running now, if any.
+    pub(super) job: Option<VaultJob>,
+    /// The window, asked to repaint when a derivation ends; known after the first frame.
+    ctx: Option<egui::Context>,
 }
 
 impl Secrets {
-    /// The choice `store` holds (the OS keychain until one is made), and a vault beside its file.
-    /// A store that is not the file on disk keeps the OS keychain and has no vault.
+    /// The choice `store` holds and a vault beside its file. A store that is not the file on disk
+    /// has no choice and no vault.
     pub(super) fn new(store: Option<&Store>, store_error: bool) -> Self {
         let (chosen, dir) = match store {
-            Some(store) if !store_error => (
-                store
-                    .secret_store()
-                    .ok()
-                    .flatten()
-                    .unwrap_or(SecretStore::Os),
-                store.dir(),
-            ),
-            _ => (SecretStore::Os, None),
+            Some(store) if !store_error => (store.secret_store().ok().flatten(), store.dir()),
+            _ => (None, None),
         };
         Self {
             store: chosen,
@@ -72,15 +76,23 @@ impl Secrets {
             cost: Cost::STANDARD,
             erase_on_unlock: Vec::new(),
             os_probe: secrets::os_status,
+            welcome_due: false,
             welcome: None,
             unlock: None,
             change_master: None,
+            job: None,
+            ctx: None,
         }
+    }
+
+    /// The store passwords go to: the choice, else the OS keychain.
+    fn chosen(&self) -> SecretStore {
+        self.store.unwrap_or(SecretStore::Os)
     }
 
     /// Whether passwords live in a vault that is not unlocked yet.
     fn locked(&self) -> bool {
-        self.store == SecretStore::Vault && self.vault.is_none()
+        self.chosen() == SecretStore::Vault && self.vault.is_none()
     }
 }
 
@@ -90,8 +102,24 @@ pub(super) enum AfterUnlock {
     Connect(Profile),
     /// Store this password for this profile.
     Save(i64, Zeroizing<String>),
-    /// Move every password to this store, with the master password of a vault it opens.
-    Switch(SecretStore, Option<Zeroizing<String>>),
+    /// Move every password out of the vault to this store.
+    Switch(SecretStore),
+}
+
+/// A key derivation running on its own thread, and what its vault is for.
+pub(super) struct VaultJob {
+    result: Receiver<Result<Vault, VaultError>>,
+    purpose: Purpose,
+}
+
+/// What a derived vault is for.
+enum Purpose {
+    /// The unlock modal: keep it and do what waited.
+    Unlock,
+    /// The password storage dialog: move the passwords from `from` into it.
+    Switch { from: Option<SecretStore> },
+    /// The change of the master password: it replaces the vault of the session.
+    ChangeMaster,
 }
 
 /// What a password read found.
@@ -114,10 +142,19 @@ struct Moving {
     password: Zeroizing<String>,
 }
 
+/// The vault at `path` opened with `master`, or a new one sealed with it when there is no file.
+fn open_or_create(path: &Path, master: &str, cost: Cost) -> Result<Vault, VaultError> {
+    if vault::exists(path) {
+        Vault::unlock(path, master)
+    } else {
+        Vault::create(path, master, cost)
+    }
+}
+
 impl App {
     /// The password of profile `id` from the chosen store.
-    pub(super) fn read_password(&mut self, id: i64) -> Lookup {
-        match self.secrets.store {
+    pub(super) fn read_password(&self, id: i64) -> Lookup {
+        match self.secrets.chosen() {
             SecretStore::Os => match (self.keychain.password)(id) {
                 Ok(password) => Lookup::Found(password),
                 Err(error) => Lookup::Ask {
@@ -131,7 +168,7 @@ impl App {
             },
             SecretStore::Vault => match &self.secrets.vault {
                 None => Lookup::Locked,
-                Some(vault) => match vault.password(&profile_account(id)) {
+                Some(vault) => match vault.password(&account(id)) {
                     Ok(Some(password)) => Lookup::Found(Some(password)),
                     Ok(None) => Lookup::Ask {
                         note: NOT_IN_VAULT,
@@ -150,7 +187,7 @@ impl App {
     /// first and stores it then. The error is what the user is told.
     pub(super) fn write_password(&mut self, id: i64, password: String) -> Result<(), String> {
         let password = Zeroizing::new(password);
-        match self.secrets.store {
+        match self.secrets.chosen() {
             SecretStore::Os => (self.keychain.set_password)(id, &password)
                 .map_err(|_| super::connection::PASSWORD_NOT_STORED.to_owned()),
             SecretStore::Session => {
@@ -163,7 +200,7 @@ impl App {
                     Ok(())
                 }
                 Some(vault) => vault
-                    .store(&[(profile_account(id), password.to_string())])
+                    .store(&[(&account(id), &password)])
                     .map_err(|error| format!("Password not stored: {error}")),
             },
         }
@@ -173,7 +210,7 @@ impl App {
     /// is unlocked.
     pub(super) fn erase_password(&mut self, id: i64) -> Result<(), String> {
         self.session_passwords.remove(&id);
-        match self.secrets.store {
+        match self.secrets.chosen() {
             SecretStore::Os => (self.keychain.delete_password)(id).map_err(|e| e.to_string()),
             SecretStore::Session => Ok(()),
             SecretStore::Vault => match &self.secrets.vault {
@@ -182,32 +219,27 @@ impl App {
                     Ok(())
                 }
                 Some(vault) => vault
-                    .remove(&[profile_account(id)])
+                    .remove(&[account(id)])
                     .map_err(|error| error.to_string()),
             },
         }
     }
 
-    /// Opens the password storage dialog when no store was chosen yet: the first start, also for
-    /// users who saved profiles before there was a choice. A store that is not a file on disk
-    /// cannot keep the choice, so it asks nothing.
+    /// Opens the password storage dialog on the next frame when no store was chosen yet: the first
+    /// start, also for users who saved profiles before there was a choice. A store that is not a
+    /// file on disk cannot keep the choice, so it asks nothing.
     pub(super) fn welcome_if_unchosen(&mut self) {
-        let unchosen = self.store_error.is_none()
-            && self.store.as_ref().is_some_and(|store| {
-                store.dir().is_some() && matches!(store.secret_store(), Ok(None))
-            });
-        if unchosen {
-            self.open_welcome(None);
-        }
+        self.secrets.welcome_due =
+            self.secrets.store.is_none() && self.secrets.vault_path.is_some();
     }
 
-    /// Opens the password storage dialog with `current` selected; None is the first start.
-    pub(super) fn open_welcome(&mut self, current: Option<SecretStore>) {
+    /// Opens the password storage dialog with the current choice selected (none on first start).
+    pub(super) fn open_welcome(&mut self) {
         let os = (self.secrets.os_probe)().map_err(|error| error.to_string());
         let path = self.secrets.vault_path.as_deref();
         self.secrets.welcome = Some(Welcome::new(
             os,
-            current,
+            self.secrets.store,
             path.is_some(),
             path.is_some_and(vault::exists),
         ));
@@ -223,21 +255,103 @@ impl App {
     }
 
     /// Draws the password storage dialog, the unlock modal and the change of the master password,
-    /// and carries out what the user answered.
+    /// takes in a finished key derivation, and carries out what the user answered.
     pub(super) fn show_secret_dialogs(&mut self, ctx: &egui::Context) {
-        if let Some(answer) = self.secrets.welcome.as_mut().and_then(|w| w.show(ctx)) {
+        self.secrets.ctx = Some(ctx.clone());
+        if std::mem::take(&mut self.secrets.welcome_due) {
+            self.open_welcome();
+        }
+        self.poll_vault_job();
+        let busy = self.secrets.job.is_some();
+        if let Some(answer) = self
+            .secrets
+            .welcome
+            .as_mut()
+            .and_then(|w| w.show(ctx, busy))
+        {
             self.answer_welcome(answer);
         }
-        if let Some(answer) = self.secrets.unlock.as_mut().and_then(|(u, _)| u.show(ctx)) {
+        if let Some(answer) = self
+            .secrets
+            .unlock
+            .as_mut()
+            .and_then(|(u, _)| u.show(ctx, busy))
+        {
             self.answer_unlock(answer);
         }
         if let Some(answer) = self
             .secrets
             .change_master
             .as_mut()
-            .and_then(|c| c.show(ctx))
+            .and_then(|c| c.show(ctx, busy))
         {
             self.answer_change_master(answer);
+        }
+    }
+
+    /// Runs `derive` on a thread of its own for `purpose`; its vault is taken in by
+    /// [`App::poll_vault_job`].
+    fn derive(
+        &mut self,
+        purpose: Purpose,
+        derive: impl FnOnce() -> Result<Vault, VaultError> + Send + 'static,
+    ) {
+        let (sender, result) = mpsc::channel();
+        let ctx = self.secrets.ctx.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(derive());
+            if let Some(ctx) = ctx {
+                ctx.request_repaint();
+            }
+        });
+        self.secrets.job = Some(VaultJob { result, purpose });
+    }
+
+    /// Takes in the vault of a key derivation that has finished, and does what it was for.
+    pub(super) fn poll_vault_job(&mut self) {
+        let Some(job) = self.secrets.job.take() else {
+            return;
+        };
+        let derived = match job.result.try_recv() {
+            Ok(derived) => derived,
+            Err(TryRecvError::Empty) => {
+                self.secrets.job = Some(job);
+                return;
+            }
+            Err(TryRecvError::Disconnected) => Err(VaultError::Io(DERIVE_STOPPED.to_owned())),
+        };
+        match (job.purpose, derived) {
+            (Purpose::Unlock, Ok(vault)) => self.unlocked(vault),
+            (Purpose::Unlock, Err(error)) => {
+                if let Some((unlock, _)) = self.secrets.unlock.as_mut() {
+                    unlock.fail(error.to_string());
+                }
+            }
+            (Purpose::Switch { from }, derived) => {
+                let to = SecretStore::Vault;
+                let switched = derived
+                    .map_err(|error| error.to_string())
+                    .and_then(|vault| self.switch_store(from, to, Some(vault)));
+                self.switched(switched);
+            }
+            (Purpose::ChangeMaster, Ok(vault)) => {
+                self.secrets.vault = Some(vault);
+                self.secrets.change_master = None;
+            }
+            (Purpose::ChangeMaster, Err(error)) => {
+                if let Some(change) = self.secrets.change_master.as_mut() {
+                    change.fail(error.to_string());
+                }
+            }
+        }
+    }
+
+    /// Closes the password storage dialog after a switch, or shows why it failed.
+    fn switched(&mut self, switched: Result<(), String>) {
+        match (switched, self.secrets.welcome.as_mut()) {
+            (Ok(()), _) => self.secrets.welcome = None,
+            (Err(error), Some(welcome)) => welcome.fail(error),
+            (Err(error), None) => self.profile_error = Some(error),
         }
     }
 
@@ -248,25 +362,30 @@ impl App {
             self.secrets.welcome = None;
             return;
         };
-        let chosen = self
-            .store
-            .as_ref()
-            .and_then(|s| s.secret_store().ok().flatten());
         // On first start the passwords saved so far are in the OS keychain, if it works here.
-        let from = chosen.or_else(|| (self.secrets.os_probe)().ok().map(|()| SecretStore::Os));
-        if from == Some(SecretStore::Vault) && to != SecretStore::Vault && self.secrets.locked() {
+        let from = self
+            .secrets
+            .store
+            .or_else(|| (self.secrets.os_probe)().ok().map(|()| SecretStore::Os));
+        let vault_from = from == Some(SecretStore::Vault);
+        if vault_from && to != SecretStore::Vault && self.secrets.locked() {
             self.secrets.welcome = None;
-            self.ask_unlock(AfterUnlock::Switch(to, master));
+            self.ask_unlock(AfterUnlock::Switch(to));
             return;
         }
-        match self.switch_store(from, to, master) {
-            Ok(()) => self.secrets.welcome = None,
-            Err(error) => {
-                if let Some(welcome) = self.secrets.welcome.as_mut() {
-                    welcome.fail(error);
-                }
-            }
+        if to == SecretStore::Vault && !vault_from {
+            let (Some(path), Some(master)) = (self.secrets.vault_path.clone(), master) else {
+                self.switched(Err(NO_VAULT_DIR.to_owned()));
+                return;
+            };
+            let cost = self.secrets.cost;
+            self.derive(Purpose::Switch { from }, move || {
+                open_or_create(&path, &master, cost)
+            });
+            return;
         }
+        let switched = self.switch_store(from, to, None);
+        self.switched(switched);
     }
 
     /// Carries out the answer to the unlock modal: opens or creates the vault and does what waited
@@ -293,19 +412,10 @@ impl App {
                 }
             }
             UnlockAction::Unlock(master) => {
-                let opened = if vault::exists(&path) {
-                    Vault::unlock(&path, &master)
-                } else {
-                    Vault::create(&path, &master, self.secrets.cost)
-                };
-                match opened {
-                    Ok(vault) => self.unlocked(vault),
-                    Err(error) => {
-                        if let Some((unlock, _)) = self.secrets.unlock.as_mut() {
-                            unlock.fail(error.to_string());
-                        }
-                    }
-                }
+                let cost = self.secrets.cost;
+                self.derive(Purpose::Unlock, move || {
+                    open_or_create(&path, &master, cost)
+                });
             }
         }
     }
@@ -317,7 +427,7 @@ impl App {
             .secrets
             .erase_on_unlock
             .drain(..)
-            .map(profile_account)
+            .map(account)
             .collect();
         if !erase.is_empty()
             && let Err(error) = vault.remove(&erase)
@@ -328,66 +438,49 @@ impl App {
         let Some((_, then)) = self.secrets.unlock.take() else {
             return;
         };
-        match then {
-            AfterUnlock::Connect(profile) => self.connect(profile),
-            AfterUnlock::Save(id, password) => {
-                if let Err(error) = self.write_password(id, password.to_string()) {
-                    self.profile_error = Some(error);
-                }
+        let done = match then {
+            AfterUnlock::Connect(profile) => {
+                self.connect(profile);
+                Ok(())
             }
-            AfterUnlock::Switch(to, master) => {
-                if let Err(error) = self.switch_store(Some(SecretStore::Vault), to, master) {
-                    self.profile_error = Some(error);
-                }
-            }
+            AfterUnlock::Save(id, password) => self.write_password(id, password.to_string()),
+            AfterUnlock::Switch(to) => self.switch_store(Some(SecretStore::Vault), to, None),
+        };
+        if let Err(error) = done {
+            self.profile_error = Some(error);
         }
     }
 
-    /// Carries out the answer to the change of the master password.
+    /// Carries out the answer to the change of the master password: the current one opens the
+    /// vault, the new one seals it, on a thread of its own.
     pub(super) fn answer_change_master(&mut self, answer: ChangeAction) {
-        let ChangeAction::Change { current, new } = answer else {
+        let (ChangeAction::Change { current, new }, Some(path)) =
+            (answer, self.secrets.vault_path.clone())
+        else {
             self.secrets.change_master = None;
             return;
         };
-        let Some(path) = self.secrets.vault_path.clone() else {
-            self.secrets.change_master = None;
-            return;
-        };
-        let changed = Vault::unlock(&path, &current).and_then(|mut vault| {
+        self.derive(Purpose::ChangeMaster, move || {
+            let mut vault = Vault::unlock(&path, &current)?;
             vault.change_master(&new)?;
             Ok(vault)
         });
-        match changed {
-            Ok(vault) => {
-                self.secrets.vault = Some(vault);
-                self.secrets.change_master = None;
-            }
-            Err(error) => {
-                if let Some(change) = self.secrets.change_master.as_mut() {
-                    change.fail(error.to_string());
-                }
-            }
-        }
     }
 
     /// Moves every saved password from store `from` (None: nothing saved yet) to `to`, then makes
-    /// `to` the store. The old store loses its passwords only after all of them were written and
-    /// the choice stored; a failure leaves it as it was and names the profile that failed.
+    /// `to` the store. `target` is the opened vault when `to` is a vault the passwords were not in.
+    /// The old store loses its passwords only after all of them were written and the choice
+    /// stored; a failure leaves it as it was and names the profile that failed.
     pub(super) fn switch_store(
         &mut self,
         from: Option<SecretStore>,
         to: SecretStore,
-        master: Option<Zeroizing<String>>,
+        target: Option<Vault>,
     ) -> Result<(), String> {
         let Some(store) = self.store.as_ref() else {
             return Err(self.store_error.clone().unwrap_or_default());
         };
         let profiles = store.profiles().map_err(|error| error.to_string())?;
-        let target = match (to, from) {
-            (SecretStore::Vault, Some(SecretStore::Vault)) => None,
-            (SecretStore::Vault, _) => Some(self.open_target_vault(master)?),
-            _ => None,
-        };
         let moving = match from {
             Some(from) if from != to => self.collect(from, &profiles)?,
             _ => Vec::new(),
@@ -414,22 +507,9 @@ impl App {
         } else {
             self.secrets.vault = None;
         }
-        self.secrets.store = to;
+        self.secrets.store = Some(to);
         self.settings.secret_store = Some(to);
         Ok(())
-    }
-
-    /// The vault a switch moves passwords into: the existing file opened with `master`, or a new
-    /// one sealed with it.
-    fn open_target_vault(&self, master: Option<Zeroizing<String>>) -> Result<Vault, String> {
-        let path = self.secrets.vault_path.as_deref().ok_or(NO_VAULT_DIR)?;
-        let master = master.ok_or("vault: no master password")?;
-        let opened = if vault::exists(path) {
-            Vault::unlock(path, &master)
-        } else {
-            Vault::create(path, &master, self.secrets.cost)
-        };
-        opened.map_err(|error| error.to_string())
     }
 
     /// Every password `from` holds for a profile that signs in with one.
@@ -441,9 +521,7 @@ impl App {
                 SecretStore::Os => (self.keychain.password)(id).map_err(|e| e.to_string()),
                 SecretStore::Session => Ok(self.session_passwords.get(&id).cloned()),
                 SecretStore::Vault => match &self.secrets.vault {
-                    Some(vault) => vault
-                        .password(&profile_account(id))
-                        .map_err(|e| e.to_string()),
+                    Some(vault) => vault.password(&account(id)).map_err(|e| e.to_string()),
                     None => Err("the vault is locked".to_owned()),
                 },
             };
@@ -474,15 +552,13 @@ impl App {
         match to {
             SecretStore::Vault => {
                 let vault = target.or(self.secrets.vault.as_ref()).ok_or(NO_VAULT_DIR)?;
-                let entries: Vec<(String, String)> = moving
+                let accounts: Vec<String> = moving.iter().map(|m| account(m.id)).collect();
+                let entries: Vec<(&str, &str)> = accounts
                     .iter()
-                    .map(|m| (profile_account(m.id), m.password.to_string()))
+                    .zip(moving)
+                    .map(|(account, m)| (account.as_str(), m.password.as_str()))
                     .collect();
-                let written = vault.store(&entries).map_err(|error| error.to_string());
-                for (_, mut password) in entries {
-                    password.zeroize();
-                }
-                written
+                vault.store(&entries).map_err(|error| error.to_string())
             }
             SecretStore::Os => {
                 for (done, m) in moving.iter().enumerate() {
@@ -510,7 +586,7 @@ impl App {
         match to {
             SecretStore::Vault => {
                 if let Some(vault) = target.or(self.secrets.vault.as_ref()) {
-                    let _ = vault.remove(&ids.map(profile_account).collect::<Vec<_>>());
+                    let _ = vault.remove(&ids.map(account).collect::<Vec<_>>());
                 }
             }
             SecretStore::Os => {
@@ -528,24 +604,21 @@ impl App {
 
     /// Removes the moved passwords from the store they left; the first failure is reported after
     /// the others were removed.
-    fn drop_moved(&mut self, from: SecretStore, moving: &[Moving]) -> Result<(), String> {
+    fn drop_moved(&self, from: SecretStore, moving: &[Moving]) -> Result<(), String> {
         match from {
             SecretStore::Vault => match &self.secrets.vault {
                 Some(vault) => vault
-                    .remove(
-                        &moving
-                            .iter()
-                            .map(|m| profile_account(m.id))
-                            .collect::<Vec<_>>(),
-                    )
+                    .remove(&moving.iter().map(|m| account(m.id)).collect::<Vec<_>>())
                     .map_err(|error| error.to_string()),
                 None => Ok(()),
             },
             SecretStore::Os => {
                 let mut first = Ok(());
                 for m in moving {
-                    if let Err(error) = (self.keychain.delete_password)(m.id) {
-                        first = first.and(Err(format!("{}: {error}", m.name)));
+                    if let Err(error) = (self.keychain.delete_password)(m.id)
+                        && first.is_ok()
+                    {
+                        first = Err(format!("{}: {error}", m.name));
                     }
                 }
                 first

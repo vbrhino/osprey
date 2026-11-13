@@ -21,6 +21,9 @@ pub(crate) const CONTINUE: &str = "Continue";
 /// The button that closes the dialog without a change; not offered on first start.
 pub(crate) const CANCEL: &str = "Cancel";
 
+/// What a dialog says while a vault key is derived.
+pub(crate) const WORKING: &str = "Deriving the vault key…";
+
 /// The field of the master password.
 pub(crate) const MASTER: &str = "Master password";
 
@@ -100,8 +103,9 @@ impl Welcome {
         self.choice == SecretStore::Vault && self.current != Some(SecretStore::Vault)
     }
 
-    /// Draws the dialog; the answer once the user pressed Continue or Cancel.
-    pub(crate) fn show(&mut self, ctx: &egui::Context) -> Option<WelcomeAction> {
+    /// Draws the dialog, its buttons off while `busy` derives a vault key; the answer once the
+    /// user pressed Continue or Cancel.
+    pub(crate) fn show(&mut self, ctx: &egui::Context, busy: bool) -> Option<WelcomeAction> {
         let modal = egui::Modal::new(egui::Id::unique(MODAL)).show(ctx, |ui| {
             ui.heading(TITLE);
             ui.label("Where should Osprey keep the passwords of your connections?");
@@ -114,6 +118,10 @@ impl Welcome {
                 ui.colored_label(ui.visuals().error_fg_color, error);
             }
             ui.add_space(6.0);
+            if busy {
+                working(ui);
+                return None;
+            }
             ui.horizontal(|ui| {
                 if ui.button(CONTINUE).clicked() {
                     return self.take();
@@ -128,7 +136,8 @@ impl Welcome {
         if modal.inner.is_some() {
             return modal.inner;
         }
-        (modal.should_close() && !self.first_start()).then_some(WelcomeAction::Cancel)
+        let may_close = !busy && !self.first_start();
+        (modal.should_close() && may_close).then_some(WelcomeAction::Cancel)
     }
 
     /// The three stores, one line each on what they do and whether they work here.
@@ -185,6 +194,14 @@ impl Welcome {
     }
 }
 
+/// The spinner and line a dialog shows while a vault key is derived.
+pub(crate) fn working(ui: &mut egui::Ui) {
+    ui.horizontal(|ui| {
+        ui.spinner();
+        ui.label(WORKING);
+    });
+}
+
 /// A masked field under the label `name`, which is also its accessible name.
 pub(crate) fn password_field(
     ui: &mut egui::Ui,
@@ -208,5 +225,24 @@ pub(crate) fn new_master_problem(master: &str, repeat: &str) -> Option<&'static 
         Some("The two master passwords differ.")
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The first-start dialog holds the new master password typed twice; a derived Debug prints it
+    // into any log or panic message that formats the dialog or the store choice.
+    #[test]
+    fn the_debug_of_the_welcome_and_the_store_choice_shows_no_typed_password() {
+        let mut welcome = Welcome::new(Err("no store".to_owned()), None, true, false);
+        *welcome.master = "master-secret".to_owned();
+        *welcome.repeat = "master-secret".to_owned();
+
+        let shown = format!("{welcome:?} {:?}", SecretStore::Vault);
+
+        assert!(shown.contains("Vault"), "{shown}");
+        assert!(!shown.contains("master-secret"), "{shown}");
     }
 }
