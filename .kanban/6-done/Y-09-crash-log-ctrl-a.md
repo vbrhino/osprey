@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: []
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -28,9 +28,9 @@ As a user, I want the app not to die on Ctrl+A, and a crash to leave a log, so t
 
 ## Acceptance criteria
 
-- [ ] test: a panic on a thread appends message, location and backtrace to crash.log in the data dir (temp dir in the test)
-- [ ] kittest: Ctrl+A in each focus state listed in the brief leaves the app running
-- [ ] report names the panic found and its cause, or states that none reproduced
+- [x] test: a panic on a thread appends message, location and backtrace to crash.log in the data dir (temp dir in the test)
+- [x] kittest: Ctrl+A in each focus state listed in the brief leaves the app running
+- [x] report names the panic found and its cause, or states that none reproduced
 
 ## Artifacts
 
@@ -57,3 +57,4 @@ As a user, I want the app not to die on Ctrl+A, and a crash to leave a log, so t
 - 2026-11-13 overseer: agent start timed out (Mac load 260 from leaked ce-devbox-hub test shells, now fixed); back to 3-review-plan.
 - 2026-11-13 17:43 kanban-flow: implement on sonnet
 - 2026-11-13 17:45 kanban-flow: STOPPED for the overseer: verify red after merge
+- 2026-11-13 18:25 overseer: functional accept — functional accept: panic hook writes crash.log (time, version, message, location, backtrace) in the data dir; Ctrl+A in 8 focus states incl. AZERTY physical key under kittest: no panic, no close request. WSL cause unconfirmed: owner sends crash.log if it recurs. Merge fix cfde851 (PasswordPrompt::new arity after Y-11). → 6-done
