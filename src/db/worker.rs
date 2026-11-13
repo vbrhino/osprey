@@ -34,8 +34,6 @@ const CANCELLED: &str = "cancelled";
 const LOST: &str = "the connection was lost, reconnecting on the next run";
 /// What a command says when the lost connection it needed could not reopen, ahead of the reason.
 const RECONNECT_FAILED: &str = "reconnecting failed";
-/// What the UI is told about a connect the server never answered.
-const CONNECT_TIMED_OUT: &str = "connect timeout";
 /// What a health poll says while the connection waits to be reopened by the next run.
 const HEALTH_LOST: &str = "the connection was lost";
 /// Asks a connection whose fixed read failed whether it still answers.
@@ -410,7 +408,7 @@ async fn reopen(
     let (client, server) = match timeout(connect_timeout, connect(&config)).await {
         Ok(Ok(opened)) => opened,
         Ok(Err(error)) => return Err(error.to_string()),
-        Err(_) => return Err(CONNECT_TIMED_OUT.to_owned()),
+        Err(_) => return Err(no_answer_text(&config, connect_timeout)),
     };
     let mut connection = Connection {
         client,
@@ -469,7 +467,7 @@ async fn handle(
                     message: e.to_string(),
                 }),
                 Err(_) => uplink.send(Event::ConnectFailed {
-                    message: CONNECT_TIMED_OUT.to_owned(),
+                    message: no_answer_text(&cfg, connect_timeout),
                 }),
             }
         }
@@ -952,6 +950,16 @@ fn text_of(row: &Row, at: usize) -> Result<String, String> {
         .ok_or_else(|| format!("the context query returned no name for column {at}"))
 }
 
+/// What the UI is told about a connect the server never answered: host, port and seconds waited.
+fn no_answer_text(cfg: &ConnConfig, waited: Duration) -> String {
+    format!(
+        "No answer from {}:{} within {} s",
+        cfg.host,
+        cfg.port,
+        waited.as_secs()
+    )
+}
+
 /// Opens one short-lived connection with these settings, within the connect budget, and returns the
 /// server's version line; it runs nothing else and closes the connection again.
 pub(crate) fn test_connect(cfg: &ConnConfig) -> Result<String, String> {
@@ -963,7 +971,7 @@ pub(crate) fn test_connect(cfg: &ConnConfig) -> Result<String, String> {
         match timeout(CONNECT_TIMEOUT, connect(cfg)).await {
             Ok(Ok((_client, server))) => Ok(server),
             Ok(Err(error)) => Err(error.to_string()),
-            Err(_) => Err(CONNECT_TIMED_OUT.to_owned()),
+            Err(_) => Err(no_answer_text(cfg, CONNECT_TIMEOUT)),
         }
     })
 }
@@ -1831,7 +1839,7 @@ mod tests {
         assert_eq!(notified.load(Ordering::Relaxed), 3);
     }
 
-    // A server that takes the socket and never answers has to end in "connect timeout": without the
+    // A server that takes the socket and never answers has to end in "No answer from": without the
     // timeout the worker hangs and every later command queues behind it.
     #[test]
     fn a_silent_server_times_out_the_connect() {
@@ -1845,7 +1853,7 @@ mod tests {
 
         let event = worker.events.recv_timeout(ANSWER_WITHIN).unwrap();
         assert!(
-            matches!(event, Event::ConnectFailed { message } if message == "connect timeout"),
+            matches!(&event, Event::ConnectFailed { message } if *message == format!("No answer from 127.0.0.1:{port} within 0 s")),
             "a silent server has to hit the timeout, not an early error"
         );
     }
