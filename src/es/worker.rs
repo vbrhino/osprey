@@ -533,7 +533,14 @@ fn send(
             open.agent.run(request)
         }
     };
-    let mut response: Response<ureq::Body> = sent.map_err(|error| error.to_string())?;
+    let mut response: Response<ureq::Body> = sent.map_err(|error| match error {
+        ureq::Error::Timeout(_) => format!(
+            "No answer from {} within {} s",
+            open.config.base_url,
+            TIMEOUT.as_secs()
+        ),
+        other => other.to_string(),
+    })?;
     let status = response.status().as_u16();
     let body = response
         .body_mut()
