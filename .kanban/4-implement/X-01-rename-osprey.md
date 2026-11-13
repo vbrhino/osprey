@@ -49,3 +49,4 @@ As the owner, I want the app called Osprey, because it does more than SQL Server
 - 2026-11-12 `1-requirement` — owner renamed the product to Osprey (2026-11-12).
 - 2026-11-12 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-12 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
+- 2026-11-13 07:45 kanban-flow: implement on sonnet
