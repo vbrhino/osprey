@@ -52,3 +52,4 @@ As a user, I want the app not to die on Ctrl+A, and a crash to leave a log, so t
 - 2026-11-13 16:20 kanban-flow: implement on sonnet
 - 2026-11-13 16:25 kanban-flow: STOPPED for the overseer: implement ended rc=1 (no report)
 - 2026-11-13 overseer: worker start died (rc=1, kanban-run die path); work kept on kanban/Y-09, back to 3-review-plan.
+- 2026-11-13 17:13 kanban-flow: implement on sonnet
