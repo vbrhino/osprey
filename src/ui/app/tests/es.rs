@@ -88,7 +88,8 @@ fn an_es_profile_opens_on_an_es_thread_with_its_settings() {
 }
 
 // A profile without authentication must connect on a system whose keychain cannot be read: any read
-// of it ends in the password prompt and the profile never connects.
+// of it ends in the password prompt and the profile never connects. A password typed earlier this
+// session must not reach a server that wants none either.
 #[test]
 fn an_es_profile_without_auth_connects_without_touching_the_keychain() {
     let (mut app, workers) = app_on_es_workers();
@@ -102,6 +103,7 @@ fn an_es_profile_without_auth_connects_without_touching_the_keychain() {
         ..es_profile(3207, true)
     };
     save_profile(&mut app, &profile);
+    app.session_passwords.insert(3207, "typed".to_owned());
     app.connect(profile);
 
     assert!(app.password_prompt.is_none(), "nothing is asked");

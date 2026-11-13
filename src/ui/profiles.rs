@@ -195,7 +195,7 @@ impl ProfileForm {
                 }
 
                 if self.profile.auth == Auth::Password || self.profile.kind == Kind::Mssql {
-                    if !(self.profile.kind == Kind::Elastic && self.api_key) {
+                    if !self.is_api_key() {
                         ui.label(labels.user);
                         ui.add(
                             egui::TextEdit::singleline(&mut self.profile.cfg.user)
@@ -204,7 +204,7 @@ impl ProfileForm {
                         ui.end_row();
                     }
 
-                    ui.label(if self.profile.kind == Kind::Elastic && self.api_key {
+                    ui.label(if self.is_api_key() {
                         "API key"
                     } else {
                         "Password"
@@ -263,7 +263,7 @@ impl ProfileForm {
                 if self.profile.auth == Auth::None {
                     self.profile.cfg.user.clear();
                     self.password.clear();
-                } else if self.profile.kind == Kind::Elastic && self.api_key {
+                } else if self.is_api_key() {
                     self.profile.cfg.user.clear();
                 }
                 self.error = validate(&self.profile).err();
@@ -293,9 +293,12 @@ impl ProfileForm {
         }
         answer
     }
-}
 
-impl ProfileForm {
+    /// Whether this is an Elasticsearch profile on an API key: a password without a user.
+    fn is_api_key(&self) -> bool {
+        self.profile.kind == Kind::Elastic && self.profile.auth == Auth::Password && self.api_key
+    }
+
     /// A new Elasticsearch or Redis form whose host was typed as a bare `http(s)://` address starts
     /// on None, and on a password once the address carries userinfo; a picked choice is left alone.
     fn guess_auth_from_host(&mut self) {
@@ -1253,14 +1256,41 @@ mod tests {
         assert!(form.profile.color.is_some(), "the picker wrote a colour");
     }
 
+    /// Empty the host field of the form, click it and type `text` into it, as a pasted address.
+    fn type_host(form: &mut ProfileForm, ctx: &egui::Context, text: &str) {
+        form.profile.cfg.host.clear();
+        let (_, shapes) = frame(form, ctx, []);
+        let field = center(&shapes, "Host or URL") + egui::vec2(150.0, 0.0);
+        frame(form, ctx, click(field));
+        let typed: Vec<egui::Event> = text
+            .chars()
+            .map(|letter| egui::Event::Text(letter.to_string()))
+            .collect();
+        frame(form, ctx, typed);
+    }
+
+    /// A stored Elasticsearch profile on basic authentication.
+    fn search() -> Profile {
+        let mut elastic = profile("", "search", Environment::Test);
+        elastic.kind = Kind::Elastic;
+        elastic.cfg.user = "sa".into();
+        elastic
+    }
+
+    /// A new Elasticsearch form, not yet saved.
+    fn new_search() -> Profile {
+        Profile {
+            id: None,
+            ..search()
+        }
+    }
+
     // A None that only hides the fields keeps the typed user and password in the saved profile and
     // sends them to a server that wants none.
     #[test]
     fn choosing_none_hides_user_and_password_and_saves_no_credentials() {
-        let mut elastic = profile("", "search", Environment::Test);
-        elastic.kind = Kind::Elastic;
-        elastic.cfg.user = "elastic".into();
-        let (mut form, ctx) = open(elastic);
+        let (mut form, ctx) = open(search());
+        type_in(&mut form, &ctx, "keeps the stored password", "secret");
 
         pick_kind(&mut form, &ctx, "Basic (user + password)", "None");
 
@@ -1273,26 +1303,87 @@ mod tests {
         };
         assert_eq!(profile.auth, Auth::None);
         assert_eq!(profile.cfg.user, "");
-        assert_eq!(password, None);
+        assert_eq!(password, None, "the typed password is dropped");
     }
 
-    // A pasted address without userinfo is a server without a login; one with userinfo is not.
+    // A pasted address without userinfo is a server without a login; one with userinfo, or a plain
+    // host name, says nothing about a login and keeps the password.
     #[test]
     fn a_new_form_with_a_bare_url_starts_on_none() {
-        let mut fresh = profile("", "search", Environment::Test);
-        fresh.id = None;
-        fresh.kind = Kind::Elastic;
-        fresh.cfg.host = String::new();
-        let (mut form, ctx) = open(fresh);
+        for (typed, auth) in [
+            ("http://example.test:9200", Auth::None),
+            ("https://sa:secret@example.test:9200", Auth::Password),
+            ("example.test", Auth::Password),
+        ] {
+            let (mut form, ctx) = open(new_search());
+            type_host(&mut form, &ctx, typed);
+            assert_eq!(form.profile.auth, auth, "{typed}");
+        }
+    }
+
+    // A guess that overrides the user turns a saved profile, or a choice just made, into one that
+    // sends no password to a server that wants one.
+    #[test]
+    fn a_bare_url_leaves_a_saved_profile_and_a_picked_choice_alone() {
+        let (mut form, ctx) = open(search());
+        type_host(&mut form, &ctx, "http://example.test:9200");
+        assert_eq!(form.profile.auth, Auth::Password, "a saved profile");
+
+        let (mut form, ctx) = open(new_search());
+        pick_kind(&mut form, &ctx, "Basic (user + password)", "None");
+        pick_kind(&mut form, &ctx, "None", "Basic (user + password)");
+        type_host(&mut form, &ctx, "http://example.test:9200");
+        assert_eq!(form.profile.auth, Auth::Password, "a picked choice");
+    }
+
+    // An API key sent with a user is sent as basic authentication and refused: the user field goes,
+    // the password field asks for the key, and the saved profile has no user.
+    #[test]
+    fn choosing_an_api_key_hides_the_user_and_saves_none() {
+        let (mut form, ctx) = open(search());
+        pick_kind(&mut form, &ctx, "Basic (user + password)", "API key");
 
         let (_, shapes) = frame(&mut form, &ctx, []);
-        let field = center(&shapes, "Host or URL") + egui::vec2(150.0, 0.0);
-        frame(&mut form, &ctx, click(field));
-        let typed: Vec<egui::Event> = "http://example.test:9200"
-            .chars()
-            .map(|letter| egui::Event::Text(letter.to_string()))
-            .collect();
-        frame(&mut form, &ctx, typed);
-        assert_eq!(form.profile.auth, Auth::None);
+        let drawn = texts(&shapes);
+        assert!(!drawn.contains(&"User"), "the user field is hidden");
+        assert!(!drawn.contains(&"Password"), "the field asks for the key");
+        type_in(&mut form, &ctx, "keeps the stored password", "secret");
+        let Some(FormAction::Save { profile, password }) = press(&mut form, &ctx, "Save") else {
+            panic!("an API key profile saves");
+        };
+        assert_eq!(profile.auth, Auth::Password);
+        assert_eq!(profile.cfg.user, "");
+        assert_eq!(password.as_deref(), Some("secret"));
+    }
+
+    // A stored profile without a user is an API key: opened as basic authentication, a save asks
+    // for a user the cluster does not know.
+    #[test]
+    fn a_saved_profile_without_a_user_opens_on_its_api_key() {
+        let mut keyed = search();
+        keyed.cfg.user = String::new();
+        let (mut form, ctx) = open(keyed);
+
+        let (_, shapes) = frame(&mut form, &ctx, []);
+        let drawn = texts(&shapes);
+        assert!(drawn.contains(&"API key"), "the choice reads API key");
+        assert!(!drawn.contains(&"User"), "the user field is hidden");
+    }
+
+    // SQL Server authentication is out of scope: a None it cannot offer would save a login
+    // without a password.
+    #[test]
+    fn a_sql_server_form_has_no_authentication_choice_and_saves_a_password() {
+        let (mut form, ctx) = open(Profile {
+            auth: Auth::None,
+            ..saved(1, "example")
+        });
+
+        let (_, shapes) = frame(&mut form, &ctx, []);
+        assert!(!texts(&shapes).contains(&"Authentication"));
+        let Some(FormAction::Save { profile, .. }) = press(&mut form, &ctx, "Save") else {
+            panic!("a SQL Server profile saves");
+        };
+        assert_eq!(profile.auth, Auth::Password);
     }
 }

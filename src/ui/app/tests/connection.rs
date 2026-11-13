@@ -334,6 +334,52 @@ fn a_typed_password_ends_with_a_delete_a_save_or_a_failed_connect() {
     assert!(app.session_passwords.is_empty());
 }
 
+// a profile switched to no authentication that keeps its old password hands it back the day it is
+// switched to a password again, typed by nobody.
+#[test]
+fn saving_a_profile_without_auth_forgets_its_password() {
+    let (mut app, _workers) = app_on_test_workers();
+    let stored = profile(Some(3401), "clients", "p", Environment::Test, true);
+    save_profile(&mut app, &stored);
+    seed_password(3401, "stale");
+    app.session_passwords.insert(3401, "typed".to_owned());
+
+    app.save(
+        Profile {
+            auth: Auth::None,
+            ..stored
+        },
+        None,
+    );
+
+    assert_eq!(stored_password(3401), None, "the keychain entry is gone");
+    assert!(app.session_passwords.is_empty(), "the typed one is gone");
+    assert!(app.profile_error.is_none());
+}
+
+// a profile without a password says nothing about a keychain it does not need: a refused delete
+// would tell the user their password was not stored.
+#[test]
+fn saving_a_profile_without_auth_ignores_a_broken_keychain() {
+    let (mut app, _workers) = app_on_test_workers();
+    BROKEN
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(3402);
+    let stored = profile(Some(3402), "clients", "p", Environment::Test, true);
+    save_profile(&mut app, &stored);
+
+    app.save(
+        Profile {
+            auth: Auth::None,
+            ..stored
+        },
+        None,
+    );
+
+    assert!(app.profile_error.is_none(), "{:?}", app.profile_error);
+}
+
 // the status line is where a connect failure is shown, and the link of the attempt that failed
 // must not stay behind: the window would show a bar for a connection that never opened.
 #[test]

@@ -77,10 +77,9 @@ impl Auth {
 
     /// The authentication a label names; an unknown label is the safe `Password`.
     pub fn parse(label: &str) -> Self {
-        if label == Auth::None.label() {
-            Auth::None
-        } else {
-            Auth::Password
+        match label {
+            "none" => Auth::None,
+            _ => Auth::Password,
         }
     }
 }
@@ -599,5 +598,21 @@ mod tests {
         assert_eq!(kept, [(Some(second), "second")]);
 
         store.delete_profile(first).expect("missing id");
+    }
+
+    // An auth a newer build wrote must not read as None: that profile would skip its password.
+    #[test]
+    fn an_unknown_auth_reads_as_a_password() {
+        let store = Store::open_in_memory().expect("in memory");
+        let id = store
+            .save_profile(&profile(None, "", "first", Environment::Dev))
+            .expect("save");
+        store
+            .conn()
+            .execute("UPDATE profiles SET auth = 'kerberos' WHERE id = ?", [id])
+            .expect("raw update");
+
+        let profiles = store.profiles().expect("profiles");
+        assert_eq!(profiles[0].auth, Auth::Password);
     }
 }

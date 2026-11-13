@@ -159,6 +159,38 @@ fn a_redis_profile_opens_on_a_redis_thread_with_its_settings() {
     }
 }
 
+// A Redis profile without authentication that still reads the keychain never connects where the
+// keychain cannot be read, and one that sends its old ACL user is refused by a server without ACLs.
+#[test]
+fn a_redis_profile_without_auth_connects_without_a_user_or_the_keychain() {
+    let (mut app, workers) = app_on_kv_workers();
+    BROKEN
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(3301);
+    let mut profile = Profile {
+        auth: Auth::None,
+        ..redis_profile(3301, true, "0")
+    };
+    profile.cfg.user = "sa".to_owned();
+    save_profile(&mut app, &profile);
+    app.connect(profile);
+
+    assert!(app.password_prompt.is_none(), "nothing is asked");
+    assert!(app.profile_error.is_none(), "no keychain error is shown");
+    let (sent, _events, _cancel) = workers.last().expect("the profile connects");
+    match sent.try_recv().expect("the connect command") {
+        KvCommand::Connect(cfg) => {
+            assert_eq!(cfg.user, "", "no ACL user");
+            assert_eq!(cfg.password, "", "no password");
+        }
+        other => panic!(
+            "a Redis connection starts with Connect, not a {} command",
+            command_kind(&other)
+        ),
+    }
+}
+
 // A database index the server cannot have is refused as the engine's connect failure, and said under
 // the profile row the user clicked: silently leaving the profile closed would look like a server
 // that is merely slow.
