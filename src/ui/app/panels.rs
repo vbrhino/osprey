@@ -22,6 +22,26 @@ use super::{byte_at, cached_objects, editor_caret, named};
 /// Queries the history panel asks the store for; the list is scrolled, never searched.
 pub(super) const HISTORY_LIMIT: usize = 500;
 
+/// Takes the key presses out of this frame's input while a modal is open, so the panels behind it
+/// read none; [`release_keys`] hands them back to the modal.
+pub(super) fn hold_keys_for_modal(ctx: &egui::Context) -> Vec<egui::Event> {
+    if ctx.memory(|memory| memory.top_modal_layer().is_none()) {
+        return Vec::new();
+    }
+    ctx.input_mut(|input| {
+        let (keys, rest) = std::mem::take(&mut input.events)
+            .into_iter()
+            .partition(|event| matches!(event, egui::Event::Key { .. }));
+        input.events = rest;
+        keys
+    })
+}
+
+/// Gives the key presses [`hold_keys_for_modal`] took back to the frame, for the modals drawn last.
+pub(super) fn release_keys(ctx: &egui::Context, held: Vec<egui::Event>) {
+    ctx.input_mut(|input| input.events.extend(held));
+}
+
 impl App {
     /// The history of `key` with the text the panel's filter box holds; `None` when there is no
     /// store to ask.

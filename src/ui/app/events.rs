@@ -207,9 +207,7 @@ impl App {
                 return;
             }
             Event::ConnectFailed { ref message } => {
-                self.profile_error = Some(message.clone());
-                self.connect_error.insert(profile_id, message.clone());
-                self.close_link(profile_id);
+                self.connect_failed(profile_id, message.clone());
                 return;
             }
             Event::Connected { .. } => {

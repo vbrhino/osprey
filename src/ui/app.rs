@@ -836,6 +836,7 @@ impl eframe::App for App {
         self.save_tabs_when_due();
         self.tick_health(ui.ctx());
 
+        let held = hold_keys_for_modal(ui.ctx());
         self.open_dropped_plans(ui.ctx());
         self.forget_closed_plans();
         egui::Panel::top("menu").show(ui, |ui| self.show_menu(ui));
@@ -860,6 +861,7 @@ impl eframe::App for App {
             }
             None => {}
         }
+        release_keys(ui.ctx(), held);
         self.show_confirm(ui);
         self.show_settings(ui);
         self.show_schema_compare(ui.ctx());
@@ -898,6 +900,7 @@ mod index_details;
 mod kill;
 mod messages;
 mod panels;
+use panels::{hold_keys_for_modal, release_keys};
 mod params;
 mod passwords;
 mod paused;

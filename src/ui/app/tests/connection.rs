@@ -1,3 +1,5 @@
+use egui_kittest::kittest::Queryable;
+
 use super::*;
 use crate::ui::password_prompt::PromptAction;
 
@@ -966,4 +968,154 @@ fn a_connected_link_whose_thread_ended_says_so_without_a_running_query() {
     );
     let drawn = texts(|ui| app.show_status(ui));
     assert!(names(&drawn, THREAD_STOPPED), "{drawn:?}");
+}
+
+/// An app whose keychain refuses profile `id`, so connecting to it opens the password prompt, in a
+/// window showing that prompt.
+fn prompted(id: i64) -> (egui_kittest::Harness<'static, App>, Workers) {
+    let (mut app, workers) = app_on_test_workers();
+    BROKEN
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(id);
+    save_profile(
+        &mut app,
+        &profile(Some(id), "clients", "example", Environment::Test, true),
+    );
+    app.apply_tree_action(TreeAction::Connect(id));
+    let mut harness = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(1200.0, 800.0))
+        .with_accessibility_check(false)
+        .with_context_setup(theme::install)
+        .build_eframe(|_| app);
+    harness.run_steps(3);
+    (harness, workers)
+}
+
+/// The password the worker of the last connect was asked to open with.
+fn connected_with(workers: &Workers) -> Option<String> {
+    let (sent, _events) = workers.last()?;
+    match sent.try_recv().ok()? {
+        Command::Connect(cfg) => Some(cfg.password),
+        _ => None,
+    }
+}
+
+// Enter in the prompt once did nothing on WSL: the focus request every frame swallowed the
+// lost-focus the Enter is read from, so the typed password never reached a connect.
+#[test]
+fn enter_in_the_password_prompt_connects_with_the_typed_password() {
+    let (mut harness, workers) = prompted(8101);
+    harness.event(egui::Event::Text("secret".to_owned()));
+    harness.run_steps(2);
+
+    harness.key_press(egui::Key::Enter);
+    harness.run_steps(3);
+
+    assert_eq!(connected_with(&workers).as_deref(), Some("secret"));
+    let app = harness.state();
+    assert!(app.password_prompt.is_none());
+    assert_eq!(
+        app.session_passwords.get(&8101).map(String::as_str),
+        Some("secret")
+    );
+}
+
+// A prompt without a visible Connect leaves a mouse user nothing to press; an empty password is a
+// valid answer (a login without one) and must be sent, not refused.
+#[test]
+fn clicking_connect_in_the_password_prompt_connects_even_with_an_empty_password() {
+    let (mut harness, workers) = prompted(8102);
+
+    harness
+        .get_by_label(crate::ui::password_prompt::CONNECT)
+        .click();
+    harness.run_steps(3);
+
+    assert_eq!(connected_with(&workers).as_deref(), Some(""));
+    assert!(harness.state().password_prompt.is_none());
+}
+
+// Cancel and Esc are the two ways out: either one that connects anyway, or keeps the prompt, traps
+// the user.
+#[test]
+fn cancel_and_esc_close_the_password_prompt_without_connecting() {
+    let (mut harness, workers) = prompted(8103);
+    harness.event(egui::Event::Text("secret".to_owned()));
+    harness.run_steps(2);
+    harness
+        .get_by_label(crate::ui::password_prompt::CANCEL)
+        .click();
+    harness.run_steps(3);
+    assert!(harness.state().password_prompt.is_none());
+    assert!(connected_with(&workers).is_none());
+
+    let (mut harness, workers) = prompted(8104);
+    harness.key_press(egui::Key::Escape);
+    harness.run_steps(3);
+    assert!(harness.state().password_prompt.is_none());
+    assert!(connected_with(&workers).is_none());
+    assert!(harness.state().session_passwords.is_empty());
+}
+
+// The key that answers the prompt must not also reach the editor behind it: Ctrl+Enter there runs
+// the user's query on another connection while they are typing a password.
+#[test]
+fn keys_in_the_password_prompt_do_not_run_the_editor_behind_it() {
+    let (mut app, workers) = app_on_test_workers();
+    BROKEN
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(8105);
+    save_profile(
+        &mut app,
+        &profile(Some(8105), "clients", "locked", Environment::Test, true),
+    );
+    let (sent, _events) = open_connection(
+        &mut app,
+        &workers,
+        profile(Some(8106), "clients", "open", Environment::Test, true),
+    );
+    app.tabs.active().profile_id = Some(8106);
+    app.tabs.active().editor.set_text("SELECT 1".to_owned());
+    app.apply_tree_action(TreeAction::Connect(8105));
+    let mut harness = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(1200.0, 800.0))
+        .with_accessibility_check(false)
+        .with_context_setup(theme::install)
+        .build_eframe(|_| app);
+    harness.run_steps(3);
+
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    harness.run_steps(3);
+
+    let got = sent
+        .try_iter()
+        .filter(|c| matches!(c, Command::Execute { .. }))
+        .count();
+    assert_eq!(got, 0, "nothing was run");
+}
+
+// A wrong password kept for the session is sent again by every reconnect and never asked for
+// again: the failure the worker reports has to take it back.
+#[test]
+fn a_login_failure_after_the_prompt_drops_the_typed_password_and_asks_again() {
+    let (mut harness, workers) = prompted(8107);
+    harness.event(egui::Event::Text("wrong".to_owned()));
+    harness.run_steps(2);
+    harness.key_press(egui::Key::Enter);
+    harness.run_steps(3);
+    let (_sent, events) = workers.last().expect("the typed password opened a worker");
+
+    events
+        .send(Event::ConnectFailed {
+            message: "login failed for user 'sa'".to_owned(),
+        })
+        .unwrap();
+    harness.run_steps(2);
+
+    let app = harness.state_mut();
+    assert!(app.session_passwords.is_empty(), "the wrong one is gone");
+    app.apply_tree_action(TreeAction::Connect(8107));
+    assert!(app.password_prompt.is_some(), "the next click asks again");
 }
