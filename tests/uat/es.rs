@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use osprey::conn::config::ConnConfig;
-use osprey::store::profiles::{Environment, Kind, Profile};
+use osprey::store::profiles::{Auth, Environment, Kind, Profile};
 use osprey::ui::icons;
 
 use crate::support::Uat;
@@ -36,6 +36,7 @@ fn search_profile() -> Option<Profile> {
         },
         kind: Kind::Elastic,
         color: None,
+        auth: Auth::Password,
     })
 }
 

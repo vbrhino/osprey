@@ -26,7 +26,7 @@ use crate::kv::worker::KvHandle;
 use crate::model::result::{ColumnMeta, ResultSet};
 use crate::store::ai::AiProvider;
 use crate::store::profiles::Profile;
-use crate::store::profiles::{Environment, Kind};
+use crate::store::profiles::{Auth, Environment, Kind};
 use crate::ui::ai_panel::AiAction;
 use crate::ui::conn_tree::TreeAction;
 use crate::ui::explorer::ExplorerAction;
@@ -544,6 +544,7 @@ fn profile(
         },
         kind: Kind::Mssql,
         color: None,
+        auth: Auth::Password,
     }
 }
 

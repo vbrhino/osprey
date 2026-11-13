@@ -306,7 +306,7 @@ mod tests {
     use crate::db::catalog::Node;
     use crate::db::protocol::Command;
     use crate::db::worker::WorkerHandle;
-    use crate::store::profiles::{Environment, Kind};
+    use crate::store::profiles::{Auth, Environment, Kind};
     use crate::ui::explorer::ExplorerAction;
     use crate::ui::link::Backend;
     use crate::ui::link::HealthPoll;
@@ -334,6 +334,7 @@ mod tests {
             },
             kind: Kind::Mssql,
             color: None,
+            auth: Auth::Password,
         }
     }
 

@@ -11,7 +11,7 @@ use crate::engine::Caps;
 use crate::es::protocol::EsCommand;
 use crate::kv::protocol::KvCommand;
 use crate::store::db::Store;
-use crate::store::profiles::{Environment, Kind, Profile};
+use crate::store::profiles::{Auth, Environment, Kind, Profile};
 use crate::ui::conn_tree::TreeAction;
 use crate::ui::index_tree::IndexTreeAction;
 use crate::ui::key_tree::KeyTreeAction;
@@ -168,6 +168,7 @@ impl App {
     fn open_connection(&mut self, profile: Profile) -> bool {
         let profile_id = profile.id.unwrap_or(NO_PROFILE);
         let password = match profile.id {
+            _ if profile.auth == Auth::None => String::new(),
             Some(id) if self.session_passwords.contains_key(&id) => {
                 self.session_passwords[&id].clone()
             }
@@ -183,6 +184,9 @@ impl App {
             None => String::new(),
         };
         let mut cfg = profile.cfg.clone();
+        if profile.auth == Auth::None {
+            cfg.user.clear();
+        }
         cfg.password = password;
         self.profile_error = None;
         self.connect_error.remove(&profile_id);
@@ -415,6 +419,15 @@ impl App {
             self.session_passwords.remove(&id);
         }
         let keychain = match (password, self.store_error.is_none()) {
+            // No password at all: a stored one is stale; a store that cannot be reached holds
+            // none worth reporting.
+            _ if profile.auth == Auth::None => {
+                self.session_passwords.remove(&id);
+                if self.store_error.is_none() {
+                    let _ = (self.keychain.delete_password)(id);
+                }
+                None
+            }
             (Some(password), true) => (self.keychain.set_password)(id, &password)
                 .err()
                 .map(|_| PASSWORD_NOT_STORED.to_owned()),
@@ -620,5 +633,6 @@ fn new_profile(folder: String) -> Profile {
         },
         kind: Kind::Mssql,
         color: None,
+        auth: Auth::Password,
     }
 }

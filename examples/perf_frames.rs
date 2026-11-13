@@ -32,7 +32,7 @@ use osprey::kv::protocol::KvCommand;
 use osprey::kv::worker::KvHandle;
 use osprey::model::result::{ColumnMeta, ResultSet};
 use osprey::store::db::Store;
-use osprey::store::profiles::{Environment, Kind, Profile};
+use osprey::store::profiles::{Auth, Environment, Kind, Profile};
 use osprey::store::secrets::SecretError;
 use osprey::ui::app::{App, Keychain};
 use osprey::ui::editor::Editor;
@@ -537,6 +537,7 @@ fn fake_app(profiles: usize) -> Result<(Harness<'static, App>, Fakes), Box<dyn E
             },
             kind: Kind::Mssql,
             color: None,
+            auth: Auth::Password,
         })?;
     }
     let fakes = Fakes::default();

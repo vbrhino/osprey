@@ -188,6 +188,45 @@ fn listed(worker: &EsHandle) -> Vec<Item> {
     }
 }
 
+// A cluster without security must answer a profile without credentials; one with security must
+// refuse it with an authentication error, never a keychain one.
+#[test]
+#[ignore]
+fn a_profile_without_credentials_lists_indices_or_is_refused_as_unauthenticated() {
+    if live_server().is_none() {
+        return;
+    }
+    let none = EsConfig::from_conn(&ConnConfig {
+        host: std::env::var("ES_TEST_HOST").unwrap(),
+        port: std::env::var("ES_TEST_PORT").unwrap().parse().unwrap(),
+        ..ConnConfig::default()
+    });
+    let worker = spawn(|| {});
+    worker.commands.send(EsCommand::Connect(none)).unwrap();
+    match worker.events.recv_timeout(ANSWER_WITHIN).unwrap() {
+        Event::Connected { .. } => {
+            assert!(matches!(
+                worker.events.recv_timeout(ANSWER_WITHIN).unwrap(),
+                Event::ContextChanged(_)
+            ));
+            let events = run(&worker, "GET /_cat/indices", false);
+            assert!(
+                events.iter().any(|e| matches!(e, Event::Rows { .. })),
+                "{events:?}"
+            );
+        }
+        Event::ConnectFailed { message } => {
+            let lowered = message.to_lowercase();
+            assert!(
+                lowered.contains("401") || lowered.contains("authenticate"),
+                "{message}"
+            );
+            assert!(!lowered.contains("keychain"), "{message}");
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+}
+
 // The status bar has to show the product and the version the cluster reports, not a bare name.
 #[test]
 #[ignore]
