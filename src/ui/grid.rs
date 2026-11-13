@@ -22,6 +22,15 @@ const DISPLAY_CHARS: usize = 256;
 /// What a caller that passes `None` keeps its selection in between frames.
 const SELECTION_ID: &str = "result grid selection";
 
+/// What the whole rows picked through the row-number column are kept under between frames.
+const ROW_PICK_ID: &str = "result grid row pick";
+
+/// Menu entry that copies the picked rows or block.
+const COPY: &str = "Copy";
+
+/// Menu entry that copies the picked rows or block with the header line first.
+const COPY_WITH_HEADER: &str = "Copy with header";
+
 /// What the fit of a grid's column widths to its window is kept under between frames.
 const FIT_ID: &str = "result grid fit";
 
@@ -129,6 +138,41 @@ pub fn column_widths(
         .collect()
 }
 
+/// The whole rows picked through the row-number column, as display rows.
+#[derive(Clone, Default)]
+struct RowPick {
+    /// The row a Shift-click extends from: the last row clicked without Shift.
+    anchor: usize,
+    /// The picked rows.
+    rows: std::collections::BTreeSet<usize>,
+    /// Row count, column count and sort of the grid the rows were picked in: another grid or
+    /// order gives the display rows another meaning, so the pick is dropped.
+    shape: (usize, usize, Option<(usize, bool)>),
+}
+
+impl RowPick {
+    /// Applies a click on the row-number cell of display row `row`: Shift extends from the anchor,
+    /// Ctrl/Cmd toggles the row, a plain click picks only this row.
+    fn click(&mut self, row: usize, modifiers: egui::Modifiers) {
+        if modifiers.shift {
+            let (from, to) = (self.anchor.min(row), self.anchor.max(row));
+            if !modifiers.command {
+                self.rows.clear();
+            }
+            self.rows.extend(from..=to);
+        } else if modifiers.command {
+            if !self.rows.remove(&row) {
+                self.rows.insert(row);
+            }
+            self.anchor = row;
+        } else {
+            self.rows.clear();
+            self.rows.insert(row);
+            self.anchor = row;
+        }
+    }
+}
+
 /// What the grid remembers about the widths the caller passed, to tell a window that grew from a
 /// column the user dragged.
 #[derive(Clone, Default)]
@@ -194,13 +238,27 @@ pub fn show_grid(
         .extent
         .filter(|cell| cell.row < rows && cell.col < cols);
 
+    let pick_id = ui.make_persistent_id(ROW_PICK_ID);
+    let shape = (rows, cols, view.sorted);
+    let mut pick = ui
+        .ctx()
+        .data(|data| data.get_temp::<RowPick>(pick_id))
+        .filter(|pick| pick.shape == shape)
+        .unwrap_or(RowPick {
+            shape,
+            ..RowPick::default()
+        });
+
     let mut moved = None;
     let mut asked = None;
     if ui.rect_contains_pointer(ui.available_rect_before_wrap())
-        && let Some(current) = selection
+        && (selection.is_some() || !pick.rows.is_empty())
     {
-        let step = ui.input_mut(|input| arrow_move(input, current, extent, rows, cols));
+        let step = selection.and_then(|current| {
+            ui.input_mut(|input| arrow_move(input, current, extent, rows, cols))
+        });
         if let Some((target, extend)) = step {
+            pick.rows.clear();
             moved = Some(target);
             if extend {
                 asked = Some(GridAction::Extend(Some(target)));
@@ -211,16 +269,11 @@ pub fn show_grid(
                 }
             }
         }
-        if let Some(current) = selection {
-            let source = Selection {
-                row: source_row(view.order, current.row),
-                col: current.col,
-            };
-            copy_shortcut(ui, rs, source);
-        }
+        copy_shortcut(ui, rs, view.order, selection, extent, &pick);
     }
 
-    let shift_held = ui.input(|input| input.modifiers.shift);
+    let modifiers = ui.input(|input| input.modifiers);
+    let shift_held = modifiers.shift;
     // columns nobody dragged fill the window: they are widened with it and given their width again.
     let fit_id = ui.make_persistent_id(FIT_ID);
     let mut fit = ui
@@ -332,9 +385,17 @@ pub fn show_grid(
                 body.rows(row_height, rows, |mut row| {
                     let display = row.index();
                     let source = source_row(view.order, display);
-                    row.set_selected(false);
-                    row.col(|ui| {
+                    row.set_selected(pick.rows.contains(&display));
+                    let (_, number) = row.col(|ui| {
                         ui.weak((display + 1).to_string());
+                    });
+                    if number.clicked() {
+                        pick.click(display, modifiers);
+                    }
+                    number.context_menu(|ui| {
+                        if pick.rows.contains(&display) {
+                            copy_menu(ui, rs, view.order, &pick, selection, extent);
+                        }
                     });
                     if leading.is_some() {
                         row.col(|_| {});
@@ -342,7 +403,9 @@ pub fn show_grid(
                     for col in shown.clone() {
                         let cell = Selection { row: display, col };
                         row.set_selected(
-                            selection == Some(cell) || in_block(selection, extent, cell),
+                            pick.rows.contains(&display)
+                                || selection == Some(cell)
+                                || in_block(selection, extent, cell),
                         );
                         let is_changed = view.changed.contains(&(source, col));
                         let (_, response) = row.col(|ui| {
@@ -363,6 +426,7 @@ pub fn show_grid(
                             }
                         });
                         if response.clicked() {
+                            pick.rows.clear();
                             if shift_held && selection.is_some() {
                                 asked = Some(GridAction::Extend(Some(cell)));
                             } else {
@@ -373,6 +437,9 @@ pub fn show_grid(
                             }
                         }
                         response.context_menu(|ui| {
+                            if pick.rows.contains(&display) || in_block(selection, extent, cell) {
+                                copy_menu(ui, rs, view.order, &pick, selection, extent);
+                            }
                             if view.filterable {
                                 if ui.button(FILTER_ON_VALUE).clicked() {
                                     asked = Some(GridAction::FilterValue {
@@ -446,6 +513,7 @@ pub fn show_grid(
         };
     }
     ui.ctx().data_mut(|data| data.insert_temp(fit_id, fit));
+    ui.ctx().data_mut(|data| data.insert_temp(pick_id, pick));
     if selected.is_none() {
         ui.ctx()
             .data_mut(|data| data.insert_temp(state_id, selection));
@@ -535,14 +603,98 @@ fn resize_handle(ui: &mut egui::Ui, col: usize, rect: egui::Rect, spacing: f32) 
 
 /// TSV of one row (no header), for Ctrl+C on a row.
 pub fn row_tsv(rs: &ResultSet, row: usize) -> String {
+    tsv_lines(rs, None, row..row + 1)
+        .into_iter()
+        .nth(1)
+        .unwrap_or_default()
+}
+
+/// The TSV lines of display rows `rows` under `order`, the header line first; the one place that
+/// builds TSV, through the export.
+fn tsv_lines(rs: &ResultSet, order: Option<&[u32]>, rows: std::ops::Range<usize>) -> Vec<String> {
     let mut out = Vec::new();
-    if export(rs, Some(row..row + 1), None, Format::Tsv, "", &mut out).is_err() {
-        return String::new();
+    if export(rs, Some(rows), order, Format::Tsv, "", &mut out).is_err() {
+        return Vec::new();
     }
-    let text = String::from_utf8(out).unwrap_or_default();
-    // a TSV field never holds a line break, so the first line is the header and the second the row.
-    let (_, line) = text.split_once('\n').unwrap_or(("", ""));
-    line.strip_suffix('\n').unwrap_or(line).to_owned()
+    // a TSV field never holds a line break, so one line is one row.
+    String::from_utf8(out)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// TSV of the display rows `rows` (ascending), restricted to the columns `cols`, in the order the
+/// grid shows them; with the header line first when `header`.
+fn picked_tsv(
+    rs: &ResultSet,
+    order: Option<&[u32]>,
+    rows: &[usize],
+    cols: std::ops::Range<usize>,
+    header: bool,
+) -> String {
+    let mut lines = tsv_lines(rs, order, 0..0);
+    lines.truncate(usize::from(header));
+    for run in rows.chunk_by(|a, b| a + 1 == *b) {
+        let (first, last) = (run[0], run[run.len() - 1]);
+        lines.extend(tsv_lines(rs, order, first..last + 1).into_iter().skip(1));
+    }
+    let all = cols.start == 0 && cols.end >= rs.columns().len();
+    lines
+        .into_iter()
+        .map(|line| {
+            if all {
+                line
+            } else {
+                line.split('\t')
+                    .skip(cols.start)
+                    .take(cols.len())
+                    .collect::<Vec<_>>()
+                    .join("\t")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// What a copy takes: the picked rows (with header), else the block from `selection` to `extent`
+/// (no header); `None` when neither is more than one cell.
+fn picked_text(
+    rs: &ResultSet,
+    order: Option<&[u32]>,
+    pick: &RowPick,
+    selection: Option<Selection>,
+    extent: Option<Selection>,
+    header: Option<bool>,
+) -> Option<String> {
+    if !pick.rows.is_empty() {
+        let rows: Vec<usize> = pick.rows.iter().copied().collect();
+        let header = header.unwrap_or(true);
+        return Some(picked_tsv(rs, order, &rows, 0..rs.columns().len(), header));
+    }
+    let (a, b) = (selection?, extent?);
+    let rows: Vec<usize> = (a.row.min(b.row)..=a.row.max(b.row)).collect();
+    let cols = a.col.min(b.col)..a.col.max(b.col) + 1;
+    Some(picked_tsv(rs, order, &rows, cols, header.unwrap_or(false)))
+}
+
+/// The `Copy` and `Copy with header` entries of a menu over the picked rows or block.
+fn copy_menu(
+    ui: &mut egui::Ui,
+    rs: &ResultSet,
+    order: Option<&[u32]>,
+    pick: &RowPick,
+    selection: Option<Selection>,
+    extent: Option<Selection>,
+) {
+    for (label, header) in [(COPY, false), (COPY_WITH_HEADER, true)] {
+        if ui.button(label).clicked() {
+            if let Some(text) = picked_text(rs, order, pick, selection, extent, Some(header)) {
+                ui.ctx().copy_text(text);
+            }
+            ui.close();
+        }
+    }
 }
 
 /// Whether `cell` lies in the block between the corners `a` and `b`, both ends included.
@@ -582,9 +734,17 @@ fn arrow_move(
     None
 }
 
-/// Ctrl+C copies the text of the selected cell, Ctrl+Shift+C its whole row; both read the row of
-/// the set under the row on screen.
-fn copy_shortcut(ui: &mut egui::Ui, rs: &ResultSet, source: Selection) {
+/// Ctrl+C copies the picked rows with their header, else the selected block, else the text of the
+/// selected cell; Ctrl+Shift+C copies the whole row of the selected cell. Rows on screen are mapped
+/// to rows of the set through `order`.
+fn copy_shortcut(
+    ui: &mut egui::Ui,
+    rs: &ResultSet,
+    order: Option<&[u32]>,
+    selection: Option<Selection>,
+    extent: Option<Selection>,
+    pick: &RowPick,
+) {
     let row = ui.input_mut(|input| {
         input.consume_shortcut(&egui::KeyboardShortcut::new(
             egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
@@ -592,16 +752,20 @@ fn copy_shortcut(ui: &mut egui::Ui, rs: &ResultSet, source: Selection) {
         ))
     });
     // a focused text edit owns Ctrl+C: it has already copied its selection this frame.
-    let cell = !row && !ui.ctx().text_edit_focused() && ui.input_mut(take_copy);
+    let copy = !row && !ui.ctx().text_edit_focused() && ui.input_mut(take_copy);
 
     if row {
-        ui.ctx().copy_text(row_tsv(rs, source.row));
-    } else if cell {
-        ui.ctx().copy_text(
-            rs.cell(source.row, source.col)
-                .unwrap_or_default()
-                .to_owned(),
-        );
+        if let Some(current) = selection {
+            let text = picked_tsv(rs, order, &[current.row], 0..rs.columns().len(), false);
+            ui.ctx().copy_text(text);
+        }
+    } else if copy {
+        if let Some(text) = picked_text(rs, order, pick, selection, extent, None) {
+            ui.ctx().copy_text(text);
+        } else if let Some(current) = selection {
+            let cell = rs.cell(source_row(order, current.row), current.col);
+            ui.ctx().copy_text(cell.unwrap_or_default().to_owned());
+        }
     }
 }
 
