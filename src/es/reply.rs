@@ -6,22 +6,27 @@ use serde_json::{Map, Value};
 
 use crate::es::console::EsRequest;
 use crate::es::profile::{asks_profile, profile_set};
-use crate::model::result::{ColumnMeta, ResultSet};
+use crate::model::result::{ColumnMeta, MATCH_START, MATCH_TYPE, ResultSet};
 
 /// The JSON response to `req` as result sets: hits, one set per aggregation, `_cat` arrays,
 /// SQL / ES|QL columnar answers, else `path`,`value` leaves.
 pub fn shape(req: &EsRequest, body: &Value) -> Vec<ResultSet> {
-    let mut sets = shape_body(body);
+    let marks = req
+        .body
+        .as_deref()
+        .is_some_and(|text| text.contains("\\u0001") || text.contains(MATCH_START));
+    let mut sets = shape_body(body, marks);
     if asks_profile(req) {
         sets.push(profile_set(body));
     }
     sets
 }
 
-/// The sets of a JSON response, whatever asked for it.
-fn shape_body(body: &Value) -> Vec<ResultSet> {
+/// The sets of a JSON response; `marks` when the request asked for highlights tagged with
+/// [`MATCH_START`], which gives its hits a `match` column.
+fn shape_body(body: &Value, marks: bool) -> Vec<ResultSet> {
     match body {
-        Value::Object(fields) => object_sets(body, fields),
+        Value::Object(fields) => object_sets(body, fields, marks),
         Value::Array(items) if items.iter().any(Value::is_object) => vec![object_rows(items)],
         Value::Null => Vec::new(),
         other => vec![leaf_set(other)],
@@ -48,7 +53,7 @@ pub(crate) fn no_unassigned_shards(path: &str, status: u16, body: &str) -> Optio
 }
 
 /// Sets of a JSON object response: its hits, one per aggregation, a columnar answer, else its leaves.
-fn object_sets(body: &Value, fields: &Map<String, Value>) -> Vec<ResultSet> {
+fn object_sets(body: &Value, fields: &Map<String, Value>, marks: bool) -> Vec<ResultSet> {
     let mut sets = Vec::new();
     if let Some(hits) = fields
         .get("hits")
@@ -57,7 +62,7 @@ fn object_sets(body: &Value, fields: &Map<String, Value>) -> Vec<ResultSet> {
         .and_then(Value::as_array)
         && (!hits.is_empty() || !fields.contains_key("aggregations"))
     {
-        sets.push(hits_set(hits));
+        sets.push(hits_set(hits, marks));
     }
     if let Some(set) = columnar_set(fields) {
         sets.push(set);
@@ -69,52 +74,6 @@ fn object_sets(body: &Value, fields: &Map<String, Value>) -> Vec<ResultSet> {
         sets.push(leaf_set(body));
     }
     sets
-}
-
-/// Opens a matched part of a highlight fragment; a control character no document text carries.
-pub(crate) const MATCH_START: char = '\u{1}';
-/// Closes a matched part of a highlight fragment.
-pub(crate) const MATCH_END: char = '\u{2}';
-/// The type name of the `match` column, which the grid draws as fragments with marked parts.
-pub(crate) const MATCH_TYPE: &str = "es_highlight";
-
-/// One line of a `match` cell: the field that matched and its fragment, the markers taken out.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct MatchLine<'a> {
-    /// The highlighted field, a dotted path, possibly a sub-field such as `name.keyword`.
-    pub(crate) field: &'a str,
-    /// The fragment as shown.
-    pub(crate) text: String,
-    /// The matched parts, as byte ranges of `text`.
-    pub(crate) marked: Vec<std::ops::Range<usize>>,
-}
-
-/// The lines of a `match` cell, one per highlighted field.
-pub(crate) fn match_lines(cell: &str) -> Vec<MatchLine<'_>> {
-    cell.lines()
-        .filter_map(|line| line.split_once(": "))
-        .map(|(field, fragment)| {
-            let mut text = String::with_capacity(fragment.len());
-            let mut marked = Vec::new();
-            let mut start = None;
-            for ch in fragment.chars() {
-                match ch {
-                    MATCH_START => start = Some(text.len()),
-                    MATCH_END => {
-                        if let Some(start) = start.take() {
-                            marked.push(start..text.len());
-                        }
-                    }
-                    other => text.push(other),
-                }
-            }
-            MatchLine {
-                field,
-                text,
-                marked,
-            }
-        })
-        .collect()
 }
 
 /// The `match` cell of one hit: `field: fragment` per highlighted field, markers kept, line breaks
@@ -150,8 +109,9 @@ fn match_cell(hit: &Value) -> Option<String> {
 }
 
 /// One row per hit: `_index`, `_id`, `_score`, then every `_source` leaf in first-seen order; a
-/// search that asked for marked highlights puts the `match` column first.
-fn hits_set(hits: &[Value]) -> ResultSet {
+/// search that asked for marked highlights (`marks`) or got them puts the `match` column first,
+/// NULL for a hit that matched only where ES makes no fragment (numbers, dates).
+fn hits_set(hits: &[Value], marks: bool) -> ResultSet {
     let mut names: Vec<String> = Vec::new();
     let mut kinds: Vec<JsonKind> = Vec::new();
     let mut leaves: Vec<(String, &Value)> = Vec::new();
@@ -160,7 +120,7 @@ fn hits_set(hits: &[Value]) -> ResultSet {
         note(&mut names, &mut kinds, &leaves);
     }
     let matches: Vec<Option<String>> = hits.iter().map(match_cell).collect();
-    let matched = matches.iter().any(Option::is_some);
+    let matched = marks || matches.iter().any(Option::is_some);
     let mut columns = Vec::new();
     if matched {
         columns.push(meta("match", MATCH_TYPE));
@@ -484,6 +444,7 @@ mod tests {
 
     use super::*;
     use crate::es::console::Method;
+    use crate::model::result::{MatchLine, match_lines};
 
     fn shaped(body: Value) -> Vec<ResultSet> {
         let req = EsRequest {
@@ -577,6 +538,27 @@ mod tests {
              "highlight": {"note": ["<em>x</em>"]}}
         ]}}));
         assert_eq!(names(&sets[0])[0], ("_index", "keyword"));
+    }
+
+    // ES makes no fragment for a match on a number or date: a search that asked for marked
+    // highlights must still get its match column, NULL for such a hit, not lose the column.
+    #[test]
+    fn a_search_asking_for_marks_keeps_the_match_column_without_fragments() {
+        let req = EsRequest {
+            method: Method::Get,
+            path: "/orders/_search".to_owned(),
+            body: Some(
+                r#"{"highlight": {"pre_tags": ["\u0001"], "post_tags": ["\u0002"]}}"#.to_owned(),
+            ),
+        };
+        let sets = shape(
+            &req,
+            &json!({"hits": {"hits": [
+                {"_index": "orders", "_id": "1", "_source": {"total": 2024}}
+            ]}}),
+        );
+        assert_eq!(names(&sets[0])[0], ("match", MATCH_TYPE));
+        assert_eq!(sets[0].cell(0, 0), None);
     }
 
     // Bucket keys prefer key_as_string; sub-aggregation values become columns; the empty hits of size 0 add no set.

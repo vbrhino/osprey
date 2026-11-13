@@ -532,6 +532,34 @@ fn the_viewer_shows_the_cell_the_grid_handed_back_and_close_forgets_it() {
     assert_eq!(app.cell[0], None, "a cell the set does not have is dropped");
 }
 
+// the viewer of a search hit's match cell must not show the control markers that mark the match.
+#[test]
+fn the_viewer_shows_a_match_cell_without_markers() {
+    use crate::es::console::{EsRequest, Method};
+    let req = EsRequest {
+        method: Method::Get,
+        path: "/orders/_search".to_owned(),
+        body: None,
+    };
+    let hits = serde_json::json!({"hits": {"hits": [
+        {"_index": "orders", "_id": "1", "_source": {"note": "paid"},
+         "highlight": {"note": ["\u{1}paid\u{2} in full"]}}
+    ]}});
+    let (mut app, _sent, _events) = app_on_test_channels();
+    app.tabs.active().sets = crate::es::reply::shape(&req, &hits)
+        .into_iter()
+        .map(std::sync::Arc::new)
+        .collect();
+    app.cell = vec![Some(Selection { row: 0, col: 0 })];
+
+    let drawn = viewer(&mut app);
+    assert!(names(&drawn, "note: paid in full"), "{drawn:?}");
+    assert!(
+        drawn.iter().all(|text| !text.contains(['\u{1}', '\u{2}'])),
+        "{drawn:?}"
+    );
+}
+
 // a cell of the query before is a row of a set that is gone, and a copy failure of that query keeps
 // saying so over a result that copied fine.
 #[test]

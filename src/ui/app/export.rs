@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use crate::model::copy_as::{CopyAs, copy_as};
 use crate::model::export::{ExportOptions, Format, export, export_with};
-use crate::model::result::ResultSet;
+use crate::model::result::{MATCH_TYPE, ResultSet, unmarked};
 use crate::sql::batch::split_batches;
 use crate::sql::lex::{Token, TokenKind, tokenize};
 use crate::ui::cell_view::show_cell;
@@ -257,8 +257,16 @@ impl App {
             self.cell[index] = None;
             return;
         }
-        let column = &set.columns()[cell.col].name;
-        let value = set.cell(row, cell.col);
+        let column = &set.columns()[cell.col];
+        let value = set.cell(row, cell.col).map(|text| {
+            if column.type_name == MATCH_TYPE {
+                unmarked(text)
+            } else {
+                std::borrow::Cow::Borrowed(text)
+            }
+        });
+        let value = value.as_deref();
+        let column = &column.name;
         let mut close = false;
 
         egui::Panel::bottom("cell viewer")

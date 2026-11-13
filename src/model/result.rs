@@ -127,6 +127,89 @@ impl ResultSet {
     }
 }
 
+/// Opens a matched part of a `match` cell; a control character no data text carries.
+pub(crate) const MATCH_START: char = '\u{1}';
+/// Closes a matched part of a `match` cell.
+pub(crate) const MATCH_END: char = '\u{2}';
+/// The type name of a `match` column: lines of `field: fragment`, the matched parts between
+/// [`MATCH_START`] and [`MATCH_END`]. The grid draws the marks; every other reader gets them removed.
+pub(crate) const MATCH_TYPE: &str = "match";
+
+/// One line of a `match` cell: the field that matched and its fragment, the markers taken out.
+#[derive(Debug, PartialEq)]
+pub(crate) struct MatchLine<'a> {
+    /// The matched field, a dotted path, possibly a sub-field such as `name.keyword`.
+    pub(crate) field: &'a str,
+    /// The fragment as shown.
+    pub(crate) text: String,
+    /// The matched parts, as byte ranges of `text`.
+    pub(crate) marked: Vec<std::ops::Range<usize>>,
+}
+
+/// The lines of a `match` cell, one per matched field.
+pub(crate) fn match_lines(cell: &str) -> Vec<MatchLine<'_>> {
+    cell.lines()
+        .filter_map(|line| line.split_once(": "))
+        .map(|(field, fragment)| {
+            let mut text = String::with_capacity(fragment.len());
+            let mut marked = Vec::new();
+            let mut start = None;
+            for ch in fragment.chars() {
+                match ch {
+                    MATCH_START => start = Some(text.len()),
+                    MATCH_END => {
+                        if let Some(start) = start.take() {
+                            marked.push(start..text.len());
+                        }
+                    }
+                    other => text.push(other),
+                }
+            }
+            MatchLine {
+                field,
+                text,
+                marked,
+            }
+        })
+        .collect()
+}
+
+/// `text` without the match markers.
+pub(crate) fn unmarked(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains([MATCH_START, MATCH_END]) {
+        std::borrow::Cow::Owned(text.replace([MATCH_START, MATCH_END], ""))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
+/// `rs` as it leaves the grid (copy, export): its `match` cells without markers; `rs` itself when
+/// it has no `match` column.
+pub(crate) fn without_marks(rs: &ResultSet) -> std::borrow::Cow<'_, ResultSet> {
+    let cols = rs.columns.len();
+    let Some(match_col) = rs.columns.iter().position(|c| c.type_name == MATCH_TYPE) else {
+        return std::borrow::Cow::Borrowed(rs);
+    };
+    let mut out = ResultSet::new(rs.columns.clone());
+    for row in 0..rs.row_count() {
+        for col in 0..cols {
+            let cell = rs.cell(row, col);
+            let _ = out.push_cell(|text| match cell {
+                Some(cell) if col == match_col => {
+                    text.push_str(&unmarked(cell));
+                    true
+                }
+                Some(cell) => {
+                    text.push_str(cell);
+                    true
+                }
+                None => false,
+            });
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 /// Bit `index` of the NULL bitset; cells past the last stored word are never NULL.
 fn null_bit(nulls: &[u64], index: usize) -> bool {
     nulls

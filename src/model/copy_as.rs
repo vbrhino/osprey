@@ -2,7 +2,7 @@
 
 use crate::db::catalog::quote_ident;
 use crate::model::export::{Format, export};
-use crate::model::result::ResultSet;
+use crate::model::result::{ResultSet, without_marks};
 
 /// What the `Copy as` menu of the grid turns rows into.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +59,7 @@ pub fn copy_as(
 ) -> Option<String> {
     let rows = order.map_or(rs.row_count(), |order| order.len().min(rs.row_count()));
     let source = |row: usize| order.map_or(row, |order| order[row] as usize);
+    let rs = &*without_marks(rs);
     match kind {
         CopyAs::InList => Some(in_list(rs, col, (0..rows).map(source))),
         CopyAs::Insert => Some(insert(rs, table, (0..rows).map(source))),
@@ -301,5 +302,33 @@ mod tests {
         assert!(inserts.ends_with("VALUES (49999, 49999);\n"));
         let list = text(&rs, None, CopyAs::InList, 1);
         assert!(list.starts_with("IN (0, 1, 2") && list.ends_with("49999)"));
+    }
+
+    // the match markers of a search hit are for the grid only: a copy or an export that keeps them
+    // puts invisible control characters (or `\u0001` escapes) in the clipboard and in files.
+    #[test]
+    fn copies_and_exports_leave_the_match_markers_out() {
+        use crate::model::result::MATCH_TYPE;
+        let rs = set(
+            &[("match", MATCH_TYPE), ("note", "keyword")],
+            &[&[Some("note: \u{1}paid\u{2} in full"), Some("paid")]],
+        );
+        for kind in CopyAs::ALL {
+            let copied = text(&rs, None, kind, 0);
+            assert!(
+                !copied.contains(['\u{1}', '\u{2}']) && !copied.contains("\\u000"),
+                "{kind:?}: {copied:?}"
+            );
+            assert!(
+                copied.contains("note: paid in full"),
+                "{kind:?}: {copied:?}"
+            );
+        }
+        let mut file = Vec::new();
+        export(&rs, None, None, Format::Csv, "", &mut file).unwrap();
+        assert_eq!(
+            String::from_utf8(file).unwrap(),
+            "match,note\r\nnote: paid in full,paid\r\n"
+        );
     }
 }

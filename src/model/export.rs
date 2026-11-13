@@ -8,7 +8,7 @@ use std::io::{self, Write};
 use std::ops::Range;
 
 use crate::db::catalog::quote_ident;
-use crate::model::result::ResultSet;
+use crate::model::result::{ResultSet, without_marks};
 use crate::model::sort::{ValueKind, value_kind};
 
 /// A format a result set can be written out in.
@@ -106,6 +106,7 @@ pub fn export_with(
     options: &ExportOptions,
     out: &mut dyn Write,
 ) -> io::Result<()> {
+    let rs = &*without_marks(rs);
     let rows = source_rows(rs, order, rows);
     match format {
         Format::Csv => write_csv(rs, rows, options, out),
