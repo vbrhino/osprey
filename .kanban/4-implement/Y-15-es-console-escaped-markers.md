@@ -42,3 +42,4 @@ As a user searching an index, I want the request in the console to be readable, 
 - 2026-11-13 `1-requirement` — functional review Y-13 2026-11-13: raw U+E000/U+E001 in the console text (UAT panics on missing glyph).
 - 2026-11-13 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-13 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
+- 2026-11-13 18:25 kanban-flow: implement on sonnet
