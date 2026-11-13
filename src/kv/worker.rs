@@ -1026,6 +1026,24 @@ mod tests {
         assert!(!tested.contains("os error"));
     }
 
+    // The hint must report the profile's TLS flag, not a fixed "off".
+    #[test]
+    fn a_silent_server_names_tls_on_for_a_tls_profile() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let (listener, config) = silent_server();
+        let config = KvConfig {
+            tls: true,
+            ..config
+        };
+        let budget = Duration::from_secs(1);
+        let message = test_connect_within(&config, budget, budget).unwrap_err();
+        drop(listener);
+        assert!(
+            message.contains("this profile connects with TLS on;"),
+            "{message}"
+        );
+    }
+
     // A refused login must keep the server's own words, not be taken for a timeout.
     #[test]
     fn a_refused_login_keeps_the_servers_text() {
