@@ -40,3 +40,4 @@ As the maintainer, I want the transfer tests to be independent, so that a parall
 - 2026-11-13 `1-requirement` — functional review Y-12 2026-11-13: transfer tests race on a shared static dialog path.
 - 2026-11-13 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-13 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
+- 2026-11-13 18:18 kanban-flow: implement on sonnet
