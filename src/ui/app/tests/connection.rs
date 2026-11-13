@@ -1010,7 +1010,7 @@ fn connected_with(workers: &Workers) -> Option<String> {
     }
 }
 
-// Enter in the prompt once did nothing on WSL: the focus request every frame swallowed the
+// Enter in the prompt did nothing: a focus request ahead of the lost-focus read clears the
 // lost-focus the Enter is read from, so the typed password never reached a connect.
 #[test]
 fn enter_in_the_password_prompt_connects_with_the_typed_password() {
@@ -1104,6 +1104,45 @@ fn ctrl_enter_in_the_password_prompt_does_not_run_the_editor_behind_it() {
         .count();
     assert_eq!(ran, 0, "nothing was run");
     assert_eq!(harness.state_mut().tabs.active().editor.text, before);
+}
+
+// Enter on a focused tree row clicks it, which connects that profile: under the prompt the same
+// Enter must connect the prompted profile only.
+#[test]
+fn enter_in_the_password_prompt_does_not_click_the_focused_tree_row_behind_it() {
+    let (mut app, workers) = app_on_test_workers();
+    BROKEN
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(8108);
+    save_profile(
+        &mut app,
+        &profile(Some(8108), "clients", "example", Environment::Test, true),
+    );
+    save_profile(
+        &mut app,
+        &profile(Some(8109), "clients", "other", Environment::Test, true),
+    );
+    let mut harness = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(1200.0, 800.0))
+        .with_accessibility_check(false)
+        .with_context_setup(theme::install)
+        .build_eframe(|_| app);
+    harness.run_steps(2);
+    harness.get_by_label("other").focus();
+    harness.run_steps(2);
+    harness
+        .state_mut()
+        .apply_tree_action(TreeAction::Connect(8108));
+    harness.run_steps(3);
+    harness.event(egui::Event::Text("secret".to_owned()));
+    harness.run_steps(2);
+
+    harness.key_press(egui::Key::Enter);
+    harness.run_steps(3);
+
+    assert_eq!(connected_with(&workers).as_deref(), Some("secret"));
+    assert!(workers.last().is_none(), "no second connect");
 }
 
 // A guard that swallows keys for good, or never hands them back, breaks every shortcut or the
