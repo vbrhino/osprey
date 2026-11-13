@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: []
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -27,10 +27,10 @@ As a user with many objects, indices or keys, I want the left panel to use its f
 
 ## Acceptance criteria
 
-- [ ] kittest: an open SQL connection with 200 tables in a 800 px window shows rows down to the panel's bottom edge (last visible row bottom within one row height of the panel bottom)
-- [ ] kittest: the same for 5,000 ES indices and 100,000 Redis keys; a frame with 100,000 keys draws in under 50 ms in a release-like test or stays virtualised (rows drawn < 200)
-- [ ] kittest: with more rows than fit, a scroll bar is drawn without hovering and the bottom hint is present; scrolled to the end, the bottom hint is gone
-- [ ] UAT render shows the index tree reaching the panel bottom (overseer checks the PNG)
+- [x] kittest: an open SQL connection with 200 tables in a 800 px window shows rows down to the panel's bottom edge (last visible row bottom within one row height of the panel bottom)
+- [x] kittest: the same for 5,000 ES indices and 100,000 Redis keys; a frame with 100,000 keys draws in under 50 ms in a release-like test or stays virtualised (rows drawn < 200)
+- [x] kittest: with more rows than fit, a scroll bar is drawn without hovering and the bottom hint is present; scrolled to the end, the bottom hint is gone
+- [x] UAT render shows the index tree reaching the panel bottom (overseer checks the PNG)
 
 ## Artifacts
 
@@ -45,3 +45,4 @@ As a user with many objects, indices or keys, I want the left panel to use its f
 - 2026-11-13 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
 - 2026-11-13 18:51 kanban-flow: implement on sonnet
 - 2026-11-13 18:59 kanban-flow: facets accept after 1 round(s) on sonnet; merged; functional review: overseer
+- 2026-11-13 19:09 overseer: functional accept — functional accept: one panel scroll area, trees virtualise against the clip rect (no nested ScrollArea), solid bar + top/bottom caret hints; lib 1592 + UAT 13 green (serial). → 6-done
