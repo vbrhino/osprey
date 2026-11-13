@@ -6,7 +6,7 @@ use crate::ui::app::run::NO_PLAN_FOR_REDIS;
 const PALETTE_HINT: &str = "table, view, procedure…";
 
 /// The Redis profile a test connects: `database` is its index, `read_only` as given.
-fn redis_profile(id: i64, read_only: bool, database: &str) -> Profile {
+pub(super) fn redis_profile(id: i64, read_only: bool, database: &str) -> Profile {
     Profile {
         id: Some(id),
         folder: String::new(),
@@ -40,7 +40,7 @@ fn redis_key(database: &str) -> DbKey {
 
 /// Opens a Redis connection for `profile` on a fake Redis thread of its own and lets it report its
 /// server and its database; returns that thread's ends, with the `Connect` already spent.
-fn open_redis(app: &mut App, workers: &KvWorkers, profile: Profile) -> KvEnds {
+pub(super) fn open_redis(app: &mut App, workers: &KvWorkers, profile: Profile) -> KvEnds {
     let database = profile.cfg.database.clone().unwrap_or_default();
     save_profile(app, &profile);
     app.connect(profile);
@@ -103,7 +103,7 @@ fn command_kind(command: &KvCommand) -> &'static str {
 
 /// Draws one frame so the key tree asks for its first scan, answers that scan with a single key
 /// `name` of kind `kind`, and lets the app take the answer.
-fn answer_first_scan(
+pub(super) fn answer_first_scan(
     app: &mut App,
     sent: &Receiver<KvCommand>,
     events: &Sender<Event>,

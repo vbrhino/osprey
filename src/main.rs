@@ -6,6 +6,7 @@ use osprey::ui::app::App;
 const ICON_PNG: &[u8] = include_bytes!("../assets/icon/icon-256.png");
 
 fn main() -> eframe::Result {
+    install_panic_hook(crash_log_path());
     install_crypto_provider();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Osprey")
@@ -23,6 +24,53 @@ fn main() -> eframe::Result {
     eframe::run_native("Osprey", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
 }
 
+/// `crash.log` in the app data dir, the dir the store lives in; None when the system has none.
+fn crash_log_path() -> Option<std::path::PathBuf> {
+    directories::ProjectDirs::from("", "", "osprey").map(|dirs| dirs.data_dir().join("crash.log"))
+}
+
+/// Appends every panic to `log` (time, version, message, location, backtrace) and then runs the
+/// default hook, so the terminal output stays as it was. Only the panic payload and the backtrace
+/// are written, never a cell value or a password.
+fn install_panic_hook(log: Option<std::path::PathBuf>) {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Some(log) = &log {
+            append_crash(log, info);
+        }
+        default_hook(info);
+    }));
+}
+
+/// One crash entry at the end of `log`; a log that cannot be written is reported on stderr only.
+fn append_crash(log: &std::path::Path, info: &std::panic::PanicHookInfo<'_>) {
+    use std::io::Write;
+    let location = info
+        .location()
+        .map_or_else(|| "unknown".to_owned(), ToString::to_string);
+    let entry = format!(
+        "[{}] osprey {}\npanic: {}\nat {}\n{}\n\n",
+        chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+        env!("CARGO_PKG_VERSION"),
+        info.payload_as_str().unwrap_or("non-text panic payload"),
+        location,
+        std::backtrace::Backtrace::force_capture(),
+    );
+    let written = log
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log)
+        })
+        .and_then(|mut file| file.write_all(entry.as_bytes()));
+    if let Err(error) = written {
+        eprintln!("crash log not written: {error}");
+    }
+}
+
 /// Makes aws-lc-rs the TLS backend of the whole process, before any connection thread starts.
 /// Two backends are compiled in (tiberius brings aws-lc-rs, ureq brings ring), so rustls cannot pick
 /// one on its own and the Redis client, which asks rustls for the process default, panics without it.
@@ -37,7 +85,7 @@ fn install_crypto_provider() {
 
 #[cfg(test)]
 mod tests {
-    use super::{ICON_PNG, install_crypto_provider};
+    use super::{ICON_PNG, install_crypto_provider, install_panic_hook};
     use osprey::db::protocol::Event;
     use osprey::kv::protocol::{KvCommand, KvConfig};
     use std::io::Write;
@@ -78,5 +126,26 @@ mod tests {
     fn embedded_icon_decodes_at_256_px() {
         let icon = eframe::icon_data::from_png_bytes(ICON_PNG).unwrap();
         assert_eq!((icon.width, icon.height), (256, 256));
+    }
+
+    // A hook that only prints leaves a GUI started from a shortcut with no trace of its crash; one
+    // that overwrites loses the earlier crash.
+    #[test]
+    fn a_panic_on_a_thread_is_appended_to_the_crash_log() {
+        let dir = std::env::temp_dir().join(format!("osprey-crash-{}", std::process::id()));
+        let log = dir.join("crash.log");
+        let _ = std::fs::remove_dir_all(&dir);
+        let previous = std::panic::take_hook();
+        install_panic_hook(Some(log.clone()));
+        for message in ["first boom", "second boom"] {
+            let _ = std::thread::spawn(move || panic!("{message}")).join();
+        }
+        std::panic::set_hook(previous);
+        let text = std::fs::read_to_string(&log).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(text.contains("panic: first boom"), "{text}");
+        assert!(text.contains("panic: second boom"), "{text}");
+        assert!(text.contains("src/main.rs"), "location: {text}");
+        assert!(text.contains("   0: "), "backtrace: {text}");
     }
 }
