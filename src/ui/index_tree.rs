@@ -506,8 +506,46 @@ mod tests {
         (tree, ctx, drawn)
     }
 
-    // a name cut to its share of the row is readable only through its hover text: it must be the
-    // bare name, without the row's icon.
+    // names that share a long prefix are told apart only when the cut keeps their ends.
+    #[test]
+    fn names_sharing_a_prefix_differ_in_a_narrow_tree() {
+        let prefix = "calendar-timespend-command-connect_acl";
+        let ctx = ctx_without_animation();
+        let mut tree = IndexTree::new();
+        let id = list_id(tree.request());
+        let first = format!("{prefix}-backsync-link");
+        let second = format!("{prefix}-backsync-assigned-schedules");
+        assert!(tree.apply(&indices_answer(id, &[item(&first, ""), item(&second, "")])));
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(200.0, 400.0),
+                )),
+                focused: true,
+                ..Default::default()
+            },
+            |ui| {
+                tree.show(ui);
+            },
+        );
+        let names: Vec<String> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .filter(|text| text.contains("calendar") && text.contains('…'))
+            .collect();
+        output.drop_without_applying_deltas();
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert_ne!(names[0], names[1]);
+        assert!(names.iter().any(|name| name.ends_with("-link")));
+        assert!(names.iter().any(|name| name.ends_with("-schedules")));
+    }
+
+    // a cut name is readable only through its hover text: it must be the bare name, without the row's icon.
     #[test]
     fn hovering_a_row_shows_the_full_name() {
         let (mut tree, ctx, drawn) = listed(&[item("shop-orders-2026", "index · 12 docs · green")]);
