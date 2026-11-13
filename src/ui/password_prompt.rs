@@ -11,11 +11,17 @@ pub(crate) const NO_KEYCHAIN: &str = "Not stored: no keychain on this system";
 /// Tells the user why the app asks and that nothing is saved: passwords are kept for the session.
 pub(crate) const SESSION_ONLY: &str = "Kept in memory for this session only";
 
+/// The label of the default button, which Enter presses.
+pub(crate) const CONNECT: &str = "Connect";
+
+/// The label of the button that leaves the profile unconnected, which Esc presses.
+pub(crate) const CANCEL: &str = "Cancel";
+
 /// What the user did with the prompt in this frame.
 pub(crate) enum PromptAction {
-    /// Enter: connect with this password.
+    /// Enter or Connect: connect with this password.
     Connect(String),
-    /// Esc: leave the profile unconnected.
+    /// Esc or Cancel: leave the profile unconnected.
     Cancel,
 }
 
@@ -39,7 +45,7 @@ impl PasswordPrompt {
         }
     }
 
-    /// Draws the modal; the answer once the user pressed Enter or Esc.
+    /// Draws the modal; the answer once the user pressed Enter, Esc or a button.
     pub(crate) fn show(&mut self, ctx: &egui::Context) -> Option<PromptAction> {
         let modal = egui::Modal::new(egui::Id::unique(MODAL)).show(ctx, |ui| {
             ui.heading(format!("Password for {}", self.profile.name));
@@ -49,12 +55,22 @@ impl PasswordPrompt {
                     .password(true)
                     .desired_width(260.0),
             );
-            field.request_focus();
-            field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter))
+            let enter = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            if !field.has_focus() && !enter {
+                field.request_focus();
+            }
+            let mut connect = enter;
+            let mut cancel = false;
+            ui.horizontal(|ui| {
+                connect |= ui.button(CONNECT).clicked();
+                cancel = ui.button(CANCEL).clicked();
+            });
+            (connect, cancel)
         });
-        if modal.inner {
-            return Some(PromptAction::Connect(std::mem::take(&mut self.input)));
+        match modal.inner {
+            (true, _) => Some(PromptAction::Connect(std::mem::take(&mut self.input))),
+            (false, true) => Some(PromptAction::Cancel),
+            (false, false) => modal.should_close().then_some(PromptAction::Cancel),
         }
-        modal.should_close().then_some(PromptAction::Cancel)
     }
 }

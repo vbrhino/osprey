@@ -43,6 +43,7 @@ use crate::ui::settings::Settings;
 use crate::ui::tabs::{Tab, TabMessage, Tabs};
 use crate::ui::theme;
 
+use panels::{hold_keys_for_modal, release_keys};
 use view::{CONNECTIONS_PANEL, SIDE_PANEL};
 
 /// How long the app waits between two looks at the open tabs.
@@ -836,6 +837,7 @@ impl eframe::App for App {
         self.save_tabs_when_due();
         self.tick_health(ui.ctx());
 
+        let held = hold_keys_for_modal(ui.ctx());
         self.open_dropped_plans(ui.ctx());
         self.forget_closed_plans();
         egui::Panel::top("menu").show(ui, |ui| self.show_menu(ui));
@@ -860,6 +862,7 @@ impl eframe::App for App {
             }
             None => {}
         }
+        release_keys(ui.ctx(), held);
         self.show_confirm(ui);
         self.show_settings(ui);
         self.show_schema_compare(ui.ctx());

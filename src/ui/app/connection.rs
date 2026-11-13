@@ -554,8 +554,8 @@ impl App {
             None => {}
         }
     }
-    /// The password question of a profile the keychain could not serve: Enter keeps the typed
-    /// password for this run and connects, Esc leaves the profile unconnected.
+    /// The password question of a profile the keychain could not serve: Enter or Connect keeps the
+    /// typed password for this run and connects, Esc or Cancel leaves the profile unconnected.
     pub(super) fn show_password_prompt(&mut self, ctx: &egui::Context) {
         let Some(prompt) = self.password_prompt.as_mut() else {
             return;
