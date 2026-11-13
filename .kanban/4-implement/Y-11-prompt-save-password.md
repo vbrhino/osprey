@@ -45,3 +45,4 @@ As a user whose profiles have no stored password, I want to save a typed passwor
 - 2026-11-13 `1-requirement` — owner feedback 2026-11-13 (WSL): a password is asked every time the connection is switched.
 - 2026-11-13 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-13 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
+- 2026-11-13 13:43 kanban-flow: implement on sonnet
