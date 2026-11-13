@@ -40,6 +40,22 @@ Standards section. Idiomatic Rust: borrow instead of clone, no needless `String`
 - The change is on this branch: `git log --oneline -5`, `git diff main...HEAD`.
 - You may run `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test -q`.
 
+## This is a re-review (convergence rule)
+Your previous findings are below. Judge ONLY whether they are fixed, and whether the fix introduced a new defect.
+Do not raise new findings about code that did not change since then. Unfixed or newly broken = rework; otherwise accept.
+
+# X-01 review — code-guidelines, round 1
+
+Checked: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test -q` — all clean. No `#[allow]`, no dead code (`entry()` removed, `found`/`gone` still used), no needless clones on hot paths.
+
+Findings (nits, none blocking):
+
+- src/store/db.rs:~170 — `open_default` does `eprintln!("{error}")` and then returns the same error as `StoreError` — reported twice if the caller also shows it. Drop the `eprintln!` unless the caller is known to swallow it.
+- src/store/db.rs:~205 — `LEGACY_APP` is declared between `impl Store` and `move_legacy_data`, away from `STORE_FILE`. Taste: group the two consts at the top.
+- src/diag/mod.rs:203 — `"osprey"` app name is now a third literal (with db.rs `project_dirs` and the secrets service). Taste only; the acceptance grep does not require sharing.
+
+VERDICT: accept
+
 ## Report
 Findings as a short list: file:line — problem — why it matters. Only actionable findings; no praise.
 Then one line exactly: `VERDICT: accept` or `VERDICT: rework` (rework only for real defects in this facet, not taste).
