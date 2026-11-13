@@ -39,3 +39,4 @@ As a user on a mis-mapped keyboard, I want no key chord to quit Osprey, so that 
 - 2026-11-13 `1-requirement` — owner bug 2026-11-13 (WSL): Ctrl+physical-A arrives as Ctrl+Q (QWERTY keymap in WSLg) and egui's default quit shortcut closes the app.
 - 2026-11-13 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-13 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
+- 2026-11-13 19:08 kanban-flow: implement on sonnet
