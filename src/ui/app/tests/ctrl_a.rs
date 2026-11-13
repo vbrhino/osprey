@@ -185,3 +185,26 @@ fn ctrl_a_in_the_profile_form_leaves_the_app_running() {
     still_drawing(&harness);
     assert!(harness.state().profile_form.is_some());
 }
+
+// egui's default Ctrl+Q quit shortcut closed the app when a QWERTY keymap turned the owner's
+// AZERTY Ctrl+A into Q: no chord may quit, and the app keeps drawing.
+#[test]
+fn command_q_does_not_quit_the_app() {
+    let mut harness = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(1200.0, 800.0))
+        .with_accessibility_check(false)
+        .build_eframe(|cc| {
+            let store = Store::open_in_memory().expect("in-memory store");
+            App::with_env(&cc.egui_ctx, store, Keychain::default())
+        });
+    harness.run_steps(3);
+    assert!(
+        harness
+            .ctx
+            .options(|options| options.quit_shortcuts.is_empty()),
+        "the app leaves a quit shortcut on"
+    );
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Q);
+    run_without_close(&mut harness, 2);
+    still_drawing(&harness);
+}
