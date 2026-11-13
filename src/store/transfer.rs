@@ -715,11 +715,7 @@ mod tests {
 
         let both = Store::open_in_memory().expect("store");
         save(&both, &local, &[]);
-        save(
-            &both,
-            &profile("orders (2)", "other.example.test", false),
-            &[],
-        );
+        import(&both, &file, Choice::KeepBoth);
         import(&both, &file, Choice::KeepBoth);
         let names: Vec<(String, String)> = both
             .profiles()
@@ -731,10 +727,39 @@ mod tests {
             names,
             vec![
                 ("orders".to_owned(), "old.example.test".to_owned()),
-                ("orders (2)".to_owned(), "other.example.test".to_owned()),
+                ("orders (2)".to_owned(), "example.test".to_owned()),
                 ("orders (3)".to_owned(), "example.test".to_owned()),
             ]
         );
+    }
+
+    // An existing profile that defaults to replace is overwritten by one click on Import.
+    #[test]
+    fn an_import_starts_by_skipping_existing_names_and_adding_new_ones() {
+        assert_eq!(Choice::default_for(Status::Exists), Choice::Skip);
+        assert_eq!(Choice::default_for(Status::New), Choice::KeepBoth);
+    }
+
+    // An import that commits per profile leaves half a file behind when one of them fails.
+    #[test]
+    fn an_import_that_fails_on_one_profile_saves_none_of_them() {
+        let source = Store::open_in_memory().expect("store");
+        save(&source, &profile("first", "example.test", false), &[]);
+        save(&source, &profile("refused", "example.test", false), &[]);
+        let bundle = read(&file_of(&source, None)).expect("read");
+
+        let target = Store::open_in_memory().expect("store");
+        target
+            .conn()
+            .execute_batch(
+                "CREATE TEMP TRIGGER refuse BEFORE INSERT ON profiles \
+                 WHEN NEW.name = 'refused' BEGIN SELECT RAISE(ABORT, 'refused'); END",
+            )
+            .expect("trigger");
+        let choices = vec![Choice::KeepBoth; bundle.entries.len()];
+
+        assert!(apply(&target, bundle.entries, &choices).is_err());
+        assert!(target.profiles().expect("profiles").is_empty());
     }
 
     // An import that keeps the local writable flag or the local unconfirmed writes makes a
@@ -765,9 +790,10 @@ mod tests {
     }
 
     // A replace that keeps the stored password while the file points the profile at another host
-    // sends this PC's password to that host on the next connect.
+    // sends this PC's password to that host on the next connect; a new profile that keeps whatever
+    // sits under its account connects with a stranger's password.
     #[test]
-    fn a_replace_without_a_password_keeps_the_stored_one_only_for_the_same_server() {
+    fn a_profile_without_a_password_keeps_a_stored_one_only_when_replaced_on_the_same_server() {
         let source = Store::open_in_memory().expect("store");
         save(&source, &profile("orders", "example.test", false), &[]);
         let file = file_of(&source, None);
@@ -781,5 +807,8 @@ mod tests {
         save(&moved, &profile("orders", "old.example.test", false), &[]);
         let erased = import(&moved, &file, Choice::Replace);
         assert!(matches!(erased[0].password, PasswordChange::Erase));
+
+        let added = import(&same, &file, Choice::KeepBoth);
+        assert!(matches!(added[0].password, PasswordChange::Erase));
     }
 }
