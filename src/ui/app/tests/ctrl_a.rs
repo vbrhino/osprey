@@ -155,6 +155,7 @@ fn ctrl_a_in_the_password_prompt_leaves_the_app_running() {
     app.password_prompt = Some(PasswordPrompt::new(
         stored_profile(Environment::Test, false),
         "",
+        None,
     ));
     let mut harness = window(app);
     harness.get_by_role(egui::Role::PasswordInput).click();
