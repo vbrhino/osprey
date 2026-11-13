@@ -264,17 +264,7 @@ impl Vault {
 
     /// The passwords sealed in `file`.
     fn open(&self, file: &[u8]) -> Result<Entries, VaultError> {
-        let header = Header::parse(file)?;
-        let nonce_end = HEADER_LEN + NONCE_LEN;
-        let nonce = file
-            .get(HEADER_LEN..nonce_end)
-            .ok_or(VaultError::NotAVault)?;
-        let nonce = XNonce::try_from(nonce).map_err(|_| VaultError::NotAVault)?;
-        let mut plain = Zeroizing::new(file[nonce_end..].to_vec());
-        self.key
-            .cipher()
-            .decrypt_in_place(&nonce, &header.bytes(), &mut *plain)
-            .map_err(|_| VaultError::WrongMasterPassword)?;
+        let plain = open_with(&self.key, file, &[])?;
         let map: BTreeMap<String, String> =
             serde_json::from_slice(&plain).map_err(|_| VaultError::NotAVault)?;
         Ok(Entries(map))
@@ -282,22 +272,89 @@ impl Vault {
 
     /// Seals `entries` under a fresh nonce and replaces the file with it in one rename.
     fn write(&self, entries: &Entries) -> Result<(), VaultError> {
-        let mut sealed = Zeroizing::new(
+        let plain = Zeroizing::new(
             serde_json::to_vec(&entries.0).map_err(|error| VaultError::Io(error.to_string()))?,
         );
-        let nonce = XNonce::try_generate().map_err(random_failed)?;
-        let header = self.header.bytes();
-        self.key
-            .cipher()
-            .encrypt_in_place(&nonce, &header, &mut *sealed)
-            .map_err(|_| VaultError::Io("the passwords could not be sealed".to_owned()))?;
-        let mut file = Vec::with_capacity(HEADER_LEN + NONCE_LEN + sealed.len());
-        file.extend_from_slice(&header);
-        file.extend_from_slice(&nonce);
-        file.extend_from_slice(&sealed);
+        let file = seal_with(&self.key, &self.header, &[], &plain)?;
         write_atomic(&self.path, &file)?;
         Ok(())
     }
+}
+
+/// `plain` sealed with the key `password` derives at `cost` under a fresh salt and nonce, bound to
+/// `context`: laid out as a vault file.
+pub(crate) fn seal(
+    password: &str,
+    cost: Cost,
+    context: &[u8],
+    plain: &[u8],
+) -> Result<Vec<u8>, VaultError> {
+    let salt = <[u8; SALT_LEN]>::try_generate().map_err(random_failed)?;
+    let header = Header { cost, salt };
+    seal_with(
+        &SecretKey::derive(password, &header)?,
+        &header,
+        context,
+        plain,
+    )
+}
+
+/// The plain bytes [`seal`] put in `sealed`; another password, another `context` or a changed byte
+/// is [`VaultError::WrongMasterPassword`].
+pub(crate) fn unseal(
+    password: &str,
+    context: &[u8],
+    sealed: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    let header = Header::parse(sealed)?;
+    open_with(&SecretKey::derive(password, &header)?, sealed, context)
+}
+
+/// The header and `context`, the associated data of a seal.
+fn associated(header: &[u8; HEADER_LEN], context: &[u8]) -> Vec<u8> {
+    let mut data = Vec::with_capacity(HEADER_LEN + context.len());
+    data.extend_from_slice(header);
+    data.extend_from_slice(context);
+    data
+}
+
+/// `plain` sealed under `key` and a fresh nonce: the header, the nonce, then the seal.
+fn seal_with(
+    key: &SecretKey,
+    header: &Header,
+    context: &[u8],
+    plain: &[u8],
+) -> Result<Vec<u8>, VaultError> {
+    let mut sealed = Zeroizing::new(plain.to_vec());
+    let nonce = XNonce::try_generate().map_err(random_failed)?;
+    let header = header.bytes();
+    key.cipher()
+        .encrypt_in_place(&nonce, &associated(&header, context), &mut *sealed)
+        .map_err(|_| VaultError::Io("the passwords could not be sealed".to_owned()))?;
+    let mut file = Vec::with_capacity(HEADER_LEN + NONCE_LEN + sealed.len());
+    file.extend_from_slice(&header);
+    file.extend_from_slice(&nonce);
+    file.extend_from_slice(&sealed);
+    Ok(file)
+}
+
+/// The plain bytes [`seal_with`] sealed in `file` under `key` and `context`.
+fn open_with(
+    key: &SecretKey,
+    file: &[u8],
+    context: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    let header = Header::parse(file)?;
+    let nonce_end = HEADER_LEN + NONCE_LEN;
+    let nonce = file
+        .get(HEADER_LEN..nonce_end)
+        .ok_or(VaultError::NotAVault)?;
+    let nonce = XNonce::try_from(nonce).map_err(|_| VaultError::NotAVault)?;
+    let mut plain = Zeroizing::new(file[nonce_end..].to_vec());
+    key.cipher()
+        .decrypt_in_place(&nonce, &associated(&header.bytes(), context), &mut *plain)
+        .map_err(|_| VaultError::WrongMasterPassword)?;
+    Ok(plain)
 }
 
 /// Whether a vault file exists at `path`.

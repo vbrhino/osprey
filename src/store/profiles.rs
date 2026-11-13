@@ -204,12 +204,12 @@ fn row_to_profile(row: &Row<'_>) -> rusqlite::Result<Profile> {
 }
 
 /// The colour of a profile as its column holds it; a profile without one follows its environment.
-fn color_text(color: Option<[u8; 3]>) -> Option<String> {
+pub(crate) fn color_text(color: Option<[u8; 3]>) -> Option<String> {
     color.map(|[red, green, blue]| format!("#{red:02x}{green:02x}{blue:02x}"))
 }
 
 /// The colour a colour column spells out as `#rrggbb`; anything else is no colour.
-fn parse_color(text: &str) -> Option<[u8; 3]> {
+pub(crate) fn parse_color(text: &str) -> Option<[u8; 3]> {
     let digits = text.strip_prefix('#')?.as_bytes();
     if digits.len() != 6 {
         return None;
