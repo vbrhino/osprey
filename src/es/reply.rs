@@ -543,7 +543,7 @@ mod tests {
              "highlight": {
                  "note": ["first line\nthen \u{1}paid\u{2} in \u{1}full\u{2}"],
                  "note.keyword": ["\u{1}first line\u{2}"],
-                 "ref": ["\u{1}A-1\u{2}"]
+                 "ref": ["\u{1}A\u{2}-\u{1}1\u{2}"]
              }},
             {"_index": "orders", "_id": "2", "_source": {"note": "y"}}
         ]}}));
@@ -563,7 +563,7 @@ mod tests {
                 MatchLine {
                     field: "ref",
                     text: "A-1".to_owned(),
-                    marked: vec![0..3],
+                    marked: vec![0..1, 2..3],
                 },
             ]
         );

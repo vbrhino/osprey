@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 use egui::RichText;
 
+use crate::es::reply::{MATCH_END, MATCH_START, MATCH_TYPE, match_lines};
 use crate::model::copy_as::CopyAs;
 use crate::model::export::{Format, export};
 use crate::model::result::ResultSet;
@@ -21,6 +22,9 @@ const ROW_NUMBER_WIDTH: f32 = 48.0;
 
 /// Longest text a cell draws, in characters; the rest stays in the set for copy, viewer and export.
 const DISPLAY_CHARS: usize = 256;
+
+/// How strongly a cell whose field the search matched is tinted with the selection colour.
+const MATCH_TINT: f32 = 0.35;
 
 /// How many rows a double-clicked column edge measures to fit its column.
 const FIT_SAMPLE_ROWS: usize = 200;
@@ -232,6 +236,10 @@ pub fn show_grid(
     ui.style_mut().interaction.selectable_labels = false;
     let rows = display_rows(rs, view.order);
     let cols = rs.columns().len();
+    let match_col = rs
+        .columns()
+        .iter()
+        .position(|column| column.type_name == MATCH_TYPE);
 
     let state_id = ui.make_persistent_id(SELECTION_ID);
     let stored = ui
@@ -371,7 +379,9 @@ pub fn show_grid(
                     header_rects.push((col, rect));
                     // the button fills the header cell, so its response is the cell's: a click
                     // anywhere in the header sorts the column.
-                    if let Some(response) = header_cell {
+                    if let Some(response) = header_cell
+                        && Some(col) != match_col
+                    {
                         if response.clicked() {
                             asked = Some(GridAction::Sort(col));
                         }
@@ -408,6 +418,10 @@ pub fn show_grid(
                     if leading.is_some() {
                         row.col(|_| {});
                     }
+                    let matched = match_col
+                        .and_then(|col| rs.cell(source, col))
+                        .map(|cell| matched_columns(rs, cell))
+                        .unwrap_or_default();
                     for col in shown.clone() {
                         let cell = Selection { row: display, col };
                         row.set_selected(
@@ -416,6 +430,7 @@ pub fn show_grid(
                                 || in_block(selection, extent, cell),
                         );
                         let is_changed = view.changed.contains(&(source, col));
+                        let is_matched = matched.contains(&col);
                         let (_, response) = row.col(|ui| {
                             if is_changed {
                                 ui.painter().rect_filled(
@@ -424,7 +439,17 @@ pub fn show_grid(
                                     ui.visuals().warn_fg_color.gamma_multiply(0.25),
                                 );
                             }
+                            if is_matched {
+                                ui.painter().rect_filled(
+                                    ui.max_rect(),
+                                    0.0,
+                                    ui.visuals().selection.bg_fill.gamma_multiply(MATCH_TINT),
+                                );
+                            }
                             match rs.cell(source, col) {
+                                Some(text) if Some(col) == match_col => {
+                                    show_match(ui, &font, text);
+                                }
                                 Some(text) => {
                                     let shown = display_text(text);
                                     let fitted = elide_middle(&shown, ui.available_width(), |t| {
@@ -453,7 +478,7 @@ pub fn show_grid(
                             if pick.rows.contains(&display) || in_block(selection, extent, cell) {
                                 copy_menu(ui, rs, view.order, &pick, selection, extent);
                             }
-                            if view.filterable {
+                            if view.filterable && Some(col) != match_col {
                                 if ui.button(FILTER_ON_VALUE).clicked() {
                                     asked = Some(GridAction::FilterValue {
                                         col,
@@ -569,6 +594,63 @@ fn display_text(text: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// Draws a `match` cell: the first highlighted field and its fragment, the matched parts strong on
+/// the selection colour; hovering shows every highlighted field. The markers are never drawn.
+fn show_match(ui: &mut egui::Ui, font: &egui::FontId, cell: &str) {
+    let lines = match_lines(cell);
+    let visuals = ui.visuals();
+    let plain = egui::TextFormat::simple(font.clone(), visuals.text_color());
+    let mut job = egui::text::LayoutJob::default();
+    if let Some(first) = lines.first() {
+        job.append(
+            &format!("{}: ", first.field),
+            0.0,
+            egui::TextFormat::simple(font.clone(), visuals.weak_text_color()),
+        );
+        let strong = egui::TextFormat {
+            color: visuals.strong_text_color(),
+            background: visuals.selection.bg_fill,
+            ..plain.clone()
+        };
+        let mut at = 0;
+        for range in &first.marked {
+            job.append(&first.text[at..range.start], 0.0, plain.clone());
+            job.append(&first.text[range.clone()], 0.0, strong.clone());
+            at = range.end;
+        }
+        job.append(&first.text[at..], 0.0, plain);
+    }
+    let all = lines
+        .iter()
+        .map(|line| format!("{}: {}", line.field, line.text))
+        .collect::<Vec<_>>()
+        .join("\n");
+    ui.add(egui::Label::new(job).truncate()).on_hover_text(all);
+}
+
+/// The columns of `rs` the highlighted fields of a `match` cell fall in: a field's own column, else
+/// the column of the field it is a sub-field of (`name.keyword` falls in `name`).
+fn matched_columns(rs: &ResultSet, cell: &str) -> Vec<usize> {
+    let columns = rs.columns();
+    match_lines(cell)
+        .iter()
+        .filter_map(|line| {
+            let mut field = line.field;
+            loop {
+                if let Some(col) = columns.iter().position(|column| column.name == field) {
+                    return Some(col);
+                }
+                field = field.rsplit_once('.')?.0;
+            }
+        })
+        .collect()
+}
+
+/// The text of a cell as copied: a `match` cell without its markers.
+fn without_markers(text: &str) -> String {
+    text.replace([MATCH_START, MATCH_END], "")
+}
+
 /// The rows the grid draws: the rows of the set, or as many as `order` permutes.
 fn display_rows(rs: &ResultSet, order: Option<&[u32]>) -> usize {
     order.map_or(rs.row_count(), |order| order.len().min(rs.row_count()))
@@ -654,7 +736,7 @@ fn tsv_lines(rs: &ResultSet, order: Option<&[u32]>, rows: std::ops::Range<usize>
     String::from_utf8(out)
         .unwrap_or_default()
         .lines()
-        .map(str::to_owned)
+        .map(without_markers)
         .collect()
 }
 
@@ -798,7 +880,8 @@ fn copy_shortcut(
             ui.ctx().copy_text(text);
         } else if let Some(current) = selection {
             let cell = rs.cell(source_row(order, current.row), current.col);
-            ui.ctx().copy_text(cell.unwrap_or_default().to_owned());
+            ui.ctx()
+                .copy_text(without_markers(cell.unwrap_or_default()));
         }
     }
 }
@@ -931,6 +1014,8 @@ mod tests {
         cut: Vec<String>,
         /// Where the vertical rules of the column edges were drawn, left to right.
         rules: Vec<f32>,
+        /// The filled rectangles drawn, with their colour.
+        fills: Vec<(egui::Rect, egui::Color32)>,
     }
 
     impl Drawn {
@@ -1006,6 +1091,14 @@ mod tests {
             })
             .collect();
         rules.sort_by(f32::total_cmp);
+        let fills = out
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) => Some((rect.rect, rect.fill)),
+                _ => None,
+            })
+            .collect();
         let copied = out
             .platform_output
             .commands
@@ -1023,6 +1116,7 @@ mod tests {
             painted,
             cut,
             rules,
+            fills,
         }
     }
 
@@ -2132,5 +2226,61 @@ mod tests {
     /// The pointer over the grid's body, below the text edit.
     fn hover_grid() -> egui::Event {
         egui::Event::PointerMoved(egui::pos2(20.0, 60.0))
+    }
+
+    // a search hit must show where it matched: the matched field's cell tinted, the match column
+    // drawn and copied without the control markers, a match past the first line of a value shown.
+    #[test]
+    fn matched_cells_are_tinted_and_no_marker_is_drawn() {
+        use crate::es::console::{EsRequest, Method};
+        let req = EsRequest {
+            method: Method::Get,
+            path: "/orders/_search".to_owned(),
+            body: None,
+        };
+        let rs = crate::es::reply::shape(
+            &req,
+            &serde_json::json!({"hits": {"hits": [
+                {"_index": "orders", "_id": "1", "_score": 1.0,
+                 "_source": {"city": "Ghent", "note": "first\nthen paid"},
+                 "highlight": {"note": ["first\nthen \u{1}paid\u{2}"]}},
+                {"_index": "orders", "_id": "2", "_score": 1.0,
+                 "_source": {"city": "paid", "note": "x"},
+                 "highlight": {"city.keyword": ["\u{1}paid\u{2}"]}}
+            ]}}),
+        )
+        .remove(0);
+        let ctx = egui::Context::default();
+        let mut widths = vec![160.0; rs.columns().len()];
+        let drawn = frame(
+            &ctx,
+            &rs,
+            &mut widths,
+            Some(Selection { row: 0, col: 0 }),
+            &[hover(), egui::Event::Copy],
+        );
+
+        for text in drawn.texts() {
+            assert!(!text.contains([MATCH_START, MATCH_END]), "{text:?}");
+        }
+        assert!(drawn.texts().contains(&"note: first then paid"));
+        assert_eq!(drawn.copied, "note: first then paid");
+        let tint = ctx
+            .global_style()
+            .visuals
+            .selection
+            .bg_fill
+            .gamma_multiply(MATCH_TINT);
+        let tinted = |text: &str| {
+            let at = drawn.center(text);
+            drawn
+                .fills
+                .iter()
+                .any(|(rect, fill)| *fill == tint && rect.contains(at))
+        };
+        assert!(tinted("first…"), "the note of the first hit matched");
+        assert!(tinted("paid"), "city.keyword falls in the city column");
+        assert!(!tinted("Ghent"));
+        assert!(!tinted("x"));
     }
 }
