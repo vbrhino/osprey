@@ -46,3 +46,4 @@ As a user whose password is not stored, I want Enter or a Connect button in the 
 - 2026-11-13 `1-requirement` — owner feedback 2026-11-13: Enter in the password prompt does nothing; test connection is a must.
 - 2026-11-13 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-13 `3-review-plan` — accept: interface fixed in architecture.md, fits local context.
+- 2026-11-13 08:27 kanban-flow: implement on sonnet
