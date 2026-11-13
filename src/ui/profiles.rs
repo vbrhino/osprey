@@ -42,6 +42,14 @@ const API_KEY_AUTH: &str = "API key";
 /// The Redis choice of a password, with an optional ACL user.
 const PASSWORD_AUTH: &str = "Password";
 
+/// What the TLS box does, on hover.
+const TLS_HOVER: &str =
+    "Encrypt the connection with TLS. Leave it off for a server that speaks plain text.";
+
+/// What the trust box does, on hover.
+const TRUST_HOVER: &str =
+    "Accept any certificate the server presents, without checking who signed it.";
+
 /// The colour of a test that connected.
 const POSITIVE: egui::Color32 = egui::Color32::from_rgb(0x4c, 0xaf, 0x50);
 
@@ -101,6 +109,8 @@ pub struct ProfileForm {
     api_key: bool,
     /// Whether the user picked the authentication themselves, which a pasted address stops guessing.
     auth_picked: bool,
+    /// Whether the user ticked or cleared the TLS box themselves, which the kind and address stop guessing.
+    encrypt_touched: bool,
     /// Why the last Save was refused.
     error: Option<String>,
     /// How the connection test stands.
@@ -114,12 +124,17 @@ impl ProfileForm {
     pub fn new(profile: Profile) -> Self {
         let database = profile.cfg.database.clone().unwrap_or_default();
         let api_key = profile.id.is_some() && profile.cfg.user.is_empty();
+        let mut profile = profile;
+        if profile.id.is_none() {
+            profile.cfg.encrypt = default_encrypt(profile.kind, &profile.cfg.host);
+        }
         Self {
             profile,
             password: String::new(),
             database,
             api_key,
             auth_picked: false,
+            encrypt_touched: false,
             error: None,
             test: Test::Idle,
             test_wanted: None,
@@ -211,6 +226,7 @@ impl ProfileForm {
                 if self.profile.kind != previous {
                     self.profile.cfg.port =
                         switched_port(self.profile.cfg.port, previous, self.profile.kind);
+                    self.follow_default_encrypt();
                 }
                 ui.end_row();
 
@@ -239,6 +255,7 @@ impl ProfileForm {
                 );
                 if host.changed() {
                     self.guess_auth_from_host();
+                    self.follow_default_encrypt();
                 }
                 ui.end_row();
 
@@ -288,11 +305,19 @@ impl ProfileForm {
                 ui.checkbox(&mut self.profile.cfg.read_only, "Read only");
                 ui.end_row();
 
-                ui.checkbox(&mut self.profile.cfg.trust_cert, "Trust server certificate");
+                let tls = ui
+                    .checkbox(&mut self.profile.cfg.encrypt, labels.tls)
+                    .on_hover_text(TLS_HOVER);
+                if tls.changed() {
+                    self.encrypt_touched = true;
+                }
                 ui.end_row();
 
-                ui.checkbox(&mut self.profile.cfg.encrypt, "Encrypt connection");
-                ui.end_row();
+                if self.profile.cfg.encrypt {
+                    ui.checkbox(&mut self.profile.cfg.trust_cert, "Trust server certificate")
+                        .on_hover_text(TRUST_HOVER);
+                    ui.end_row();
+                }
 
                 ui.checkbox(&mut self.profile.ai_local_only, "AI: local providers only");
                 ui.end_row();
@@ -451,6 +476,13 @@ impl ProfileForm {
         };
     }
 
+    /// Sets the TLS box to the kind's default while a new profile's box is untouched.
+    fn follow_default_encrypt(&mut self) {
+        if self.profile.id.is_none() && !self.encrypt_touched {
+            self.profile.cfg.encrypt = default_encrypt(self.profile.kind, &self.profile.cfg.host);
+        }
+    }
+
     /// The authentication choice of an Elasticsearch or Redis profile; picking None drops the
     /// user and password the form held.
     fn draw_auth_choice(&mut self, ui: &mut egui::Ui) {
@@ -494,6 +526,8 @@ struct FieldLabels {
     database_hint: &'static str,
     /// The user field's label.
     user: &'static str,
+    /// The TLS checkbox's label.
+    tls: &'static str,
 }
 
 impl FieldLabels {
@@ -505,20 +539,33 @@ impl FieldLabels {
                 database: "Database",
                 database_hint: "the login's default",
                 user: "User",
+                tls: "Encrypt connection (TLS)",
             },
             Kind::Redis => Self {
                 host: "Host",
                 database: "Database index",
                 database_hint: "0",
                 user: "User (ACL, optional)",
+                tls: "TLS",
             },
             Kind::Elastic => Self {
                 host: "Host or URL",
                 database: "Default index (optional)",
                 database_hint: "no default",
                 user: "User",
+                tls: "TLS",
             },
         }
+    }
+}
+
+/// Whether a new profile of `kind` at `host` starts with TLS on: SQL Server always, Elasticsearch
+/// when the address says `https://`, Redis never.
+fn default_encrypt(kind: Kind, host: &str) -> bool {
+    match kind {
+        Kind::Mssql => true,
+        Kind::Redis => false,
+        Kind::Elastic => host.trim().to_ascii_lowercase().starts_with("https://"),
     }
 }
 
@@ -1107,7 +1154,7 @@ mod tests {
             "Database index",
             "User (ACL, optional)",
             "Trust server certificate",
-            "Encrypt connection",
+            "TLS",
         ] {
             assert!(drawn.contains(&label), "{label} is missing");
         }
@@ -1117,6 +1164,77 @@ mod tests {
         let drawn = texts(&shapes);
         assert!(drawn.contains(&"Database"), "a SQL Server database");
         assert!(drawn.contains(&"User"), "a SQL Server login");
+    }
+
+    /// A profile the tree's New leaves: no id, nothing typed.
+    fn fresh(kind: Kind, host: &str) -> Profile {
+        Profile {
+            id: None,
+            kind,
+            cfg: ConnConfig {
+                host: host.into(),
+                ..saved(1, "example").cfg
+            },
+            ..saved(1, "example")
+        }
+    }
+
+    // a Redis box ticked by default sends a plain server a TLS handshake; the trust box under TLS off
+    // is a switch that does nothing.
+    #[test]
+    fn a_new_redis_profile_starts_plain_without_a_trust_box() {
+        let (mut form, ctx) = open(fresh(Kind::Redis, ""));
+        let (_, shapes) = frame(&mut form, &ctx, []);
+        let drawn = texts(&shapes);
+        assert!(drawn.contains(&"TLS"));
+        assert!(!form.profile.cfg.encrypt);
+        assert!(!drawn.contains(&"Trust server certificate"));
+    }
+
+    // an https address left plain, or an http one left encrypted, fails on the first connect.
+    #[test]
+    fn a_new_elasticsearch_profile_follows_the_scheme_until_touched() {
+        let (form, _) = open(fresh(Kind::Elastic, "https://x.example.test"));
+        assert!(form.profile.cfg.encrypt);
+        let (form, _) = open(fresh(Kind::Elastic, "http://x.example.test"));
+        assert!(!form.profile.cfg.encrypt);
+
+        let (mut form, ctx) = open(fresh(Kind::Mssql, ""));
+        let (_, shapes) = frame(&mut form, &ctx, []);
+        frame(
+            &mut form,
+            &ctx,
+            click(center(&shapes, "Encrypt connection (TLS)")),
+        );
+        assert!(!form.profile.cfg.encrypt);
+        pick_kind(&mut form, &ctx, MSSQL, REDIS);
+        pick_kind(&mut form, &ctx, REDIS, ELASTIC);
+        assert!(
+            !form.profile.cfg.encrypt,
+            "a touched box stays as the user left it"
+        );
+    }
+
+    // the kind picked on a new profile must move the box, or SQL Server's default follows to Redis.
+    #[test]
+    fn switching_a_new_profile_to_redis_clears_tls_and_back_sets_it() {
+        let (mut form, ctx) = open(fresh(Kind::Mssql, ""));
+        let (_, shapes) = frame(&mut form, &ctx, []);
+        assert!(texts(&shapes).contains(&"Encrypt connection (TLS)"));
+        assert!(form.profile.cfg.encrypt);
+        pick_kind(&mut form, &ctx, MSSQL, REDIS);
+        assert!(!form.profile.cfg.encrypt);
+        pick_kind(&mut form, &ctx, REDIS, MSSQL);
+        assert!(form.profile.cfg.encrypt);
+    }
+
+    // a saved Redis profile with TLS on must not be switched off by the new-profile default.
+    #[test]
+    fn a_saved_redis_profile_keeps_its_tls() {
+        let mut profile = cache(1);
+        profile.cfg.encrypt = true;
+        let (form, _) = open(profile);
+        assert!(form.profile.cfg.encrypt);
     }
 
     // a kind missing from the selector cannot be picked at all; one switched without its port knocks
