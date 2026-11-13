@@ -1,6 +1,10 @@
 //! The profile form, the folders profiles are grouped in, and their colours.
 
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::Duration;
+
 use crate::conn::config::ConnConfig;
+use crate::conn::probe::test_connection;
 use crate::store::profiles::{Auth, Environment, Kind, Profile};
 use crate::ui::connect;
 use crate::ui::theme;
@@ -37,6 +41,28 @@ const API_KEY_AUTH: &str = "API key";
 
 /// The Redis choice of a password, with an optional ACL user.
 const PASSWORD_AUTH: &str = "Password";
+
+/// The colour of a test that connected.
+const POSITIVE: egui::Color32 = egui::Color32::from_rgb(0x4c, 0xaf, 0x50);
+
+/// How often a form with a running test looks for its answer.
+const TEST_POLL: Duration = Duration::from_millis(100);
+
+/// What the form tells while a test runs.
+const TESTING: &str = "Testing…";
+
+/// What a test says when the thread that ran it ended without an answer.
+const TEST_STOPPED: &str = "the test stopped without an answer";
+
+/// Where the connection test of a form stands.
+enum Test {
+    /// Nothing was tested since the form opened or a field changed.
+    Idle,
+    /// A connection is being tried on a thread of its own; dropping this drops its answer.
+    Running(Receiver<Result<String, String>>),
+    /// How the last test ended: the line it connected with, or the error.
+    Shown(Result<String, String>),
+}
 
 /// What the profile form answered.
 #[derive(Clone, PartialEq)]
@@ -77,6 +103,10 @@ pub struct ProfileForm {
     auth_picked: bool,
     /// Why the last Save was refused.
     error: Option<String>,
+    /// How the connection test stands.
+    test: Test,
+    /// The profile and typed password of a Test connection click the app has not taken yet.
+    test_wanted: Option<(Profile, Option<String>)>,
 }
 
 impl ProfileForm {
@@ -91,7 +121,41 @@ impl ProfileForm {
             api_key,
             auth_picked: false,
             error: None,
+            test: Test::Idle,
+            test_wanted: None,
         }
+    }
+
+    /// The profile and typed password of a Test connection click, once; the app answers with
+    /// [`Self::run_test`] or [`Self::fail_test`].
+    pub(super) fn take_test_request(&mut self) -> Option<(Profile, Option<String>)> {
+        self.test_wanted.take()
+    }
+
+    /// Tries `profile` with `password` on a thread of its own and shows the outcome under the buttons.
+    pub(super) fn run_test(&mut self, ctx: &egui::Context, profile: &Profile, password: String) {
+        let kind = profile.kind;
+        let mut cfg = profile.cfg.clone();
+        cfg.password = password;
+        let (sender, receiver) = mpsc::channel();
+        let ctx = ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("test-connection".to_owned())
+            .spawn(move || {
+                let outcome = test_connection(kind, &cfg);
+                // The form may be gone by now; then nobody wants the answer.
+                let _ = sender.send(outcome);
+                ctx.request_repaint();
+            });
+        self.test = match spawned {
+            Ok(_) => Test::Running(receiver),
+            Err(error) => Test::Shown(Err(error.to_string())),
+        };
+    }
+
+    /// Shows `message` as the outcome of a test that could not start.
+    pub(super) fn fail_test(&mut self, message: String) {
+        self.test = Test::Shown(Err(message));
     }
 
     /// Show the form as a modal window; `Some(action)` for Save or Cancel, `None` while it stays open.
@@ -108,6 +172,8 @@ impl ProfileForm {
     fn draw(&mut self, ui: &mut egui::Ui) -> Option<FormAction> {
         let editing = self.profile.id.is_some();
         let labels = FieldLabels::of(self.profile.kind);
+        self.poll_test();
+        let typed_before = self.fields();
         ui.heading(if editing {
             EDIT_CONNECTION
         } else {
@@ -252,34 +318,32 @@ impl ProfileForm {
                 ui.end_row();
             });
 
+        if self.fields() != typed_before {
+            self.test = Test::Idle;
+        }
+
         let mut answer = None;
         ui.horizontal(|ui| {
             if ui.button("Save").clicked() {
-                let typed = self.database.trim().to_owned();
-                self.profile.cfg.database = (!typed.is_empty()).then_some(typed);
-                if self.profile.kind == Kind::Mssql {
-                    self.profile.auth = Auth::Password;
-                }
-                if self.profile.auth == Auth::None {
-                    self.profile.cfg.user.clear();
-                    self.password.clear();
-                } else if self.is_api_key() {
-                    self.profile.cfg.user.clear();
-                }
-                self.error = validate(&self.profile).err();
-                if self.error.is_none() {
-                    let mut profile = self.profile.clone();
-                    let mut password = (!self.password.is_empty()).then(|| self.password.clone());
-                    if profile.kind == Kind::Elastic
-                        && let Some((host, user, secret)) = split_userinfo(&profile.cfg.host)
-                    {
-                        profile.cfg.host = host;
-                        profile.cfg.user = user;
-                        if let Some(secret) = secret {
-                            password = Some(secret);
-                        }
+                match self.prepared(true) {
+                    Ok((profile, password)) => {
+                        self.error = None;
+                        answer = Some(FormAction::Save { profile, password });
                     }
-                    answer = Some(FormAction::Save { profile, password });
+                    Err(error) => self.error = Some(error),
+                }
+            }
+            let running = matches!(self.test, Test::Running(_));
+            if ui
+                .add_enabled(!running, egui::Button::new("Test connection"))
+                .clicked()
+            {
+                match self.prepared(false) {
+                    Ok(request) => {
+                        self.test = Test::Idle;
+                        self.test_wanted = Some(request);
+                    }
+                    Err(error) => self.test = Test::Shown(Err(error)),
                 }
             }
             if ui.button("Cancel").clicked() {
@@ -287,11 +351,82 @@ impl ProfileForm {
             }
         });
 
+        match &self.test {
+            Test::Idle => {}
+            Test::Running(_) => {
+                ui.ctx().request_repaint_after(TEST_POLL);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(TESTING);
+                });
+            }
+            Test::Shown(Ok(line)) => {
+                ui.colored_label(POSITIVE, line);
+            }
+            Test::Shown(Err(error)) => {
+                let color = ui.visuals().error_fg_color;
+                ui.colored_label(color, error);
+            }
+        }
         if let Some(error) = &self.error {
             let color = ui.visuals().error_fg_color;
             ui.colored_label(color, error);
         }
         answer
+    }
+
+    /// Takes the answer of a running test if it came; a test whose thread ended without one failed.
+    fn poll_test(&mut self) {
+        let Test::Running(receiver) = &self.test else {
+            return;
+        };
+        match receiver.try_recv() {
+            Ok(outcome) => self.test = Test::Shown(outcome),
+            Err(TryRecvError::Disconnected) => {
+                self.test = Test::Shown(Err(TEST_STOPPED.to_owned()));
+            }
+            Err(TryRecvError::Empty) => {}
+        }
+    }
+
+    /// Everything a user can type or pick in the form, to tell whether a frame changed any of it.
+    fn fields(&self) -> (Profile, String, String, bool) {
+        (
+            self.profile.clone(),
+            self.password.clone(),
+            self.database.clone(),
+            self.api_key,
+        )
+    }
+
+    /// The profile and typed password the form stands for, after the fixes a saved profile gets
+    /// (the typed database, SQL Server's password login, no credentials on None, an Elasticsearch
+    /// address's userinfo); the first thing that stops it otherwise. A test needs no name.
+    fn prepared(&mut self, named: bool) -> Result<(Profile, Option<String>), String> {
+        let typed = self.database.trim().to_owned();
+        self.profile.cfg.database = (!typed.is_empty()).then_some(typed);
+        if self.profile.kind == Kind::Mssql {
+            self.profile.auth = Auth::Password;
+        }
+        if self.profile.auth == Auth::None {
+            self.profile.cfg.user.clear();
+            self.password.clear();
+        } else if self.is_api_key() {
+            self.profile.cfg.user.clear();
+        }
+        validate(&self.profile, named)?;
+        let mut profile = self.profile.clone();
+        let mut password = (!self.password.is_empty()).then(|| self.password.clone());
+        if profile.kind == Kind::Elastic
+            && let Some((host, user, secret)) = split_userinfo(&profile.cfg.host)
+        {
+            profile.cfg.host = host;
+            profile.cfg.user = user;
+            if let Some(secret) = secret {
+                password = Some(secret);
+            }
+        }
+        Ok((profile, password))
     }
 
     /// Whether this is an Elasticsearch profile on an API key: a password without a user.
@@ -468,9 +603,10 @@ fn split_userinfo(host: &str) -> Option<(String, String, Option<String>)> {
     ))
 }
 
-/// The first thing that stops this profile from being saved, `Ok` when nothing does.
-fn validate(profile: &Profile) -> Result<(), String> {
-    if profile.name.trim().is_empty() {
+/// The first thing that stops this profile from being saved, or from being tried when it needs no
+/// name (`named` false); `Ok` when nothing does.
+fn validate(profile: &Profile, named: bool) -> Result<(), String> {
+    if named && profile.name.trim().is_empty() {
         return Err("Enter a name for this connection.".into());
     }
     match profile.kind {

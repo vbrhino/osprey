@@ -540,3 +540,28 @@ fn index_details_work_on_a_read_only_profile() {
         .collect();
     assert_eq!(fields, ["customer.city", "name", "total"]);
 }
+
+// Test connection to a cluster shows its version and its cluster name.
+#[test]
+#[ignore]
+fn test_connection_shows_the_version_and_the_cluster() {
+    use osprey::conn::probe::test_connection;
+    use osprey::store::profiles::Kind;
+
+    if live_server().is_none() {
+        return;
+    }
+    let line = test_connection(
+        Kind::Elastic,
+        &ConnConfig {
+            host: std::env::var("ES_TEST_HOST").unwrap(),
+            port: std::env::var("ES_TEST_PORT").unwrap().parse().unwrap(),
+            user: "elastic".to_owned(),
+            password: std::env::var("ES_TEST_PASSWORD").unwrap(),
+            ..ConnConfig::default()
+        },
+    )
+    .expect("the test cluster answers");
+    assert!(line.starts_with("Connected: Elasticsearch "), "{line}");
+    assert!(line.contains(", cluster "), "{line}");
+}
