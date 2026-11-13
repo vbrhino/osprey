@@ -461,8 +461,8 @@ mod tests {
                 "require_field_match": false,
                 "fragment_size": 80,
                 "number_of_fragments": 1,
-                "pre_tags": ["\u{1}"],
-                "post_tags": ["\u{2}"],
+                "pre_tags": ["\u{E000}"],
+                "post_tags": ["\u{E001}"],
             })
         );
         query.search.clear();

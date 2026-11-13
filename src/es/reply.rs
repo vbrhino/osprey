@@ -6,20 +6,23 @@ use serde_json::{Map, Value};
 
 use crate::es::console::EsRequest;
 use crate::es::profile::{asks_profile, profile_set};
-use crate::model::result::{ColumnMeta, MATCH_START, MATCH_TYPE, ResultSet};
+use crate::model::result::{ColumnMeta, MATCH_END, MATCH_START, MATCH_TYPE, ResultSet};
 
 /// The JSON response to `req` as result sets: hits, one set per aggregation, `_cat` arrays,
 /// SQL / ES|QL columnar answers, else `path`,`value` leaves.
 pub fn shape(req: &EsRequest, body: &Value) -> Vec<ResultSet> {
-    let marks = req
-        .body
-        .as_deref()
-        .is_some_and(|text| text.contains("\\u0001") || text.contains(MATCH_START));
+    let marks = req.body.as_deref().is_some_and(asks_marks);
     let mut sets = shape_body(body, marks);
     if asks_profile(req) {
         sets.push(profile_set(body));
     }
     sets
+}
+
+/// Whether a request body names [`MATCH_START`], as the raw char or a `\uXXXX` escape of any hex case.
+fn asks_marks(body: &str) -> bool {
+    let escape = format!("\\u{:04x}", u32::from(MATCH_START));
+    body.contains(MATCH_START) || body.to_ascii_lowercase().contains(&escape)
 }
 
 /// The sets of a JSON response; `marks` when the request asked for highlights tagged with
@@ -428,7 +431,10 @@ fn write_value(out: &mut String, value: &Value) -> bool {
     match value {
         Value::Null => false,
         Value::String(text) => {
-            out.push_str(text);
+            out.extend(
+                text.chars()
+                    .filter(|ch| ![MATCH_START, MATCH_END].contains(ch)),
+            );
             true
         }
         other => {
@@ -502,9 +508,9 @@ mod tests {
         let sets = shaped(json!({"hits": {"hits": [
             {"_index": "orders", "_id": "1", "_source": {"note": "x"},
              "highlight": {
-                 "note": ["first line\nthen \u{1}paid\u{2} in \u{1}full\u{2}"],
-                 "note.keyword": ["\u{1}first line\u{2}"],
-                 "ref": ["\u{1}A\u{2}-\u{1}1\u{2}"]
+                 "note": ["first line\nthen \u{E000}paid\u{E001} in \u{E000}full\u{E001}"],
+                 "note.keyword": ["\u{E000}first line\u{E001}"],
+                 "ref": ["\u{E000}A\u{E001}-\u{E000}1\u{E001}"]
              }},
             {"_index": "orders", "_id": "2", "_source": {"note": "y"}}
         ]}}));
@@ -530,6 +536,16 @@ mod tests {
         );
     }
 
+    // Private-use characters in business data must not read as markers: a cell outside the match
+    // column shows without them.
+    #[test]
+    fn data_cells_drop_the_match_markers() {
+        let sets = shaped(json!({"hits": {"hits": [
+            {"_index": "orders", "_id": "1", "_source": {"note": "a\u{E000}b\u{E001}c"}}
+        ]}}));
+        assert_eq!(sets[0].cell(0, 3), Some("abc"));
+    }
+
     // Highlights a user asked for with their own tags carry no markers: no match column then.
     #[test]
     fn highlights_without_markers_add_no_match_column() {
@@ -548,7 +564,7 @@ mod tests {
             method: Method::Get,
             path: "/orders/_search".to_owned(),
             body: Some(
-                r#"{"highlight": {"pre_tags": ["\u0001"], "post_tags": ["\u0002"]}}"#.to_owned(),
+                r#"{"highlight": {"pre_tags": ["\uE000"], "post_tags": ["\uE001"]}}"#.to_owned(),
             ),
         };
         let sets = shape(

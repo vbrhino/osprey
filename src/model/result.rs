@@ -127,10 +127,10 @@ impl ResultSet {
     }
 }
 
-/// Opens a matched part of a `match` cell; a control character no data text carries.
-pub(crate) const MATCH_START: char = '\u{1}';
+/// Opens a matched part of a `match` cell; a private-use character, which ES keeps on keyword and text fields.
+pub(crate) const MATCH_START: char = '\u{E000}';
 /// Closes a matched part of a `match` cell.
-pub(crate) const MATCH_END: char = '\u{2}';
+pub(crate) const MATCH_END: char = '\u{E001}';
 /// The type name of a `match` column: lines of `field: fragment`, the matched parts between
 /// [`MATCH_START`] and [`MATCH_END`]. The grid draws the marks; every other reader gets them removed.
 pub(crate) const MATCH_TYPE: &str = "match";
