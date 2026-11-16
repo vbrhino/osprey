@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [Y-30]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -26,11 +26,11 @@ As a user writing SQL all day, I want to set the editor's font size, line number
 
 ## Acceptance criteria
 
-- [ ] kittest: line numbers on draws a gutter with 1..n aligned to the lines, also when lines wrap (number only on the first visual row); off draws none
-- [ ] kittest: wrap off makes a long line scroll horizontally; on wraps it at the editor width
-- [ ] test: Tab with width 2 inserts two spaces (and snippet Tab still expands a snippet first)
-- [ ] test: Big makes the editor font larger without changing the grid or tree text
-- [ ] settings round-trip and survive a restart; syntax colouring and bracket matching still work (existing editor tests pass)
+- [x] kittest: line numbers on draws a gutter with 1..n aligned to the lines, also when lines wrap (number only on the first visual row); off draws none
+- [x] kittest: wrap off makes a long line scroll horizontally; on wraps it at the editor width
+- [x] test: Tab with width 2 inserts two spaces (and snippet Tab still expands a snippet first)
+- [x] test: Big makes the editor font larger without changing the grid or tree text
+- [x] settings round-trip and survive a restart; syntax colouring and bracket matching still work (existing editor tests pass)
 
 ## Artifacts
 
@@ -50,3 +50,4 @@ As a user writing SQL all day, I want to set the editor's font size, line number
 - 2026-11-16 21:31 kanban-flow: implement on local
 - 2026-11-16 21:31 kanban-flow: implement on local
 - 2026-11-16 22:16 kanban-flow: facets accept after 1 round(s) on local; merged; functional review: overseer
+- 2026-11-16 22:20 overseer: functional accept — functional accept: editor font size, line numbers (gutter one number per buffer line, wrapped rows unnumbered), wrap on/off, tab width with snippet precedence; settings round-trip; 1718 unit green. → 6-done
