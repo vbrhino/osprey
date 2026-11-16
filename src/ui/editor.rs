@@ -99,6 +99,7 @@ fn built_in_snippets(kind: Kind) -> &'static [(&'static str, &'static str)] {
             ("del", "DELETE FROM $1\nWHERE $0"),
         ],
         Kind::Redis => &[("scan", "SCAN 0 MATCH $1 COUNT 100")],
+        Kind::Pulsar => &[("topics", "GET /admin/v2/persistent/$1/$2")],
         Kind::Elastic => &[(
             "search",
             "GET /$1/_search\n{\n  \"query\": {\n    \"match_all\": {}\n  }\n}",
@@ -305,7 +306,7 @@ impl Editor {
         self.explain = kind.caps().explain;
         self.hint = match kind {
             Kind::Mssql | Kind::Redis => HINT,
-            Kind::Elastic => ES_HINT,
+            Kind::Elastic | Kind::Pulsar => ES_HINT,
         };
     }
 
@@ -1096,7 +1097,7 @@ fn highlight(kind: Kind, text: &str) -> Vec<Span> {
     match kind {
         Kind::Mssql => sql_spans(text),
         Kind::Redis => redis_spans(text),
-        Kind::Elastic => console_spans(text),
+        Kind::Elastic | Kind::Pulsar => console_spans(text),
     }
 }
 

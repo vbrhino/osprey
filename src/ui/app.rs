@@ -19,6 +19,7 @@ use crate::model::export::ExportOptions;
 use crate::model::format::CellFormat;
 use crate::model::plan::parse_showplan;
 use crate::model::result::{CapacityError, ColumnMeta, ResultSet};
+use crate::pulsar::worker::PulsarHandle;
 use crate::sql::script_as::ScriptAs;
 use crate::store::ai::AiProvider;
 use crate::store::db::{Store, StoreError};
@@ -144,6 +145,8 @@ pub struct App {
     spawn_kv: Box<dyn FnMut() -> KvHandle>,
     /// Starts the Elasticsearch thread of an Elasticsearch connection the app opens, one per link.
     spawn_es: Box<dyn FnMut() -> EsHandle>,
+    /// Starts the Pulsar thread of a Pulsar connection the app opens, one per link.
+    spawn_pulsar: Box<dyn FnMut() -> PulsarHandle>,
     /// The AI thread: the commands it takes and the answers streaming back.
     ai: AiHandle,
     /// The editor tabs: each holds its own buffer, result sets, plans and pinned sets, and is
@@ -377,11 +380,21 @@ impl App {
         spawn_worker: Box<dyn FnMut() -> WorkerHandle>,
         spawn_kv: Box<dyn FnMut() -> KvHandle>,
         spawn_es: Box<dyn FnMut() -> EsHandle>,
+        spawn_pulsar: Box<dyn FnMut() -> PulsarHandle>,
         ai: AiHandle,
         store: Option<Store>,
         keychain: Keychain,
     ) -> Self {
-        Self::with_worker(spawn_worker, spawn_kv, spawn_es, ai, store, None, keychain)
+        Self::with_worker(
+            spawn_worker,
+            spawn_kv,
+            spawn_es,
+            spawn_pulsar,
+            ai,
+            store,
+            None,
+            keychain,
+        )
     }
 
     /// Installs the theme and starts the AI thread; every connection the app opens later gets its
@@ -397,6 +410,7 @@ impl App {
         let worker_ctx = ctx.clone();
         let kv_ctx = ctx.clone();
         let es_ctx = ctx.clone();
+        let pulsar_ctx = ctx.clone();
         let ai_ctx = ctx.clone();
         let mut app = Self::with_worker(
             Box::new(move || {
@@ -414,6 +428,12 @@ impl App {
             Box::new(move || {
                 crate::es::worker::spawn({
                     let ctx = es_ctx.clone();
+                    move || ctx.request_repaint()
+                })
+            }),
+            Box::new(move || {
+                crate::pulsar::worker::spawn({
+                    let ctx = pulsar_ctx.clone();
                     move || ctx.request_repaint()
                 })
             }),
@@ -436,6 +456,7 @@ impl App {
         spawn_worker: Box<dyn FnMut() -> WorkerHandle>,
         spawn_kv: Box<dyn FnMut() -> KvHandle>,
         spawn_es: Box<dyn FnMut() -> EsHandle>,
+        spawn_pulsar: Box<dyn FnMut() -> PulsarHandle>,
         ai: AiHandle,
         store: Option<Store>,
         store_error: Option<String>,
@@ -486,6 +507,7 @@ impl App {
             spawn_worker,
             spawn_kv,
             spawn_es,
+            spawn_pulsar,
             ai,
             tabs,
             store,

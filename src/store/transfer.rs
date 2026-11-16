@@ -394,6 +394,10 @@ fn entry_json(entry: &Entry) -> Value {
             "trust_cert": profile.cfg.trust_cert,
             "encrypt": profile.cfg.encrypt,
             "read_only": profile.cfg.read_only,
+            "tenant": profile.cfg.tenant.clone(),
+            "namespace": profile.cfg.namespace.clone(),
+            "issuer_url": profile.cfg.issuer_url.clone(),
+            "audience": profile.cfg.audience.clone(),
         },
         "ai_local_only": profile.ai_local_only,
         "color": color_text(profile.color),
@@ -409,6 +413,13 @@ fn parse_entry(value: &Value) -> Option<Entry> {
     let cfg = entry.get("cfg")?.as_object()?;
     let text = |map: &Map<String, Value>, key: &str| map.get(key)?.as_str().map(str::to_owned);
     let flag = |map: &Map<String, Value>, key: &str| map.get(key)?.as_bool();
+    let optional = |map: &Map<String, Value>, key: &str| -> Option<Option<String>> {
+        match map.get(key) {
+            // a file written before these fields existed simply leaves them out
+            None | Some(Value::Null) => Some(None),
+            Some(value) => Some(Some(value.as_str()?.to_owned())),
+        }
+    };
     let database = match cfg.get("database")? {
         Value::Null => None,
         Value::String(database) => Some(database.clone()),
@@ -443,6 +454,10 @@ fn parse_entry(value: &Value) -> Option<Entry> {
             encrypt: flag(cfg, "encrypt")?,
             read_only: flag(cfg, "read_only")?,
             auth: Auth::parse(&text(entry, "auth")?),
+            tenant: optional(cfg, "tenant")?,
+            namespace: optional(cfg, "namespace")?,
+            issuer_url: optional(cfg, "issuer_url")?,
+            audience: optional(cfg, "audience")?,
         },
         kind: Kind::parse(&text(entry, "kind")?)?,
         color,
@@ -507,6 +522,8 @@ mod tests {
                 encrypt: false,
                 read_only,
                 auth: Auth::Password,
+
+                ..ConnConfig::default()
             },
             kind: Kind::Mssql,
             color: Some([0x12, 0xab, 0xef]),
@@ -584,6 +601,8 @@ mod tests {
                 encrypt: true,
                 read_only: false,
                 auth: Auth::None,
+
+                ..ConnConfig::default()
             },
             kind: Kind::Redis,
             color: None,

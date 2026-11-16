@@ -23,6 +23,8 @@ pub(super) fn redis_profile(id: i64, read_only: bool, database: &str) -> Profile
             encrypt: false,
             read_only,
             auth: Auth::Password,
+
+            ..ConnConfig::default()
         },
         kind: Kind::Redis,
         color: None,

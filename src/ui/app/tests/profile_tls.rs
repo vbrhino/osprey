@@ -171,6 +171,8 @@ fn new_redis() -> Profile {
             encrypt: false,
             read_only: true,
             auth: Auth::None,
+
+            ..ConnConfig::default()
         },
         color: None,
     }

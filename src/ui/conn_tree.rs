@@ -521,6 +521,8 @@ mod tests {
                 encrypt: true,
                 read_only: true,
                 auth: Auth::Password,
+
+                ..ConnConfig::default()
             },
             kind: Kind::Mssql,
             color: None,

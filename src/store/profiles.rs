@@ -115,7 +115,8 @@ impl Store {
     pub fn profiles(&self) -> Result<Vec<Profile>, StoreError> {
         let mut statement = self.conn().prepare(
             "SELECT id, folder, name, environment, host, port, \"database\", \"user\", \
-             trust_cert, encrypt, read_only, ai_local_only, kind, color, auth FROM profiles",
+             trust_cert, encrypt, read_only, ai_local_only, kind, color, auth, \
+             tenant, \"namespace\", issuer_url, audience FROM profiles",
         )?;
         let mut profiles = statement
             .query_map([], row_to_profile)?
@@ -134,15 +135,18 @@ impl Store {
         self.conn().execute(
             "INSERT INTO profiles \
                  (id, folder, name, environment, host, port, \"database\", \"user\", \
-                  trust_cert, encrypt, read_only, ai_local_only, kind, color, auth) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                  trust_cert, encrypt, read_only, ai_local_only, kind, color, auth, \
+                  tenant, \"namespace\", issuer_url, audience) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
                  ON CONFLICT (id) DO UPDATE SET \
                  folder = excluded.folder, name = excluded.name, \
                  environment = excluded.environment, host = excluded.host, port = excluded.port, \
                  \"database\" = excluded.\"database\", \"user\" = excluded.\"user\", \
                  trust_cert = excluded.trust_cert, encrypt = excluded.encrypt, \
                  read_only = excluded.read_only, ai_local_only = excluded.ai_local_only, \
-                 kind = excluded.kind, color = excluded.color, auth = excluded.auth",
+                 kind = excluded.kind, color = excluded.color, auth = excluded.auth, \
+                 tenant = excluded.tenant, \"namespace\" = excluded.\"namespace\", \
+                 issuer_url = excluded.issuer_url, audience = excluded.audience",
             params![
                 profile.id,
                 profile.folder,
@@ -159,6 +163,10 @@ impl Store {
                 profile.kind.label(),
                 color_text(profile.color),
                 profile.cfg.auth.label(),
+                profile.cfg.tenant.as_deref(),
+                profile.cfg.namespace.as_deref(),
+                profile.cfg.issuer_url.as_deref(),
+                profile.cfg.audience.as_deref(),
             ],
         )?;
         Ok(profile
@@ -196,6 +204,10 @@ fn row_to_profile(row: &Row<'_>) -> rusqlite::Result<Profile> {
             encrypt: row.get(9)?,
             read_only: row.get(10)?,
             auth: Auth::parse(row.get_ref(14)?.as_str()?),
+            tenant: row.get(15)?,
+            namespace: row.get(16)?,
+            issuer_url: row.get(17)?,
+            audience: row.get(18)?,
         },
         kind,
         color: row
@@ -259,6 +271,8 @@ mod tests {
                 encrypt: true,
                 read_only: true,
                 auth: Auth::Password,
+
+                ..ConnConfig::default()
             },
             kind: Kind::Mssql,
             color: None,
@@ -341,6 +355,8 @@ mod tests {
                 encrypt: false,
                 read_only: false,
                 auth: Auth::None,
+
+                ..ConnConfig::default()
             },
             kind: Kind::Redis,
             color: Some([0x12, 0x34, 0x56]),
@@ -390,6 +406,8 @@ mod tests {
                 encrypt: false,
                 read_only: false,
                 auth: Auth::None,
+
+                ..ConnConfig::default()
             },
             kind: Kind::Redis,
             color: Some([0xff, 0x08, 0x00]),
@@ -410,6 +428,8 @@ mod tests {
                 encrypt: true,
                 read_only: true,
                 auth: Auth::Password,
+
+                ..ConnConfig::default()
             },
             kind: Kind::Mssql,
             color: None,

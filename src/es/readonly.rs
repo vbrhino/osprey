@@ -213,7 +213,7 @@ fn check_body(req: &EsRequest, path: &str, endpoint: &str) -> Result<(), Refused
 }
 
 /// `text` with every `%XX` replaced; None when an escape is not hex or the result is not UTF-8.
-fn percent_decode(text: &str) -> Option<String> {
+pub(crate) fn percent_decode(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
     let mut decoded = Vec::with_capacity(text.len());
     let mut at = 0;

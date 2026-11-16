@@ -646,7 +646,7 @@ fn ndjson_terminated(body: &str, content_type: &str) -> String {
 }
 
 /// The path with every non-ASCII byte as `%XX`, so a Cyrillic index name reaches the cluster as UTF-8.
-fn encode_non_ascii(path: &str) -> String {
+pub(crate) fn encode_non_ascii(path: &str) -> String {
     let mut out = String::with_capacity(path.len());
     for byte in path.bytes() {
         if byte.is_ascii() {

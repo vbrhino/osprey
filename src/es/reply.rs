@@ -177,7 +177,7 @@ fn source_leaves<'a>(hit: &'a Value, out: &mut Vec<(String, &'a Value)>) {
 }
 
 /// Every leaf of `value` below `prefix`: objects open a dotted path, arrays and empty objects are leaves.
-fn flatten<'a>(prefix: &str, value: &'a Value, out: &mut Vec<(String, &'a Value)>) {
+pub(crate) fn flatten<'a>(prefix: &str, value: &'a Value, out: &mut Vec<(String, &'a Value)>) {
     match value.as_object() {
         Some(fields) if !fields.is_empty() => {
             for (key, child) in fields {
@@ -361,7 +361,7 @@ fn object_rows(items: &[Value]) -> ResultSet {
 
 /// The JSON values seen in one column, which decide the Elasticsearch type name it gets.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum JsonKind {
+pub(crate) enum JsonKind {
     /// No value of this column has been seen, or every value of it was null.
     #[default]
     Empty,
@@ -379,7 +379,7 @@ enum JsonKind {
 
 impl JsonKind {
     /// The kind of this column once a value of kind `other` joins it.
-    fn merged(self, other: JsonKind) -> JsonKind {
+    pub(crate) fn merged(self, other: JsonKind) -> JsonKind {
         match (self, other) {
             (JsonKind::Empty, kind) | (kind, JsonKind::Empty) => kind,
             (JsonKind::Integer, JsonKind::Float) | (JsonKind::Float, JsonKind::Integer) => {
@@ -391,7 +391,7 @@ impl JsonKind {
     }
 
     /// The kind of one JSON value; null has no kind, it only leaves the cell empty.
-    fn of(value: &Value) -> JsonKind {
+    pub(crate) fn of(value: &Value) -> JsonKind {
         match value {
             Value::Null => JsonKind::Empty,
             Value::Bool(_) => JsonKind::Flag,
@@ -402,8 +402,8 @@ impl JsonKind {
         }
     }
 
-    /// The Elasticsearch type name of a column of this kind, what the grid sorts it as.
-    fn type_name(self) -> &'static str {
+    /// The server type name of a column of this kind, what the grid sorts it as.
+    pub(crate) fn type_name(self) -> &'static str {
         match self {
             JsonKind::Integer => "long",
             JsonKind::Float => "double",
@@ -414,7 +414,7 @@ impl JsonKind {
 }
 
 /// A column of the grid: its name and the Elasticsearch type its values were read as.
-fn meta(name: &str, type_name: &str) -> ColumnMeta {
+pub(crate) fn meta(name: &str, type_name: &str) -> ColumnMeta {
     ColumnMeta {
         name: name.to_owned(),
         type_name: type_name.to_owned(),
@@ -422,7 +422,7 @@ fn meta(name: &str, type_name: &str) -> ColumnMeta {
 }
 
 /// Appends one cell; NULL when the value is not there or is JSON null.
-fn push_cell(set: &mut ResultSet, value: Option<&Value>) {
+pub(crate) fn push_cell(set: &mut ResultSet, value: Option<&Value>) {
     let _ = set.push_cell(|out| value.is_some_and(|value| write_value(out, value)));
 }
 

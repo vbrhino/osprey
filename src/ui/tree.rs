@@ -71,6 +71,8 @@ pub enum Tree {
     Keys(KeyTree),
     /// The indices of an Elasticsearch cluster.
     Indices(IndexTree),
+    /// The tenants, namespaces and topics of a Pulsar broker, listed by the card that builds that tree.
+    Topics,
 }
 
 impl Tree {
@@ -80,6 +82,7 @@ impl Tree {
             TreeKind::Objects => Tree::Objects(Explorer::new()),
             TreeKind::Keys => Tree::Keys(KeyTree::new()),
             TreeKind::Indices => Tree::Indices(IndexTree::new()),
+            TreeKind::Topics => Tree::Topics,
         }
     }
 
@@ -89,6 +92,7 @@ impl Tree {
             Tree::Objects(tree) => tree.reset(),
             Tree::Keys(tree) => tree.reset(),
             Tree::Indices(tree) => tree.reset(),
+            Tree::Topics => {}
         }
     }
 
@@ -98,6 +102,7 @@ impl Tree {
             Tree::Objects(tree) => tree.apply(ev),
             Tree::Keys(tree) => tree.apply(ev),
             Tree::Indices(tree) => tree.apply(ev),
+            Tree::Topics => false,
         }
     }
 
@@ -118,6 +123,7 @@ impl Tree {
                 .map(TreeAsk::Objects)
                 .collect(),
             Tree::Keys(tree) => tree.show(ui).into_iter().map(TreeAsk::Keys).collect(),
+            Tree::Topics => Vec::new(),
             Tree::Indices(tree) => {
                 let mut asks: Vec<TreeAsk> = tree
                     .request()
@@ -175,6 +181,7 @@ mod tests {
                 Kind::Mssql => (true, false, false),
                 Kind::Redis => (false, true, false),
                 Kind::Elastic => (false, false, true),
+                Kind::Pulsar => (false, false, false),
             };
             assert_eq!(held, expected, "{kind:?}");
         }

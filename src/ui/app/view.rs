@@ -733,6 +733,7 @@ impl App {
         let running = link.session.is_running();
         let elastic = link.kind() == Kind::Elastic;
         let mssql = link.kind() == Kind::Mssql;
+        let pulsar = link.kind() == Kind::Pulsar;
         let several = self.links.len() > 1;
         if !read_only && !running && !elastic && !mssql && !several {
             return;
@@ -747,7 +748,11 @@ impl App {
             if elastic {
                 ui.checkbox(&mut self.profile_search, PROFILE);
             }
-            if read_only && let Some(link) = self.active_link_mut() {
+            // A Pulsar connection has no write override: its thread refuses every write, always.
+            if read_only
+                && !pulsar
+                && let Some(link) = self.active_link_mut()
+            {
                 ui.checkbox(&mut link.override_on, OVERRIDE);
             }
             if running && (ui.button(CANCEL).clicked() || escape_pressed(ui)) {

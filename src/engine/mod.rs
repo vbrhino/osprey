@@ -11,6 +11,8 @@ use crate::es::console::parse_console;
 use crate::es::readonly::check_read_only as check_es_request;
 use crate::kv::command::{is_comment, parse_line, words};
 use crate::kv::readonly::check_read_only as check_kv_command;
+use crate::pulsar::console::parse_console as parse_pulsar_console;
+use crate::pulsar::readonly::check as check_pulsar_request;
 use crate::sql::readonly::{Refused, check_read_only as check_sql_script};
 
 /// The channels to an engine's thread; dropping `commands` ends it, dropping `events` at its next event.
@@ -52,6 +54,8 @@ pub enum Kind {
     Redis,
     /// An Elasticsearch cluster.
     Elastic,
+    /// A Pulsar broker.
+    Pulsar,
 }
 
 /// The tree an engine browses its data in.
@@ -63,6 +67,8 @@ pub enum TreeKind {
     Keys,
     /// Indices and aliases with their fields.
     Indices,
+    /// Tenants, namespaces and topics.
+    Topics,
 }
 
 /// What an engine answers yes to: a cap that is off is a question the app never asks it.
@@ -86,7 +92,7 @@ pub struct Caps {
 
 impl Kind {
     /// Every kind this build knows.
-    pub const ALL: [Kind; 3] = [Kind::Mssql, Kind::Redis, Kind::Elastic];
+    pub const ALL: [Kind; 4] = [Kind::Mssql, Kind::Redis, Kind::Elastic, Kind::Pulsar];
 
     /// The label the kind is stored and shown under.
     pub fn label(self) -> &'static str {
@@ -94,6 +100,7 @@ impl Kind {
             Kind::Mssql => "mssql",
             Kind::Redis => "redis",
             Kind::Elastic => "elasticsearch",
+            Kind::Pulsar => "pulsar",
         }
     }
 
@@ -108,6 +115,7 @@ impl Kind {
             Kind::Mssql => "SQL Server",
             Kind::Redis => "Redis",
             Kind::Elastic => "Elasticsearch",
+            Kind::Pulsar => "Pulsar",
         }
     }
 
@@ -123,7 +131,7 @@ impl Kind {
                 catalog: true,
                 table_tabs: true,
             },
-            Kind::Redis | Kind::Elastic => Caps {
+            Kind::Redis | Kind::Elastic | Kind::Pulsar => Caps {
                 explain: false,
                 ai: false,
                 completion: false,
@@ -141,6 +149,7 @@ impl Kind {
             Kind::Mssql => TreeKind::Objects,
             Kind::Redis => TreeKind::Keys,
             Kind::Elastic => TreeKind::Indices,
+            Kind::Pulsar => TreeKind::Topics,
         }
     }
 
@@ -150,6 +159,7 @@ impl Kind {
             Kind::Mssql => 1433,
             Kind::Redis => 6379,
             Kind::Elastic => 9200,
+            Kind::Pulsar => 8080,
         }
     }
 
@@ -159,6 +169,7 @@ impl Kind {
             Kind::Mssql => check_sql_script(script),
             Kind::Redis => check_kv_script(script),
             Kind::Elastic => check_es_script(script),
+            Kind::Pulsar => check_pulsar_script(script),
         }
     }
 }
@@ -185,6 +196,15 @@ fn check_es_script(script: &str) -> Result<(), Refused> {
         .map_err(Refused)?
         .iter()
         .try_for_each(check_es_request)
+}
+
+/// Ok when every request of `script` is on the Pulsar read-only list; text that does not parse
+/// counts as a write, as the Pulsar thread would refuse to run it.
+fn check_pulsar_script(script: &str) -> Result<(), Refused> {
+    parse_pulsar_console(script)
+        .map_err(Refused)?
+        .iter()
+        .try_for_each(check_pulsar_request)
 }
 
 #[cfg(test)]
@@ -229,6 +249,7 @@ mod tests {
             ),
             (Kind::Redis, NONE),
             (Kind::Elastic, NONE),
+            (Kind::Pulsar, NONE),
         ];
         for (kind, expected) in table {
             assert_eq!(kind.caps(), expected, "{kind:?}");
@@ -245,7 +266,7 @@ mod tests {
         assert_eq!(Kind::parse("mysql"), None);
         assert_eq!(
             Kind::ALL.map(Kind::label),
-            ["mssql", "redis", "elasticsearch"],
+            ["mssql", "redis", "elasticsearch", "pulsar"],
             "the labels are the store's file format"
         );
     }
@@ -257,6 +278,7 @@ mod tests {
         assert_eq!(Kind::Mssql.default_port(), 1433);
         assert_eq!(Kind::Redis.default_port(), 6379);
         assert_eq!(Kind::Elastic.default_port(), 9200);
+        assert_eq!(Kind::Pulsar.default_port(), 8080);
     }
 
     // The run gate trusts this method to answer in the engine's own language: with two arms
@@ -277,6 +299,16 @@ mod tests {
         );
         assert!(Kind::Elastic.check_read_only("GET /orders/_search").is_ok());
         assert!(Kind::Elastic.check_read_only("DELETE /orders").is_err());
+        assert!(
+            Kind::Pulsar
+                .check_read_only("GET /admin/v2/tenants")
+                .is_ok()
+        );
+        assert!(
+            Kind::Pulsar
+                .check_read_only("DELETE /admin/v2/persistent/a/b/c")
+                .is_err()
+        );
     }
 
     // Every request of a console script is classified: a gate that kept the first request's verdict

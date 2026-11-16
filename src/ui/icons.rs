@@ -91,6 +91,8 @@ pub const FILE_SQL: &str = "\u{ED4E}";
 pub const STACK: &str = "\u{E466}";
 /// An Elasticsearch cluster.
 pub const BINOCULARS: &str = "\u{EA64}";
+/// A Pulsar broker: a topic broadcast to its subscribers.
+pub const BROADCAST: &str = "\u{E0F2}";
 
 /// The glyph a datasource of `kind` is drawn with, in the connection tree and in the tab bar.
 pub fn kind_icon(kind: Kind) -> &'static str {
@@ -98,6 +100,7 @@ pub fn kind_icon(kind: Kind) -> &'static str {
         Kind::Mssql => FILE_SQL,
         Kind::Redis => STACK,
         Kind::Elastic => BINOCULARS,
+        Kind::Pulsar => BROADCAST,
     }
 }
 
@@ -146,6 +149,7 @@ pub const ALL: &[&str] = &[
     FILE_SQL,
     STACK,
     BINOCULARS,
+    BROADCAST,
 ];
 
 #[cfg(test)]
@@ -153,10 +157,10 @@ mod tests {
     use super::*;
 
     // An icon const left out of `ALL` never has its codepoint checked against the fonts, so a wrong
-    // one ships as a box in the UI: `ALL` has to hold all 43 the card asks for.
+    // one ships as a box in the UI: `ALL` has to hold all 44 the card asks for.
     #[test]
     fn all_holds_every_icon_const() {
-        assert_eq!(ALL.len(), 43, "{ALL:?}");
+        assert_eq!(ALL.len(), 44, "{ALL:?}");
     }
 
     // A codepoint outside the Phosphor range draws a letter or a box where the icon belongs, and a
