@@ -775,6 +775,67 @@ mod tests {
         );
     }
 
+    // A broker or proxy answering with a redirect is not followed: the gate judged the path the user
+    // typed, and the target of a 3xx is a path nobody judged — it could be the subscription peek or a
+    // call of another API version. It reaches the user as the status it is.
+    #[test]
+    fn a_redirect_is_a_status_and_is_never_followed() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("free port");
+        let port = listener.local_addr().expect("address").port();
+        let (seen_tx, seen) = mpsc::channel();
+        std::thread::spawn(move || {
+            for _ in 0.. {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 4096];
+                while let Ok(read) = stream.read(&mut buffer) {
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buffer[..read]);
+                    if String::from_utf8_lossy(&request).contains("\r\n\r\n") {
+                        break;
+                    }
+                }
+                let _ = seen_tx.send(String::from_utf8_lossy(&request).into_owned());
+                let _ = stream.write_all(
+                    "HTTP/1.1 307 X\r\nLocation: /admin/v3/tenants\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .as_bytes(),
+                );
+            }
+        });
+        let worker = spawn(|| {});
+        worker
+            .commands
+            .send(PulsarCommand::Connect(PulsarConfig {
+                base_url: format!("http://127.0.0.1:{port}"),
+                ..PulsarConfig::default()
+            }))
+            .unwrap();
+        let events = events_until(&worker, |e| {
+            matches!(e, Event::ConnectFailed { .. } | Event::Connected { .. })
+        });
+
+        let message = match events.last() {
+            Some(Event::ConnectFailed { message }) => message,
+            other => panic!("a redirect is a failure, not a version: {other:?}"),
+        };
+        assert!(message.contains("307"), "{message}");
+        assert!(
+            seen.recv_timeout(ANSWER_WITHIN).is_ok(),
+            "the broker was asked once"
+        );
+        assert!(
+            matches!(
+                seen.recv_timeout(Duration::from_millis(300)),
+                Err(RecvTimeoutError::Timeout)
+            ),
+            "the redirect target was never fetched"
+        );
+    }
+
     // A host that takes the socket and answers nothing fails within its budget, naming the host: a
     // proxy that is up but stuck would else leave the profile spinning without a reason, and a
     // timeout that was dropped from the agent is invisible until the user closes the window.
