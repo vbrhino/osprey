@@ -543,10 +543,10 @@ fn profile(
             trust_cert: true,
             encrypt: true,
             read_only,
+            auth: Auth::Password,
         },
         kind: Kind::Mssql,
         color: None,
-        auth: Auth::Password,
     }
 }
 

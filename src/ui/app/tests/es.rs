@@ -17,10 +17,10 @@ pub(super) fn es_profile(id: i64, read_only: bool) -> Profile {
             trust_cert: false,
             encrypt: true,
             read_only,
+            auth: Auth::Password,
         },
         kind: Kind::Elastic,
         color: None,
-        auth: Auth::Password,
     }
 }
 
@@ -98,10 +98,8 @@ fn an_es_profile_without_auth_connects_without_touching_the_keychain() {
         .unwrap_or_else(PoisonError::into_inner)
         .push(3207);
     seed_password(3207, "stale");
-    let profile = Profile {
-        auth: Auth::None,
-        ..es_profile(3207, true)
-    };
+    let mut profile = es_profile(3207, true);
+    profile.cfg.auth = Auth::None;
     save_profile(&mut app, &profile);
     app.session_passwords.insert(3207, "typed".to_owned());
     app.connect(profile);

@@ -532,7 +532,7 @@ impl App {
     /// Every password `from` holds for a profile that signs in with one.
     fn collect(&self, from: SecretStore, profiles: &[Profile]) -> Result<Vec<Moving>, String> {
         let mut moving = Vec::new();
-        for profile in profiles.iter().filter(|p| p.auth != Auth::None) {
+        for profile in profiles.iter().filter(|p| p.cfg.auth != Auth::None) {
             let Some(id) = profile.id else { continue };
             let read = match from {
                 SecretStore::Os => (self.keychain.password)(id).map_err(|e| e.to_string()),

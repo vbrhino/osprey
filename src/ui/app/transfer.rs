@@ -159,7 +159,7 @@ impl App {
         };
         if let Some(password) = password {
             let from_vault = self.profiles.iter().any(|profile| {
-                profile.auth == Auth::Password
+                profile.cfg.auth != Auth::None
                     && profile.id.is_some_and(|id| {
                         ids.contains(&id) && !self.session_passwords.contains_key(&id)
                     })
@@ -196,7 +196,7 @@ impl App {
             let Some(id) = profile.id.filter(|id| ids.contains(id)) else {
                 continue;
             };
-            let secret = if password.is_some() && profile.auth == Auth::Password {
+            let secret = if password.is_some() && profile.cfg.auth != Auth::None {
                 let found = self.export_password(id);
                 if found.is_none() {
                     without.push(profile.name.clone());

@@ -348,7 +348,10 @@ fn saving_a_profile_without_auth_forgets_its_password() {
 
     app.save(
         Profile {
-            auth: Auth::None,
+            cfg: ConnConfig {
+                auth: Auth::None,
+                ..stored.cfg
+            },
             ..stored
         },
         None,
@@ -373,7 +376,10 @@ fn saving_a_profile_without_auth_ignores_a_broken_keychain() {
 
     app.save(
         Profile {
-            auth: Auth::None,
+            cfg: ConnConfig {
+                auth: Auth::None,
+                ..stored.cfg
+            },
             ..stored
         },
         None,
@@ -420,6 +426,52 @@ fn a_connect_failure_closes_its_link_and_is_shown_in_the_status_line() {
     assert!(
         !status_says(&mut app, "tcp connect failed"),
         "asking again retires the failure of the attempt before it"
+    );
+}
+
+// A domain account locks after a few wrong passwords, so nothing may hand the same login to the
+// server again on its own: the frames and the health polls that follow a refused login open no
+// second connection, whatever the authentication is.
+#[test]
+fn a_refused_login_opens_no_connection_and_is_never_retried() {
+    let (mut app, workers) = app_on_test_workers();
+    let mut domain = profile(Some(706), "clients", "domain", Environment::Test, true);
+    domain.cfg.user = r"ACME\ada".into();
+    domain.cfg.auth = Auth::Windows;
+    seed_password(706, "the-domain-password");
+    save_profile(&mut app, &domain);
+
+    app.apply_tree_action(TreeAction::Connect(706));
+    let (sent, events) = workers.last().expect("the worker of the attempt");
+    assert!(
+        matches!(
+            sent.recv_timeout(Duration::from_secs(1)),
+            Ok(Command::Connect(_))
+        ),
+        "the attempt is one Connect"
+    );
+    events
+        .send(Event::ConnectFailed {
+            message: "Login failed for user 'ACME\\ada'.".to_owned(),
+        })
+        .unwrap();
+    app.drain_events();
+    assert!(
+        app.links.is_empty(),
+        "the refused attempt leaves no connection to poll"
+    );
+
+    app.poll_health(0.0);
+    app.poll_health(61.0);
+    app.poll_health(1_000.0);
+    assert_eq!(
+        sent.try_iter().count(),
+        0,
+        "nothing is asked of the connection that was refused"
+    );
+    assert!(
+        workers.last().is_none(),
+        "the app opened a connection of its own after the refusal"
     );
 }
 

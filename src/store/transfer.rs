@@ -319,7 +319,7 @@ pub(crate) fn apply(
             }
         };
         let password = match password {
-            _ if profile.auth == Auth::None => PasswordChange::Erase,
+            _ if profile.cfg.auth == Auth::None => PasswordChange::Erase,
             Some(password) => PasswordChange::Write(password),
             None if keeps => PasswordChange::Keep,
             None => PasswordChange::Erase,
@@ -352,7 +352,7 @@ fn same_name<'a>(saved: &'a [Profile], profile: &Profile) -> Option<&'a Profile>
 /// Whether `new` reaches the server of `old` as the same user, so its password still applies.
 fn same_server(old: &Profile, new: &Profile) -> bool {
     old.kind == new.kind
-        && old.auth == new.auth
+        && old.cfg.auth == new.cfg.auth
         && old.cfg.host == new.cfg.host
         && old.cfg.port == new.cfg.port
         && old.cfg.user == new.cfg.user
@@ -397,7 +397,7 @@ fn entry_json(entry: &Entry) -> Value {
         },
         "ai_local_only": profile.ai_local_only,
         "color": color_text(profile.color),
-        "auth": profile.auth.label(),
+        "auth": profile.cfg.auth.label(),
         "confirm_writes": confirm_writes,
     })
 }
@@ -442,10 +442,10 @@ fn parse_entry(value: &Value) -> Option<Entry> {
             trust_cert: flag(cfg, "trust_cert")?,
             encrypt: flag(cfg, "encrypt")?,
             read_only: flag(cfg, "read_only")?,
+            auth: Auth::parse(&text(entry, "auth")?),
         },
         kind: Kind::parse(&text(entry, "kind")?)?,
         color,
-        auth: Auth::parse(&text(entry, "auth")?),
     };
     Some(Entry {
         profile,
@@ -506,10 +506,10 @@ mod tests {
                 trust_cert: true,
                 encrypt: false,
                 read_only,
+                auth: Auth::Password,
             },
             kind: Kind::Mssql,
             color: Some([0x12, 0xab, 0xef]),
-            auth: Auth::Password,
         }
     }
 
@@ -583,10 +583,10 @@ mod tests {
                 trust_cert: false,
                 encrypt: true,
                 read_only: false,
+                auth: Auth::None,
             },
             kind: Kind::Redis,
             color: None,
-            auth: Auth::None,
             ..profile("cache", "", false)
         };
         save(&source, &redis, &[]);
@@ -609,6 +609,25 @@ mod tests {
             target.confirm_writes(orders.id, "archive").expect("read"),
             Some(false)
         );
+    }
+
+    // A Windows profile whose file spells its authentication as anything else comes back as a SQL
+    // login, which on the other machine locks the domain account.
+    #[test]
+    fn a_windows_profile_keeps_its_authentication_through_a_file() {
+        let source = Store::open_in_memory().expect("store");
+        let mut windows = profile("domain", "example.test", true);
+        windows.cfg.user = r"ACME\ada".into();
+        windows.cfg.auth = Auth::Windows;
+        save(&source, &windows, &[]);
+
+        let target = Store::open_in_memory().expect("store");
+        import(&target, &file_of(&source, None), Choice::KeepBoth);
+
+        let imported = without_ids(&target);
+        assert_eq!(imported.len(), 1);
+        assert_eq!(imported[0].cfg.auth, Auth::Windows);
+        assert_eq!(imported[0].cfg.user, r"ACME\ada");
     }
 
     // A password in the plain file, or a seal any password opens, hands every server to whoever
@@ -810,5 +829,26 @@ mod tests {
 
         let added = import(&same, &file, Choice::KeepBoth);
         assert!(matches!(added[0].password, PasswordChange::Erase));
+    }
+
+    // A replaced profile that reaches the same host and user under another authentication gets a
+    // different secret: the SQL login's password is not the domain account's.
+    #[test]
+    fn replacing_a_profile_with_a_windows_one_drops_the_stored_password() {
+        let source = Store::open_in_memory().expect("store");
+        let mut windows = profile("orders", "example.test", true);
+        windows.cfg.user = r"ACME\ada".into();
+        windows.cfg.auth = Auth::Windows;
+        save(&source, &windows, &[]);
+        let file = file_of(&source, None);
+
+        let target = Store::open_in_memory().expect("store");
+        let mut sql_login = profile("orders", "example.test", true);
+        sql_login.cfg.user = r"ACME\ada".into();
+        save(&target, &sql_login, &[]);
+
+        let applied = import(&target, &file, Choice::Replace);
+        assert_eq!(applied.len(), 1);
+        assert!(matches!(applied[0].password, PasswordChange::Erase));
     }
 }

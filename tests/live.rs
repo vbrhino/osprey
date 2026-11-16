@@ -4,7 +4,7 @@
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -4851,4 +4851,71 @@ fn test_connection_shows_the_version_or_the_login_error() {
     };
     let error = test_connection(Kind::Mssql, &wrong).expect_err("a wrong password is refused");
     assert!(error.contains("Login failed"), "{error}");
+}
+
+/// A proxy to the live server that counts the connections it carries; returns its port.
+fn counting_proxy(counted: Arc<AtomicUsize>) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = live_server();
+    listener.set_nonblocking(true).unwrap();
+    std::thread::spawn(move || {
+        loop {
+            match listener.accept() {
+                Ok((client, _)) => {
+                    counted.fetch_add(1, Ordering::Relaxed);
+                    client.set_nonblocking(false).unwrap();
+                    let upstream = TcpStream::connect((server.host.as_str(), server.port)).unwrap();
+                    pipe(client.try_clone().unwrap(), upstream.try_clone().unwrap());
+                    pipe(upstream, client);
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("the proxy stopped accepting: {error}"),
+            }
+        }
+    });
+    port
+}
+
+// A domain account locks after a few wrong passwords, so a refused Windows login is offered once and
+// never again without a click; the container has no domain, so its own login error is the answer.
+#[test]
+#[ignore]
+fn a_windows_login_is_offered_once_and_the_server_refuses_it() {
+    use osprey::store::profiles::Auth;
+
+    let counted = Arc::new(AtomicUsize::new(0));
+    let port = counting_proxy(Arc::clone(&counted));
+    let worker = spawn(|| ());
+    worker
+        .commands
+        .send(Command::Connect(ConnConfig {
+            host: "127.0.0.1".to_owned(),
+            port,
+            user: r"OSPREY\nobody".to_owned(),
+            password: "not-a-domain-password".to_owned(),
+            auth: Auth::Windows,
+            ..live_server()
+        }))
+        .unwrap();
+
+    let event = worker.events.recv_timeout(QUERY_WITHIN).unwrap();
+    let Event::ConnectFailed { message } = &event else {
+        panic!("a domain login has no account on this server: {event:?}");
+    };
+    assert!(message.contains("Login failed"), "{message}");
+    assert!(
+        !message.contains("not-a-domain-password"),
+        "the password reached the error: {message}"
+    );
+    assert!(
+        matches!(
+            worker.events.recv_timeout(SILENCE),
+            Err(RecvTimeoutError::Timeout)
+        ),
+        "the worker answered twice for one login"
+    );
+    assert_eq!(counted.load(Ordering::Relaxed), 1, "one login attempt");
 }

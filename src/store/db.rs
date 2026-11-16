@@ -604,7 +604,7 @@ mod tests {
 
         let profiles = store.profiles().expect("profiles");
         assert_eq!(profiles.len(), 1);
-        assert_eq!(profiles[0].auth, Auth::Password);
+        assert_eq!(profiles[0].cfg.auth, Auth::Password);
     }
 
     // A column added only to the fresh-file script, or a NOT NULL kind the older rows cannot get,

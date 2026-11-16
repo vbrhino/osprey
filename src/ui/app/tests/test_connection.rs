@@ -1,5 +1,6 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::AtomicUsize;
 
 use egui_kittest::kittest::Queryable;
 
@@ -132,10 +133,67 @@ fn redis_on(stub: &Stub, id: i64, auth: Auth) -> Profile {
             trust_cert: false,
             encrypt: false,
             read_only: true,
+            auth,
         },
         kind: Kind::Redis,
         color: None,
-        auth,
+    }
+}
+
+/// A server that accepts a connection and hangs up at once, counting the connections it accepted:
+/// every login it is offered fails, whatever the driver sends it.
+struct Refusing {
+    port: u16,
+    accepted: Arc<AtomicUsize>,
+    _keep: std::thread::JoinHandle<()>,
+}
+
+impl Refusing {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("loopback port");
+        let port = listener.local_addr().expect("address").port();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&accepted);
+        let keep = std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                counted.fetch_add(1, Ordering::Relaxed);
+                drop(stream);
+            }
+        });
+        Self {
+            port,
+            accepted,
+            _keep: keep,
+        }
+    }
+
+    /// How many connections the server accepted.
+    fn accepted(&self) -> usize {
+        self.accepted.load(Ordering::Relaxed)
+    }
+}
+
+/// A saved SQL Server profile that logs in as the domain account `ACME\ada` on `server`'s port.
+fn windows_on(server: &Refusing, id: i64) -> Profile {
+    Profile {
+        id: Some(id),
+        folder: String::new(),
+        name: "domain".to_owned(),
+        environment: Environment::Test,
+        ai_local_only: false,
+        cfg: ConnConfig {
+            host: "127.0.0.1".to_owned(),
+            port: server.port,
+            database: None,
+            user: r"ACME\ada".to_owned(),
+            password: String::new(),
+            trust_cert: true,
+            encrypt: false,
+            read_only: true,
+            auth: Auth::Windows,
+        },
+        kind: Kind::Mssql,
+        color: None,
     }
 }
 
@@ -453,4 +511,23 @@ fn the_button_is_off_while_a_test_runs() {
 
     assert!(shows_in_time(&mut harness, "Connected:"));
     assert_eq!(count(&stub, "PING"), 1, "{:?}", stub.received());
+}
+
+// A domain account locks after a few wrong passwords: the form's Test connection dials once per
+// click, however many frames follow the refusal.
+#[test]
+fn a_refused_windows_test_dials_once() {
+    let server = Refusing::start();
+    seed_password(8313, "the-domain-password");
+    let mut harness = editing(windows_on(&server, 8313));
+
+    harness.get_by_label("Test connection").click();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while server.accepted() == 0 && Instant::now() < deadline {
+        harness.run_steps(1);
+    }
+    assert_eq!(server.accepted(), 1, "the click dialled once");
+    harness.run_steps(30);
+    assert_eq!(server.accepted(), 1, "and never again");
 }
