@@ -350,6 +350,63 @@ impl Rows {
     }
 }
 
+/// One header row a frame laid out: the label of its row, where the frame laid it out, and whether
+/// it is the header of a database or of a schema under one.
+struct StickyHeader {
+    label: egui::WidgetText,
+    rect: egui::Rect,
+    database: bool,
+}
+
+impl StickyHeader {
+    /// The header as a level of a [`StickyPath`].
+    fn level(&self) -> StickyLevel {
+        StickyLevel {
+            label: self.label.clone(),
+            rect: self.rect,
+        }
+    }
+
+    /// The database header this header sits in: the database header laid out above it and nearest
+    /// to it. A header response only comes back once its children are drawn, so the tree records a
+    /// database after its schemas, not before them.
+    fn enclosing<'a>(&self, headers: &'a [StickyHeader]) -> Option<&'a StickyHeader> {
+        if self.database {
+            return None;
+        }
+        headers
+            .iter()
+            .filter(|outer| outer.database && outer.rect.max.y <= self.rect.min.y)
+            .max_by(|a, b| a.rect.max.y.total_cmp(&b.rect.max.y))
+    }
+}
+
+/// One level of a pinned path: the label of the header row it stands for, and where the tree laid
+/// that row out.
+#[derive(Clone)]
+pub struct StickyLevel {
+    /// The label of the header row, its glyph in the colour of its kind.
+    pub label: egui::WidgetText,
+    /// Where the header row was laid out, in the coordinates of the panel it is drawn in.
+    pub rect: egui::Rect,
+}
+
+/// The path of one header row a frame laid out, from the database down to that row: what the panel
+/// pins at its top while the row itself has scrolled out of view.
+pub struct StickyPath {
+    /// The levels of the path, outermost first: the database, then the schema.
+    pub levels: Vec<StickyLevel>,
+}
+
+impl StickyPath {
+    /// Where the frame laid out the deepest header of the path.
+    pub fn rect(&self) -> egui::Rect {
+        self.levels
+            .last()
+            .map_or(egui::Rect::NOTHING, |level| level.rect)
+    }
+}
+
 /// The object tree: the objects of a database from one query per database, its columns and the
 /// rest loaded on first expand, all kept until [`Explorer::reset`].
 pub struct Explorer {
@@ -363,6 +420,9 @@ pub struct Explorer {
     /// Which kinds each schema's own chip row lights, by database and schema; a schema not in it
     /// lights [`FILTERED_KINDS`]. Kept for the session, never written to the store.
     schema_kinds: HashMap<(String, String), KindChips>,
+    /// The header rows laid out by the frame being drawn, in the order the frame laid them out.
+    /// Emptied by [`Explorer::show`] and paired into paths by [`Explorer::take_sticky_paths`].
+    headers: Vec<StickyHeader>,
 }
 
 /// What one frame of the tree reads from the app, and where the actions it sets off collect.
@@ -392,7 +452,26 @@ impl Explorer {
             next_id: 0,
             filter: String::new(),
             schema_kinds: HashMap::new(),
+            headers: Vec::new(),
         }
+    }
+
+    /// The header paths laid out since this was last taken: one per header row the tree laid out,
+    /// each holding the levels from a database down to that row. A tree that draws no frame has no
+    /// headers to give.
+    pub fn take_sticky_paths(&mut self) -> Vec<StickyPath> {
+        let headers = std::mem::take(&mut self.headers);
+        headers
+            .iter()
+            .map(|header| StickyPath {
+                levels: header
+                    .enclosing(&headers)
+                    .map(StickyHeader::level)
+                    .into_iter()
+                    .chain([header.level()])
+                    .collect(),
+            })
+            .collect()
     }
 
     /// The `Explore` for `node` when it is neither loaded nor on its way; a node that failed is
@@ -458,6 +537,8 @@ impl Explorer {
     /// whose name misses the filter are left out; the path to them stays.
     pub fn show(&mut self, ui: &mut egui::Ui, ctx: &mut TreeCtx<'_>) -> Vec<ExplorerAction> {
         let mut actions = Vec::new();
+        // Every frame lays its own headers out: last frame's rects are somewhere else by now.
+        self.headers.clear();
         let mut frame = Frame {
             current_db: ctx.current_db,
             favorites: ctx.favorites,
@@ -612,7 +693,7 @@ impl Explorer {
         let contents = Node::Contents {
             database: database.name.clone(),
         };
-        let response = egui::CollapsingHeader::new(label)
+        let response = egui::CollapsingHeader::new(label.clone())
             .id_salt(("contents", name))
             .show(ui, |ui| {
                 if frame.view == TreeView::Grouped {
@@ -647,6 +728,11 @@ impl Explorer {
             view_menu(ui, frame);
         });
         self.retry_toggled(response.header_response.changed(), &contents, frame);
+        self.headers.push(StickyHeader {
+            label,
+            rect: response.header_response.rect,
+            database: true,
+        });
     }
 
     /// The starred tables of a database, above its schemas.
@@ -763,6 +849,7 @@ impl Explorer {
     ) {
         let id = ui.make_persistent_id(("schema", database, schema.name.as_str()));
         let label = self.schema_label(ui, schema, mark);
+        let pinned = label.clone();
         let chips = frame.view == TreeView::Filtered;
 
         if !self.filter.is_empty() {
@@ -772,6 +859,11 @@ impl Explorer {
             row.context_menu(|ui| schema_menu(ui, database, &schema.name, mark, frame));
             ui.indent(id, |ui| {
                 self.show_schema_objects(ui, database, schema, contents, frame)
+            });
+            self.headers.push(StickyHeader {
+                label: pinned,
+                rect: row.rect,
+                database: false,
             });
             return;
         }
@@ -789,6 +881,11 @@ impl Explorer {
             header.body(|ui| self.show_schema_objects(ui, database, schema, contents, frame));
         row.response
             .container_context_menu(|ui| schema_menu(ui, database, &schema.name, mark, frame));
+        self.headers.push(StickyHeader {
+            label: pinned,
+            rect: row.response.rect,
+            database: false,
+        });
     }
 
     /// The label of a schema row: its name, the number of objects the filter keeps beside it, and
@@ -1126,7 +1223,7 @@ fn tree_row_height(ui: &egui::Ui) -> f32 {
 
 /// The height of one row that is a collapsing header or a horizontal strip: it is at least as tall
 /// as a button.
-fn branch_row_height(ui: &egui::Ui) -> f32 {
+pub(crate) fn branch_row_height(ui: &egui::Ui) -> f32 {
     ui.text_style_height(&egui::TextStyle::Body)
         .max(ui.spacing().interact_size.y)
         + ui.spacing().item_spacing.y
