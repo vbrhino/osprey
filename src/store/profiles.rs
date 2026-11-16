@@ -64,6 +64,8 @@ pub enum Auth {
     /// A user and a password, the password kept in the credential store.
     #[default]
     Password,
+    /// NTLM as DOMAIN\user, SQL Server only.
+    Windows,
 }
 
 impl Auth {
@@ -72,6 +74,7 @@ impl Auth {
         match self {
             Auth::None => "none",
             Auth::Password => "password",
+            Auth::Windows => "windows",
         }
     }
 
@@ -79,6 +82,7 @@ impl Auth {
     pub fn parse(label: &str) -> Self {
         match label {
             "none" => Auth::None,
+            "windows" => Auth::Windows,
             _ => Auth::Password,
         }
     }
@@ -104,8 +108,6 @@ pub struct Profile {
     pub kind: Kind,
     /// Pill colour of the profile, None for the colour of its environment.
     pub color: Option<[u8; 3]>,
-    /// Whether the profile has a password at all.
-    pub auth: Auth,
 }
 
 impl Store {
@@ -156,7 +158,7 @@ impl Store {
                 profile.ai_local_only,
                 profile.kind.label(),
                 color_text(profile.color),
-                profile.auth.label(),
+                profile.cfg.auth.label(),
             ],
         )?;
         Ok(profile
@@ -193,13 +195,13 @@ fn row_to_profile(row: &Row<'_>) -> rusqlite::Result<Profile> {
             trust_cert: row.get(8)?,
             encrypt: row.get(9)?,
             read_only: row.get(10)?,
+            auth: Auth::parse(row.get_ref(14)?.as_str()?),
         },
         kind,
         color: row
             .get::<_, Option<String>>(13)?
             .as_deref()
             .and_then(parse_color),
-        auth: Auth::parse(row.get_ref(14)?.as_str()?),
     })
 }
 
@@ -256,10 +258,10 @@ mod tests {
                 trust_cert: false,
                 encrypt: true,
                 read_only: true,
+                auth: Auth::Password,
             },
             kind: Kind::Mssql,
             color: None,
-            auth: Auth::Password,
         }
     }
 
@@ -338,10 +340,10 @@ mod tests {
                 trust_cert: true,
                 encrypt: false,
                 read_only: false,
+                auth: Auth::None,
             },
             kind: Kind::Redis,
             color: Some([0x12, 0x34, 0x56]),
-            auth: Auth::None,
         };
         assert_eq!(store.save_profile(&edited).expect("update"), first);
 
@@ -387,10 +389,10 @@ mod tests {
                 trust_cert: true,
                 encrypt: false,
                 read_only: false,
+                auth: Auth::None,
             },
             kind: Kind::Redis,
             color: Some([0xff, 0x08, 0x00]),
-            auth: Auth::None,
         };
         let without_database = Profile {
             id: None,
@@ -407,10 +409,10 @@ mod tests {
                 trust_cert: false,
                 encrypt: true,
                 read_only: true,
+                auth: Auth::Password,
             },
             kind: Kind::Mssql,
             color: None,
-            auth: Auth::Password,
         };
 
         let first = store.save_profile(&with_database).expect("save");
@@ -613,6 +615,6 @@ mod tests {
             .expect("raw update");
 
         let profiles = store.profiles().expect("profiles");
-        assert_eq!(profiles[0].auth, Auth::Password);
+        assert_eq!(profiles[0].cfg.auth, Auth::Password);
     }
 }

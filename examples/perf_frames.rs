@@ -540,11 +540,11 @@ fn fake_app(profiles: usize) -> Result<(Harness<'static, App>, Fakes), Box<dyn E
                 host: "example.test".to_owned(),
                 port: 14999,
                 user: "sa".to_owned(),
+                auth: Auth::Password,
                 ..ConnConfig::default()
             },
             kind: Kind::Mssql,
             color: None,
-            auth: Auth::Password,
         })?;
     }
     let fakes = Fakes::default();

@@ -176,7 +176,7 @@ impl App {
     fn open_connection(&mut self, profile: Profile) -> bool {
         let profile_id = profile.id.unwrap_or(NO_PROFILE);
         let password = match profile.id {
-            _ if profile.auth == Auth::None => String::new(),
+            _ if profile.cfg.auth == Auth::None => String::new(),
             Some(id) if self.session_passwords.contains_key(&id) => {
                 self.session_passwords[&id].clone()
             }
@@ -199,7 +199,7 @@ impl App {
             None => String::new(),
         };
         let mut cfg = profile.cfg.clone();
-        if profile.auth == Auth::None {
+        if profile.cfg.auth == Auth::None {
             cfg.user.clear();
         }
         cfg.password = password;
@@ -451,7 +451,7 @@ impl App {
         let keychain = match (password, self.store_error.is_none()) {
             // No password at all: a stored one is stale; a store that cannot be reached holds
             // none worth reporting.
-            _ if profile.auth == Auth::None => {
+            _ if profile.cfg.auth == Auth::None => {
                 self.session_passwords.remove(&id);
                 if self.store_error.is_none() {
                     let _ = self.erase_password(id);
@@ -586,7 +586,7 @@ impl App {
     /// a saved profile, and with no credentials on None the credential store is not asked at all.
     fn start_test(&mut self, ctx: &egui::Context, profile: &Profile, typed: Option<String>) {
         let password = match (typed, profile.id) {
-            _ if profile.auth == Auth::None => Ok(String::new()),
+            _ if profile.cfg.auth == Auth::None => Ok(String::new()),
             (Some(typed), _) => Ok(typed),
             (None, None) => Ok(String::new()),
             (None, Some(id)) => self.stored_password(id),
@@ -697,9 +697,9 @@ fn new_profile(folder: String) -> Profile {
             trust_cert: true,
             encrypt: true,
             read_only: true,
+            auth: Auth::Password,
         },
         kind: Kind::Mssql,
         color: None,
-        auth: Auth::Password,
     }
 }

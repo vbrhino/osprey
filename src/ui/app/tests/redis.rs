@@ -22,10 +22,10 @@ pub(super) fn redis_profile(id: i64, read_only: bool, database: &str) -> Profile
             trust_cert: false,
             encrypt: false,
             read_only,
+            auth: Auth::Password,
         },
         kind: Kind::Redis,
         color: None,
-        auth: Auth::Password,
     }
 }
 
@@ -169,7 +169,10 @@ fn a_redis_profile_without_auth_connects_without_a_user_or_the_keychain() {
         .unwrap_or_else(PoisonError::into_inner)
         .push(3301);
     let mut profile = Profile {
-        auth: Auth::None,
+        cfg: ConnConfig {
+            auth: Auth::None,
+            ..redis_profile(3301, true, "0").cfg
+        },
         ..redis_profile(3301, true, "0")
     };
     profile.cfg.user = "sa".to_owned();

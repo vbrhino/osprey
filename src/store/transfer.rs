@@ -319,7 +319,7 @@ pub(crate) fn apply(
             }
         };
         let password = match password {
-            _ if profile.auth == Auth::None => PasswordChange::Erase,
+            _ if profile.cfg.auth == Auth::None => PasswordChange::Erase,
             Some(password) => PasswordChange::Write(password),
             None if keeps => PasswordChange::Keep,
             None => PasswordChange::Erase,
@@ -352,7 +352,7 @@ fn same_name<'a>(saved: &'a [Profile], profile: &Profile) -> Option<&'a Profile>
 /// Whether `new` reaches the server of `old` as the same user, so its password still applies.
 fn same_server(old: &Profile, new: &Profile) -> bool {
     old.kind == new.kind
-        && old.auth == new.auth
+        && old.cfg.auth == new.cfg.auth
         && old.cfg.host == new.cfg.host
         && old.cfg.port == new.cfg.port
         && old.cfg.user == new.cfg.user
@@ -397,7 +397,7 @@ fn entry_json(entry: &Entry) -> Value {
         },
         "ai_local_only": profile.ai_local_only,
         "color": color_text(profile.color),
-        "auth": profile.auth.label(),
+        "auth": profile.cfg.auth.label(),
         "confirm_writes": confirm_writes,
     })
 }
@@ -442,10 +442,10 @@ fn parse_entry(value: &Value) -> Option<Entry> {
             trust_cert: flag(cfg, "trust_cert")?,
             encrypt: flag(cfg, "encrypt")?,
             read_only: flag(cfg, "read_only")?,
+            auth: Auth::parse(&text(entry, "auth")?),
         },
         kind: Kind::parse(&text(entry, "kind")?)?,
         color,
-        auth: Auth::parse(&text(entry, "auth")?),
     };
     Some(Entry {
         profile,
@@ -506,10 +506,10 @@ mod tests {
                 trust_cert: true,
                 encrypt: false,
                 read_only,
+                auth: Auth::Password,
             },
             kind: Kind::Mssql,
             color: Some([0x12, 0xab, 0xef]),
-            auth: Auth::Password,
         }
     }
 
@@ -583,10 +583,10 @@ mod tests {
                 trust_cert: false,
                 encrypt: true,
                 read_only: false,
+                auth: Auth::None,
             },
             kind: Kind::Redis,
             color: None,
-            auth: Auth::None,
             ..profile("cache", "", false)
         };
         save(&source, &redis, &[]);

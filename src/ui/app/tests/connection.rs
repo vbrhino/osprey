@@ -348,7 +348,10 @@ fn saving_a_profile_without_auth_forgets_its_password() {
 
     app.save(
         Profile {
-            auth: Auth::None,
+            cfg: ConnConfig {
+                auth: Auth::None,
+                ..stored.cfg
+            },
             ..stored
         },
         None,
@@ -373,7 +376,10 @@ fn saving_a_profile_without_auth_ignores_a_broken_keychain() {
 
     app.save(
         Profile {
-            auth: Auth::None,
+            cfg: ConnConfig {
+                auth: Auth::None,
+                ..stored.cfg
+            },
             ..stored
         },
         None,

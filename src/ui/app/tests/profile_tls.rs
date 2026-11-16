@@ -170,8 +170,8 @@ fn new_redis() -> Profile {
             trust_cert: false,
             encrypt: false,
             read_only: true,
+            auth: Auth::None,
         },
         color: None,
-        auth: Auth::None,
     }
 }

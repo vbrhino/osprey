@@ -2,7 +2,9 @@
 
 use tiberius::{AuthMethod, Config, EncryptionLevel};
 
-/// Everything needed to reach one SQL Server with a SQL login.
+use crate::store::profiles::Auth;
+
+/// Everything needed to reach one SQL Server, with a SQL login or with Windows (NTLM) credentials.
 /// `Debug` is hand-written: a derived one would print the password.
 #[derive(Clone, PartialEq, Default)]
 pub struct ConnConfig {
@@ -22,6 +24,8 @@ pub struct ConnConfig {
     pub encrypt: bool,
     /// Refuse anything that would change data; enforced on the DB thread.
     pub read_only: bool,
+    /// How the login authenticates: `Password` = SQL login, `Windows` = NTLM.
+    pub auth: Auth,
 }
 
 impl std::fmt::Debug for ConnConfig {
@@ -38,6 +42,7 @@ impl std::fmt::Debug for ConnConfig {
             .field("trust_cert", &self.trust_cert)
             .field("encrypt", &self.encrypt)
             .field("read_only", &self.read_only)
+            .field("auth", &self.auth)
             .finish()
     }
 }
@@ -52,7 +57,8 @@ pub struct DbKey {
 }
 
 impl ConnConfig {
-    /// Built with tiberius::Config setters (never via an ADO string: no quoting pitfalls). SQL login only.
+    /// Built with tiberius::Config setters (never via an ADO string: no quoting pitfalls). A Windows
+    /// user is passed as typed (`DOMAIN\user`); tiberius splits the domain off it.
     pub fn to_tiberius(&self) -> Config {
         let mut config = Config::new();
         // A query runs until it ends or the user cancels it: the driver's own deadline would leave
@@ -63,7 +69,10 @@ impl ConnConfig {
         if let Some(database) = &self.database {
             config.database(database);
         }
-        config.authentication(AuthMethod::sql_server(&self.user, &self.password));
+        config.authentication(match self.auth {
+            Auth::Windows => AuthMethod::windows(&self.user, &self.password),
+            Auth::None | Auth::Password => AuthMethod::sql_server(&self.user, &self.password),
+        });
         if self.trust_cert {
             config.trust_cert();
         }
@@ -86,7 +95,8 @@ impl ConnConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::ConnConfig;
+    use super::{Auth, ConnConfig};
+    use tiberius::AuthMethod;
 
     fn fixture() -> ConnConfig {
         ConnConfig {
@@ -98,6 +108,7 @@ mod tests {
             trust_cert: true,
             encrypt: true,
             read_only: false,
+            auth: Auth::Password,
         }
     }
 
@@ -173,6 +184,25 @@ mod tests {
         assert_eq!(fixture().to_tiberius().get_command_timeout(), None);
     }
 
+    // A Windows profile that still gets `AuthMethod::sql_server` is told the login does not exist,
+    // and a domain left glued to the user name is a login name no domain account has.
+    #[test]
+    fn to_tiberius_logs_in_with_ntlm_for_a_windows_profile() {
+        let cfg = ConnConfig {
+            user: r"ACME\ada".into(),
+            auth: Auth::Windows,
+            ..fixture()
+        };
+        let debug = tiberius_debug(&cfg);
+        assert!(
+            debug.contains(&format!(
+                "auth: {:?}",
+                AuthMethod::windows(r"ACME\ada", "pw")
+            )),
+            "{debug}"
+        );
+    }
+
     // A hand-written Debug can drop a field, print the password, or list fields in the wrong
     // order; the exact string pins the whole shape at once.
     #[test]
@@ -183,7 +213,7 @@ mod tests {
         };
         assert_eq!(
             format!("{cfg:?}"),
-            r#"ConnConfig { host: "db.internal", port: 14330, database: Some("WideWorldImporters"), user: "app", password: "***", trust_cert: true, encrypt: true, read_only: true }"#
+            r#"ConnConfig { host: "db.internal", port: 14330, database: Some("WideWorldImporters"), user: "app", password: "***", trust_cert: true, encrypt: true, read_only: true, auth: Password }"#
         );
     }
 

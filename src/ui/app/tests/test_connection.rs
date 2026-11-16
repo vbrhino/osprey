@@ -132,10 +132,10 @@ fn redis_on(stub: &Stub, id: i64, auth: Auth) -> Profile {
             trust_cert: false,
             encrypt: false,
             read_only: true,
+            auth,
         },
         kind: Kind::Redis,
         color: None,
-        auth,
     }
 }
 

@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use osprey::store::profiles::{Auth, Environment, Kind, Profile};
+use osprey::store::profiles::{Environment, Kind, Profile};
 
 use crate::support::{Uat, mssql_server};
 
@@ -23,7 +23,6 @@ fn demo_profile(name: &str, environment: Environment, read_only: bool) -> Option
         cfg,
         kind: Kind::Mssql,
         color: None,
-        auth: Auth::Password,
     })
 }
 

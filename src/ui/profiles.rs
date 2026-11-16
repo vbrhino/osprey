@@ -33,6 +33,15 @@ const LAST_DATABASE_INDEX: u8 = 15;
 /// The authentication choice that sends no credentials.
 const NO_AUTH: &str = "None";
 
+/// The SQL Server choice of a login the server knows itself.
+const SQL_SERVER_AUTH: &str = "SQL Server login";
+
+/// The SQL Server choice of NTLM with a domain account.
+const WINDOWS_AUTH: &str = "Windows (NTLM)";
+
+/// What the user field of a Windows (NTLM) profile says it wants.
+const WINDOWS_USER_HINT: &str = r"DOMAIN\user";
+
 /// The Elasticsearch choice of a user and a password.
 const BASIC_AUTH: &str = "Basic (user + password)";
 
@@ -222,6 +231,10 @@ impl ProfileForm {
                 if self.profile.kind != previous {
                     self.profile.cfg.port =
                         switched_port(self.profile.cfg.port, previous, self.profile.kind);
+                    // NTLM is a SQL Server login only, and SQL Server always has one.
+                    if self.profile.kind == Kind::Mssql || self.profile.cfg.auth == Auth::Windows {
+                        self.profile.cfg.auth = Auth::Password;
+                    }
                     self.follow_default_encrypt();
                 }
                 ui.end_row();
@@ -267,19 +280,19 @@ impl ProfileForm {
                 );
                 ui.end_row();
 
-                if self.profile.kind != Kind::Mssql {
-                    ui.label("Authentication");
-                    self.draw_auth_choice(ui);
-                    ui.end_row();
-                }
+                ui.label("Authentication");
+                self.draw_auth_choice(ui);
+                ui.end_row();
 
-                if self.profile.auth == Auth::Password || self.profile.kind == Kind::Mssql {
+                if self.profile.cfg.auth != Auth::None {
                     if !self.is_api_key() {
                         ui.label(labels.user);
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.profile.cfg.user)
-                                .desired_width(FIELD_WIDTH),
-                        );
+                        let mut user = egui::TextEdit::singleline(&mut self.profile.cfg.user)
+                            .desired_width(FIELD_WIDTH);
+                        if self.profile.cfg.auth == Auth::Windows {
+                            user = user.hint_text(WINDOWS_USER_HINT);
+                        }
+                        ui.add(user);
                         ui.end_row();
                     }
 
@@ -423,15 +436,12 @@ impl ProfileForm {
     }
 
     /// The profile and typed password the form stands for, after the fixes a saved profile gets
-    /// (the typed database, SQL Server's password login, no credentials on None, an Elasticsearch
-    /// address's userinfo); the first thing that stops it otherwise. A test needs no name.
+    /// (the typed database, no credentials on None, an Elasticsearch address's userinfo); the first
+    /// thing that stops it otherwise. A test needs no name.
     fn prepared(&mut self, named: bool) -> Result<(Profile, Option<String>), String> {
         let typed = self.database.trim().to_owned();
         self.profile.cfg.database = (!typed.is_empty()).then_some(typed);
-        if self.profile.kind == Kind::Mssql {
-            self.profile.auth = Auth::Password;
-        }
-        if self.profile.auth == Auth::None {
+        if self.profile.cfg.auth == Auth::None {
             self.profile.cfg.user.clear();
             self.password.clear();
         } else if self.is_api_key() {
@@ -454,7 +464,9 @@ impl ProfileForm {
 
     /// Whether this is an Elasticsearch profile on an API key: a password without a user.
     fn is_api_key(&self) -> bool {
-        self.profile.kind == Kind::Elastic && self.profile.auth == Auth::Password && self.api_key
+        self.profile.kind == Kind::Elastic
+            && self.profile.cfg.auth == Auth::Password
+            && self.api_key
     }
 
     /// A new Elasticsearch or Redis form whose host was typed as a bare `http(s)://` address starts
@@ -467,7 +479,7 @@ impl ProfileForm {
         if !(host.starts_with("http://") || host.starts_with("https://")) {
             return;
         }
-        self.profile.auth = if split_userinfo(&host).is_some() {
+        self.profile.cfg.auth = if split_userinfo(&host).is_some() {
             Auth::Password
         } else {
             Auth::None
@@ -481,31 +493,36 @@ impl ProfileForm {
         }
     }
 
-    /// The authentication choice of an Elasticsearch or Redis profile; picking None drops the
-    /// user and password the form held.
+    /// The authentication choice of the profile's kind; picking None drops the user and password the
+    /// form held. Windows (NTLM) is a SQL Server choice, the API key an Elasticsearch one.
     fn draw_auth_choice(&mut self, ui: &mut egui::Ui) {
-        let elastic = self.profile.kind == Kind::Elastic;
-        let selected = match (self.profile.auth, elastic, self.api_key) {
-            (Auth::None, _, _) => NO_AUTH,
-            (Auth::Password, true, true) => API_KEY_AUTH,
-            (Auth::Password, true, false) => BASIC_AUTH,
-            (Auth::Password, false, _) => PASSWORD_AUTH,
+        let selected = match (self.profile.cfg.auth, self.is_api_key()) {
+            (Auth::None, _) => NO_AUTH,
+            (Auth::Windows, _) => WINDOWS_AUTH,
+            (Auth::Password, true) => API_KEY_AUTH,
+            (Auth::Password, false) => match self.profile.kind {
+                Kind::Mssql => SQL_SERVER_AUTH,
+                Kind::Elastic => BASIC_AUTH,
+                Kind::Redis => PASSWORD_AUTH,
+            },
+        };
+        let choices: &[&str] = match self.profile.kind {
+            Kind::Mssql => &[SQL_SERVER_AUTH, WINDOWS_AUTH],
+            Kind::Elastic => &[NO_AUTH, BASIC_AUTH, API_KEY_AUTH],
+            Kind::Redis => &[NO_AUTH, PASSWORD_AUTH],
         };
         egui::ComboBox::from_id_salt("profile-auth")
             .selected_text(selected)
             .show_ui(ui, |ui| {
-                if ui.selectable_label(selected == NO_AUTH, NO_AUTH).clicked() {
-                    self.profile.auth = Auth::None;
-                    self.auth_picked = true;
-                }
-                let choices: &[&str] = if elastic {
-                    &[BASIC_AUTH, API_KEY_AUTH]
-                } else {
-                    &[PASSWORD_AUTH]
-                };
                 for choice in choices {
                     if ui.selectable_label(selected == *choice, *choice).clicked() {
-                        self.profile.auth = Auth::Password;
+                        self.profile.cfg.auth = if *choice == WINDOWS_AUTH {
+                            Auth::Windows
+                        } else if *choice == NO_AUTH {
+                            Auth::None
+                        } else {
+                            Auth::Password
+                        };
                         self.api_key = *choice == API_KEY_AUTH;
                         self.auth_picked = true;
                     }
@@ -734,10 +751,10 @@ mod tests {
                 trust_cert: true,
                 encrypt: true,
                 read_only: true,
+                auth: Auth::Password,
             },
             kind: Kind::Mssql,
             color: None,
-            auth: Auth::Password,
         }
     }
 
@@ -1364,7 +1381,6 @@ mod tests {
             Some(FormAction::Save {
                 profile: Profile {
                     color: Some([0x12, 0x34, 0x56]),
-                    auth: Auth::Password,
                     ..stored
                 },
                 password: None,
@@ -1497,7 +1513,7 @@ mod tests {
         let Some(FormAction::Save { profile, password }) = press(&mut form, &ctx, "Save") else {
             panic!("a profile without credentials saves");
         };
-        assert_eq!(profile.auth, Auth::None);
+        assert_eq!(profile.cfg.auth, Auth::None);
         assert_eq!(profile.cfg.user, "");
         assert_eq!(password, None, "the typed password is dropped");
     }
@@ -1513,7 +1529,7 @@ mod tests {
         ] {
             let (mut form, ctx) = open(new_search());
             type_host(&mut form, &ctx, typed);
-            assert_eq!(form.profile.auth, auth, "{typed}");
+            assert_eq!(form.profile.cfg.auth, auth, "{typed}");
         }
     }
 
@@ -1523,13 +1539,13 @@ mod tests {
     fn a_bare_url_leaves_a_saved_profile_and_a_picked_choice_alone() {
         let (mut form, ctx) = open(search());
         type_host(&mut form, &ctx, "http://example.test:9200");
-        assert_eq!(form.profile.auth, Auth::Password, "a saved profile");
+        assert_eq!(form.profile.cfg.auth, Auth::Password, "a saved profile");
 
         let (mut form, ctx) = open(new_search());
         pick_kind(&mut form, &ctx, "Basic (user + password)", "None");
         pick_kind(&mut form, &ctx, "None", "Basic (user + password)");
         type_host(&mut form, &ctx, "http://example.test:9200");
-        assert_eq!(form.profile.auth, Auth::Password, "a picked choice");
+        assert_eq!(form.profile.cfg.auth, Auth::Password, "a picked choice");
     }
 
     // An API key sent with a user is sent as basic authentication and refused: the user field goes,
@@ -1547,7 +1563,7 @@ mod tests {
         let Some(FormAction::Save { profile, password }) = press(&mut form, &ctx, "Save") else {
             panic!("an API key profile saves");
         };
-        assert_eq!(profile.auth, Auth::Password);
+        assert_eq!(profile.cfg.auth, Auth::Password);
         assert_eq!(profile.cfg.user, "");
         assert_eq!(password.as_deref(), Some("secret"));
     }
@@ -1566,20 +1582,59 @@ mod tests {
         assert!(!drawn.contains(&"User"), "the user field is hidden");
     }
 
-    // SQL Server authentication is out of scope: a None it cannot offer would save a login
-    // without a password.
+    // A form that can only offer a SQL login cannot reach a server whose access runs on the domain
+    // account; picking Windows has to save it and say what the user field wants.
     #[test]
-    fn a_sql_server_form_has_no_authentication_choice_and_saves_a_password() {
-        let (mut form, ctx) = open(Profile {
-            auth: Auth::None,
-            ..saved(1, "example")
-        });
+    fn a_sql_server_form_offers_windows_and_saves_it() {
+        let (mut form, ctx) = open(saved(1, "example"));
 
         let (_, shapes) = frame(&mut form, &ctx, []);
-        assert!(!texts(&shapes).contains(&"Authentication"));
+        assert!(
+            texts(&shapes).contains(&"SQL Server login"),
+            "the choice reads SQL Server login"
+        );
+
+        pick_kind(&mut form, &ctx, "SQL Server login", "Windows (NTLM)");
+
+        let (_, shapes) = frame(&mut form, &ctx, []);
+        let drawn = texts(&shapes);
+        assert!(
+            drawn.contains(&r"DOMAIN\user"),
+            "the user field hints DOMAIN\\user"
+        );
+        assert!(
+            drawn.contains(&"Password"),
+            "Windows keeps the password field"
+        );
         let Some(FormAction::Save { profile, .. }) = press(&mut form, &ctx, "Save") else {
-            panic!("a SQL Server profile saves");
+            panic!("a Windows profile saves");
         };
-        assert_eq!(profile.auth, Auth::Password);
+        assert_eq!(profile.cfg.auth, Auth::Windows);
+    }
+
+    // NTLM is a SQL Server login: offered for Redis or Elasticsearch it saves a profile whose
+    // server cannot answer it.
+    #[test]
+    fn redis_and_elasticsearch_forms_do_not_offer_windows() {
+        for profile in [cache(2), search()] {
+            let (mut form, ctx) = open(profile);
+            let (_, shapes) = frame(&mut form, &ctx, []);
+            assert!(!texts(&shapes).contains(&"Windows (NTLM)"));
+        }
+    }
+
+    // A kind switched away from SQL Server keeps a Windows login its server cannot answer, and one
+    // switched to it lands on a login the server knows.
+    #[test]
+    fn switching_kind_moves_the_authentication_with_it() {
+        let (mut form, ctx) = open(saved(1, "example"));
+        pick_kind(&mut form, &ctx, "SQL Server login", "Windows (NTLM)");
+        pick_kind(&mut form, &ctx, "SQL Server", "Redis");
+        assert_eq!(form.profile.cfg.auth, Auth::Password);
+
+        let (mut form, ctx) = open(cache(3));
+        pick_kind(&mut form, &ctx, "Password", "None");
+        pick_kind(&mut form, &ctx, "Redis", "SQL Server");
+        assert_eq!(form.profile.cfg.auth, Auth::Password);
     }
 }

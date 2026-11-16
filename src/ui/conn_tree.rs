@@ -404,10 +404,10 @@ mod tests {
                 trust_cert: true,
                 encrypt: true,
                 read_only: true,
+                auth: Auth::Password,
             },
             kind: Kind::Mssql,
             color: None,
-            auth: Auth::Password,
         }
     }
 

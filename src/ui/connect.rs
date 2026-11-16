@@ -31,6 +31,7 @@ mod tests {
             trust_cert: true,
             encrypt: true,
             read_only: true,
+            ..ConnConfig::default()
         }
     }
 

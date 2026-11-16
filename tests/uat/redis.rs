@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use osprey::store::profiles::{Auth, Environment, Kind, Profile};
+use osprey::store::profiles::{Environment, Kind, Profile};
 
 use crate::support::{Uat, redis_server};
 
@@ -22,7 +22,6 @@ fn cache_profile(name: &str, read_only: bool) -> Option<Profile> {
         cfg,
         kind: Kind::Redis,
         color: None,
-        auth: Auth::Password,
     })
 }
 
