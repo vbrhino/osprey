@@ -6,6 +6,7 @@ use egui::RichText;
 
 use crate::db::protocol::Command;
 use crate::engine::Kind;
+use crate::model::format::{DateFormat, NullDisplay, NumberFormat};
 use crate::store::profiles::{Environment, Profile};
 use crate::store::settings::{Preferences, TextSize, TreeView};
 use crate::ui::conn_tree;
@@ -195,6 +196,18 @@ pub(super) const RECENT: &str = "Recent";
 /// The submenu of the size of the app's text.
 pub(super) const TEXT_SIZE: &str = "Text size";
 
+/// The submenu of how the grid draws a cell.
+pub(super) const GRID: &str = "Grid";
+
+/// The `Grid` submenu of how a number is spelled.
+pub(super) const NUMBERS: &str = "Numbers";
+
+/// The `Grid` submenu of how a date is spelled.
+pub(super) const DATES: &str = "Dates";
+
+/// The `Grid` submenu of what a NULL cell shows.
+pub(super) const NULL: &str = "NULL";
+
 /// The menu entry that opens the Settings window.
 pub(super) const ALL_SETTINGS: &str = "All settings…";
 
@@ -320,6 +333,12 @@ impl App {
     /// column count than the set on hand are sampled again: the slot can hold the sample of a set
     /// that is no longer there.
     pub(super) fn ensure_widths(&mut self, slot: ResultsTab, char_width: f32) {
+        let formats = self.preferences.cell_format();
+        if formats != self.width_formats {
+            // another format draws every cell wider or narrower: the sample of the old one is gone
+            self.width_formats = formats;
+            self.widths.iter_mut().for_each(Vec::clear);
+        }
         let index = slot_index(self.tabs.active(), slot);
         let slots = slot_count(self.tabs.active());
         self.widths.resize(slots, Vec::new());
@@ -336,6 +355,7 @@ impl App {
             char_width,
             MIN_SAMPLED_WIDTH,
             MAX_SAMPLED_WIDTH,
+            formats,
         );
     }
 
@@ -365,6 +385,7 @@ impl App {
             ui.menu_button(PREFERENCES, |ui| {
                 self.show_tree_preferences(ui);
                 self.show_text_size(ui);
+                self.show_grid_preferences(ui);
                 ui.separator();
                 if ui.button(ALL_SETTINGS).clicked() {
                     ui.close();
@@ -420,6 +441,47 @@ impl App {
                     ui.close();
                 }
             }
+        });
+    }
+    /// The `Grid` submenu: how a number, a date and a NULL are drawn, each marked with the choice
+    /// the grid draws now. Every choice applies to every open result at once and is saved; the rows
+    /// on screen are drawn again, the query is never run again.
+    fn show_grid_preferences(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button(GRID, |ui| {
+            let mut preferences = self.preferences;
+            ui.menu_button(NUMBERS, |ui| {
+                for format in NumberFormat::ALL {
+                    if ui
+                        .radio_value(&mut preferences.numbers, format, format.entry())
+                        .clicked()
+                    {
+                        self.save_preferences(preferences);
+                        ui.close();
+                    }
+                }
+            });
+            ui.menu_button(DATES, |ui| {
+                for format in DateFormat::ALL {
+                    if ui
+                        .radio_value(&mut preferences.dates, format, format.entry())
+                        .clicked()
+                    {
+                        self.save_preferences(preferences);
+                        ui.close();
+                    }
+                }
+            });
+            ui.menu_button(NULL, |ui| {
+                for shown in NullDisplay::ALL {
+                    if ui
+                        .radio_value(&mut preferences.null, shown, shown.entry())
+                        .clicked()
+                    {
+                        self.save_preferences(preferences);
+                        ui.close();
+                    }
+                }
+            });
         });
     }
     /// Draws every object tree in the app in `view` and saves the choice: it is one setting for the
@@ -1077,6 +1139,7 @@ impl App {
                 } else {
                     &[]
                 },
+                formats: self.preferences.cell_format(),
             },
         );
         self.cell[index] = cell;

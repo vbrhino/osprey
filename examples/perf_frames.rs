@@ -30,6 +30,7 @@ use osprey::db::worker::WorkerHandle;
 use osprey::es::worker::EsHandle;
 use osprey::kv::protocol::KvCommand;
 use osprey::kv::worker::KvHandle;
+use osprey::model::format::CellFormat;
 use osprey::model::result::{ColumnMeta, ResultSet};
 use osprey::store::db::Store;
 use osprey::store::profiles::{Auth, Environment, Kind, Profile};
@@ -317,7 +318,14 @@ fn grid_wide_scroll(
     frames: usize,
 ) -> Result<Vec<Duration>, Box<dyn Error>> {
     let rs = wide_set(rows, columns)?;
-    let mut widths = column_widths(&rs, SAMPLE_ROWS, CHAR_WIDTH, MIN_WIDTH, MAX_WIDTH);
+    let mut widths = column_widths(
+        &rs,
+        SAMPLE_ROWS,
+        CHAR_WIDTH,
+        MIN_WIDTH,
+        MAX_WIDTH,
+        CellFormat::default(),
+    );
     let view = GridView::default();
     let mut harness = Harness::builder().with_size(WINDOW).build_ui_state(
         |ui, scrolling: &mut bool| {
@@ -352,7 +360,14 @@ fn grid_wide_hscroll(
     frames: usize,
 ) -> Result<Vec<Duration>, Box<dyn Error>> {
     let rs = wide_set(rows, columns)?;
-    let mut widths = column_widths(&rs, SAMPLE_ROWS, CHAR_WIDTH, MIN_WIDTH, MAX_WIDTH);
+    let mut widths = column_widths(
+        &rs,
+        SAMPLE_ROWS,
+        CHAR_WIDTH,
+        MIN_WIDTH,
+        MAX_WIDTH,
+        CellFormat::default(),
+    );
     let view = GridView::default();
     let mut harness = Harness::builder().with_size(WINDOW).build_ui_state(
         |ui, scrolling: &mut bool| {
@@ -398,7 +413,14 @@ fn grid_big_cells(
             true
         })?;
     }
-    let mut widths = column_widths(&rs, SAMPLE_ROWS, CHAR_WIDTH, MIN_WIDTH, MAX_WIDTH);
+    let mut widths = column_widths(
+        &rs,
+        SAMPLE_ROWS,
+        CHAR_WIDTH,
+        MIN_WIDTH,
+        MAX_WIDTH,
+        CellFormat::default(),
+    );
     let view = GridView::default();
     let mut harness = Harness::builder().with_size(WINDOW).build_ui(|ui| {
         show_grid(ui, &rs, &mut widths, None, &view);

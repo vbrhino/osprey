@@ -8,6 +8,7 @@ use std::io::{self, Write};
 use std::ops::Range;
 
 use crate::db::catalog::quote_ident;
+use crate::model::format::{CellFormat, ColumnType};
 use crate::model::result::{ResultSet, without_marks};
 use crate::model::sort::{ValueKind, value_kind};
 
@@ -110,11 +111,26 @@ pub fn export_with(
     let rows = source_rows(rs, order, rows);
     match format {
         Format::Csv => write_csv(rs, rows, options, out),
-        Format::Tsv => write_tsv(rs, rows, options, out),
+        Format::Tsv => write_tsv(rs, rows, options, CellFormat::default(), out),
         Format::Json => write_json(rs, rows, options.typed, out),
         Format::Markdown => write_markdown(rs, rows, out),
         Format::Insert => write_insert(rs, rows, table, options.typed, out),
     }
+}
+
+/// The TSV of display rows `rows` (all when None) of `rs` in the order `order` gives, every cell in
+/// `formats`' display form: what the grid's plain copy hands over. A file is written by [`export`],
+/// which keeps the canonical text the DB thread wrote.
+pub fn copy_tsv(
+    rs: &ResultSet,
+    rows: Option<Range<usize>>,
+    order: Option<&[u32]>,
+    formats: CellFormat,
+    out: &mut dyn Write,
+) -> io::Result<()> {
+    let rs = &*without_marks(rs);
+    let rows = source_rows(rs, order, rows);
+    write_tsv(rs, rows, &ExportOptions::default(), formats, out)
 }
 
 /// Whether a text cell starting with `=`, `+`, `-` or `@` would be run as a formula; a number in a
@@ -225,13 +241,20 @@ fn csv_field(value: &str, prefix: &str, out: &mut dyn Write) -> io::Result<()> {
     out.write_all(b"\"")
 }
 
-/// TSV: header row, then one `\n`-terminated line per row.
+/// TSV: header row, then one `\n`-terminated line per row; cells in `formats`' display form, which
+/// is the canonical text for every export.
 fn write_tsv(
     rs: &ResultSet,
     rows: impl Iterator<Item = usize>,
     options: &ExportOptions,
+    formats: CellFormat,
     out: &mut dyn Write,
 ) -> io::Result<()> {
+    let types: Vec<ColumnType> = rs
+        .columns()
+        .iter()
+        .map(|column| ColumnType::parse(&column.type_name))
+        .collect();
     if options.bom {
         out.write_all(BOM)?;
     }
@@ -249,8 +272,13 @@ fn write_tsv(
             }
             match rs.cell(row, col) {
                 Some(value) => {
+                    // the guard reads the canonical text: a grouped number is still a number
                     let guard = options.formula_guard && needs_guard(rs, col, value);
-                    tsv_field(value, if guard { "'" } else { "" }, out)?;
+                    tsv_field(
+                        &formats.display(value, types[col]),
+                        if guard { "'" } else { "" },
+                        out,
+                    )?;
                 }
                 None => tsv_field(&options.null_token, "", out)?,
             }
@@ -460,6 +488,7 @@ fn write_replacing(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::format::{DateFormat, NullDisplay, NumberFormat};
     use crate::model::result::ColumnMeta;
 
     fn column(name: &str) -> ColumnMeta {
@@ -880,6 +909,64 @@ mod tests {
                 .unwrap()
                 .starts_with(r#"[{"id":"42","price":"12.50","flag":"1""#)
         );
+    }
+
+    // the plain copy is the only path that dresses a cell up: a TSV file, CSV, JSON and INSERT write
+    // the canonical text, so the same rows export exactly as they do with the default formats.
+    #[test]
+    fn copy_tsv_shows_the_chosen_formats_and_every_file_keeps_the_canonical_text() {
+        let types = [
+            ("n", "int"),
+            ("amount", "decimal"),
+            ("day", "date"),
+            ("at", "datetime2"),
+            ("text", "nvarchar"),
+        ];
+        let columns = types
+            .iter()
+            .map(|&(name, type_name)| ColumnMeta {
+                name: name.to_owned(),
+                type_name: type_name.to_owned(),
+            })
+            .collect();
+        let mut rs = ResultSet::new(columns);
+        for value in [
+            "1234567",
+            "1234.5",
+            "2026-11-16",
+            "2026-11-16 14:03:07.1234567",
+            "1234.5",
+        ] {
+            rs.push_cell(|text| {
+                text.push_str(value);
+                true
+            })
+            .unwrap();
+        }
+        let european = CellFormat {
+            numbers: NumberFormat::Dot,
+            dates: DateFormat::DayMonthYear,
+            null: NullDisplay::Symbol,
+        };
+
+        let mut copied = Vec::new();
+        copy_tsv(&rs, None, None, european, &mut copied).unwrap();
+        assert_eq!(
+            String::from_utf8(copied).unwrap(),
+            "n\tamount\tday\tat\ttext\n\
+             1.234.567\t1.234,5\t16/11/2026\t16/11/2026 14:03:07.1234567\t1234.5\n"
+        );
+
+        for format in [Format::Tsv, Format::Csv, Format::Json, Format::Insert] {
+            let text = exported(&rs, None, None, format);
+            assert!(
+                text.contains("1234567")
+                    && text.contains("2026-11-16")
+                    && !text.contains("1.234.567"),
+                "{} writes the canonical text: {text}",
+                format.label()
+            );
+        }
     }
 
     // typed INSERT: numbers, bits and 0x… binary are bare literals, text stays N'…', and a value that

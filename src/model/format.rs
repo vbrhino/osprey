@@ -189,10 +189,15 @@ pub struct CellFormat {
 }
 
 impl CellFormat {
+    /// Whether every cell is drawn as the server sent it: no number and no date is rebuilt.
+    pub fn is_canonical(&self) -> bool {
+        self.numbers == NumberFormat::Plain && self.dates == DateFormat::Iso
+    }
+
     /// `text` of a column of `ty` as this format shows it; the text itself when nothing was chosen,
     /// so the grid keeps the arena's own bytes.
     pub fn display<'a>(&self, text: &'a str, ty: ColumnType) -> Cow<'a, str> {
-        if self.numbers == NumberFormat::Plain && self.dates == DateFormat::Iso {
+        if self.is_canonical() {
             return Cow::Borrowed(text);
         }
         match ty {

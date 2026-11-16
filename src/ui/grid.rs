@@ -5,13 +5,11 @@ use std::collections::BTreeSet;
 use egui::RichText;
 
 use crate::model::copy_as::CopyAs;
-use crate::model::export::{Format, export};
+use crate::model::export::copy_tsv;
+use crate::model::format::{CellFormat, ColumnType};
 use crate::model::result::{MATCH_TYPE, MatchLine, ResultSet, match_lines, unmarked};
 use crate::ui::icons;
 use crate::ui::text_fit::{elide_middle, text_width};
-
-/// Text shown for a NULL cell; its length is also what a NULL contributes to a column width.
-const NULL_TEXT: &str = "NULL";
 
 /// Narrowest column the grid accepts, for a column whose sampled content is empty.
 const MIN_COLUMN_WIDTH: f32 = 32.0;
@@ -99,6 +97,8 @@ pub struct GridView<'a> {
     pub links: &'a [GridLink],
     /// Cells to tint as changed since the last run, as (source row, column).
     pub changed: &'a [(usize, usize)],
+    /// How a number, a date and a NULL are drawn, and what the plain copy hands over.
+    pub formats: CellFormat,
 }
 
 /// What a click in the grid asks the caller to do.
@@ -130,9 +130,11 @@ pub fn column_widths(
     char_width: f32,
     min: f32,
     max: f32,
+    formats: CellFormat,
 ) -> Vec<f32> {
     let rows = rs.row_count().min(sample_rows);
-    let null_chars = NULL_TEXT.chars().count();
+    let null_chars = formats.null.text().chars().count();
+    let types = column_types(rs, formats);
     rs.columns()
         .iter()
         .enumerate()
@@ -140,11 +142,33 @@ pub fn column_widths(
             let mut chars = column.name.chars().count();
             for row in 0..rows {
                 let cell = rs.cell(row, col);
-                chars = chars.max(cell.map_or(null_chars, |text| text.chars().count()));
+                chars = chars.max(cell.map_or(null_chars, |text| {
+                    formats
+                        .display(text, column_type(&types, col))
+                        .chars()
+                        .count()
+                }));
             }
             (chars as f32 * char_width).clamp(min, max)
         })
         .collect()
+}
+
+/// The server type of every column, for the display transform; empty while the formats draw what
+/// the server sent, which is when no column type is read.
+fn column_types(rs: &ResultSet, formats: CellFormat) -> Vec<ColumnType> {
+    if formats.is_canonical() {
+        return Vec::new();
+    }
+    rs.columns()
+        .iter()
+        .map(|column| ColumnType::parse(&column.type_name))
+        .collect()
+}
+
+/// The type of column `col` as far as the display transform cares: `Other` when nothing is transformed.
+fn column_type(types: &[ColumnType], col: usize) -> ColumnType {
+    types.get(col).copied().unwrap_or(ColumnType::Other)
 }
 
 /// The whole rows picked through the row-number column, as display rows.
@@ -235,6 +259,8 @@ pub fn show_grid(
     ui.style_mut().interaction.selectable_labels = false;
     let rows = display_rows(rs, view.order);
     let cols = rs.columns().len();
+    // the server type behind each column, once a frame and only while a format rebuilds a cell
+    let types = column_types(rs, view.formats);
     let match_col = rs
         .columns()
         .iter()
@@ -282,7 +308,16 @@ pub fn show_grid(
                 }
             }
         }
-        copy_shortcut(ui, rs, view.order, selection, extent, &pick);
+        copy_shortcut(
+            ui,
+            rs,
+            view.order,
+            selection,
+            extent,
+            &pick,
+            view.formats,
+            &types,
+        );
     }
 
     let modifiers = ui.input(|input| input.modifiers);
@@ -411,7 +446,7 @@ pub fn show_grid(
                     }
                     number.context_menu(|ui| {
                         if pick.rows.contains(&display) {
-                            copy_menu(ui, rs, view.order, &pick, selection, extent);
+                            copy_menu(ui, rs, view.order, &pick, selection, extent, view.formats);
                         }
                     });
                     if leading.is_some() {
@@ -451,7 +486,9 @@ pub fn show_grid(
                                     show_match(ui, &font, &lines);
                                 }
                                 Some(text) => {
-                                    let shown = display_text(text);
+                                    let formatted =
+                                        view.formats.display(text, column_type(&types, col));
+                                    let shown = display_text(&formatted);
                                     let fitted = elide_middle(&shown, ui.available_width(), |t| {
                                         text_width(ui, &font, t)
                                     });
@@ -459,7 +496,9 @@ pub fn show_grid(
                                         .on_hover_text(shown.as_ref());
                                 }
                                 None => {
-                                    ui.weak(NULL_TEXT);
+                                    if !view.formats.null.text().is_empty() {
+                                        ui.weak(view.formats.null.text());
+                                    }
                                 }
                             }
                         });
@@ -476,7 +515,15 @@ pub fn show_grid(
                         }
                         response.context_menu(|ui| {
                             if pick.rows.contains(&display) || in_block(selection, extent, cell) {
-                                copy_menu(ui, rs, view.order, &pick, selection, extent);
+                                copy_menu(
+                                    ui,
+                                    rs,
+                                    view.order,
+                                    &pick,
+                                    selection,
+                                    extent,
+                                    view.formats,
+                                );
                             }
                             if view.filterable && Some(col) != match_col {
                                 if ui.button(FILTER_ON_VALUE).clicked() {
@@ -562,6 +609,7 @@ pub fn show_grid(
             char_width,
             MIN_COLUMN_WIDTH,
             room.max(MIN_COLUMN_WIDTH),
+            view.formats,
         )[col];
         widths.copy_from_slice(&given);
         widths[col] = fit_to;
@@ -711,18 +759,23 @@ fn resize_handle(ui: &mut egui::Ui, col: usize, rect: egui::Rect, spacing: f32) 
 }
 
 /// TSV of one row (no header), for Ctrl+C on a row.
-pub fn row_tsv(rs: &ResultSet, row: usize) -> String {
-    tsv_lines(rs, None, row..row + 1)
+pub fn row_tsv(rs: &ResultSet, row: usize, formats: CellFormat) -> String {
+    tsv_lines(rs, None, row..row + 1, formats)
         .into_iter()
         .nth(1)
         .unwrap_or_default()
 }
 
-/// The TSV lines of display rows `rows` under `order`, the header line first; the one place that
-/// builds TSV, through the export.
-fn tsv_lines(rs: &ResultSet, order: Option<&[u32]>, rows: std::ops::Range<usize>) -> Vec<String> {
+/// The TSV lines of display rows `rows` under `order`, the header line first, cells in `formats`'
+/// display form; the one place the grid builds TSV, through the copy writer of the export.
+fn tsv_lines(
+    rs: &ResultSet,
+    order: Option<&[u32]>,
+    rows: std::ops::Range<usize>,
+    formats: CellFormat,
+) -> Vec<String> {
     let mut out = Vec::new();
-    if export(rs, Some(rows), order, Format::Tsv, "", &mut out).is_err() {
+    if copy_tsv(rs, Some(rows), order, formats, &mut out).is_err() {
         return Vec::new();
     }
     // a TSV field never holds a line break, so one line is one row.
@@ -741,12 +794,17 @@ fn picked_tsv(
     rows: &[usize],
     cols: std::ops::Range<usize>,
     header: bool,
+    formats: CellFormat,
 ) -> String {
-    let mut lines = tsv_lines(rs, order, 0..0);
+    let mut lines = tsv_lines(rs, order, 0..0, formats);
     lines.truncate(usize::from(header));
     for run in rows.chunk_by(|a, b| a + 1 == *b) {
         let (first, last) = (run[0], run[run.len() - 1]);
-        lines.extend(tsv_lines(rs, order, first..last + 1).into_iter().skip(1));
+        lines.extend(
+            tsv_lines(rs, order, first..last + 1, formats)
+                .into_iter()
+                .skip(1),
+        );
     }
     let all = cols.start == 0 && cols.end >= rs.columns().len();
     lines
@@ -775,16 +833,31 @@ fn picked_text(
     selection: Option<Selection>,
     extent: Option<Selection>,
     header: Option<bool>,
+    formats: CellFormat,
 ) -> Option<String> {
     if !pick.rows.is_empty() {
         let rows: Vec<usize> = pick.rows.iter().copied().collect();
         let header = header.unwrap_or(true);
-        return Some(picked_tsv(rs, order, &rows, 0..rs.columns().len(), header));
+        return Some(picked_tsv(
+            rs,
+            order,
+            &rows,
+            0..rs.columns().len(),
+            header,
+            formats,
+        ));
     }
     let (a, b) = (selection?, extent?);
     let rows: Vec<usize> = (a.row.min(b.row)..=a.row.max(b.row)).collect();
     let cols = a.col.min(b.col)..a.col.max(b.col) + 1;
-    Some(picked_tsv(rs, order, &rows, cols, header.unwrap_or(false)))
+    Some(picked_tsv(
+        rs,
+        order,
+        &rows,
+        cols,
+        header.unwrap_or(false),
+        formats,
+    ))
 }
 
 /// The `Copy` and `Copy with header` entries of a menu over the picked rows or block.
@@ -795,10 +868,13 @@ fn copy_menu(
     pick: &RowPick,
     selection: Option<Selection>,
     extent: Option<Selection>,
+    formats: CellFormat,
 ) {
     for (label, header) in [(COPY, false), (COPY_WITH_HEADER, true)] {
         if ui.button(label).clicked() {
-            if let Some(text) = picked_text(rs, order, pick, selection, extent, Some(header)) {
+            if let Some(text) =
+                picked_text(rs, order, pick, selection, extent, Some(header), formats)
+            {
                 ui.ctx().copy_text(text);
             }
             ui.close();
@@ -853,6 +929,8 @@ fn copy_shortcut(
     selection: Option<Selection>,
     extent: Option<Selection>,
     pick: &RowPick,
+    formats: CellFormat,
+    types: &[ColumnType],
 ) {
     let row = ui.input_mut(|input| {
         input.consume_shortcut(&egui::KeyboardShortcut::new(
@@ -865,16 +943,24 @@ fn copy_shortcut(
 
     if row {
         if let Some(current) = selection {
-            let text = picked_tsv(rs, order, &[current.row], 0..rs.columns().len(), false);
+            let text = picked_tsv(
+                rs,
+                order,
+                &[current.row],
+                0..rs.columns().len(),
+                false,
+                formats,
+            );
             ui.ctx().copy_text(text);
         }
     } else if copy {
-        if let Some(text) = picked_text(rs, order, pick, selection, extent, None) {
+        if let Some(text) = picked_text(rs, order, pick, selection, extent, None, formats) {
             ui.ctx().copy_text(text);
         } else if let Some(current) = selection {
             let cell = rs.cell(source_row(order, current.row), current.col);
-            ui.ctx()
-                .copy_text(unmarked(cell.unwrap_or_default()).into_owned());
+            let text = unmarked(cell.unwrap_or_default());
+            let shown = formats.display(&text, column_type(types, current.col));
+            ui.ctx().copy_text(shown.into_owned());
         }
     }
 }
@@ -895,6 +981,7 @@ fn take_copy(input: &mut egui::InputState) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::export::{Format, export};
     use crate::model::result::ColumnMeta;
 
     fn table(columns: &[&str], cells: &[Option<&str>]) -> ResultSet {
@@ -926,7 +1013,10 @@ mod tests {
             &["short", "a_very_long_header"],
             &[Some("wide cell value"), Some("x")],
         );
-        assert_eq!(column_widths(&rs, 10, 1.0, 0.0, 1_000.0), vec![15.0, 18.0]);
+        assert_eq!(
+            column_widths(&rs, 10, 1.0, 0.0, 1_000.0, CellFormat::default()),
+            vec![15.0, 18.0]
+        );
     }
 
     // each column measures its own cells: a fixed or strided column index moves a width to the wrong column.
@@ -936,39 +1026,62 @@ mod tests {
             &["a", "b"],
             &[Some("xx"), Some("y"), Some("z"), Some("wwwwww")],
         );
-        assert_eq!(column_widths(&rs, 10, 1.0, 0.0, 1_000.0), vec![2.0, 6.0]);
+        assert_eq!(
+            column_widths(&rs, 10, 1.0, 0.0, 1_000.0, CellFormat::default()),
+            vec![2.0, 6.0]
+        );
     }
 
     // width is counted in characters: a byte count makes é and 日 widen a column they should not.
     #[test]
     fn width_counts_characters_not_bytes() {
         let rs = table(&["col"], &[Some("héllo ✓"), Some("日本語")]);
-        assert_eq!(column_widths(&rs, 10, 1.0, 0.0, 1_000.0), vec![7.0]);
+        assert_eq!(
+            column_widths(&rs, 10, 1.0, 0.0, 1_000.0, CellFormat::default()),
+            vec![7.0]
+        );
     }
 
     // a NULL renders as "NULL": an empty cell would leave the column too narrow for it.
     #[test]
     fn null_counts_as_four_characters() {
         let rs = table(&["ab"], &[Some("x"), None]);
-        assert_eq!(column_widths(&rs, 10, 2.0, 0.0, 1_000.0), vec![8.0]);
+        assert_eq!(
+            column_widths(&rs, 10, 2.0, 0.0, 1_000.0, CellFormat::default()),
+            vec![8.0]
+        );
     }
 
     // only the sampled rows count: a wide cell past the sample must not widen the column.
     #[test]
     fn only_the_first_sample_rows_are_measured() {
         let rs = table(&["c"], &[Some("x"), Some("xxxxxxxxxxxxxxxxxxxx")]);
-        assert_eq!(column_widths(&rs, 1, 1.0, 0.0, 1_000.0), vec![1.0]);
-        assert_eq!(column_widths(&rs, 2, 1.0, 0.0, 1_000.0), vec![20.0]);
+        assert_eq!(
+            column_widths(&rs, 1, 1.0, 0.0, 1_000.0, CellFormat::default()),
+            vec![1.0]
+        );
+        assert_eq!(
+            column_widths(&rs, 2, 1.0, 0.0, 1_000.0, CellFormat::default()),
+            vec![20.0]
+        );
     }
 
-    // the copy is the row's own line of the export: no header, no trailing newline, a tab in a value
-    // stays one field, NULL is an empty field, and a row the set does not have is empty, not a panic.
+    // the copy is the row's own line of the TSV export: no header, no trailing newline, a tab in a
+    // value stays one field, NULL is an empty field, and a row the set does not have is empty, not a panic.
     #[test]
     fn row_tsv_is_the_rows_line_of_the_tsv_export() {
         let rs = table(&["a", "b"], &[Some("x\ty"), Some("p"), None, Some("z")]);
-        assert_eq!(row_tsv(&rs, 0), "x y\tp");
-        assert_eq!(row_tsv(&rs, 1), "\tz");
-        assert_eq!(row_tsv(&rs, 2), "");
+        assert_eq!(row_tsv(&rs, 0, CellFormat::default()), "x y\tp");
+        assert_eq!(row_tsv(&rs, 1, CellFormat::default()), "\tz");
+        assert_eq!(row_tsv(&rs, 2, CellFormat::default()), "");
+
+        let mut out = Vec::new();
+        export(&rs, Some(0..1), None, Format::Tsv, "", &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap().lines().nth(1),
+            Some("x y\tp"),
+            "the copy writes the line the export writes"
+        );
     }
 
     // widths are clamped: an unclamped tiny column disappears, an unclamped huge one pushes the rest away.
@@ -978,7 +1091,10 @@ mod tests {
             &["i", "a_rather_long_column_name_here"],
             &[Some("1"), Some("some value")],
         );
-        assert_eq!(column_widths(&rs, 10, 8.0, 40.0, 200.0), vec![40.0, 200.0]);
+        assert_eq!(
+            column_widths(&rs, 10, 8.0, 40.0, 200.0, CellFormat::default()),
+            vec![40.0, 200.0]
+        );
     }
 
     // stretching keeps the columns' proportions and never shrinks them: a room narrower than the
@@ -1222,7 +1338,7 @@ mod tests {
         );
         assert!(drawn.texts().contains(&"short…"));
         assert_eq!(drawn.copied, long);
-        assert!(row_tsv(&rs, 0).starts_with(&"é".repeat(300)));
+        assert!(row_tsv(&rs, 0, CellFormat::default()).starts_with(&"é".repeat(300)));
     }
 
     // a column scrolled out of the view is not laid out: drawing all 200 columns of a wide set is
