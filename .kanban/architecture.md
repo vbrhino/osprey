@@ -1366,7 +1366,8 @@ CREATE TABLE schema_marks (
 ## Windows authentication
 
 SQL Server profiles log in with a SQL login or with NTLM (`DOMAIN\user` + domain password): tiberius features
-`sspi-rs` (Unix, pure-Rust NTLM) and `winauth` (Windows). No Kerberos, no single sign-on. A failed login is
+`sspi-rs` (Unix, pure-Rust NTLM; the vendored tiberius takes `sspi 0.23`, as 0.18 clashes with the vault's
+`chacha20poly1305`) and `winauth` (Windows). No Kerberos, no single sign-on. A failed login is
 never retried without a user click (domain accounts lock out).
 
 ```rust
