@@ -47,3 +47,4 @@ As a user, I want a Preferences menu next to File with the tree options and the 
 - 2026-11-16 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-16 `3-review-plan` — accept.
 - 2026-11-16 19:26 kanban-flow: implement on local
+- 2026-11-16 19:58 kanban-flow: facets accept after 2 round(s) on local; merged; functional review: overseer
