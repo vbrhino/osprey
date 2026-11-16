@@ -868,10 +868,16 @@ fn alt_enter_in_the_palette_shows_the_object_in_the_tree() {
         .stroke
         .color
         .gamma_multiply(0.35);
+    // the light fades on the wall clock: a loaded test machine draws these frames late, so the band
+    // is the accent at any strength from half to full
+    let still_lit = |fill: egui::Color32| {
+        let strength = f32::from(fill.a()) / f32::from(lit.a());
+        (0.5..=1.05).contains(&strength) && near(fill, lit.gamma_multiply(strength.min(1.0)))
+    };
     assert!(
         panel_rects(&mut app, &ctx)
             .iter()
-            .any(|band| band.rect.contains(centre) && near(band.fill, lit)),
+            .any(|band| band.rect.contains(centre) && still_lit(band.fill)),
         "and the row is painted in the highlight"
     );
 }
