@@ -1,6 +1,7 @@
 //! Commands sent to the Pulsar thread and the settings one Pulsar profile carries.
 
 use crate::conn::config::ConnConfig;
+use crate::pulsar::tree::TopicNode;
 use crate::store::profiles::Auth;
 
 /// The audience a Pulsar token is minted for when the profile names none.
@@ -183,6 +184,13 @@ pub enum PulsarCommand {
         query_id: u64,
         /// Console text: one `METHOD path` per line; the Pulsar thread parses it into requests.
         script: String,
+    },
+    /// Ask for one node of the topic tree, answered under `request_id`.
+    List {
+        /// Identifies this request so the UI can match its answer.
+        request_id: u64,
+        /// The node whose children to list.
+        node: TopicNode,
     },
     /// Forget the broker.
     Disconnect,

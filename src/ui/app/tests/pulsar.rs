@@ -1,5 +1,6 @@
 use super::*;
 use crate::pulsar::protocol::PulsarCommand;
+use crate::pulsar::tree::{TopicAnswer, TopicNode};
 
 /// The Pulsar profile a test connects: a service account on a plain-HTTP proxy, browsing one tenant.
 fn pulsar_profile(id: i64) -> Profile {
@@ -200,4 +201,65 @@ fn disconnect_and_cancel_reach_the_pulsar_thread() {
         "the Pulsar thread is asked to hang up"
     );
     assert!(app.link_index(44).is_none(), "the link is gone");
+}
+
+// A Pulsar profile's tree has to ask its own thread, rooted at the tenant and namespace the profile
+// browses, and take the answer back into that tree: an ask that never leaves the app or an answer
+// filed under another engine leaves the broker browsed by nobody.
+#[test]
+fn the_topic_tree_asks_its_thread_for_its_scope_and_lists_what_it_answers() {
+    let (mut app, workers) = app_on_pulsar_workers();
+    seed_password(45, "client-secret");
+    let profile = pulsar_profile(45);
+    save_profile(&mut app, &profile);
+    app.connect(profile);
+    let (sent, events, _cancel) = workers.last().expect("the Pulsar thread of the connection");
+    events
+        .send(Event::Connected {
+            server: "Pulsar 4.0.4".to_owned(),
+        })
+        .expect("the connected answer");
+    events
+        .send(Event::ContextChanged(DbKey {
+            server_name: "http://pulsar-proxy.example.test".to_owned(),
+            database: "acerta/ce-calendar".to_owned(),
+        }))
+        .expect("the scope answer");
+    app.drain_events();
+
+    frame(&mut app, &egui::Context::default(), Vec::new());
+    let Some(PulsarCommand::List { request_id, node }) = sent
+        .try_iter()
+        .find(|command| matches!(command, PulsarCommand::List { .. }))
+    else {
+        panic!("the topic tree asks its broker for its topics");
+    };
+    assert_eq!(
+        node,
+        TopicNode::Topics {
+            tenant: "acerta".to_owned(),
+            namespace: "ce-calendar".to_owned(),
+        },
+        "the tree roots at the scope the profile browses"
+    );
+
+    events
+        .send(Event::PulsarListed {
+            request_id,
+            node,
+            answer: TopicAnswer::Children(vec![Item {
+                name: "calendar-timespend".to_owned(),
+                detail: "partitioned".to_owned(),
+            }]),
+        })
+        .expect("the listing answer");
+    app.drain_events();
+
+    let drawn = texts(|ui| app.show_panels(ui));
+    assert!(
+        drawn
+            .iter()
+            .any(|shown| shown.contains("calendar-timespend")),
+        "the topic hangs under its profile: {drawn:?}"
+    );
 }

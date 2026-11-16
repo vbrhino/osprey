@@ -1428,7 +1428,10 @@ mod tests {
         let mut search = profile(3, "clients", "search", Environment::Test);
         search.cfg.read_only = false;
         search.kind = Kind::Elastic;
-        let profiles = [open.clone(), writable, search];
+        let mut broker = profile(4, "clients", "broker", Environment::Test);
+        broker.cfg.read_only = false;
+        broker.kind = Kind::Pulsar;
+        let profiles = [open.clone(), writable, search, broker];
         let mut links = [link(&open)];
 
         let drawn = panel(&profiles, &mut links, &ctx);
@@ -1465,6 +1468,7 @@ mod tests {
             ("example", icons::FILE_SQL),
             ("cache", icons::STACK),
             ("search", icons::BINOCULARS),
+            ("broker", icons::BROADCAST),
         ] {
             assert_eq!(
                 drawn.texts().iter().filter(|text| **text == glyph).count(),

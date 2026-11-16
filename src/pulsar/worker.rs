@@ -21,6 +21,7 @@ use crate::pulsar::protocol::{Method, PulsarCommand, PulsarConfig, PulsarRequest
 use crate::pulsar::readonly::check;
 use crate::pulsar::reply::shape;
 use crate::pulsar::token::{self, Token};
+use crate::pulsar::tree::{self, TopicAnswer, TopicNode};
 
 /// How long one request may take, connect to last byte, before it fails.
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -132,6 +133,24 @@ fn handle(cmd: PulsarCommand, broker: &mut Option<Broker>, uplink: Uplink<'_>) -
                 Some(open) => execute(open, query_id, &script, uplink),
             }
         }
+        PulsarCommand::List { request_id, node } => {
+            let answer = match broker.as_mut() {
+                None => Err(NOT_CONNECTED.to_owned()),
+                Some(open) => list(open, &node),
+            };
+            uplink.send(match answer {
+                Ok(answer) => Event::PulsarListed {
+                    request_id,
+                    node,
+                    answer,
+                },
+                Err(message) => Event::PulsarListFailed {
+                    request_id,
+                    node,
+                    message,
+                },
+            })
+        }
         PulsarCommand::Disconnect => {
             *broker = None;
             uplink.send(Event::Disconnected)
@@ -242,6 +261,34 @@ fn execute(open: &mut Broker, query_id: u64, script: &str, uplink: Uplink<'_>) -
     }
 }
 
+/// Reads one node of the topic tree: its requests, each judged by the gate like every other request,
+/// and what the broker answers shaped into what the tree shows. A topic asks its partition count
+/// first, because a partitioned topic keeps its stats on its partitions and answers its bare name
+/// with "Topic not found".
+fn list(open: &mut Broker, node: &TopicNode) -> Result<TopicAnswer, String> {
+    let mut bodies = Vec::new();
+    for req in node.requests() {
+        bodies.push(body(open, &req)?);
+    }
+    Ok(match node {
+        TopicNode::Topic { topic } => {
+            let metadata = &bodies[0];
+            let partitions = metadata["partitions"].as_u64().unwrap_or_default();
+            let mut stats = Vec::new();
+            for req in TopicNode::stats_requests(topic, partitions) {
+                stats.push(body(open, &req)?);
+            }
+            TopicAnswer::Topic(tree::detail(metadata, &stats))
+        }
+        node => TopicAnswer::Children(tree::children(node, &bodies)),
+    })
+}
+
+/// One request's body as JSON, the gate judging it before a byte goes out.
+fn body(open: &mut Broker, req: &PulsarRequest) -> Result<Value, String> {
+    success_json(&request(open, req)?)
+}
+
 /// Sends one request to the broker: the gate judges it first, refusing every method that is not a
 /// GET before a socket is opened, and [`send_once`] builds nothing but a GET. A broker that refuses
 /// the token once gets one freshly minted attempt, then the refusal.
@@ -330,7 +377,9 @@ fn success_json(answer: &Answer) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::event::Item;
     use crate::engine::http::base64;
+    use crate::pulsar::tree::TopicDetail;
     use std::io::{Read as _, Write as _};
     use std::net::TcpListener;
     use std::sync::mpsc::{self, RecvTimeoutError};
@@ -982,5 +1031,126 @@ mod tests {
             events_until(&worker, ended).last().unwrap(),
             Event::QueryFailed { message, .. } if message == "404: Topic doesn't exist"
         ));
+    }
+
+    // A tree node whose answer is filed under another node, or never sent at all, leaves the tree
+    // spinning on a broker that did answer.
+    #[test]
+    fn a_listed_node_comes_back_with_the_brokers_names_under_it() {
+        let (worker, seen) = connected(vec![(200, r#"["public","pulsar"]"#)]);
+        worker
+            .commands
+            .send(PulsarCommand::List {
+                request_id: 8,
+                node: TopicNode::Tenants,
+            })
+            .unwrap();
+
+        let event = worker.events.recv_timeout(ANSWER_WITHIN).expect("event");
+        let Event::PulsarListed {
+            request_id,
+            node,
+            answer,
+        } = event
+        else {
+            panic!("the tenants come back listed: {event:?}");
+        };
+        assert_eq!(request_id, 8);
+        assert_eq!(node, TopicNode::Tenants);
+        assert_eq!(
+            answer,
+            TopicAnswer::Children(vec![
+                Item {
+                    name: "public".to_owned(),
+                    detail: String::new()
+                },
+                Item {
+                    name: "pulsar".to_owned(),
+                    detail: String::new()
+                },
+            ])
+        );
+        assert!(
+            seen.recv_timeout(ANSWER_WITHIN)
+                .expect("request")
+                .starts_with("GET /admin/v2/tenants "),
+        );
+    }
+
+    // A partitioned topic answers its bare name with "Topic not found": stats asked of the name the
+    // tree holds are a topic that does not exist, and a subscription spread over the partitions that
+    // is not summed reads as a topic with a fraction of its backlog.
+    #[test]
+    fn a_topic_reads_its_stats_of_its_partitions_and_sums_them() {
+        let (worker, seen) = connected(vec![
+            (200, r#"{"partitions":2,"deleted":false}"#),
+            (
+                200,
+                r#"{"subscriptions":{"s1":{"msgBacklog":3,"consumers":[{}]}}}"#,
+            ),
+            (
+                200,
+                r#"{"subscriptions":{"s1":{"msgBacklog":2,"numberOfConsumers":1},"dlq":{"msgBacklog":1}}}"#,
+            ),
+        ]);
+        worker
+            .commands
+            .send(PulsarCommand::List {
+                request_id: 9,
+                node: TopicNode::Topic {
+                    topic: "public/default/orders".to_owned(),
+                },
+            })
+            .unwrap();
+
+        let event = worker.events.recv_timeout(ANSWER_WITHIN).expect("event");
+        let Event::PulsarListed {
+            answer: TopicAnswer::Topic(detail),
+            ..
+        } = event
+        else {
+            panic!("the topic comes back with its detail: {event:?}");
+        };
+        assert_eq!(
+            detail,
+            TopicDetail {
+                partitions: 2,
+                backlog: 6,
+                subscriptions: vec![
+                    Item {
+                        name: "dlq".to_owned(),
+                        detail: "backlog 1 · consumers 0".to_owned()
+                    },
+                    Item {
+                        name: "s1".to_owned(),
+                        detail: "backlog 5 · consumers 2".to_owned()
+                    },
+                ],
+            }
+        );
+        let asked: Vec<String> = (0..3)
+            .map(|_| seen.recv_timeout(ANSWER_WITHIN).expect("request"))
+            .collect();
+        assert!(
+            asked.iter().any(|request| request
+                .starts_with("GET /admin/v2/persistent/public/default/orders/partitions ")),
+            "{asked:?}"
+        );
+        assert!(
+            asked.iter().any(|request| {
+                request.starts_with(
+                    "GET /admin/v2/persistent/public/default/orders-partition-0/stats ",
+                )
+            }),
+            "{asked:?}"
+        );
+        assert!(
+            asked.iter().any(|request| {
+                request.starts_with(
+                    "GET /admin/v2/persistent/public/default/orders-partition-1/stats ",
+                )
+            }),
+            "{asked:?}"
+        );
     }
 }

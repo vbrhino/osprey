@@ -6,6 +6,7 @@ use crate::conn::config::DbKey;
 use crate::db::catalog::{CatalogObject, DbObject, Node, SchemaObject, SearchHit, TableDetails};
 use crate::engine::health::Health;
 use crate::model::result::{ColumnMeta, ResultSet};
+use crate::pulsar::tree::{TopicAnswer, TopicNode};
 use crate::sql::script_as::ScriptSubject;
 
 /// Something that happened on the DB thread.
@@ -256,6 +257,24 @@ pub enum Event {
         request_id: u64,
         /// `None` for the indices and aliases, the index or alias for its fields.
         index: Option<String>,
+        /// Message to show the user.
+        message: String,
+    },
+    /// The children of one node of the topic tree.
+    PulsarListed {
+        /// Request this answers.
+        request_id: u64,
+        /// The node these are the children of.
+        node: TopicNode,
+        /// Its children, or what one topic's metadata and stats say of it.
+        answer: TopicAnswer,
+    },
+    /// Listing the children of one topic-tree node failed.
+    PulsarListFailed {
+        /// Request this answers.
+        request_id: u64,
+        /// The node whose children could not be listed.
+        node: TopicNode,
         /// Message to show the user.
         message: String,
     },

@@ -83,7 +83,7 @@ struct TestTopic {
 }
 
 impl TestTopic {
-    fn new(config: &PulsarConfig, test: &str) -> Self {
+    fn new(config: &PulsarConfig, test: &str, partitions: u32) -> Self {
         let topic = Self {
             agent: Agent::config_builder()
                 .http_status_as_error(false)
@@ -94,16 +94,38 @@ impl TestTopic {
         };
         topic.call("DELETE", "", None);
         // A 4.x broker takes the partition count as the body itself, not as a field of an object.
-        let status = topic.call("PUT", "/partitions", Some("1"));
+        let status = topic.call("PUT", "/partitions", Some(&partitions.to_string()));
         assert_eq!(status, 204, "creating {}", topic.path);
         topic
     }
 
+    /// Gives the topic a subscription, by the one broker call that makes a cursor appear: the peek
+    /// of a subscription that does not exist yet creates it. Osprey itself never peeks.
+    fn subscribe(&self, cursor: &str) {
+        // A partitioned topic is only read partition by partition.
+        let partition = format!("{}-partition-0", self.path);
+        let peeked = self.call_at(
+            &partition,
+            "GET",
+            &format!("/subscription/{cursor}/position/1"),
+            None,
+        );
+        assert!(peeked == 200 || peeked == 404, "peeking {cursor}: {peeked}");
+        let listed = self.call_at(&partition, "GET", "/subscriptions", None);
+        assert_eq!(listed, 200, "the cursors of {partition}");
+    }
+
     /// Sends one `METHOD /admin/v2/<path><suffix>` request and returns its status.
     fn call(&self, method: &str, suffix: &str, body: Option<&str>) -> u16 {
+        let path = self.path.clone();
+        self.call_at(&path, method, suffix, body)
+    }
+
+    /// Sends one `METHOD /admin/v2/<path><suffix>` request against `path` and returns its status.
+    fn call_at(&self, path: &str, method: &str, suffix: &str, body: Option<&str>) -> u16 {
         let mut builder = ureq::http::Request::builder().method(method).uri(format!(
             "{}/admin/v2/{}{suffix}",
-            self.config.base_url, self.path
+            self.config.base_url, path
         ));
         if self.config.service_account() {
             let token = osprey::pulsar::token::mint(&self.agent, &self.config)
@@ -285,7 +307,7 @@ fn everything_off_the_allow_list_is_refused() {
 #[ignore]
 fn a_topic_list_and_its_stats_are_shaped_into_rows() {
     let Some(config) = live_broker() else { return };
-    let topic = TestTopic::new(&config, "shape");
+    let topic = TestTopic::new(&config, "shape", 1);
     let (worker, _) = connected(&config);
 
     // A partitioned topic is listed as its partitions, with the broker's own `persistent://` scheme.
@@ -405,5 +427,236 @@ fn a_service_account_mints_at_the_issuer_and_gets_in() {
             assert!(!lowered.contains("keychain"), "{message}");
         }
         other => panic!("unexpected: {other:?}"),
+    }
+}
+
+/// The topic tree driven against the real broker: what it lists is what the broker holds, and what
+/// it paints is what the listing said.
+mod tree_walk {
+    use super::*;
+    use osprey::pulsar::tree::TopicNode;
+    use osprey::ui::icons;
+    use osprey::ui::topic_tree::{TopicTree, TopicTreeAction};
+
+    /// What one frame of the tree did: the actions it set off, and the text it painted where.
+    struct Drawn {
+        actions: Vec<TopicTreeAction>,
+        painted: Vec<(String, egui::Rect)>,
+    }
+
+    impl Drawn {
+        /// The text the tree painted this frame, in the order it painted it.
+        fn texts(&self) -> Vec<&str> {
+            self.painted.iter().map(|(text, _)| text.as_str()).collect()
+        }
+
+        /// True when some row contains `wanted`.
+        fn has(&self, wanted: &str) -> bool {
+            self.painted.iter().any(|(text, _)| text.contains(wanted))
+        }
+
+        /// The centre of the expand caret on the row of `wanted`.
+        fn caret_of(&self, wanted: &str) -> egui::Pos2 {
+            let row = self
+                .painted
+                .iter()
+                .find(|(text, _)| text.contains(wanted))
+                .unwrap_or_else(|| panic!("{wanted} is drawn: {:?}", self.texts()))
+                .1;
+            self.painted
+                .iter()
+                .find(|(text, rect)| {
+                    text == icons::CARET_RIGHT && (rect.center().y - row.center().y).abs() < 4.0
+                })
+                .map(|(_, rect)| rect.center())
+                .unwrap_or_else(|| panic!("{wanted} has a caret: {:?}", self.texts()))
+        }
+
+        /// The nodes this frame asked the broker about, with the id each went out under.
+        fn asks(&self) -> Vec<(u64, TopicNode)> {
+            self.actions
+                .iter()
+                .filter_map(|action| match action {
+                    TopicTreeAction::Send(PulsarCommand::List { request_id, node }) => {
+                        Some((*request_id, node.clone()))
+                    }
+                    TopicTreeAction::Send(_) => None,
+                })
+                .collect()
+        }
+    }
+
+    /// A context that draws at once: no animation to wait for.
+    fn ctx_without_animation() -> egui::Context {
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|style| style.animation_time = 0.0);
+        ctx
+    }
+
+    /// One frame of the tree in `ctx`, with `events` as its only input.
+    fn frame(tree: &mut TopicTree, ctx: &egui::Context, events: Vec<egui::Event>) -> Drawn {
+        let mut actions = Vec::new();
+        let mut roots: Vec<PulsarCommand> = Vec::new();
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(520.0, 900.0),
+                )),
+                focused: true,
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                actions = egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        roots.extend(tree.request(""));
+                        tree.show(ui)
+                    })
+                    .inner
+            },
+        );
+        let painted = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some((
+                    text.galley.text().to_owned(),
+                    clipped.shape.visual_bounding_rect(),
+                )),
+                _ => None,
+            })
+            .collect();
+        output.drop_without_applying_deltas();
+        actions.extend(roots.into_iter().map(TopicTreeAction::Send));
+        Drawn { actions, painted }
+    }
+
+    /// A press and a release of the primary button at `pos`.
+    fn click_at(pos: egui::Pos2) -> Vec<egui::Event> {
+        let pressed = |pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        vec![pressed(true), pressed(false)]
+    }
+
+    /// Draws a frame, answers every ask it set off with the worker, and returns the next frame.
+    fn step(
+        tree: &mut TopicTree,
+        worker: &PulsarHandle,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> Drawn {
+        let asked = frame(tree, ctx, events);
+        for (request_id, node) in asked.asks() {
+            worker
+                .commands
+                .send(PulsarCommand::List {
+                    request_id,
+                    node: node.clone(),
+                })
+                .expect("the ask reaches the thread");
+            let event = loop {
+                let event = worker
+                    .events
+                    .recv_timeout(ANSWER_WITHIN)
+                    .expect("an answer from the broker");
+                if matches!(
+                    event,
+                    Event::PulsarListed { .. } | Event::PulsarListFailed { .. }
+                ) {
+                    break event;
+                }
+            };
+            match &event {
+                Event::PulsarListed { node: answered, .. } => assert_eq!(answered, &node),
+                Event::PulsarListFailed { message, .. } => panic!("{node:?}: {message}"),
+                _ => unreachable!(),
+            }
+            assert!(tree.apply(&event), "the tree awaits the answer of {node:?}");
+        }
+        frame(tree, ctx, Vec::new())
+    }
+
+    // the tree of a live broker walks tenant, namespace, topic and cursor, and paints what the
+    // broker itself says: the partition count of a partitioned topic, the backlog of a cursor.
+    #[test]
+    #[ignore]
+    fn the_tree_lists_the_topics_and_cursors_the_broker_holds() {
+        let Some(config) = live_broker() else { return };
+        let _orders = TestTopic::new(&config, "orders", 3);
+        let audit = TestTopic::new(&config, "audit", 1);
+        audit.subscribe("s1");
+        let (worker, _) = connected(&config);
+
+        let ctx = ctx_without_animation();
+        let mut tree = TopicTree::new();
+
+        let drawn = step(&mut tree, &worker, &ctx, Vec::new());
+        assert!(
+            drawn.has("public"),
+            "the broker's tenants: {:?}",
+            drawn.texts()
+        );
+
+        let drawn = step(&mut tree, &worker, &ctx, click_at(drawn.caret_of("public")));
+        assert!(
+            drawn.has("default"),
+            "the namespaces of public: {:?}",
+            drawn.texts()
+        );
+
+        let drawn = step(
+            &mut tree,
+            &worker,
+            &ctx,
+            click_at(drawn.caret_of("default")),
+        );
+        assert!(
+            drawn.has("orders"),
+            "the topics of public/default: {:?}",
+            drawn.texts()
+        );
+        assert!(
+            drawn.has("audit"),
+            "the topics of public/default: {:?}",
+            drawn.texts()
+        );
+
+        let drawn = step(
+            &mut tree,
+            &worker,
+            &ctx,
+            click_at(drawn.caret_of("osprey-test-orders")),
+        );
+        assert!(
+            drawn.texts().iter().any(|t| t.contains("3 parts")),
+            "a partitioned topic says how many parts it has: {:?}",
+            drawn.texts()
+        );
+
+        let drawn = step(
+            &mut tree,
+            &worker,
+            &ctx,
+            click_at(drawn.caret_of("osprey-test-audit")),
+        );
+        assert!(
+            drawn.has("s1"),
+            "the cursor of the topic: {:?}",
+            drawn.texts()
+        );
+        assert!(
+            drawn
+                .texts()
+                .iter()
+                .any(|t| t.contains("backlog") && t.contains("consumers 0")),
+            "the cursor's backlog and consumers: {:?}",
+            drawn.texts()
+        );
     }
 }
