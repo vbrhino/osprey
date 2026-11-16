@@ -365,7 +365,7 @@ impl Rows {
 
 /// One schema's list as a frame draws it, as far as revealing one of its rows matters: which
 /// objects it holds, in which schema of which database, and how tall its rows are.
-struct List<'a> {
+struct SchemaList<'a> {
     /// Database the list belongs to, as the tree names it.
     database: &'a str,
     /// Schema the list belongs to.
@@ -697,10 +697,13 @@ impl Explorer {
         }
     }
 
-    /// Does the reveal sit under the header of the group `schemas` holds?
+    /// Does the reveal still have to reach the header of the group `schemas` holds? Once its row is
+    /// found the group is the user's again.
     fn reveals_group(&self, database: &str, schemas: &[&Schema]) -> bool {
         self.reveal.as_ref().is_some_and(|wish| {
-            wish.database == database && schemas.iter().any(|schema| schema.name == wish.schema)
+            !wish.scrolled
+                && wish.database == database
+                && schemas.iter().any(|schema| schema.name == wish.schema)
         })
     }
 
@@ -728,7 +731,7 @@ impl Explorer {
     /// The reveal of one schema's list: the row asked for is scrolled into view once, from the
     /// fixed height of the rows above it, and starts fading in the frame that found it. A list that
     /// holds no such row spends the wish: there is nothing left for it to show.
-    fn reveal_row(&mut self, ui: &mut egui::Ui, list: &List<'_>, now_ms: i64) {
+    fn reveal_row(&mut self, ui: &mut egui::Ui, list: &SchemaList<'_>, now_ms: i64) {
         let at = match self.reveal.as_ref() {
             Some(wish) if !wish.scrolled && wish.is_schema(list.database, list.schema) => {
                 (0..list.rows.len()).find(|row| {
@@ -882,16 +885,14 @@ impl Explorer {
         let contents = Node::Contents {
             database: database.name.clone(),
         };
-        if self
+        // the reveal holds the branch open until its row is found; after that the user owns it again
+        let forced = self
             .reveal
             .as_ref()
-            .is_some_and(|wish| wish.database == name)
-        {
-            // the same salt in the same ui as the header below derives its id from
-            open_branch(ui, ui.make_persistent_id(("contents", name)));
-        }
+            .is_some_and(|wish| wish.database == name && !wish.scrolled);
         let response = egui::CollapsingHeader::new(label.clone())
             .id_salt(("contents", name))
+            .open(forced.then_some(true))
             .show(ui, |ui| {
                 if frame.view == TreeView::Grouped {
                     let counts = self.kind_counts(name);
@@ -1024,12 +1025,11 @@ impl Explorer {
                 self.show_schema(ui, database, schema, None, contents, frame);
             }
         } else if !other.is_empty() {
-            if self.reveals_group(database, &other) {
-                open_branch(ui, ui.make_persistent_id(("other", database)));
-            }
+            let forced = self.reveals_group(database, &other);
             egui::CollapsingHeader::new(format!("{OTHER_SCHEMAS} ({})", other.len()))
                 .id_salt(("other", database))
                 .default_open(false)
+                .open(forced.then_some(true))
                 .show(ui, |ui| {
                     for schema in &other {
                         self.show_schema(ui, database, schema, None, contents, frame);
@@ -1037,12 +1037,11 @@ impl Explorer {
                 });
         }
         if !hidden.is_empty() {
-            if self.reveals_group(database, &hidden) {
-                open_branch(ui, ui.make_persistent_id(("hidden", database)));
-            }
+            let forced = self.reveals_group(database, &hidden);
             egui::CollapsingHeader::new(format!("{HIDDEN_SCHEMAS} ({})", hidden.len()))
                 .id_salt(("hidden", database))
                 .default_open(false)
+                .open(forced.then_some(true))
                 .show(ui, |ui| {
                     for schema in &hidden {
                         self.show_schema(
@@ -1237,7 +1236,7 @@ impl Explorer {
         let height = branch_row_height(ui);
         self.reveal_row(
             ui,
-            &List {
+            &SchemaList {
                 database,
                 schema: &schema.name,
                 contents,
@@ -4883,6 +4882,54 @@ mod tests {
                 .iter()
                 .any(|(kind, _)| *kind == ObjectKind::View),
             "the Views chip of `dbo` is lit"
+        );
+    }
+
+    // a revealed schema can wait in the `Other schemas` group: with that header closed the row the
+    // reveal came for is never drawn, and the wish never lands.
+    #[test]
+    fn a_revealed_schema_opens_the_group_it_waits_in() {
+        let ctx = ctx_without_animation();
+        let mut marks: BTreeMap<String, BTreeMap<String, SchemaMark>> = BTreeMap::new();
+        marks.insert(
+            "Sales".to_owned(),
+            [("dbo".to_owned(), SchemaMark::Favorite)]
+                .into_iter()
+                .collect(),
+        );
+        let mut explorer = Explorer::new();
+        let drawn = tree_with_schemas(&ctx, &mut explorer, &marks, &two_schemas());
+        assert!(
+            drawn
+                .texts()
+                .iter()
+                .any(|text| text.starts_with(OTHER_SCHEMAS))
+                && !drawn.texts().contains(&"Absence"),
+            "`hr` waits in a closed group: {:?}",
+            drawn.texts()
+        );
+
+        explorer.reveal("Sales", "hr", ObjectKind::Table, "Absence");
+        frame_marked(
+            &mut explorer,
+            &ctx,
+            None,
+            &BTreeMap::new(),
+            &marks,
+            Vec::new(),
+        );
+        let drawn = frame_marked(
+            &mut explorer,
+            &ctx,
+            None,
+            &BTreeMap::new(),
+            &marks,
+            Vec::new(),
+        );
+        assert!(
+            drawn.texts().contains(&"Absence"),
+            "the revealed schema is opened where it sits: {:?}",
+            drawn.texts()
         );
     }
 }
