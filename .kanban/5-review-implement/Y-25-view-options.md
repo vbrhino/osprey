@@ -51,3 +51,4 @@ As a user, I want to choose app-wide how the object tree shows kinds — a group
 - 2026-11-16 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-16 `3-review-plan` — accept.
 - 2026-11-16 16:54 kanban-flow: implement on local
+- 2026-11-16 17:54 kanban-flow: STOPPED for the overseer: implement ended rc=3 (no report)
