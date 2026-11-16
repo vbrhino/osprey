@@ -53,3 +53,4 @@ As a user, I want to choose app-wide how the object tree shows kinds — a group
 - 2026-11-16 16:54 kanban-flow: implement on local
 - 2026-11-16 17:54 kanban-flow: STOPPED for the overseer: implement ended rc=3 (no report)
 - 2026-11-16 overseer: round 1 timed out at 60 min with 2 commits, build green; resumed in the same worktree with a continue note in the brief.
+- 2026-11-16 17:55 kanban-flow: implement on local
