@@ -654,7 +654,13 @@ impl App {
             .palette
             .show(ctx, cached_objects(self.active, &self.links));
         if let Some(action) = chosen {
+            let reveals = matches!(action, PaletteAction::Reveal { .. });
             self.apply_palette_action(action);
+            if reveals {
+                // the tree opens the branch on the frame after the ask, so it has to be asked to
+                // draw one
+                ctx.request_repaint();
+            }
         }
     }
 
@@ -701,6 +707,20 @@ impl App {
             }
             PaletteAction::InsertName(name) => self.insert_at_cursor(&name),
             PaletteAction::Diagnostic(title) => self.open_diagnostic(&title),
+            PaletteAction::Reveal { schema, name, kind } => {
+                let Some(profile_id) = self.sync_active_tab() else {
+                    return;
+                };
+                let Some(database) = self.current_database() else {
+                    return;
+                };
+                if let Some(explorer) = self
+                    .link_mut(profile_id)
+                    .and_then(|link| link.tree.explorer_mut())
+                {
+                    explorer.reveal(&database, &schema, kind, &name);
+                }
+            }
         }
     }
 }

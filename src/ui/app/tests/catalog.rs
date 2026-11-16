@@ -25,12 +25,12 @@ fn key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
 }
 
 /// Ctrl+P, the shortcut that opens the quick search.
-fn ctrl_p() -> egui::Event {
+pub(super) fn ctrl_p() -> egui::Event {
     key(egui::Key::P, egui::Modifiers::COMMAND)
 }
 
 /// Types `text` one character at a time, the way a keyboard does.
-fn typed(text: &str) -> Vec<egui::Event> {
+pub(super) fn typed(text: &str) -> Vec<egui::Event> {
     text.chars()
         .map(|letter| egui::Event::Text(letter.to_string()))
         .collect()
@@ -977,7 +977,7 @@ fn source_hit(database: &str, object: &str) -> SearchHit {
 fn source_row(database: &str, object: &str) -> String {
     format!(
         "{} {database}.dbo.{object}  \u{b7}  procedure  \u{b7}  source",
-        icons::PLAY
+        icons::TERMINAL
     )
 }
 
