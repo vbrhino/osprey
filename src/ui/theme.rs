@@ -4,9 +4,11 @@ use std::sync::Arc;
 
 use egui::text::LayoutJob;
 use egui::{
-    Button, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Response, Sense, Stroke,
-    StrokeKind, TextStyle, Ui, WidgetInfo, vec2,
+    Button, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Response, Sense,
+    Stroke, StrokeKind, TextStyle, Ui, WidgetInfo, vec2,
 };
+
+use crate::store::settings::TextSize;
 
 /// Body text, and everything that is not code.
 const INTER: &[u8] = include_bytes!("../../assets/fonts/Inter-Regular.ttf");
@@ -40,6 +42,21 @@ const LIGHT_TEXT: Color32 = Color32::from_rgb(0xf2, 0xf4, 0xf8);
 
 /// The corner radius of widgets, windows and menus.
 const RADIUS: u8 = 6;
+
+/// Body and monospace size of the `Normal` preset: the sizes egui brings for its text styles.
+const NORMAL_BODY: f32 = 13.0;
+/// Item spacing of the `Normal` and `Big` presets: what [`apply_style`] gives the app.
+const NORMAL_SPACING: egui::Vec2 = vec2(8.0, 6.0);
+/// Indent of the `Normal` and `Big` presets: what egui gives a nested row.
+const NORMAL_INDENT: f32 = 18.0;
+/// Body and monospace size of the `Compact` preset.
+const COMPACT_BODY: f32 = 12.0;
+/// Item spacing of the `Compact` preset: rows pulled closer together.
+const COMPACT_SPACING: egui::Vec2 = vec2(6.0, 3.0);
+/// Indent of the `Compact` preset: less of a narrow panel eaten by nesting.
+const COMPACT_INDENT: f32 = 10.0;
+/// Body and monospace size of the `Big` preset.
+const BIG_BODY: f32 = 15.0;
 /// How much of the pill's colour its fill carries: about a third.
 const PILL_ALPHA: u8 = 89;
 /// How much of its colour the selected pill carries: filled, so it stands out from the rest.
@@ -159,6 +176,26 @@ pub fn install(ctx: &egui::Context) {
     ctx.set_fonts(fonts());
     ctx.set_theme(egui::Theme::Dark);
     ctx.style_mut_of(egui::Theme::Dark, apply_style);
+}
+
+/// The text size preset `size` on `style`: body and monospace size, item spacing and indent. Tree
+/// row heights derive from the body style and the spacing, so the virtualised lists count the rows
+/// this preset makes.
+pub fn apply_size(style: &mut egui::Style, size: TextSize) {
+    let (body, spacing, indent) = match size {
+        TextSize::Compact => (COMPACT_BODY, COMPACT_SPACING, COMPACT_INDENT),
+        TextSize::Normal => (NORMAL_BODY, NORMAL_SPACING, NORMAL_INDENT),
+        TextSize::Big => (BIG_BODY, NORMAL_SPACING, NORMAL_INDENT),
+    };
+    style
+        .text_styles
+        .insert(TextStyle::Body, FontId::new(body, FontFamily::Proportional));
+    style.text_styles.insert(
+        TextStyle::Monospace,
+        FontId::new(body, FontFamily::Monospace),
+    );
+    style.spacing.item_spacing = spacing;
+    style.spacing.indent = indent;
 }
 
 /// A button showing only `icon`, named `name` for screen readers and tests, with `name` as hover text.
@@ -596,6 +633,34 @@ mod tests {
         assert!(
             shown.iter().any(|text| text == "Read only"),
             "the name is the hover text: {shown:?}"
+        );
+    }
+
+    // a preset that keeps the spacing or the indent of the one before it, or one that does not bring
+    // `Normal` back to what egui brings, draws rows that no longer line up with the virtualised list.
+    #[test]
+    fn the_text_size_presets_set_body_monospace_spacing_and_indent() {
+        let mut style = egui::Style::default();
+        apply_style(&mut style);
+        for (size, body, spacing, indent) in [
+            (TextSize::Compact, 12.0, vec2(6.0, 3.0), 10.0),
+            (TextSize::Big, 15.0, vec2(8.0, 6.0), 18.0),
+            (TextSize::Normal, 13.0, vec2(8.0, 6.0), 18.0),
+        ] {
+            apply_size(&mut style, size);
+            assert_eq!(style.text_styles[&TextStyle::Body].size, body, "{size:?}");
+            assert_eq!(
+                style.text_styles[&TextStyle::Monospace].size,
+                body,
+                "{size:?}"
+            );
+            assert_eq!(style.spacing.item_spacing, spacing, "{size:?}");
+            assert_eq!(style.spacing.indent, indent, "{size:?}");
+        }
+        // the monospace style stays monospace: the grid and the editor have to keep lining up
+        assert_eq!(
+            style.text_styles[&TextStyle::Monospace].family,
+            FontFamily::Monospace
         );
     }
 

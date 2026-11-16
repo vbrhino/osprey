@@ -166,7 +166,10 @@ pub fn show_tree(
             }
         });
     edge_hints(ui, &scrolled);
-    sticky_path(ui, &scrolled, &pinned_paths(links));
+    // the pinned path is the user's to switch off
+    if look.sticky_path {
+        sticky_path(ui, &scrolled, &pinned_paths(links));
+    }
 
     actions
 }
@@ -351,6 +354,8 @@ fn show_profile(
             schema_marks,
             confirm_writes,
             view: look.view,
+            row_counts: look.row_counts,
+            recent: look.recent,
             kinds: &mut *look.kinds,
         };
         actions.extend(
@@ -486,7 +491,7 @@ mod tests {
     use crate::es::protocol::EsCommand;
     use crate::kv::protocol::KvCommand;
     use crate::store::profiles::{Auth, Environment, Kind};
-    use crate::store::settings::TreeView;
+    use crate::store::settings::{TextSize, TreeView};
     use crate::ui::explorer::ExplorerAction;
     use crate::ui::explorer::GROUPED_KINDS;
     use crate::ui::explorer::name_of;
@@ -738,18 +743,42 @@ mod tests {
         frame_at(size, 1.0 / 60.0, profiles, links, filter, ctx, events)
     }
 
-    /// One frame of the panel in a window of `size` that advanced `dt` seconds: egui's scroll
-    /// physics read a frame time, and without one a wheel notch keeps its momentum for hundreds of
-    /// frames.
-    fn frame_at(
+    /// How the app draws the tree: the switches of the Preferences menu a frame draws with.
+    #[derive(Clone, Copy)]
+    struct Switches {
+        sticky_path: bool,
+        row_counts: bool,
+        recent: bool,
+    }
+
+    impl Switches {
+        /// The app before the user touched the Preferences menu: everything the tree has on.
+        const ON: Switches = Switches {
+            sticky_path: true,
+            row_counts: true,
+            recent: true,
+        };
+    }
+
+    /// How one frame of the panel is drawn: the window it is drawn in, how far the clock moved
+    /// since the frame before, and the switches the tree draws with.
+    #[derive(Clone, Copy)]
+    struct At {
         size: egui::Vec2,
         dt: f32,
+        switches: Switches,
+    }
+
+    /// One frame of the panel in `at`, with `events` as its only input.
+    fn frame_switched(
+        at: At,
         profiles: &[Profile],
         links: &mut [Link],
         filter: &mut String,
         ctx: &egui::Context,
         events: Vec<egui::Event>,
     ) -> Drawn {
+        let At { size, dt, switches } = at;
         let mut actions = Vec::new();
         let output = ctx.run_ui(
             egui::RawInput {
@@ -763,6 +792,9 @@ mod tests {
                 let mut kinds = GROUPED_KINDS;
                 let mut look = TreeLook {
                     view: TreeView::Grouped,
+                    sticky_path: switches.sticky_path,
+                    row_counts: switches.row_counts,
+                    recent: switches.recent,
                     kinds: &mut kinds,
                     now_ms: 0,
                 };
@@ -886,6 +918,32 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         };
         vec![pressed(true), pressed(false)]
+    }
+
+    /// One frame of the panel in a window of `size` that advanced `dt` seconds: egui's scroll
+    /// physics read a frame time, and without one a wheel notch keeps its momentum for hundreds of
+    /// frames.
+    fn frame_at(
+        size: egui::Vec2,
+        dt: f32,
+        profiles: &[Profile],
+        links: &mut [Link],
+        filter: &mut String,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> Drawn {
+        frame_switched(
+            At {
+                size,
+                dt,
+                switches: Switches::ON,
+            },
+            profiles,
+            links,
+            filter,
+            ctx,
+            events,
+        )
     }
 
     /// A context that draws a branch open the frame it is opened: egui tweens a branch open over
@@ -1542,7 +1600,11 @@ mod tests {
 
     /// The panel of one open connection of `kind` in an 800 px window, listing `rows` rows; for
     /// SQL, opened down to the objects of `dbo`.
-    fn long_panel(kind: Kind, rows: usize) -> (egui::Context, [Profile; 1], [Link; 1], Drawn) {
+    fn long_panel(
+        kind: Kind,
+        rows: usize,
+        switches: Switches,
+    ) -> (egui::Context, [Profile; 1], [Link; 1], Drawn) {
         let ctx = ctx_without_animation();
         let mut one = profile(1, "clients", "alpha", Environment::Test);
         one.kind = kind;
@@ -1552,22 +1614,26 @@ mod tests {
             ..link(&one)
         }];
         let mut filter = String::new();
-        let size = egui::vec2(400.0, 800.0);
-        let mut drawn = frame_in(size, &profiles, &mut links, &mut filter, &ctx, Vec::new());
+        let at = At {
+            size: egui::vec2(400.0, 800.0),
+            dt: 1.0 / 60.0,
+            switches,
+        };
+        let mut drawn = frame_switched(at, &profiles, &mut links, &mut filter, &ctx, Vec::new());
         answer_asks(&mut links, &drawn, rows);
         if kind == Kind::Mssql {
             for header in ["Sales", "dbo"] {
-                drawn = frame_in(size, &profiles, &mut links, &mut filter, &ctx, Vec::new());
-                let at = drawn.center(header);
-                drawn = frame_in(size, &profiles, &mut links, &mut filter, &ctx, click_at(at));
+                drawn = frame_switched(at, &profiles, &mut links, &mut filter, &ctx, Vec::new());
+                let pos = drawn.center(header);
+                drawn = frame_switched(at, &profiles, &mut links, &mut filter, &ctx, click_at(pos));
                 answer_asks(&mut links, &drawn, rows);
             }
         }
         for _ in 0..2 {
-            drawn = frame_in(size, &profiles, &mut links, &mut filter, &ctx, Vec::new());
+            drawn = frame_switched(at, &profiles, &mut links, &mut filter, &ctx, Vec::new());
             answer_asks(&mut links, &drawn, rows);
         }
-        drawn = frame_in(size, &profiles, &mut links, &mut filter, &ctx, Vec::new());
+        drawn = frame_switched(at, &profiles, &mut links, &mut filter, &ctx, Vec::new());
         (ctx, profiles, links, drawn)
     }
 
@@ -1581,7 +1647,7 @@ mod tests {
             (Kind::Elastic, 5_000),
             (Kind::Redis, 100_000),
         ] {
-            let (_ctx, _profiles, _links, drawn) = long_panel(kind, rows);
+            let (_ctx, _profiles, _links, drawn) = long_panel(kind, rows, Switches::ON);
             let bottoms: Vec<f32> = drawn
                 .painted
                 .iter()
@@ -1605,7 +1671,7 @@ mod tests {
     // level to look past before the first database, and says what the row above already says.
     #[test]
     fn the_object_tree_starts_with_its_databases_and_no_header_above_them() {
-        let (_ctx, _profiles, _links, drawn) = long_panel(Kind::Mssql, 200);
+        let (_ctx, _profiles, _links, drawn) = long_panel(Kind::Mssql, 200, Switches::ON);
         let named = |wanted: &str| drawn.texts().iter().any(|text| name_of(text) == wanted);
         assert!(
             named("Sales"),
@@ -1624,7 +1690,7 @@ mod tests {
     // the hint over it once the list is scrolled down.
     #[test]
     fn a_list_longer_than_the_panel_shows_its_bar_and_hints_where_it_continues() {
-        let (ctx, profiles, mut links, drawn) = long_panel(Kind::Mssql, 200);
+        let (ctx, profiles, mut links, drawn) = long_panel(Kind::Mssql, 200, Switches::ON);
         assert!(!drawn.bars.is_empty(), "the scroll bar is drawn unhovered");
         assert!(drawn.texts().contains(&icons::CARET_DOWN), "more below");
         assert!(!drawn.texts().contains(&icons::CARET_UP), "nothing above");
@@ -1674,19 +1740,24 @@ mod tests {
         profiles: &[Profile],
         links: &mut [Link],
         notches: usize,
+        switches: Switches,
     ) -> Drawn {
-        let size = egui::vec2(400.0, 800.0);
+        let at = At {
+            size: egui::vec2(400.0, 800.0),
+            dt: 0.1,
+            switches,
+        };
         let mut filter = String::new();
         let over = egui::pos2(100.0, 400.0);
-        let mut drawn = frame_at(size, 0.1, profiles, links, &mut filter, ctx, Vec::new());
+        let mut drawn = frame_switched(at, profiles, links, &mut filter, ctx, Vec::new());
         let mut events = vec![egui::Event::PointerMoved(over)];
         for _ in 0..notches {
             events.push(wheel(-2_000.0));
-            drawn = frame_at(size, 0.1, profiles, links, &mut filter, ctx, events);
+            drawn = frame_switched(at, profiles, links, &mut filter, ctx, events);
             events = vec![egui::Event::PointerMoved(over)];
         }
         for _ in 0..6 {
-            drawn = frame_at(size, 0.1, profiles, links, &mut filter, ctx, Vec::new());
+            drawn = frame_switched(at, profiles, links, &mut filter, ctx, Vec::new());
         }
         drawn
     }
@@ -1768,7 +1839,7 @@ mod tests {
             answer_two_databases(&mut links, &drawn, 500);
         }
 
-        let drawn = scroll_down(&ctx, &profiles, &mut links, 4);
+        let drawn = scroll_down(&ctx, &profiles, &mut links, 4, Switches::ON);
         let database = drawn.rect_below("Payroll", top);
         let schema = drawn.rect_below("dbo", top);
         assert!(
@@ -1787,7 +1858,7 @@ mod tests {
     // only while those headers are out of view.
     #[test]
     fn a_scrolled_tree_pins_the_path_of_the_rows_on_screen() {
-        let (ctx, profiles, mut links, drawn) = long_panel(Kind::Mssql, 500);
+        let (ctx, profiles, mut links, drawn) = long_panel(Kind::Mssql, 500, Switches::ON);
         let top = drawn.rect(&format!("{} clients", icons::FOLDER)).min.y;
         let row = drawn.rect("item-0001").min.y - drawn.rect("item-0000").min.y;
         assert!(
@@ -1796,7 +1867,7 @@ mod tests {
             drawn.strips
         );
 
-        let drawn = scroll_down(&ctx, &profiles, &mut links, 2);
+        let drawn = scroll_down(&ctx, &profiles, &mut links, 2, Switches::ON);
         let database = drawn.rect_below("Sales", top);
         let schema = drawn.rect_below("dbo", top);
         let caret = drawn.rect_below(icons::CARET_RIGHT, top);
@@ -1840,7 +1911,7 @@ mod tests {
     // names, and one part scrolling to another header's row would drop the user somewhere else.
     #[test]
     fn clicking_a_part_of_the_pinned_path_scrolls_to_its_header() {
-        let (ctx, profiles, mut links, drawn) = long_panel(Kind::Mssql, 500);
+        let (ctx, profiles, mut links, drawn) = long_panel(Kind::Mssql, 500, Switches::ON);
         let top = drawn.rect(&format!("{} clients", icons::FOLDER)).min.y;
         let size = egui::vec2(400.0, 800.0);
         let mut filter = String::new();
@@ -1848,7 +1919,7 @@ mod tests {
         // clicking the database brings everything under it on screen, so nothing is pinned any
         // more; clicking the schema leaves the database it sits in pinned above it.
         for (wanted, pinned_above) in [("Sales", false), ("dbo", true)] {
-            let mut drawn = scroll_down(&ctx, &profiles, &mut links, 2);
+            let mut drawn = scroll_down(&ctx, &profiles, &mut links, 2, Switches::ON);
             let pinned = drawn.rect_below(wanted, top);
             drawn = frame_in(
                 size,
@@ -1873,6 +1944,49 @@ mod tests {
                 usize::from(pinned_above),
                 "clicking {wanted} leaves {pinned_above} path pinned above the rows on screen: {:?}",
                 drawn.strips
+            );
+        }
+    }
+
+    // a path the user switched off has to go, strip and all: a band over the top of the list names a
+    // header the rows under it are not under, and covers the row it lands on.
+    #[test]
+    fn switching_off_the_pinned_path_leaves_no_strip_over_the_list() {
+        let off = Switches {
+            sticky_path: false,
+            ..Switches::ON
+        };
+        let (ctx, profiles, mut links, _) = long_panel(Kind::Mssql, 500, off);
+        let drawn = scroll_down(&ctx, &profiles, &mut links, 2, off);
+        assert!(
+            drawn.strips.is_empty(),
+            "the pinned path is switched off, yet a strip is drawn: {:?}",
+            drawn.strips
+        );
+    }
+
+    // a text preset that changes the height of a row without the list counting the rows it makes
+    // cuts the last rows off the panel, or leaves a gap under them.
+    #[test]
+    fn the_last_row_of_a_long_list_ends_where_the_list_does_under_every_text_preset() {
+        for size in [TextSize::Compact, TextSize::Normal, TextSize::Big] {
+            let (ctx, profiles, mut links, _) = long_panel(Kind::Mssql, 500, Switches::ON);
+            ctx.global_style_mut(|style| theme::apply_size(style, size));
+            let drawn = scroll_down(&ctx, &profiles, &mut links, 60, Switches::ON);
+            let last = drawn.rect("item-0499");
+            let pitch = last.center().y - drawn.rect("item-0498").center().y;
+            // the scroll bar spans the list: where it ends is where the list ends
+            let area = drawn
+                .bars
+                .iter()
+                .fold(0.0f32, |low, bar| low.max(bar.max.y));
+            assert!(area > 0.0, "the long list draws its scroll bar");
+            assert!(
+                last.max.y <= area + 1.0 && area - last.max.y < pitch,
+                "{size:?}: scrolled to the end, the last row is the last thing the list draws, no \
+                 more than one row ({pitch:.1} px) above its bottom edge: {last:?} against the \
+                 list ending at {area}: {:?}",
+                drawn.texts()
             );
         }
     }

@@ -101,14 +101,6 @@ const CONFIRM_WRITES: &str = "Confirm writes";
 /// Context menu entry that holds the two ways the app draws its object trees.
 const VIEW_OPTIONS: &str = "View options";
 
-/// The `View options` entry that picks `view`.
-fn view_entry(view: TreeView) -> &'static str {
-    match view {
-        TreeView::Grouped => "Grouped view",
-        TreeView::Filtered => "Filtered view",
-    }
-}
-
 /// What the app should do because of what the user did in the tree.
 pub enum ExplorerAction {
     /// Send this command to the DB thread.
@@ -506,6 +498,10 @@ struct Frame<'a> {
     confirm_writes: &'a BTreeMap<String, bool>,
     /// Which of the two views the app draws every object tree in.
     view: TreeView,
+    /// Whether a table row says how many rows its table holds.
+    row_counts: bool,
+    /// Whether the objects opened last get a `Recent` branch of their own.
+    recent: bool,
     /// Which kinds the grouped view's chip row lights; one choice for the whole app.
     kinds: &'a mut KindChips,
     /// What the app should do, filled in while the tree is drawn.
@@ -633,6 +629,8 @@ impl Explorer {
             schema_marks: ctx.schema_marks,
             confirm_writes: ctx.confirm_writes,
             view: ctx.view,
+            row_counts: ctx.row_counts,
+            recent: ctx.recent,
             kinds: &mut *ctx.kinds,
             actions: &mut actions,
         };
@@ -908,7 +906,8 @@ impl Explorer {
         );
 
         let starred = frame.favorites.get(name);
-        let recent = frame.recents.get(name);
+        // the `Recent` branch is the user's to switch off
+        let recent = frame.recent.then_some(frame.recents.get(name)).flatten();
         let contents = Node::Contents {
             database: database.name.clone(),
         };
@@ -1371,7 +1370,8 @@ impl Explorer {
                             );
                             // the count is the rows of the table itself; a view has no rows of its
                             // own to count, whatever the metadata brought back for it.
-                            if kind == ObjectKind::Table
+                            if frame.row_counts
+                                && kind == ObjectKind::Table
                                 && let Some(rows) = object.rows
                             {
                                 show_row_count(ui, rows);
@@ -1741,7 +1741,7 @@ fn view_menu(ui: &mut egui::Ui, frame: &mut Frame<'_>) {
     ui.menu_button(VIEW_OPTIONS, |ui| {
         for view in TreeView::ALL {
             if ui
-                .radio_value(&mut frame.view, view, view_entry(view))
+                .radio_value(&mut frame.view, view, view.entry())
                 .clicked()
             {
                 frame.actions.push(ExplorerAction::SetTreeView(view));
@@ -2211,6 +2211,10 @@ mod tests {
     /// those chips carries one of these over its frames.
     struct Look {
         view: TreeView,
+        /// Whether a table row says how many rows its table holds.
+        row_counts: bool,
+        /// Whether the objects opened last get a `Recent` branch of their own.
+        recent: bool,
         kinds: KindChips,
         /// The moment the frame is drawn, in unix milliseconds: what a revealed row fades its light
         /// from.
@@ -2218,10 +2222,12 @@ mod tests {
     }
 
     impl Look {
-        /// The app as it starts: the grouped view, tables and views lit.
+        /// The app as it starts: the grouped view, tables and views lit, everything the tree has on.
         fn grouped() -> Self {
             Self {
                 view: TreeView::Grouped,
+                row_counts: true,
+                recent: true,
                 kinds: GROUPED_KINDS,
                 now_ms: 0,
             }
@@ -2231,6 +2237,8 @@ mod tests {
         fn filtered() -> Self {
             Self {
                 view: TreeView::Filtered,
+                row_counts: true,
+                recent: true,
                 kinds: GROUPED_KINDS,
                 now_ms: 0,
             }
@@ -2402,6 +2410,8 @@ mod tests {
                     schema_marks,
                     confirm_writes: &BTreeMap::new(),
                     view: look.view,
+                    row_counts: look.row_counts,
+                    recent: look.recent,
                     kinds: &mut look.kinds,
                 };
                 actions = in_panel_scroll(ui, |ui| explorer.show(ui, &mut tree));
@@ -4705,10 +4715,7 @@ mod tests {
                 click_at(drawn.center(VIEW_OPTIONS)),
             );
             let drawn = frame_look(&mut explorer, &ctx, &mut look, &favorites, Vec::new());
-            for entry in [
-                view_entry(TreeView::Grouped),
-                view_entry(TreeView::Filtered),
-            ] {
+            for entry in [TreeView::Grouped.entry(), TreeView::Filtered.entry()] {
                 assert!(
                     drawn.texts().contains(&entry),
                     "the {VIEW_OPTIONS} submenu offers {entry}: {:?}",
@@ -4716,7 +4723,7 @@ mod tests {
                 );
             }
 
-            let picked = drawn.center(view_entry(TreeView::Filtered));
+            let picked = drawn.center(TreeView::Filtered.entry());
             let drawn = frame_look(&mut explorer, &ctx, &mut look, &favorites, click_at(picked));
             assert_eq!(
                 views_asked(&drawn),

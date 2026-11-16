@@ -474,6 +474,8 @@ fn explorer(tables: usize, frames: usize) -> Result<Vec<Duration>, Box<dyn Error
                     schema_marks: &BTreeMap::new(),
                     confirm_writes: &BTreeMap::new(),
                     view: TreeView::Grouped,
+                    row_counts: true,
+                    recent: true,
                     kinds: &mut state.kinds,
                 };
                 let shown = state.explorer.show(ui, &mut tree);
