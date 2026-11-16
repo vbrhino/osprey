@@ -25,12 +25,12 @@ use crate::store::favorites::TableRef;
 use crate::store::history::DEFAULT_RETENTION_DAYS;
 use crate::store::profiles::Profile;
 use crate::store::secrets::{self, SecretError};
-use crate::store::settings::DEFAULT_ROW_LIMIT;
+use crate::store::settings::{DEFAULT_ROW_LIMIT, TreeView};
 use crate::store::tabs::SavedTab;
 use crate::ui::ai_panel::AiPanel;
 use crate::ui::details_view::Details;
 use crate::ui::editor::EditorAction;
-use crate::ui::explorer::select_top_sql;
+use crate::ui::explorer::{GROUPED_KINDS, KindChips, select_top_sql};
 use crate::ui::grid::Selection;
 use crate::ui::history::HistoryPanel;
 use crate::ui::link::{Link, SessionSet};
@@ -185,6 +185,10 @@ pub struct App {
     deleting: Option<i64>,
     /// The filter box of the connections tree, kept by the app so it survives the frames.
     tree_filter: String,
+    /// How every object tree in the app shows kinds, as the store saved it.
+    tree_view: TreeView,
+    /// Which kinds the grouped view's chip row lights; one choice for the app, kept this session.
+    tree_kinds: KindChips,
     /// The mapping types the app asked for to search an index tab.
     index_fields: search::IndexFields,
     /// The details of the indices the app asked for, per connection.
@@ -447,6 +451,10 @@ impl App {
                 .unwrap_or(false)
         };
         let (connections_folded, side_folded) = (folded(CONNECTIONS_PANEL), folded(SIDE_PANEL));
+        let tree_view = store
+            .as_ref()
+            .and_then(|store| store.tree_view().ok())
+            .unwrap_or_default();
         let mut settings = Settings::new(ai_providers.clone());
         settings.history_retention_days = store
             .as_ref()
@@ -485,6 +493,8 @@ impl App {
             save_when_open: HashSet::new(),
             deleting: None,
             tree_filter: String::new(),
+            tree_view,
+            tree_kinds: GROUPED_KINDS,
             index_fields: search::IndexFields::default(),
             index_details: index_details::IndexDetailsStore::default(),
             connect_error: HashMap::new(),

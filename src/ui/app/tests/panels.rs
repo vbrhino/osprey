@@ -481,6 +481,9 @@ fn a_starred_table_shows_its_star_in_the_tree() {
     let (mut app, sent, events) = app_on_test_channels();
     connect_to(&mut app, "example.test", "master");
     let ctx = egui::Context::default();
+    // a database opens with an animation, and egui clips a body that is still animating to the
+    // height it had the frame before; the test has no reason to sit out that animation
+    ctx.global_style_mut(|style| style.animation_time = 0.0);
     frame(&mut app, &ctx, Vec::new());
     let (request_id, node) = sent_explore(&sent);
     events
@@ -976,6 +979,9 @@ fn hiding_a_schema_in_the_tree_marks_it_in_the_store_and_moves_it_without_asking
     let (mut app, sent, events) = app_on_test_channels();
     connect_to(&mut app, "example.test", "master");
     let ctx = egui::Context::default();
+    // a database opens with an animation, and egui clips a body that is still animating to the
+    // height it had the frame before; the test has no reason to sit out that animation
+    ctx.global_style_mut(|style| style.animation_time = 0.0);
 
     frame(&mut app, &ctx, Vec::new());
     answer_tree(&mut app, &sent, &events, vec![item("Sales")]);

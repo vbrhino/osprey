@@ -8,20 +8,31 @@ use crate::db::catalog::{DbObject, Item, Node, ObjectKind, quote_ident};
 use crate::db::protocol::{Command, Event};
 use crate::sql::script_as::ScriptAs;
 use crate::store::favorites::{SchemaMark, TableRef};
+use crate::store::settings::TreeView;
 use crate::ui::icons;
 use crate::ui::theme::{self, Tone};
+use crate::ui::tree::TreeCtx;
 use egui::collapsing_header::CollapsingState;
 
-/// The branches of a schema, in the order the tree shows them.
+/// The kinds a schema holds, in the order the tree lists them, with the label its chip carries.
 const KINDS: [(ObjectKind, &str); 4] = [
     (ObjectKind::Table, "Tables"),
     (ObjectKind::View, "Views"),
-    (ObjectKind::Procedure, "Procedures"),
-    (ObjectKind::Function, "Functions"),
+    (ObjectKind::Procedure, "Procs"),
+    (ObjectKind::Function, "Fn"),
 ];
 
-/// How many kinds the tree lists: the width of the per-kind ranges of a schema.
-const KIND_COUNT: usize = KINDS.len();
+/// How many kinds the tree lists: the width of a chip row and of the per-kind ranges of a schema.
+pub const KIND_COUNT: usize = KINDS.len();
+
+/// Which kinds a chip row lists, one flag per kind at the position of [`kind_index`].
+pub type KindChips = [bool; KIND_COUNT];
+
+/// The kinds the grouped view lights until the user touches its chips: tables and views.
+pub const GROUPED_KINDS: KindChips = [true, true, false, false];
+
+/// The kinds a schema's own row lights until the user touches it: tables.
+pub const FILTERED_KINDS: KindChips = [true, false, false, false];
 
 /// Shown where an answer is on its way.
 const LOADING: &str = "loading…";
@@ -73,6 +84,17 @@ const TABLE_SCRIPTS: [ScriptAs; 5] = [
 
 /// Context menu entry that turns confirm-before-write of a database on or off.
 const CONFIRM_WRITES: &str = "Confirm writes";
+
+/// Context menu entry that holds the two ways the app draws its object trees.
+const VIEW_OPTIONS: &str = "View options";
+
+/// The `View options` entry that picks `view`.
+fn view_entry(view: TreeView) -> &'static str {
+    match view {
+        TreeView::Grouped => "Grouped view",
+        TreeView::Filtered => "Filtered view",
+    }
+}
 
 /// What the app should do because of what the user did in the tree.
 pub enum ExplorerAction {
@@ -141,6 +163,8 @@ pub enum ExplorerAction {
         /// Whether writes to it are confirmed first.
         on: bool,
     },
+    /// Draw every object tree in the app in `view`.
+    SetTreeView(TreeView),
 }
 
 /// What this explorer knows of one node.
@@ -173,7 +197,15 @@ struct Contents {
     filter: String,
     /// The indices in `objects` that `filter` keeps, in ascending order.
     hits: Vec<u32>,
+    /// How many objects the database holds of each kind, at the position of [`kind_index`].
+    counts: KindCounts,
+    /// How many objects of each kind `filter` keeps; the counts of `counts` while it is empty.
+    hit_counts: KindCounts,
 }
+
+/// How many objects a database holds of each kind: one count per kind, at the position of
+/// [`kind_index`].
+type KindCounts = [u32; KIND_COUNT];
 
 /// One schema of a database, as the contents list holds it.
 #[derive(Debug, PartialEq)]
@@ -217,12 +249,19 @@ impl Contents {
             }
         }
 
+        let mut counts: KindCounts = [0; KIND_COUNT];
+        for object in &objects {
+            counts[kind_index(object.kind)] += 1;
+        }
+
         Self {
             database: database.to_owned(),
             objects,
             schemas,
             filter: String::new(),
             hits: Vec::new(),
+            counts,
+            hit_counts: counts,
         }
     }
 
@@ -245,37 +284,68 @@ impl Contents {
         for schema in self.schemas.iter_mut() {
             schema.hits = hit_window(hits, &schema.range).len() as u32;
         }
+        let mut counts: KindCounts = [0; KIND_COUNT];
+        for hit in hits {
+            counts[kind_index(self.objects[*hit as usize].kind)] += 1;
+        }
+        self.hit_counts = counts;
+    }
+
+    /// How many objects of each kind this frame counts: what the filter keeps while it is on, the
+    /// whole database otherwise.
+    fn shown_counts(&self) -> KindCounts {
+        if self.filter.is_empty() {
+            self.counts
+        } else {
+            self.hit_counts
+        }
     }
 }
 
-/// Which objects of one kind of one schema a frame draws: all of them, or the ones the filter
-/// keeps. One value, so drawing a list never re-decides which of the two it is.
+/// Which objects of one schema a frame draws: one window per kind the chips light, in ascending
+/// order, every object of the kind or only the ones the filter keeps. One value, so drawing the
+/// list never re-decides which of the two it is, and a list of mixed kinds costs no allocation.
 enum Rows {
-    /// Every object of the kind, at `range` in the contents list.
-    All(Range<u32>),
-    /// The objects the filter keeps, a window into [`Contents::hits`].
-    Hits(Range<usize>),
+    /// Every object of each lit kind, at its range in the contents list.
+    All([Range<usize>; KIND_COUNT]),
+    /// The objects the filter keeps: a window into [`Contents::hits`] per lit kind.
+    Hits([Range<usize>; KIND_COUNT]),
 }
 
 impl Rows {
-    /// How many objects this draws.
-    fn len(&self) -> usize {
+    /// The windows this frame draws, in ascending order of the contents list.
+    fn ranges(&self) -> &[Range<usize>; KIND_COUNT] {
         match self {
-            Rows::All(range) => range.len(),
-            Rows::Hits(window) => window.len(),
+            Rows::All(ranges) | Rows::Hits(ranges) => ranges,
         }
     }
 
-    /// A kind the schema holds nothing of, or nothing the filter keeps.
+    /// How many objects this draws.
+    fn len(&self) -> usize {
+        self.ranges().iter().map(Range::len).sum()
+    }
+
+    /// A schema that holds nothing of a lit kind, or nothing the filter keeps of one.
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    /// Where the `row`-th object of this list sits in the contents list.
+    /// Where the `row`-th object of this list sits in the contents list: the windows are in
+    /// ascending order, so the row is looked up in them in turn.
     fn index_of(&self, contents: &Contents, row: usize) -> usize {
+        let mut row = row;
+        let found = self.ranges().iter().find_map(|range| {
+            if row >= range.len() {
+                row -= range.len();
+                return None;
+            }
+            Some(range.start + row)
+        });
+        // `show_rows` only draws a row inside the list, so one of the windows always holds it.
+        let at = found.unwrap_or(0);
         match self {
-            Rows::All(range) => range.start as usize + row,
-            Rows::Hits(window) => contents.hits[window.start + row] as usize,
+            Rows::All(_) => at,
+            Rows::Hits(_) => contents.hits[at] as usize,
         }
     }
 }
@@ -290,6 +360,9 @@ pub struct Explorer {
     open: HashSet<Node>,
     next_id: u64,
     filter: String,
+    /// Which kinds each schema's own chip row lights, by database and schema; a schema not in it
+    /// lights [`FILTERED_KINDS`]. Kept for the session, never written to the store.
+    schema_kinds: HashMap<(String, String), KindChips>,
 }
 
 /// What one frame of the tree reads from the app, and where the actions it sets off collect.
@@ -302,6 +375,10 @@ struct Frame<'a> {
     schema_marks: &'a BTreeMap<String, BTreeMap<String, SchemaMark>>,
     /// Confirm-before-write by database, cached by the app; an absent database is off.
     confirm_writes: &'a BTreeMap<String, bool>,
+    /// Which of the two views the app draws every object tree in.
+    view: TreeView,
+    /// Which kinds the grouped view's chip row lights; one choice for the whole app.
+    kinds: &'a mut KindChips,
     /// What the app should do, filled in while the tree is drawn.
     actions: &'a mut Vec<ExplorerAction>,
 }
@@ -314,6 +391,7 @@ impl Explorer {
             open: HashSet::new(),
             next_id: 0,
             filter: String::new(),
+            schema_kinds: HashMap::new(),
         }
     }
 
@@ -378,20 +456,15 @@ impl Explorer {
 
     /// The filter box and the tree; returns everything the user set off in this frame. Objects
     /// whose name misses the filter are left out; the path to them stays.
-    pub fn show(
-        &mut self,
-        ui: &mut egui::Ui,
-        current_db: Option<&str>,
-        favorites: &BTreeMap<String, Vec<TableRef>>,
-        schema_marks: &BTreeMap<String, BTreeMap<String, SchemaMark>>,
-        confirm_writes: &BTreeMap<String, bool>,
-    ) -> Vec<ExplorerAction> {
+    pub fn show(&mut self, ui: &mut egui::Ui, ctx: &mut TreeCtx<'_>) -> Vec<ExplorerAction> {
         let mut actions = Vec::new();
         let mut frame = Frame {
-            current_db,
-            favorites,
-            schema_marks,
-            confirm_writes,
+            current_db: ctx.current_db,
+            favorites: ctx.favorites,
+            schema_marks: ctx.schema_marks,
+            confirm_writes: ctx.confirm_writes,
+            view: ctx.view,
+            kinds: &mut *ctx.kinds,
             actions: &mut actions,
         };
 
@@ -400,6 +473,13 @@ impl Explorer {
                 .hint_text("filter objects")
                 .desired_width(f32::INFINITY),
         );
+        // Every list is filtered before anything is drawn from it, so the chips that count a
+        // database and the rows they count agree in the frame the text changed.
+        for entry in self.loaded.values_mut() {
+            if let Loaded::Contents(contents) = entry {
+                contents.keep(&self.filter);
+            }
+        }
         self.show_root(ui, &mut frame);
 
         actions
@@ -446,9 +526,6 @@ impl Explorer {
             && let Some(command) = self.request(node.clone())
         {
             frame.actions.push(ExplorerAction::Send(command));
-        }
-        if let Some(Loaded::Contents(contents)) = self.loaded.get_mut(node) {
-            contents.keep(&self.filter);
         }
 
         let entry = self.loaded.remove(node);
@@ -507,13 +584,14 @@ impl Explorer {
                 });
             }
             // The tree no longer asks these: the schemas, the kinds and the objects of a database
-            // come from its one contents answer, drawn by [`Explorer::show_contents`].
+            // come from its one contents answer, drawn by [`Explorer::show_schemas`].
             Node::Schemas { .. } | Node::Objects { .. } | Node::Contents { .. } => {}
         }
     }
 
-    /// One database: its starred tables above its schemas, bold when queries run in it, and a
-    /// context menu that starts a query in it or switches the connection to it.
+    /// One database: in the grouped view its kind chips above everything else, its starred tables
+    /// above its schemas, bold when queries run in it, and a context menu that starts a query in it,
+    /// switches the connection to it or picks the view.
     fn show_database(&mut self, ui: &mut egui::Ui, database: &Item, frame: &mut Frame<'_>) {
         let name = database.name.as_str();
         let current = Some(name) == frame.current_db;
@@ -537,6 +615,10 @@ impl Explorer {
         let response = egui::CollapsingHeader::new(label)
             .id_salt(("contents", name))
             .show(ui, |ui| {
+                if frame.view == TreeView::Grouped {
+                    let counts = self.kind_counts(name);
+                    kind_chips(ui, counts, frame);
+                }
                 if let Some(starred) = starred {
                     self.show_starred(ui, name, starred, frame);
                 }
@@ -562,6 +644,7 @@ impl Explorer {
                 frame.actions.push(setting);
                 ui.close();
             }
+            view_menu(ui, frame);
         });
         self.retry_toggled(response.header_response.changed(), &contents, frame);
     }
@@ -663,10 +746,12 @@ impl Explorer {
         }
     }
 
-    /// One schema: a branch for every kind of object it holds, its mark in its label, and a menu
-    /// that marks it favourite or hidden. While the filter is on it is drawn open, with the number
-    /// of objects the filter keeps beside its name, and without touching the open state the user
-    /// left it in: clearing the filter brings the tree back as it was.
+    /// One schema: its row and, open, one flat list of the kinds its chips light. In the filtered
+    /// view the row carries those chips; in the grouped view the kinds come from the chips above the
+    /// database. The row's menu marks the schema favourite or hidden, and picks the view. While the
+    /// filter is on the schema is drawn open, with the number of objects the filter keeps beside its
+    /// name, and without touching the open state the user left it in: clearing the filter brings the
+    /// tree back as it was.
     fn show_schema(
         &mut self,
         ui: &mut egui::Ui,
@@ -676,45 +761,138 @@ impl Explorer {
         contents: &Contents,
         frame: &mut Frame<'_>,
     ) {
-        let hidden = mark == Some(SchemaMark::Hidden);
+        let id = ui.make_persistent_id(("schema", database, schema.name.as_str()));
+        let label = self.schema_label(ui, schema, mark);
+        let chips = frame.view == TreeView::Filtered;
+
+        if !self.filter.is_empty() {
+            let row = ui
+                .horizontal(|ui| self.show_schema_row(ui, database, schema, contents, label, chips))
+                .inner;
+            row.context_menu(|ui| schema_menu(ui, database, &schema.name, mark, frame));
+            ui.indent(id, |ui| {
+                self.show_schema_objects(ui, database, schema, contents, frame)
+            });
+            return;
+        }
+
+        let mut clicked = false;
+        let mut header =
+            CollapsingState::load_with_default_open(ui.ctx(), id, false).show_header(ui, |ui| {
+                let row = self.show_schema_row(ui, database, schema, contents, label, chips);
+                clicked = row.clicked();
+            });
+        if clicked {
+            header.toggle();
+        }
+        let (_arrow, row, _body) =
+            header.body(|ui| self.show_schema_objects(ui, database, schema, contents, frame));
+        row.response
+            .container_context_menu(|ui| schema_menu(ui, database, &schema.name, mark, frame));
+    }
+
+    /// The label of a schema row: its name, the number of objects the filter keeps beside it, and
+    /// its mark.
+    fn schema_label(
+        &self,
+        ui: &egui::Ui,
+        schema: &Schema,
+        mark: Option<SchemaMark>,
+    ) -> egui::WidgetText {
         let name = if self.filter.is_empty() {
             Cow::Borrowed(schema.name.as_str())
         } else {
             Cow::Owned(format!("{} ({})", schema.name, schema.hits))
         };
-        let label = labelled(
+        labelled(
             ui,
             icons::FOLDER_SIMPLE,
             Tone::Variable,
             &name,
             mark == Some(SchemaMark::Favorite),
-            if hidden { Name::Weak } else { Name::Plain },
-        );
-        let id = ui.make_persistent_id(("schema", database, schema.name.as_str()));
-
-        if !self.filter.is_empty() {
-            let response = ui.add(egui::Label::new(label).sense(egui::Sense::click()));
-            response.context_menu(|ui| schema_menu(ui, database, &schema.name, mark, frame));
-            ui.indent(id, |ui| {
-                self.show_kinds(ui, database, schema, contents, frame)
-            });
-            return;
-        }
-
-        let response = egui::CollapsingHeader::new(label)
-            .id_salt(id)
-            .show(ui, |ui| {
-                self.show_kinds(ui, database, schema, contents, frame)
-            });
-        response
-            .header_response
-            .context_menu(|ui| schema_menu(ui, database, &schema.name, mark, frame));
+            if mark == Some(SchemaMark::Hidden) {
+                Name::Weak
+            } else {
+                Name::Plain
+            },
+        )
     }
 
-    /// The kinds of one schema, filled from the database's one list: a branch for every kind it
-    /// holds, and no query for any of them. While the filter is on, the kinds without a hit are
-    /// left out and the rest are drawn open.
-    fn show_kinds(
+    /// The content of a schema row: its label and, in the filtered view, the chips of the kinds this
+    /// schema holds, right-aligned on the row. The name takes the room its chips leave, so a narrow
+    /// panel cuts the name before it cuts a kind.
+    fn show_schema_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        database: &str,
+        schema: &Schema,
+        contents: &Contents,
+        label: egui::WidgetText,
+        chips: bool,
+    ) -> egui::Response {
+        if !chips {
+            return ui.add(egui::Label::new(label).sense(egui::Sense::click()));
+        }
+
+        let left = ui.cursor().min.x;
+        let shown = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            self.show_schema_chips(ui, database, schema, contents)
+        });
+        let room = (shown.response.rect.left() - MARK_GAP - left).max(0.0);
+        let height = ui.text_style_height(&egui::TextStyle::Body);
+        let center = shown.response.rect.center().y;
+        ui.put(
+            egui::Rect::from_min_size(
+                egui::pos2(left, center - height / 2.0),
+                egui::vec2(room, height),
+            ),
+            egui::Label::new(label)
+                .truncate()
+                .sense(egui::Sense::click()),
+        )
+    }
+
+    /// The chips of one schema row, right to left so they read `Tables · Views · Procs · Fn`: one
+    /// per kind the schema holds, its glyph and how many of it this frame counts, weak where the
+    /// filter keeps none of it. A kind the schema holds none of is not drawn at all; the lit kinds
+    /// are what the schema lists.
+    fn show_schema_chips(
+        &mut self,
+        ui: &mut egui::Ui,
+        database: &str,
+        schema: &Schema,
+        contents: &Contents,
+    ) {
+        let key = (database.to_owned(), schema.name.clone());
+        let mut lit = self
+            .schema_kinds
+            .get(&key)
+            .copied()
+            .unwrap_or(FILTERED_KINDS);
+        for at in (0..KIND_COUNT).rev() {
+            let held = &schema.kinds[at];
+            if held.is_empty() {
+                continue;
+            }
+            let kept = if contents.filter.is_empty() {
+                held.len()
+            } else {
+                hit_window(&contents.hits, held).len()
+            };
+            let (kind, _) = KINDS[at];
+            if ui
+                .selectable_label(lit[at], chip(ui, kind, None, kept as u32))
+                .clicked()
+            {
+                lit[at] = !lit[at];
+                self.schema_kinds.insert(key.clone(), lit);
+            }
+        }
+    }
+
+    /// The objects this frame lists under one schema: one flat list, virtualised, of the kinds its
+    /// chips light, in the order the contents answer holds them; every row the height of a branch.
+    fn show_schema_objects(
         &mut self,
         ui: &mut egui::Ui,
         database: &str,
@@ -722,56 +900,63 @@ impl Explorer {
         contents: &Contents,
         frame: &mut Frame<'_>,
     ) {
-        let filtering = !self.filter.is_empty();
-        for (at, (kind, branch)) in KINDS.into_iter().enumerate() {
-            let rows = if filtering {
-                Rows::Hits(hit_window(&contents.hits, &schema.kinds[at]))
-            } else {
-                Rows::All(schema.kinds[at].clone())
-            };
-            if rows.is_empty() {
-                continue;
-            }
+        let rows = self.schema_rows(schema, contents, frame);
+        if rows.is_empty() {
+            return;
+        }
+        let spans = self.spans(database, &schema.name, contents, &rows);
+        show_rows(
+            ui,
+            branch_row_height(ui),
+            rows.len(),
+            spans.as_deref(),
+            |ui, row| {
+                let object = &contents.objects[rows.index_of(contents, row)];
+                self.show_object(ui, database, &schema.name, object, frame);
+            },
+        );
+    }
 
-            let (glyph, tone) = mark_kind(kind);
-            let header = labelled(ui, glyph, tone, branch, false, Name::Plain);
-            if filtering {
-                let id = ui.make_persistent_id(("objects", database, schema.name.as_str(), kind));
-                ui.label(header);
-                ui.indent(id, |ui| {
-                    self.show_objects(ui, schema, kind, contents, &rows, frame)
-                });
-            } else {
-                egui::CollapsingHeader::new(header)
-                    .id_salt(("objects", database, schema.name.as_str(), kind))
-                    .show(ui, |ui| {
-                        self.show_objects(ui, schema, kind, contents, &rows, frame)
-                    });
-            }
+    /// The windows of the contents list the list under one schema draws: one per kind its chips
+    /// light, the whole kind or only the objects of it the filter keeps. The grouped view lights
+    /// kinds once per database, the filtered view once per schema.
+    fn schema_rows(&self, schema: &Schema, contents: &Contents, frame: &Frame<'_>) -> Rows {
+        let lit = match frame.view {
+            TreeView::Grouped => *frame.kinds,
+            TreeView::Filtered => self
+                .schema_kinds
+                .get(&(contents.database.clone(), schema.name.clone()))
+                .copied()
+                .unwrap_or(FILTERED_KINDS),
+        };
+        if contents.filter.is_empty() {
+            Rows::All(std::array::from_fn(|at| {
+                if lit[at] {
+                    (schema.kinds[at].start as usize)..(schema.kinds[at].end as usize)
+                } else {
+                    0..0
+                }
+            }))
+        } else {
+            Rows::Hits(std::array::from_fn(|at| {
+                if lit[at] {
+                    hit_window(&contents.hits, &schema.kinds[at])
+                } else {
+                    0..0
+                }
+            }))
         }
     }
 
-    /// The objects of one kind of one schema, `rows` of the contents list, laid out a viewport at a
-    /// time.
-    fn show_objects(
-        &mut self,
-        ui: &mut egui::Ui,
-        schema: &Schema,
-        kind: ObjectKind,
-        contents: &Contents,
-        rows: &Rows,
-        frame: &mut Frame<'_>,
-    ) {
-        let database = contents.database.as_str();
-        let spans = self.spans(database, &schema.name, contents, rows);
-        let row_height = match kind {
-            ObjectKind::Table | ObjectKind::View => branch_row_height(ui),
-            ObjectKind::Procedure | ObjectKind::Function => tree_row_height(ui),
-        };
-        show_rows(ui, row_height, rows.len(), spans.as_deref(), |ui, row| {
-            let object = &contents.objects[rows.index_of(contents, row)];
-            self.show_object(ui, database, &schema.name, object, frame);
-        });
+    /// How many objects of each kind this frame counts in `database`, read from its contents answer;
+    /// zeros while that answer has not arrived.
+    fn kind_counts(&self, database: &str) -> KindCounts {
+        match self.loaded.get(&Node::Contents {
+            database: database.to_owned(),
+        }) {
+            Some(Loaded::Contents(contents)) => contents.shown_counts(),
+            _ => [0; KIND_COUNT],
+        }
     }
 
     /// One object: a table or view has an arrow into its columns and a name that opens its rows, and
@@ -834,7 +1019,14 @@ impl Explorer {
             ObjectKind::Procedure | ObjectKind::Function => {
                 let (glyph, tone) = mark_kind(kind);
                 let label = labelled(ui, glyph, tone, name, false, Name::Plain);
-                let response = ui.add(egui::Label::new(label).sense(egui::Sense::click()));
+                // the row keeps the arrow column of a table row empty, so its glyph lines up with
+                // theirs and the row is as tall as the rest of the list.
+                let response = ui
+                    .horizontal(|ui| {
+                        ui.add_space(ui.spacing().indent);
+                        ui.add(egui::Label::new(label).sense(egui::Sense::click()))
+                    })
+                    .inner;
                 response.context_menu(|ui| {
                     if ui.button(SCRIPT_DEFINITION).clicked() {
                         frame
@@ -1044,6 +1236,7 @@ fn object_menu(
         ui.close();
     }
     script_as_menu(ui, database, schema, name, &TABLE_SCRIPTS, frame);
+    view_menu(ui, frame);
 }
 
 /// What a schema offers in its context menu: a fresh query tab in it, a mark that makes it a
@@ -1089,6 +1282,72 @@ fn schema_menu(
         }),
         SchemaMark::Hidden,
     );
+    view_menu(ui, frame);
+}
+
+/// The `View options` submenu, last in every row that offers it: the two ways the app draws its
+/// object trees, the one it draws now marked.
+fn view_menu(ui: &mut egui::Ui, frame: &mut Frame<'_>) {
+    ui.menu_button(VIEW_OPTIONS, |ui| {
+        for view in TreeView::ALL {
+            if ui
+                .radio_value(&mut frame.view, view, view_entry(view))
+                .clicked()
+            {
+                frame.actions.push(ExplorerAction::SetTreeView(view));
+                ui.close();
+            }
+        }
+    });
+}
+
+/// The chip of one kind: its glyph in the colour of the kind, its label where the row spells it
+/// out, and how many of it this frame counts. A kind with nothing to show is drawn weak, so a lit
+/// chip the filter emptied still reads as a chip.
+fn chip(ui: &egui::Ui, kind: ObjectKind, label: Option<&str>, count: u32) -> egui::WidgetText {
+    let (glyph, tone) = mark_kind(kind);
+    let body = egui::TextStyle::Body.resolve(ui.style());
+    let format = |color| egui::TextFormat {
+        font_id: body.clone(),
+        color,
+        ..Default::default()
+    };
+    let visuals = ui.visuals();
+    let mut job = egui::text::LayoutJob::default();
+    job.append(glyph, 0.0, format(theme::tone_color(tone)));
+    let name = if count == 0 {
+        visuals.weak_text_color()
+    } else {
+        visuals.text_color()
+    };
+    if let Some(label) = label {
+        job.append(label, MARK_GAP, format(name));
+    }
+    job.append(
+        &count.to_string(),
+        MARK_GAP,
+        format(visuals.weak_text_color()),
+    );
+    job.into()
+}
+
+/// The chip row at the top of an open database: one per kind, its glyph, its label and how many of
+/// it this frame counts; the lit kinds are what the open schemas of the database list. The row
+/// scrolls sideways when the panel is too narrow to show all of it.
+fn kind_chips(ui: &mut egui::Ui, counts: KindCounts, frame: &mut Frame<'_>) {
+    egui::ScrollArea::horizontal().show(ui, |ui| {
+        ui.horizontal(|ui| {
+            for (at, (kind, label)) in KINDS.into_iter().enumerate() {
+                let lit = frame.kinds[at];
+                if ui
+                    .selectable_label(lit, chip(ui, kind, Some(label), counts[at]))
+                    .clicked()
+                {
+                    frame.kinds[at] = !lit;
+                }
+            }
+        });
+    });
 }
 
 /// The `Script as` submenu of `schema`.`name`, one entry per script in `kinds`.
@@ -1493,6 +1752,32 @@ mod tests {
         }
     }
 
+    /// What the app around one tree holds: the view it draws every tree in, and the kinds its
+    /// grouped chip row lights. The lit kinds are the app's, not the tree's, so a test that touches
+    /// those chips carries one of these over its frames.
+    struct Look {
+        view: TreeView,
+        kinds: KindChips,
+    }
+
+    impl Look {
+        /// The app as it starts: the grouped view, tables and views lit.
+        fn grouped() -> Self {
+            Self {
+                view: TreeView::Grouped,
+                kinds: GROUPED_KINDS,
+            }
+        }
+
+        /// The app with the filtered view chosen; its chips are per schema and live in the tree.
+        fn filtered() -> Self {
+            Self {
+                view: TreeView::Filtered,
+                kinds: GROUPED_KINDS,
+            }
+        }
+    }
+
     /// One label the tree painted: the name of its row, where it is, the parts it is drawn in, and
     /// the parts of it drawn on the background that marks a filter hit.
     struct Painted {
@@ -1585,6 +1870,49 @@ mod tests {
         schema_marks: &BTreeMap<String, BTreeMap<String, SchemaMark>>,
         events: Vec<egui::Event>,
     ) -> Drawn {
+        frame_tree(
+            explorer,
+            ctx,
+            &mut Look::grouped(),
+            current_db,
+            favorites,
+            schema_marks,
+            events,
+        )
+    }
+
+    /// One frame of the tree as the app in `look` draws it, `events` its only input: a test that
+    /// touches the chips of the grouped view keeps one `look` over its frames, because that state is
+    /// the app's and not the tree's.
+    fn frame_look(
+        explorer: &mut Explorer,
+        ctx: &egui::Context,
+        look: &mut Look,
+        favorites: &BTreeMap<String, Vec<TableRef>>,
+        events: Vec<egui::Event>,
+    ) -> Drawn {
+        frame_tree(
+            explorer,
+            ctx,
+            look,
+            None,
+            favorites,
+            &BTreeMap::new(),
+            events,
+        )
+    }
+
+    /// One frame of the tree: the app draws `look`'s view with its lit kinds, `current_db` bold and
+    /// the schemas as `schema_marks` marks them.
+    fn frame_tree(
+        explorer: &mut Explorer,
+        ctx: &egui::Context,
+        look: &mut Look,
+        current_db: Option<&str>,
+        favorites: &BTreeMap<String, Vec<TableRef>>,
+        schema_marks: &BTreeMap<String, BTreeMap<String, SchemaMark>>,
+        events: Vec<egui::Event>,
+    ) -> Drawn {
         let mut actions = Vec::new();
         let output = ctx.run_ui(
             egui::RawInput {
@@ -1597,9 +1925,15 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                actions = in_panel_scroll(ui, |ui| {
-                    explorer.show(ui, current_db, favorites, schema_marks, &BTreeMap::new())
-                })
+                let mut tree = TreeCtx {
+                    current_db,
+                    favorites,
+                    schema_marks,
+                    confirm_writes: &BTreeMap::new(),
+                    view: look.view,
+                    kinds: &mut look.kinds,
+                };
+                actions = in_panel_scroll(ui, |ui| explorer.show(ui, &mut tree));
             },
         );
         let painted = output
@@ -1689,17 +2023,17 @@ mod tests {
         ctx
     }
 
-    /// The tree opened down to the `branch` of `dbo` in `Sales`, with the frame that draws the rows
-    /// that branch lists.
+    /// The tree opened down through `open` of `Sales`, with the frame that draws the rows the last
+    /// of them lists.
     fn tree_at(
         ctx: &egui::Context,
         explorer: &mut Explorer,
         favorites: &BTreeMap<String, Vec<TableRef>>,
-        branch: &str,
+        open: &[&str],
     ) -> Drawn {
         let mut drawn = frame(explorer, ctx, favorites, Vec::new());
         answer(explorer, &drawn);
-        for header in ["Sales", "dbo", branch] {
+        for header in open {
             drawn = frame(explorer, ctx, favorites, Vec::new());
             let opened = drawn.center(header);
             drawn = frame(explorer, ctx, favorites, click_at(opened));
@@ -1740,26 +2074,41 @@ mod tests {
         }
     }
 
-    /// The tree opened down to the `branch` of `dbo` in `Sales`, with `rows` as the objects of that
-    /// database and `columns` as the columns of every one of them, and the frame that draws those
-    /// rows.
+    /// The tree opened down through `open` of `Sales`, with `rows` as the objects of that database
+    /// and `columns` as the columns of every one of them, and the frame that draws those rows.
     fn tree_at_rows(
         ctx: &egui::Context,
         explorer: &mut Explorer,
         favorites: &BTreeMap<String, Vec<TableRef>>,
-        branch: &str,
+        open: &[&str],
         rows: &[DbObject],
         columns: &[Item],
     ) -> Drawn {
-        let mut drawn = frame(explorer, ctx, favorites, Vec::new());
+        let mut look = Look::grouped();
+        tree_at_rows_look(ctx, explorer, &mut look, favorites, open, rows, columns)
+    }
+
+    /// The tree of `Sales` as the app in `look` opens it down through `open`, with `rows` as the
+    /// contents of every database it opens and `columns` under every table of them; the frame that
+    /// draws the rows of the last one.
+    fn tree_at_rows_look(
+        ctx: &egui::Context,
+        explorer: &mut Explorer,
+        look: &mut Look,
+        favorites: &BTreeMap<String, Vec<TableRef>>,
+        open: &[&str],
+        rows: &[DbObject],
+        columns: &[Item],
+    ) -> Drawn {
+        let mut drawn = frame_look(explorer, ctx, look, favorites, Vec::new());
         answer_with(explorer, &drawn, rows, columns);
-        for header in ["Sales", "dbo", branch] {
-            drawn = frame(explorer, ctx, favorites, Vec::new());
+        for header in open {
+            drawn = frame_look(explorer, ctx, look, favorites, Vec::new());
             let opened = drawn.center(header);
-            drawn = frame(explorer, ctx, favorites, click_at(opened));
+            drawn = frame_look(explorer, ctx, look, favorites, click_at(opened));
             answer_with(explorer, &drawn, rows, columns);
         }
-        frame(explorer, ctx, favorites, Vec::new())
+        frame_look(explorer, ctx, look, favorites, Vec::new())
     }
 
     /// The events that scroll the tree to its end with the wheel over `over`.
@@ -2087,7 +2436,14 @@ mod tests {
         let favorites = BTreeMap::new();
         let mut explorer = Explorer::new();
         let tables = named(1_000, "table");
-        let drawn = tree_at_rows(&ctx, &mut explorer, &favorites, "Tables", &tables, &[]);
+        let drawn = tree_at_rows(
+            &ctx,
+            &mut explorer,
+            &favorites,
+            &["Sales", "dbo"],
+            &tables,
+            &[],
+        );
 
         assert!(
             drawn.texts().contains(&"table 0"),
@@ -2121,7 +2477,14 @@ mod tests {
         let favorites = BTreeMap::new();
         let mut explorer = Explorer::new();
         let tables = named(1_000, "table");
-        let drawn = tree_at_rows(&ctx, &mut explorer, &favorites, "Tables", &tables, &[]);
+        let drawn = tree_at_rows(
+            &ctx,
+            &mut explorer,
+            &favorites,
+            &["Sales", "dbo"],
+            &tables,
+            &[],
+        );
         assert!(
             drawn.texts().contains(&"table 0"),
             "without a filter the list starts at its first row"
@@ -2158,7 +2521,7 @@ mod tests {
         let mut drawn = frame(&mut explorer, &ctx, &favorites, Vec::new());
         nodes.extend(asked(&drawn));
         answer(&mut explorer, &drawn);
-        for header in ["Sales", "dbo", "Tables"] {
+        for header in ["Sales", "dbo"] {
             drawn = frame(&mut explorer, &ctx, &favorites, Vec::new());
             nodes.extend(asked(&drawn));
             drawn = frame(
@@ -2193,7 +2556,14 @@ mod tests {
             object("pay", "PayRun", ObjectKind::Table, Some(7)),
         ];
 
-        let drawn = tree_at_rows(&ctx, &mut explorer, &favorites, "Tables", &rows, &[]);
+        let drawn = tree_at_rows(
+            &ctx,
+            &mut explorer,
+            &favorites,
+            &["Sales", "dbo"],
+            &rows,
+            &[],
+        );
         let before: Vec<String> = drawn.texts().iter().map(|text| text.to_string()).collect();
         assert!(
             before.iter().any(|text| text == "hr"),
@@ -2207,16 +2577,19 @@ mod tests {
             [
                 "pay",
                 "Sales",
+                "Tables2",
+                "Views0",
+                "Procs0",
+                "Fn0",
                 "dbo (1)",
-                "Tables",
                 "EmployeePayslip",
                 "12",
                 "pay (1)",
-                "Tables",
                 "PayRun",
                 "7",
             ],
-            "the schemas with a hit show their count, the one without a hit is not drawn"
+            "the schemas with a hit show their count, the one without a hit is not drawn, and the \
+             chips count what the filter keeps"
         );
         assert_eq!(
             drawn.highlights("EmployeePayslip"),
@@ -2262,7 +2635,14 @@ mod tests {
             object("dbo", "RecentOrders", ObjectKind::View, Some(5)),
         ];
 
-        let drawn = tree_at_rows(&ctx, &mut explorer, &favorites, "Tables", &rows, &[]);
+        let drawn = tree_at_rows(
+            &ctx,
+            &mut explorer,
+            &favorites,
+            &["Sales", "dbo"],
+            &rows,
+            &[],
+        );
         let weak = egui::Style::default().visuals.weak_text_color();
         for (name, count) in [("Millions", "1.3M"), ("Thousands", "48.2k"), ("Empty", "0")] {
             assert_eq!(
@@ -2279,20 +2659,12 @@ mod tests {
         assert_eq!(
             counts_of(&drawn),
             ["2.1B", "0", "1.0k", "1.3M", "999", "1.9k", "48.2k"],
-            "every table of the branch carries its count, in the short form from 1 000 up, and \
+            "every table of the list carries its count, in the short form from 1 000 up, and \
              `Uncounted` has none to draw"
         );
-
-        frame(
-            &mut explorer,
-            &ctx,
-            &favorites,
-            click_at(drawn.center("Views")),
-        );
-        let drawn = frame(&mut explorer, &ctx, &favorites, Vec::new());
         assert!(
             drawn.texts().contains(&"RecentOrders"),
-            "the view of the branch is drawn: {:?}",
+            "the view of the schema is drawn in the same list as its tables: {:?}",
             drawn.texts()
         );
         assert_eq!(
@@ -2315,7 +2687,14 @@ mod tests {
             object("dbo", "Shipments", ObjectKind::Table, None),
         ];
         let columns = vec![item("OrderId"), item("Customer"), item("Total")];
-        let drawn = tree_at_rows(&ctx, &mut explorer, &favorites, "Tables", &tables, &columns);
+        let drawn = tree_at_rows(
+            &ctx,
+            &mut explorer,
+            &favorites,
+            &["Sales", "dbo"],
+            &tables,
+            &columns,
+        );
 
         let arrow = arrow_of(&ctx, &drawn.rect("Orders"));
         let drawn = frame(&mut explorer, &ctx, &favorites, click_at(arrow));
@@ -2346,7 +2725,14 @@ mod tests {
             object("dbo", "Invoices", ObjectKind::Table, None),
         ];
         let columns = named_items(1_000, "column");
-        let drawn = tree_at_rows(&ctx, &mut explorer, &favorites, "Tables", &tables, &columns);
+        let drawn = tree_at_rows(
+            &ctx,
+            &mut explorer,
+            &favorites,
+            &["Sales", "dbo"],
+            &tables,
+            &columns,
+        );
 
         let arrow = arrow_of(&ctx, &drawn.rect("Orders"));
         let drawn = frame(&mut explorer, &ctx, &favorites, click_at(arrow));
@@ -2435,7 +2821,14 @@ mod tests {
         // the tree lists the objects in the order it sorts them, not the order the test made them
         let mut order: Vec<String> = tables.iter().map(|t| t.name.clone()).collect();
         order.sort();
-        let drawn = tree_at_rows(&ctx, &mut explorer, &favorites, "Tables", &tables, &columns);
+        let drawn = tree_at_rows(
+            &ctx,
+            &mut explorer,
+            &favorites,
+            &["Sales", "dbo"],
+            &tables,
+            &columns,
+        );
 
         let line = drawn.rect("table 1").top() - drawn.rect("table 0").top();
         let arrow = arrow_of(&ctx, &drawn.rect("table 0"));
@@ -2559,7 +2952,7 @@ mod tests {
         let ctx = ctx_without_animation();
         let favorites = BTreeMap::new();
         let mut explorer = Explorer::new();
-        let drawn = tree_at(&ctx, &mut explorer, &favorites, "Tables");
+        let drawn = tree_at(&ctx, &mut explorer, &favorites, &["Sales", "dbo"]);
 
         // the columns are loaded and the branch closed again first: a toggle there asks for
         // nothing, so only the columns on screen give it away
@@ -2606,7 +2999,7 @@ mod tests {
         let ctx = ctx_without_animation();
         let favorites = BTreeMap::new();
         let mut explorer = Explorer::new();
-        let drawn = tree_at(&ctx, &mut explorer, &favorites, "Tables");
+        let drawn = tree_at(&ctx, &mut explorer, &favorites, &["Sales", "dbo"]);
 
         let arrow = arrow_of(&ctx, &drawn.rect("Orders"));
         let drawn = frame(&mut explorer, &ctx, &favorites, click_at(arrow));
@@ -2626,7 +3019,7 @@ mod tests {
         let ctx = ctx_without_animation();
         let favorites = BTreeMap::new();
         let mut explorer = Explorer::new();
-        let drawn = tree_at(&ctx, &mut explorer, &favorites, "Tables");
+        let drawn = tree_at(&ctx, &mut explorer, &favorites, &["Sales", "dbo"]);
 
         let arrow = arrow_of(&ctx, &drawn.rect("Orders"));
         let drawn = frame(&mut explorer, &ctx, &favorites, click_at(arrow));
@@ -2658,7 +3051,7 @@ mod tests {
         let ctx = ctx_without_animation();
         let favorites = BTreeMap::new();
         let mut explorer = Explorer::new();
-        let drawn = tree_at(&ctx, &mut explorer, &favorites, "Views");
+        let drawn = tree_at(&ctx, &mut explorer, &favorites, &["Sales", "dbo"]);
 
         let name = drawn.center("RecentOrders");
         let drawn = frame(&mut explorer, &ctx, &favorites, click_at(name));
@@ -2690,7 +3083,7 @@ mod tests {
         let ctx = ctx_without_animation();
         let favorites = BTreeMap::new();
         let mut explorer = Explorer::new();
-        let drawn = tree_at(&ctx, &mut explorer, &favorites, "Tables");
+        let drawn = tree_at(&ctx, &mut explorer, &favorites, &["Sales", "dbo"]);
 
         let name = drawn.center("Orders");
         frame(&mut explorer, &ctx, &favorites, right_click_at(name));
@@ -2716,37 +3109,40 @@ mod tests {
     #[test]
     fn every_node_kind_carries_its_glyph_in_its_colour() {
         let favorites = BTreeMap::new();
-        for (branch, branch_glyph, branch_tone) in [
-            ("Tables", icons::TABLE, Tone::Ident),
-            ("Views", icons::EYE, Tone::Key),
-            ("Procedures", icons::TERMINAL, Tone::Str),
-            ("Functions", icons::FUNCTION, Tone::Number),
+        for (kind, glyph, tone) in [
+            (ObjectKind::Table, icons::TABLE, Tone::Ident),
+            (ObjectKind::View, icons::EYE, Tone::Key),
+            (ObjectKind::Procedure, icons::TERMINAL, Tone::Str),
+            (ObjectKind::Function, icons::FUNCTION, Tone::Number),
         ] {
             let ctx = ctx_without_animation();
             let text = ctx.style_of(egui::Theme::Dark).visuals.text_color();
             let mut explorer = Explorer::new();
-            let kind = match branch {
-                "Tables" => ObjectKind::Table,
-                "Views" => ObjectKind::View,
-                "Procedures" => ObjectKind::Procedure,
-                _ => ObjectKind::Function,
-            };
+            let mut look = Look::grouped();
+            look.kinds = std::array::from_fn(|at| at == kind_index(kind));
             let rows = [object("dbo", "Orders", kind, None)];
-            let drawn = tree_at_rows(&ctx, &mut explorer, &favorites, branch, &rows, &[]);
+            let drawn = tree_at_rows_look(
+                &ctx,
+                &mut explorer,
+                &mut look,
+                &favorites,
+                &["Sales", "dbo"],
+                &rows,
+                &[],
+            );
 
-            for (name, glyph, tone) in [
+            for (name, mark, mark_tone) in [
                 ("Sales", icons::DATABASE, Tone::Keyword),
                 ("dbo", icons::FOLDER_SIMPLE, Tone::Variable),
-                (branch, branch_glyph, branch_tone),
-                ("Orders", branch_glyph, branch_tone),
+                ("Orders", glyph, tone),
             ] {
                 assert_eq!(
                     drawn.parts(name),
                     [
-                        (glyph.to_owned(), theme::tone_color(tone)),
+                        (mark.to_owned(), theme::tone_color(mark_tone)),
                         (name.to_owned(), text),
                     ],
-                    "the {name} row of the {branch} branch: {:?}",
+                    "the {name} row of a {kind:?} list: {:?}",
                     drawn.texts()
                 );
             }
@@ -3409,7 +3805,7 @@ mod tests {
         ] {
             let ctx = ctx_without_animation();
             let mut explorer = Explorer::new();
-            let drawn = tree_at(&ctx, &mut explorer, &favorites, "Tables");
+            let drawn = tree_at(&ctx, &mut explorer, &favorites, &["Sales", "dbo"]);
 
             frame(
                 &mut explorer,

@@ -873,8 +873,10 @@ fn a_tree_object_menu_asks_for_the_source_of_its_row() {
         ],
     );
     expand(&mut app, &ctx, "dbo");
-    expand(&mut app, &ctx, "Procedures");
-    expand(&mut app, &ctx, "Tables");
+    // the grouped view lists the kinds its chips light: procedures are in the list once their chip
+    // is lit. The panel is too narrow to reach that chip by hand here; the chips are the subject of
+    // their own tests.
+    app.tree_kinds = [true, true, true, false];
 
     for row in ["total", "Orders"] {
         let object = tree_text(&mut app, &ctx, row);

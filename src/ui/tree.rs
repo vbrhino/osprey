@@ -5,9 +5,20 @@ use std::collections::BTreeMap;
 use crate::db::protocol::Event;
 use crate::engine::{Kind, TreeKind};
 use crate::store::favorites::{SchemaMark, TableRef};
-use crate::ui::explorer::{Explorer, ExplorerAction};
+use crate::store::settings::TreeView;
+use crate::ui::explorer::{Explorer, ExplorerAction, KindChips};
 use crate::ui::index_tree::{IndexTree, IndexTreeAction};
 use crate::ui::key_tree::{KeyTree, KeyTreeAction};
+
+/// What the app decides about every object tree it draws: which of the two views it draws, and
+/// which kinds the grouped view's chip row lights. The chip state is one for the app and lives as
+/// long as it runs.
+pub struct TreeLook<'a> {
+    /// Which view every object tree draws.
+    pub view: TreeView,
+    /// Which kinds the grouped view's chip row lights.
+    pub kinds: &'a mut KindChips,
+}
 
 /// What a frame of a tree reads from the app.
 pub struct TreeCtx<'a> {
@@ -19,6 +30,10 @@ pub struct TreeCtx<'a> {
     pub schema_marks: &'a BTreeMap<String, BTreeMap<String, SchemaMark>>,
     /// Per database, whether writes need a confirmation.
     pub confirm_writes: &'a BTreeMap<String, bool>,
+    /// Which view the app draws every object tree in.
+    pub view: TreeView,
+    /// Which kinds the grouped view's chip row lights; the tree lights kinds in it.
+    pub kinds: &'a mut KindChips,
 }
 
 /// What a tree asks the app to do, in the vocabulary of its own engine.
@@ -78,16 +93,10 @@ impl Tree {
     }
 
     /// Draws the tree and returns everything the user set off in this frame.
-    pub fn show(&mut self, ui: &mut egui::Ui, ctx: &TreeCtx) -> Vec<TreeAsk> {
+    pub fn show(&mut self, ui: &mut egui::Ui, ctx: &mut TreeCtx<'_>) -> Vec<TreeAsk> {
         match self {
             Tree::Objects(tree) => tree
-                .show(
-                    ui,
-                    ctx.current_db,
-                    ctx.favorites,
-                    ctx.schema_marks,
-                    ctx.confirm_writes,
-                )
+                .show(ui, ctx)
                 .into_iter()
                 .map(TreeAsk::Objects)
                 .collect(),
