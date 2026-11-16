@@ -1,16 +1,8 @@
----
-id: Y-34
-title: Pulsar topic tree
-type: build
-complexity: standard
-depends_on: [Y-33]
-reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
----
+# Review brief Y-34 — facet: code-guidelines
 
+You review ONE facet of card Y-34. You do not fix anything; you do not commit.
+
+## The card
 ## Story
 
 As a CE developer, I want to see tenants, namespaces, topics, partitions and subscriptions with their backlog in the left tree, so that I find a topic and see who reads it.
@@ -32,16 +24,17 @@ As a CE developer, I want to see tenants, namespaces, topics, partitions and sub
 - [ ] test: every request the tree builds passes the gate; none carries `checkAllowAutoCreation`
 - [ ] kittest: the profile row of a Pulsar connection shows the BROADCAST glyph (Y-19)
 
-## Artifacts
 
-- brief (= plan): `.kanban/briefs/Y-34.md`
-- design: `.kanban/architecture.md` (section "Object tree views")
-- renders: https://claude.ai/artifact/4yBTFVL3HsyTzoZ9pgxFoX
-- reports: `.kanban/reports/Y-34-*.md`
+## What to judge (only this facet)
 
-## Log
+Judge only this card's commits: `git diff build...HEAD`, against `## Standards` above and the brief's
+Standards section. Idiomatic Rust: borrow instead of clone, no needless `String` allocation on hot paths,
+`match` over chains of `if let`, no dead code, no `#[allow(..)]` to silence clippy.
 
-- 2026-11-16 `1-requirement` — owner 2026-11-16: "service account route dan maar voor pulsar" after Z-02 (`~/Agent/ce/mssql-ui/pulsar-analysis.md`: admin REST v2 over ureq, OAuth2 client_credentials, allow list).
-- 2026-11-16 `2-plan` — brief written by the overseer (plan = brief).
-- 2026-11-16 `3-review-plan` — accept.
-- 2026-11-16 23:53 kanban-flow: implement on local
+## How
+- The change is on this branch: `git log --oneline -5`, `git diff main...HEAD`.
+- You may run `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test -q`.
+
+## Report
+Findings as a short list: file:line — problem — why it matters. Only actionable findings; no praise.
+Then one line exactly: `VERDICT: accept` or `VERDICT: rework` (rework only for real defects in this facet, not taste).
