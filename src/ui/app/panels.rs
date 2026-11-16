@@ -9,7 +9,7 @@ use crate::kv::reply::view_command;
 use crate::sql::script_as::{ScriptAs, ScriptSubject, script};
 use crate::sql::table_query::TableQuery;
 use crate::store::db::StoreError;
-use crate::store::favorites::TableRef;
+use crate::store::favorites::{SchemaMark, TableRef};
 use crate::store::history::HistoryEntry;
 use crate::store::profiles::Profile;
 use crate::ui::editor::EditorAction;
@@ -77,25 +77,31 @@ impl App {
             .and_then(|key| self.read_history(&key));
         self.set_history(loaded);
     }
-    /// Reads the starred tables of `server_name` back into the cache of `profile_id`, the tree of
-    /// which draws from them; a read that fails is only said of the connection on screen.
+    /// Reads the starred tables and the schema marks of `server_name` back into the cache of
+    /// `profile_id`, the tree of which draws from them; a read that fails is only said of the
+    /// connection on screen.
     pub(super) fn reload_favorites(&mut self, profile_id: i64, server_name: &str) {
-        let read = self
-            .store
-            .as_ref()
-            .map(|store| store.favorite_tables(server_name));
-        match read {
-            Some(Ok(favorites)) => {
-                if let Some(link) = self.link_mut(profile_id) {
-                    link.favorites = favorites;
-                }
-                if self.is_active(profile_id) {
-                    self.favorites_error = None;
-                }
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        let stars = store.favorite_tables(server_name);
+        let marks = store.schema_marks(server_name);
+        let failed = match (&stars, &marks) {
+            (Ok(_), Ok(_)) => None,
+            (Err(error), _) => Some(format!("favorites are not shown: {error}")),
+            (_, Err(error)) => Some(format!("schema marks are not shown: {error}")),
+        };
+        if let Some(link) = self.link_mut(profile_id) {
+            if let Ok(stars) = stars {
+                link.favorites = stars;
             }
-            Some(Err(error)) if self.is_active(profile_id) => {
-                self.favorites_error = Some(format!("favorites are not shown: {error}"));
+            if let Ok(marks) = marks {
+                link.schema_marks = marks;
             }
+        }
+        match failed {
+            None if self.is_active(profile_id) => self.favorites_error = None,
+            Some(error) if self.is_active(profile_id) => self.favorites_error = Some(error),
             _ => {}
         }
     }
@@ -117,6 +123,11 @@ impl App {
             ExplorerAction::ToggleFavorite { database, table } => {
                 self.toggle_favorite(profile_id, &database, &table);
             }
+            ExplorerAction::SetSchemaMark {
+                database,
+                schema,
+                mark,
+            } => self.set_schema_mark(profile_id, &database, &schema, mark),
             ExplorerAction::ScriptDefinition {
                 database,
                 schema,
@@ -192,6 +203,39 @@ impl App {
                 self.favorites_error = Some(format!("favorites are not saved: {error}"));
             }
             None => {}
+        }
+    }
+    /// Marks or unmarks `schema` in `database` of the server `profile_id` is connected to, then
+    /// reads the marks back so the tree shows what the store now holds; the tree names the database,
+    /// which need not be the one queries run in.
+    fn set_schema_mark(
+        &mut self,
+        profile_id: i64,
+        database: &str,
+        schema: &str,
+        mark: Option<SchemaMark>,
+    ) {
+        let Some(server_name) = self
+            .link(profile_id)
+            .and_then(|link| link.session.context.as_ref())
+            .map(|context| context.server_name.clone())
+        else {
+            return;
+        };
+        let key = DbKey {
+            server_name,
+            database: database.to_owned(),
+        };
+        match self
+            .store
+            .as_ref()
+            .map(|store| store.set_schema_mark(&key, schema, mark))
+        {
+            Some(Ok(())) => self.reload_favorites(profile_id, &key.server_name),
+            Some(Err(error)) if self.is_active(profile_id) => {
+                self.favorites_error = Some(format!("schema marks are not saved: {error}"));
+            }
+            _ => {}
         }
     }
     /// Carries out what the query log asked for, against the editor, the worker and the store.

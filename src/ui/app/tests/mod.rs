@@ -430,6 +430,7 @@ fn new_link(handle: WorkerHandle, profile: Profile) -> Link {
         session: Session::default(),
         tree: Tree::new(Kind::Mssql),
         favorites: BTreeMap::new(),
+        schema_marks: BTreeMap::new(),
         confirm_writes: BTreeMap::new(),
         catalog: HashMap::new(),
         catalog_pending: None,
@@ -813,6 +814,30 @@ fn store_that_reads_no_favorites(store: &Store) {
         .conn()
         .execute("DROP TABLE favorite_tables", [])
         .expect("favorite_tables gone");
+}
+
+/// A `schema_marks` that reads nothing: the panel has nothing to show for the marks.
+fn store_that_reads_no_marks(store: &Store) {
+    store
+        .conn()
+        .execute("DROP TABLE schema_marks", [])
+        .expect("schema_marks gone");
+}
+
+/// A `schema_marks` that takes no write: the mark of every schema is refused, its rows kept.
+fn store_that_takes_no_marks(store: &Store) {
+    for (name, when) in [("refused", "INSERT"), ("unmark_refused", "DELETE")] {
+        store
+            .conn()
+            .execute(
+                &format!(
+                    "CREATE TRIGGER schema_marks_{name} BEFORE {when} ON schema_marks \
+                     BEGIN SELECT RAISE(ABORT, 'the store is read only'); END"
+                ),
+                [],
+            )
+            .expect("a trigger refusing every write");
+    }
 }
 
 /// A `db_settings` that reads empty and takes no insert: the setting of every database is

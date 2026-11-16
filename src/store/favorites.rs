@@ -1,4 +1,4 @@
-//! The tables the user starred in a database.
+//! The tables the user starred, and the marks the user put on a schema.
 
 use std::collections::BTreeMap;
 
@@ -14,6 +14,39 @@ pub struct TableRef {
     pub schema: String,
     /// Name of the table within its schema.
     pub name: String,
+}
+
+/// What the user marked a schema as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SchemaMark {
+    /// Listed first under its database, with a star.
+    Favorite,
+    /// Moved out of the way under a collapsed `Hidden` branch.
+    Hidden,
+}
+
+/// The word the store keeps a favourite mark in.
+const MARK_FAVORITE: &str = "favorite";
+/// The word the store keeps a hidden mark in.
+const MARK_HIDDEN: &str = "hidden";
+
+impl SchemaMark {
+    /// The word this mark is stored as.
+    fn key(self) -> &'static str {
+        match self {
+            SchemaMark::Favorite => MARK_FAVORITE,
+            SchemaMark::Hidden => MARK_HIDDEN,
+        }
+    }
+
+    /// The mark a stored word names; None for a word this build does not know.
+    fn parse(word: &str) -> Option<Self> {
+        match word {
+            MARK_FAVORITE => Some(SchemaMark::Favorite),
+            MARK_HIDDEN => Some(SchemaMark::Hidden),
+            _ => None,
+        }
+    }
 }
 
 impl Store {
@@ -60,6 +93,56 @@ impl Store {
         )?;
         Ok(())
     }
+
+    /// The marked schemas of every database on `server_name`: database → schema → mark.
+    pub fn schema_marks(
+        &self,
+        server_name: &str,
+    ) -> Result<BTreeMap<String, BTreeMap<String, SchemaMark>>, StoreError> {
+        let mut statement = self.conn().prepare(
+            "SELECT \"database\", \"schema\", mark FROM schema_marks \
+             WHERE server_name = ? ORDER BY \"database\", \"schema\"",
+        )?;
+        let mut by_database: BTreeMap<String, BTreeMap<String, SchemaMark>> = BTreeMap::new();
+        for row in statement.query_map([server_name], row_to_mark)? {
+            let (database, schema, word) = row?;
+            // A mark this build does not know is left out rather than guessed at.
+            if let Some(mark) = SchemaMark::parse(&word) {
+                by_database
+                    .entry(database)
+                    .or_default()
+                    .insert(schema, mark);
+            }
+        }
+        Ok(by_database)
+    }
+
+    /// Marks `schema` in the database of `key`, or removes its mark; a mark that is not there is Ok.
+    pub fn set_schema_mark(
+        &self,
+        key: &DbKey,
+        schema: &str,
+        mark: Option<SchemaMark>,
+    ) -> Result<(), StoreError> {
+        match mark {
+            Some(mark) => self.conn().execute(
+                "INSERT OR REPLACE INTO schema_marks \
+                 (server_name, \"database\", \"schema\", mark) VALUES (?, ?, ?, ?)",
+                [
+                    key.server_name.as_str(),
+                    key.database.as_str(),
+                    schema,
+                    mark.key(),
+                ],
+            )?,
+            None => self.conn().execute(
+                "DELETE FROM schema_marks \
+                 WHERE server_name = ? AND \"database\" = ? AND \"schema\" = ?",
+                [key.server_name.as_str(), key.database.as_str(), schema],
+            )?,
+        };
+        Ok(())
+    }
 }
 
 /// One starred table together with the database it belongs to.
@@ -71,6 +154,11 @@ fn row_to_starred(row: &Row<'_>) -> rusqlite::Result<(String, TableRef)> {
             name: row.get(2)?,
         },
     ))
+}
+
+/// One marked schema together with the database it belongs to.
+fn row_to_mark(row: &Row<'_>) -> rusqlite::Result<(String, String, String)> {
+    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
 }
 
 #[cfg(test)]
@@ -251,6 +339,161 @@ mod tests {
                 .expect("favorites"),
             BTreeMap::new(),
             "a server without stars has no entry at all"
+        );
+    }
+
+    // A row written by a newer build names a mark this build does not know; guessing at it would
+    // hide or promote a schema nobody asked for.
+    #[test]
+    fn a_mark_this_build_does_not_know_is_left_out() {
+        let store = Store::open_in_memory().expect("in memory");
+        // Past the CHECK of migration 8, the way a newer build's own table lets it through.
+        store
+            .conn()
+            .execute("DROP TABLE schema_marks", [])
+            .expect("schema_marks away");
+        store
+            .conn()
+            .execute(
+                "CREATE TABLE schema_marks (server_name TEXT NOT NULL, \"database\" TEXT NOT NULL, \
+                 \"schema\" TEXT NOT NULL, mark TEXT NOT NULL)",
+                [],
+            )
+            .expect("schema_marks back without the check");
+        store
+            .conn()
+            .execute(
+                "INSERT INTO schema_marks VALUES \
+                 ('example.test', 'Sales', 'audit', 'pinned'), \
+                 ('example.test', 'Sales', 'sales', 'favorite')",
+                [],
+            )
+            .expect("rows of a newer build");
+
+        assert_eq!(
+            store.schema_marks("example.test").expect("marks"),
+            BTreeMap::from([(
+                "Sales".to_owned(),
+                BTreeMap::from([("sales".to_owned(), SchemaMark::Favorite)])
+            )]),
+            "the mark it knows is read, the one it does not is left out"
+        );
+    }
+
+    /// Every mark in the store, whatever the queries below filter on.
+    fn all_marks(store: &Store) -> Vec<String> {
+        let mut statement = store
+            .conn()
+            .prepare(
+                "SELECT server_name || '/' || \"database\" || '.' || \"schema\" || '=' || mark \
+                      FROM schema_marks ORDER BY 1",
+            )
+            .expect("statement");
+        statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .expect("rows")
+            .collect::<Result<Vec<String>, _>>()
+            .expect("marks")
+    }
+
+    // A plain INSERT makes marking an already hidden schema favourite a UNIQUE violation the tree
+    // shows as a failed write, so the schema stays hidden.
+    #[test]
+    fn a_second_mark_replaces_the_first() {
+        let store = Store::open_in_memory().expect("in memory");
+
+        store
+            .set_schema_mark(
+                &key("example.test", "Sales"),
+                "audit",
+                Some(SchemaMark::Hidden),
+            )
+            .expect("hidden");
+        store
+            .set_schema_mark(
+                &key("example.test", "Sales"),
+                "audit",
+                Some(SchemaMark::Favorite),
+            )
+            .expect("the same schema marked favourite");
+
+        assert_eq!(
+            all_marks(&store),
+            ["example.test/Sales.audit=favorite"],
+            "one mark per schema, the one just asked for"
+        );
+    }
+
+    // A DELETE keyed on less than server, database and schema also unmarks the same schema name in
+    // another database or on another server; a mark the tree cannot undo hides a schema forever.
+    #[test]
+    fn removing_a_mark_removes_only_that_schema() {
+        let store = Store::open_in_memory().expect("in memory");
+        for (server, database, schema, mark) in [
+            ("example.test", "Sales", "audit", SchemaMark::Hidden),
+            ("example.test", "model", "audit", SchemaMark::Hidden),
+            ("other.example.test", "Sales", "audit", SchemaMark::Favorite),
+        ] {
+            store
+                .set_schema_mark(&key(server, database), schema, Some(mark))
+                .expect("mark");
+        }
+
+        store
+            .set_schema_mark(&key("example.test", "Sales"), "audit", None)
+            .expect("unmark");
+        store
+            .set_schema_mark(&key("example.test", "Sales"), "never marked", None)
+            .expect("unmark of a schema that was never marked");
+
+        assert_eq!(
+            all_marks(&store),
+            [
+                "example.test/model.audit=hidden",
+                "other.example.test/Sales.audit=favorite",
+            ],
+            "the mark of another database or server survives, and unmarking twice is Ok"
+        );
+    }
+
+    // Without the server in its WHERE, or without the database as the key of its map, another
+    // server's marks hide schemas in this server's tree.
+    #[test]
+    fn schema_marks_are_read_per_server_and_per_database() {
+        let store = Store::open_in_memory().expect("in memory");
+        for (server, database, schema, mark) in [
+            ("example.test", "Sales", "sales", SchemaMark::Favorite),
+            ("example.test", "model", "dbo", SchemaMark::Hidden),
+            ("other.example.test", "Sales", "audit", SchemaMark::Hidden),
+        ] {
+            store
+                .set_schema_mark(&key(server, database), schema, Some(mark))
+                .expect("mark");
+        }
+
+        let marks = store.schema_marks("example.test").expect("marks");
+        let expected: BTreeMap<String, BTreeMap<String, SchemaMark>> = [
+            (
+                "Sales".into(),
+                [("sales".into(), SchemaMark::Favorite)]
+                    .into_iter()
+                    .collect(),
+            ),
+            (
+                "model".into(),
+                [("dbo".into(), SchemaMark::Hidden)].into_iter().collect(),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            marks, expected,
+            "one entry per database of this server, each with its own marks"
+        );
+        assert_eq!(
+            store.schema_marks("nothing.example.test").expect("marks"),
+            BTreeMap::new(),
+            "a server without marks has no entry at all"
         );
     }
 }

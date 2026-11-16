@@ -17,7 +17,7 @@ use crate::es::worker::EsHandle;
 use crate::kv::protocol::{KvCommand, KvConfig};
 use crate::kv::worker::KvHandle;
 use crate::sql::lex::{TokenKind, tokenize};
-use crate::store::favorites::TableRef;
+use crate::store::favorites::{SchemaMark, TableRef};
 use crate::store::profiles::Profile;
 use crate::ui::session::Session;
 use crate::ui::tree::Tree;
@@ -190,6 +190,8 @@ pub struct Link {
     pub tree: Tree,
     /// Starred tables by database, as the store holds them for this server.
     pub favorites: BTreeMap<String, Vec<TableRef>>,
+    /// Marked schemas by database, as the store holds them for this server.
+    pub schema_marks: BTreeMap<String, BTreeMap<String, SchemaMark>>,
     /// Confirm-before-write per database of the connected server; unset means off.
     pub confirm_writes: BTreeMap<String, bool>,
     /// The objects of a database, as the server listed them, filled only by `Catalog` events.

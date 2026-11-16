@@ -156,6 +156,7 @@ impl App {
             session: Session::default(),
             tree: Tree::new(kind),
             favorites: BTreeMap::new(),
+            schema_marks: BTreeMap::new(),
             confirm_writes: BTreeMap::new(),
             catalog: HashMap::new(),
             catalog_pending: None,

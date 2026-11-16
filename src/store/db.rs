@@ -151,6 +151,15 @@ CREATE TABLE app_settings (
     r#"
 ALTER TABLE profiles ADD COLUMN auth TEXT NOT NULL DEFAULT 'password';
 "#,
+    r#"
+CREATE TABLE schema_marks (
+    server_name TEXT    NOT NULL,
+    "database"  TEXT    NOT NULL,
+    "schema"    TEXT    NOT NULL,
+    mark        TEXT    NOT NULL CHECK (mark IN ('favorite', 'hidden')),
+    PRIMARY KEY (server_name, "database", "schema")
+);
+"#,
 ];
 
 /// The file name of the store inside the data dir.
@@ -290,8 +299,10 @@ fn stopped_at(conn: &Connection) -> Result<Option<usize>, StoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::favorites::TableRef;
     use crate::store::profiles::{Auth, Kind};
     use crate::store::tabs::SavedTab;
+    use std::collections::BTreeMap;
     use std::ffi::OsStr;
     use std::path::PathBuf;
     use std::sync::atomic::AtomicU32;
@@ -457,7 +468,7 @@ mod tests {
 
     // Without user_version the next open runs migration 1 again and dies on CREATE TABLE.
     #[test]
-    fn the_migrations_create_every_table_and_record_version_seven() {
+    fn the_migrations_create_every_table_and_record_version_eight() {
         let store = Store::open_in_memory().expect("in memory");
 
         assert_eq!(
@@ -473,6 +484,7 @@ mod tests {
                 "favorite_tables",
                 "history",
                 "profiles",
+                "schema_marks",
                 "tabs",
             ]
         );
@@ -488,7 +500,7 @@ mod tests {
             .conn()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("user_version");
-        assert_eq!(version, 7);
+        assert_eq!(version, 8);
     }
 
     // A migration that only runs on a fresh file, or a NOT NULL column without a default,
@@ -520,7 +532,7 @@ mod tests {
             .conn()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("user_version");
-        assert_eq!(version, 7);
+        assert_eq!(version, 8);
         assert_eq!(
             names(
                 store.conn(),
@@ -632,7 +644,7 @@ mod tests {
             .conn()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("user_version");
-        assert_eq!(version, 7);
+        assert_eq!(version, 8);
         let profiles = store.profiles().expect("profiles of the older build");
         assert_eq!(
             profiles
@@ -650,6 +662,53 @@ mod tests {
                 profile_id: None,
             }],
             "the tab survives unbound"
+        );
+    }
+
+    // A marks table only in the fresh-file script, or a migration that runs before the older rows
+    // are there, leaves a version seven store without the table or without what it already held.
+    #[test]
+    fn a_version_seven_file_gets_its_marks_table_and_keeps_its_rows() {
+        let file = TempPath::new("v7");
+        {
+            let other = Connection::open(file.path()).expect("older build opens");
+            for script in &MIGRATIONS[..7] {
+                other.execute_batch(script).expect("older migration");
+            }
+            other
+                .pragma_update(None, "user_version", 7u32)
+                .expect("older version");
+            other
+                .execute(
+                    "INSERT INTO favorite_tables (server_name, \"database\", \"schema\", name) \
+                     VALUES ('example.test', 'Sales', 'sales', 'Orders')",
+                    [],
+                )
+                .expect("star of the older build");
+        }
+
+        let store = Store::open(file.path()).expect("open a version seven store");
+
+        let version: u32 = store
+            .conn()
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .expect("user_version");
+        assert_eq!(version, 8, "the store is on the newest schema");
+        assert_eq!(
+            store.favorite_tables("example.test").expect("stars"),
+            BTreeMap::from([(
+                "Sales".to_owned(),
+                vec![TableRef {
+                    schema: "sales".to_owned(),
+                    name: "Orders".to_owned(),
+                }],
+            )]),
+            "the star the older build wrote survives"
+        );
+        assert_eq!(
+            store.schema_marks("example.test").expect("marks"),
+            BTreeMap::new(),
+            "the new table is there to read"
         );
     }
 
@@ -755,7 +814,7 @@ mod tests {
 
         assert_eq!(
             error.to_string(),
-            "store: written by a newer osprey: schema 99, this build knows 7"
+            "store: written by a newer osprey: schema 99, this build knows 8"
         );
     }
 
@@ -771,7 +830,7 @@ mod tests {
             .conn()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("user_version");
-        assert_eq!(version, 7);
+        assert_eq!(version, 8);
     }
 
     // A migration that renumbers profiles strands their keychain entries `profile-<id>`, and one
