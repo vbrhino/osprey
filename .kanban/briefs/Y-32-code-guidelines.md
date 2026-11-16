@@ -1,16 +1,8 @@
----
-id: Y-32
-title: Production profiles read-only by default; reconnect at start
-type: build
-complexity: standard
-depends_on: [Y-31]
-reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
----
+# Review brief Y-32 — facet: code-guidelines
 
+You review ONE facet of card Y-32. You do not fix anything; you do not commit.
+
+## The card
 ## Story
 
 As a user, I want new Production profiles read-only unless I say otherwise, and the connections I had open to come back when I start Osprey, so that I am safe by default and back at work at once.
@@ -32,16 +24,17 @@ As a user, I want new Production profiles read-only unless I say otherwise, and 
 - [ ] app test: with `Reconnect at start` off, nothing connects at start
 - [ ] app test: a reconnect that fails at start shows its error under the profile like a manual connect, and is not retried (Windows/NTLM lockout rule)
 
-## Artifacts
 
-- brief (= plan): `.kanban/briefs/Y-32.md`
-- design: `.kanban/architecture.md` (section "Object tree views")
-- renders: https://claude.ai/artifact/4yBTFVL3HsyTzoZ9pgxFoX
-- reports: `.kanban/reports/Y-32-*.md`
+## What to judge (only this facet)
 
-## Log
+Judge only this card's commits: `git diff build...HEAD`, against `## Standards` above and the brief's
+Standards section. Idiomatic Rust: borrow instead of clone, no needless `String` allocation on hot paths,
+`match` over chains of `if let`, no dead code, no `#[allow(..)]` to silence clippy.
 
-- 2026-11-16 `1-requirement` — owner 2026-11-16: "naast 'File' ook Preferences: 'Table -> View Options', 'Font -> Compact/Normal/Big', en nadenken over customization"; owner picked from the proposals: number format, date + NULL, editor settings, prod read-only by default, reconnect at start.
-- 2026-11-16 `2-plan` — brief written by the overseer (plan = brief).
-- 2026-11-16 `3-review-plan` — accept.
-- 2026-11-16 22:16 kanban-flow: implement on local
+## How
+- The change is on this branch: `git log --oneline -5`, `git diff main...HEAD`.
+- You may run `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test -q`.
+
+## Report
+Findings as a short list: file:line — problem — why it matters. Only actionable findings; no praise.
+Then one line exactly: `VERDICT: accept` or `VERDICT: rework` (rework only for real defects in this facet, not taste).
