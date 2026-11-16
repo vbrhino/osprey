@@ -26,6 +26,14 @@ pub struct ConnConfig {
     pub read_only: bool,
     /// How the login authenticates: `Password` = SQL login, `Windows` = NTLM.
     pub auth: Auth,
+    /// Tenant a Pulsar profile browses; `None` browses every tenant the broker lists.
+    pub tenant: Option<String>,
+    /// Namespace a Pulsar profile browses; `None` browses every namespace of its tenant.
+    pub namespace: Option<String>,
+    /// OAuth2 issuer a Pulsar service account mints its token at; `None` sends no token.
+    pub issuer_url: Option<String>,
+    /// Audience a Pulsar token is minted for; `None` asks for `pulsar`.
+    pub audience: Option<String>,
 }
 
 impl std::fmt::Debug for ConnConfig {
@@ -43,6 +51,10 @@ impl std::fmt::Debug for ConnConfig {
             .field("encrypt", &self.encrypt)
             .field("read_only", &self.read_only)
             .field("auth", &self.auth)
+            .field("tenant", &self.tenant)
+            .field("namespace", &self.namespace)
+            .field("issuer_url", &self.issuer_url)
+            .field("audience", &self.audience)
             .finish()
     }
 }
@@ -109,6 +121,7 @@ mod tests {
             encrypt: true,
             read_only: false,
             auth: Auth::Password,
+            ..ConnConfig::default()
         }
     }
 
@@ -229,7 +242,7 @@ mod tests {
         };
         assert_eq!(
             format!("{cfg:?}"),
-            r#"ConnConfig { host: "db.internal", port: 14330, database: Some("WideWorldImporters"), user: "app", password: "***", trust_cert: true, encrypt: true, read_only: true, auth: Password }"#
+            r#"ConnConfig { host: "db.internal", port: 14330, database: Some("WideWorldImporters"), user: "app", password: "***", trust_cert: true, encrypt: true, read_only: true, auth: Password, tenant: None, namespace: None, issuer_url: None, audience: None }"#
         );
     }
 

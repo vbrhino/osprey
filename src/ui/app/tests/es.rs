@@ -18,6 +18,8 @@ pub(super) fn es_profile(id: i64, read_only: bool) -> Profile {
             encrypt: true,
             read_only,
             auth: Auth::Password,
+
+            ..ConnConfig::default()
         },
         kind: Kind::Elastic,
         color: None,

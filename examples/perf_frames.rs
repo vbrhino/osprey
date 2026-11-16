@@ -32,6 +32,7 @@ use osprey::kv::protocol::KvCommand;
 use osprey::kv::worker::KvHandle;
 use osprey::model::format::CellFormat;
 use osprey::model::result::{ColumnMeta, ResultSet};
+use osprey::pulsar::worker::PulsarHandle;
 use osprey::store::db::Store;
 use osprey::store::profiles::{Auth, Environment, Kind, Profile};
 use osprey::store::secrets::SecretError;
@@ -615,6 +616,15 @@ fn fake_app(profiles: usize) -> Result<(Harness<'static, App>, Fakes), Box<dyn E
             cancel: Arc::new(AtomicBool::new(false)),
         }
     });
+    let spawn_pulsar = Box::new(|| {
+        let (commands, _) = mpsc::channel();
+        let (_, events) = mpsc::channel();
+        PulsarHandle {
+            commands,
+            events,
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    });
     let (commands, _) = mpsc::channel();
     let (_, events) = mpsc::channel();
     let keychain = Keychain {
@@ -630,6 +640,7 @@ fn fake_app(profiles: usize) -> Result<(Harness<'static, App>, Fakes), Box<dyn E
                 spawn_worker,
                 spawn_kv,
                 spawn_es,
+                spawn_pulsar,
                 AiHandle { commands, events },
                 Some(store),
                 keychain,

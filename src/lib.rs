@@ -8,6 +8,7 @@ pub mod engine;
 pub mod es;
 pub mod kv;
 pub mod model;
+pub mod pulsar;
 pub mod sql;
 pub mod store;
 pub mod ui;

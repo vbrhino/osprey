@@ -183,7 +183,7 @@ enum Slot {
     /// A connection whose socket broke: its settings and last known database, which the next
     /// command that needs the server reopens it with.
     Lost {
-        config: ConnConfig,
+        config: Box<ConnConfig>,
         context: Option<DbKey>,
     },
 }
@@ -211,7 +211,7 @@ impl Slot {
     /// Marks the connection lost, keeping what reopening it takes; its client and socket are dropped.
     fn lose(&mut self, connection: Connection) {
         *self = Slot::Lost {
-            config: connection.config,
+            config: Box::new(connection.config),
             context: connection.context,
         };
     }
@@ -298,7 +298,7 @@ async fn revive(slot: &mut Slot, connect_timeout: Duration, uplink: Uplink<'_>) 
     };
     let database = context.map(|key| key.database);
     let (mut reopened, server) =
-        match reopen(config, database.as_deref(), connect_timeout, uplink.cancel).await {
+        match reopen(*config, database.as_deref(), connect_timeout, uplink.cancel).await {
             Ok(reopened) => reopened,
             Err(reason) => return Revived::Failed(reason),
         };

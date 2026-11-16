@@ -6,7 +6,8 @@ use serde_json::{Map, Value};
 
 use crate::es::console::EsRequest;
 use crate::es::profile::{asks_profile, profile_set};
-use crate::model::result::{ColumnMeta, MATCH_START, MATCH_TYPE, ResultSet, unmarked};
+use crate::model::json::{JsonKind, flatten, meta, push_cell};
+use crate::model::result::{MATCH_START, MATCH_TYPE, ResultSet};
 
 /// The JSON response to `req` as result sets: hits, one set per aggregation, `_cat` arrays,
 /// SQL / ES|QL columnar answers, else `path`,`value` leaves.
@@ -176,23 +177,6 @@ fn source_leaves<'a>(hit: &'a Value, out: &mut Vec<(String, &'a Value)>) {
     }
 }
 
-/// Every leaf of `value` below `prefix`: objects open a dotted path, arrays and empty objects are leaves.
-fn flatten<'a>(prefix: &str, value: &'a Value, out: &mut Vec<(String, &'a Value)>) {
-    match value.as_object() {
-        Some(fields) if !fields.is_empty() => {
-            for (key, child) in fields {
-                let path = if prefix.is_empty() {
-                    key.clone()
-                } else {
-                    format!("{prefix}.{key}")
-                };
-                flatten(&path, child, out);
-            }
-        }
-        _ => out.push((prefix.to_owned(), value)),
-    }
-}
-
 /// Records `leaves` as columns in first-seen order and merges their kinds into those columns.
 fn note(names: &mut Vec<String>, kinds: &mut Vec<JsonKind>, leaves: &[(String, &Value)]) {
     for (path, value) in leaves {
@@ -357,88 +341,6 @@ fn object_rows(items: &[Value]) -> ResultSet {
         }
     }
     set
-}
-
-/// The JSON values seen in one column, which decide the Elasticsearch type name it gets.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum JsonKind {
-    /// No value of this column has been seen, or every value of it was null.
-    #[default]
-    Empty,
-    /// Whole numbers only.
-    Integer,
-    /// Numbers, at least one of them with a decimal point.
-    Float,
-    /// Strings, and anything that reaches the grid as JSON text.
-    Text,
-    /// Booleans only.
-    Flag,
-    /// Values of more than one kind.
-    Mixed,
-}
-
-impl JsonKind {
-    /// The kind of this column once a value of kind `other` joins it.
-    fn merged(self, other: JsonKind) -> JsonKind {
-        match (self, other) {
-            (JsonKind::Empty, kind) | (kind, JsonKind::Empty) => kind,
-            (JsonKind::Integer, JsonKind::Float) | (JsonKind::Float, JsonKind::Integer) => {
-                JsonKind::Float
-            }
-            (kind, other) if kind == other => kind,
-            _ => JsonKind::Mixed,
-        }
-    }
-
-    /// The kind of one JSON value; null has no kind, it only leaves the cell empty.
-    fn of(value: &Value) -> JsonKind {
-        match value {
-            Value::Null => JsonKind::Empty,
-            Value::Bool(_) => JsonKind::Flag,
-            Value::String(_) => JsonKind::Text,
-            number @ Value::Number(_) if number.is_i64() || number.is_u64() => JsonKind::Integer,
-            Value::Number(_) => JsonKind::Float,
-            _ => JsonKind::Text,
-        }
-    }
-
-    /// The Elasticsearch type name of a column of this kind, what the grid sorts it as.
-    fn type_name(self) -> &'static str {
-        match self {
-            JsonKind::Integer => "long",
-            JsonKind::Float => "double",
-            JsonKind::Flag => "boolean",
-            JsonKind::Empty | JsonKind::Text | JsonKind::Mixed => "keyword",
-        }
-    }
-}
-
-/// A column of the grid: its name and the Elasticsearch type its values were read as.
-fn meta(name: &str, type_name: &str) -> ColumnMeta {
-    ColumnMeta {
-        name: name.to_owned(),
-        type_name: type_name.to_owned(),
-    }
-}
-
-/// Appends one cell; NULL when the value is not there or is JSON null.
-fn push_cell(set: &mut ResultSet, value: Option<&Value>) {
-    let _ = set.push_cell(|out| value.is_some_and(|value| write_value(out, value)));
-}
-
-/// The text of a JSON value as a cell; false for null, which leaves the cell empty.
-fn write_value(out: &mut String, value: &Value) -> bool {
-    match value {
-        Value::Null => false,
-        Value::String(text) => {
-            out.push_str(&unmarked(text));
-            true
-        }
-        other => {
-            out.push_str(&unmarked(&other.to_string()));
-            true
-        }
-    }
 }
 
 #[cfg(test)]

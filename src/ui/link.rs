@@ -16,6 +16,8 @@ use crate::es::protocol::{EsCommand, EsConfig};
 use crate::es::worker::EsHandle;
 use crate::kv::protocol::{KvCommand, KvConfig};
 use crate::kv::worker::KvHandle;
+use crate::pulsar::protocol::{PulsarCommand, PulsarConfig};
+use crate::pulsar::worker::PulsarHandle;
 use crate::sql::lex::{TokenKind, tokenize};
 use crate::store::favorites::{SchemaMark, TableRef};
 use crate::store::profiles::Profile;
@@ -31,6 +33,8 @@ pub enum Backend {
     Kv(KvHandle),
     /// An Elasticsearch connection, on its Elasticsearch thread.
     Es(EsHandle),
+    /// A Pulsar connection, on its Pulsar thread.
+    Pulsar(PulsarHandle),
 }
 
 /// Why a connection could not be asked to open: the engine's own words for a config it cannot use.
@@ -44,6 +48,7 @@ impl Backend {
             Backend::Sql(_) => Kind::Mssql,
             Backend::Kv(_) => Kind::Redis,
             Backend::Es(_) => Kind::Elastic,
+            Backend::Pulsar(_) => Kind::Pulsar,
         }
     }
 
@@ -53,6 +58,7 @@ impl Backend {
             Backend::Sql(handle) => &handle.events,
             Backend::Kv(handle) => &handle.events,
             Backend::Es(handle) => &handle.events,
+            Backend::Pulsar(handle) => &handle.events,
         }
     }
 
@@ -62,6 +68,7 @@ impl Backend {
             Backend::Sql(handle) => &handle.cancel,
             Backend::Kv(handle) => &handle.cancel,
             Backend::Es(handle) => &handle.cancel,
+            Backend::Pulsar(handle) => &handle.cancel,
         }
     }
 
@@ -86,10 +93,15 @@ impl Backend {
                 .commands
                 .send(EsCommand::Connect(EsConfig::from_conn(&cfg)))
                 .map_err(|_| stopped()),
+            Backend::Pulsar(handle) => handle
+                .commands
+                .send(PulsarCommand::Connect(PulsarConfig::from_conn(&cfg)))
+                .map_err(|_| stopped()),
         }
     }
 
-    /// Runs `script` as one query under `query_id`; false when the thread has stopped.
+    /// Runs `script` as one query under `query_id`; false when the thread has stopped. A Pulsar
+    /// thread takes no write override: every request it sends goes through the read-only list.
     pub fn execute(
         &self,
         query_id: u64,
@@ -123,15 +135,21 @@ impl Backend {
                     allow_write,
                 })
                 .is_ok(),
+            Backend::Pulsar(handle) => handle
+                .commands
+                .send(PulsarCommand::Execute { query_id, script })
+                .is_ok(),
         }
     }
 
-    /// Asks the thread for the health of its server; false when the thread has stopped.
+    /// Asks the thread for the health of its server; false when the thread has stopped or reports
+    /// no health figures, which leaves the bar without them.
     pub fn health(&self) -> bool {
         match self {
             Backend::Sql(handle) => handle.commands.send(Command::Health).is_ok(),
             Backend::Kv(handle) => handle.commands.send(KvCommand::Health).is_ok(),
             Backend::Es(handle) => handle.commands.send(EsCommand::Health).is_ok(),
+            Backend::Pulsar(_) => false,
         }
     }
 
@@ -147,6 +165,9 @@ impl Backend {
             Backend::Es(handle) => {
                 let _ = handle.commands.send(EsCommand::Disconnect);
             }
+            Backend::Pulsar(handle) => {
+                let _ = handle.commands.send(PulsarCommand::Disconnect);
+            }
         }
     }
 
@@ -161,6 +182,9 @@ impl Backend {
             }
             Backend::Es(handle) => {
                 let _ = handle.commands.send(EsCommand::Shutdown);
+            }
+            Backend::Pulsar(handle) => {
+                let _ = handle.commands.send(PulsarCommand::Shutdown);
             }
         }
     }

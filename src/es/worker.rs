@@ -3,7 +3,6 @@
 //! cancels, and listing the indices and fields of the index tree.
 
 use std::collections::HashMap;
-use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
@@ -18,6 +17,7 @@ use crate::conn::config::{ConnConfig, DbKey};
 use crate::engine::event::Event;
 use crate::engine::event::Item;
 use crate::engine::health::Health;
+use crate::engine::http::{encode_non_ascii, excerpt};
 use crate::engine::{Handle, Uplink};
 use crate::es::console::{Method, parse_console};
 use crate::es::details::details_sets;
@@ -33,8 +33,6 @@ const BODY_LIMIT: u64 = 64 * 1024 * 1024;
 /// What the UI is told about a response over [`BODY_LIMIT`].
 const TOO_LARGE: &str =
     "response larger than 64 MiB; narrow the request (size, _source, filter_path)";
-/// Bytes of a non-JSON error body the message quotes.
-const ERROR_EXCERPT: usize = 300;
 /// What the UI is told about a query it cancelled itself.
 const CANCELLED: &str = "cancelled";
 /// What the UI is told about a command with no cluster to run on.
@@ -584,11 +582,7 @@ fn success_json(answer: &Answer) -> Result<Value, String> {
             return Err(format!("{}: {text}", answer.status));
         }
     }
-    let mut end = answer.body.len().min(ERROR_EXCERPT);
-    while !answer.body.is_char_boundary(end) {
-        end -= 1;
-    }
-    Err(format!("{}: {}", answer.status, &answer.body[..end]))
+    Err(format!("{}: {}", answer.status, excerpt(&answer.body)))
 }
 
 /// The HTTP method of a console method.
@@ -645,19 +639,6 @@ fn ndjson_terminated(body: &str, content_type: &str) -> String {
     }
 }
 
-/// The path with every non-ASCII byte as `%XX`, so a Cyrillic index name reaches the cluster as UTF-8.
-fn encode_non_ascii(path: &str) -> String {
-    let mut out = String::with_capacity(path.len());
-    for byte in path.bytes() {
-        if byte.is_ascii() {
-            out.push(char::from(byte));
-        } else {
-            let _ = write!(out, "%{byte:02X}");
-        }
-    }
-    out
-}
-
 /// An index or alias name as one path segment: everything outside the characters index names use
 /// unescaped as `%XX`.
 fn encode_index(index: &str) -> String {
@@ -676,6 +657,7 @@ fn encode_index(index: &str) -> String {
 mod tests {
     use super::*;
     use crate::engine::health::Level;
+    use crate::engine::http::ERROR_EXCERPT;
     use std::io::{Read as _, Write as _};
     use std::net::TcpListener;
     use std::sync::atomic::AtomicUsize;

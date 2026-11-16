@@ -221,7 +221,7 @@ fn is_permission_error(message: &str) -> bool {
 fn comment_marker(engine: Kind) -> &'static str {
     match engine {
         Kind::Mssql => "--",
-        Kind::Redis | Kind::Elastic => "#",
+        Kind::Redis | Kind::Elastic | Kind::Pulsar => "#",
     }
 }
 
@@ -231,6 +231,7 @@ fn extension(engine: Kind) -> &'static str {
         Kind::Mssql => "sql",
         Kind::Redis => "redis",
         Kind::Elastic => "es",
+        Kind::Pulsar => "pulsar",
     }
 }
 

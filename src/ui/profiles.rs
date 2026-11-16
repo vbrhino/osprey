@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use crate::conn::config::ConnConfig;
 use crate::conn::probe::test_connection;
+use crate::pulsar::protocol::PulsarConfig;
 use crate::store::profiles::{Auth, Environment, Kind, Profile};
 use crate::ui::connect;
 use crate::ui::theme;
@@ -51,6 +52,40 @@ const API_KEY_AUTH: &str = "API key";
 /// The Redis choice of a password, with an optional ACL user.
 const PASSWORD_AUTH: &str = "Password";
 
+/// The Pulsar choice of an OAuth2 client id and secret minting a broker token.
+const SERVICE_ACCOUNT_AUTH: &str = "Service account";
+
+/// What the Pulsar form calls its tenant field.
+const TENANT_LABEL: &str = "Tenant (optional)";
+
+/// What the empty Pulsar tenant field says it stands for.
+const TENANT_HINT: &str = "every tenant";
+
+/// What the Pulsar form calls its namespace field.
+const NAMESPACE_LABEL: &str = "Namespace (optional)";
+
+/// What the empty Pulsar namespace field says it stands for.
+const NAMESPACE_HINT: &str = "every namespace of the tenant";
+
+/// What the Pulsar form calls its OAuth2 issuer field.
+const ISSUER_LABEL: &str = "Issuer URL";
+
+/// What the Pulsar audience field starts on when it is left empty.
+const AUDIENCE_HINT: &str = "pulsar";
+
+/// Button that opens the box a Pulsar `credentials.json` is pasted into.
+const PASTE_CREDENTIALS: &str = "Paste credentials.json";
+
+/// Button that fills the service-account fields from what was pasted.
+const FILL_CREDENTIALS: &str = "Fill";
+
+/// What the empty paste box says it wants.
+const CREDENTIALS_HINT: &str =
+    "{ \"issuer_url\": \"…\", \"client_id\": \"…\", \"client_secret\": \"…\" }";
+
+/// What a service account on a plain-HTTP broker is warned about.
+const PLAIN_TOKEN_WARNING: &str = "the token travels unencrypted";
+
 /// What the TLS box does, on hover.
 const TLS_HOVER: &str =
     "Encrypt the connection with TLS. Leave it off for a server that speaks plain text.";
@@ -84,9 +119,10 @@ enum Test {
 /// What the profile form answered.
 #[derive(Clone, PartialEq)]
 pub enum FormAction {
-    /// Write this profile, and its password only when the form typed a new one.
+    /// Write this profile, and its password only when the form typed a new one. The profile is
+    /// boxed: it is the only variant carrying one, and it carries the whole connection's settings.
     Save {
-        profile: Profile,
+        profile: Box<Profile>,
         password: Option<String>,
     },
     /// Leave the profile as it is and close the form.
@@ -114,6 +150,16 @@ pub struct ProfileForm {
     password: String,
     /// The database field as it is typed; empty saves no database, the server's default.
     database: String,
+    /// The Pulsar tenant field as it is typed; empty browses every tenant.
+    tenant: String,
+    /// The Pulsar namespace field as it is typed; empty browses every namespace.
+    namespace: String,
+    /// The Pulsar issuer field as it is typed.
+    issuer_url: String,
+    /// The Pulsar audience field as it is typed; empty mints for `pulsar`.
+    audience: String,
+    /// What has been pasted into the credentials.json box, None while it is closed.
+    credentials: Option<String>,
     /// Whether an Elasticsearch profile on password authentication is an API key: no user.
     api_key: bool,
     /// Whether the user picked the authentication themselves, which a pasted address stops guessing.
@@ -133,6 +179,10 @@ impl ProfileForm {
     /// always has a login, so one that arrives on None opens on the login the server knows itself.
     pub fn new(mut profile: Profile) -> Self {
         let database = profile.cfg.database.clone().unwrap_or_default();
+        let tenant = profile.cfg.tenant.clone().unwrap_or_default();
+        let namespace = profile.cfg.namespace.clone().unwrap_or_default();
+        let issuer_url = profile.cfg.issuer_url.clone().unwrap_or_default();
+        let audience = profile.cfg.audience.clone().unwrap_or_default();
         let api_key = profile.id.is_some() && profile.cfg.user.is_empty();
         if profile.kind == Kind::Mssql && profile.cfg.auth == Auth::None {
             profile.cfg.auth = Auth::Password;
@@ -141,6 +191,11 @@ impl ProfileForm {
             profile,
             password: String::new(),
             database,
+            tenant,
+            namespace,
+            issuer_url,
+            audience,
+            credentials: None,
             api_key,
             auth_picked: false,
             encrypt_touched: false,
@@ -286,19 +341,45 @@ impl ProfileForm {
                 ui.add(egui::DragValue::new(&mut self.profile.cfg.port).range(1..=65535));
                 ui.end_row();
 
-                ui.label(labels.database);
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.database)
-                        .desired_width(FIELD_WIDTH)
-                        .hint_text(labels.database_hint),
-                );
-                ui.end_row();
+                if self.profile.kind == Kind::Pulsar {
+                    ui.label(TENANT_LABEL);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.tenant)
+                            .desired_width(FIELD_WIDTH)
+                            .hint_text(TENANT_HINT),
+                    );
+                    ui.end_row();
+
+                    ui.label(NAMESPACE_LABEL);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.namespace)
+                            .desired_width(FIELD_WIDTH)
+                            .hint_text(NAMESPACE_HINT),
+                    );
+                    ui.end_row();
+                } else {
+                    ui.label(labels.database);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.database)
+                            .desired_width(FIELD_WIDTH)
+                            .hint_text(labels.database_hint),
+                    );
+                    ui.end_row();
+                }
 
                 ui.label("Authentication");
                 self.draw_auth_choice(ui);
                 ui.end_row();
 
                 if self.profile.cfg.auth != Auth::None {
+                    if self.profile.kind == Kind::Pulsar {
+                        ui.label(ISSUER_LABEL);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.issuer_url)
+                                .desired_width(FIELD_WIDTH),
+                        );
+                        ui.end_row();
+                    }
                     if !self.is_api_key() {
                         ui.label(labels.user);
                         let mut user = egui::TextEdit::singleline(&mut self.profile.cfg.user)
@@ -310,11 +391,7 @@ impl ProfileForm {
                         ui.end_row();
                     }
 
-                    ui.label(if self.is_api_key() {
-                        "API key"
-                    } else {
-                        "Password"
-                    });
+                    ui.label(self.secret_label());
                     let mut password = egui::TextEdit::singleline(&mut self.password)
                         .password(true)
                         .desired_width(FIELD_WIDTH);
@@ -323,6 +400,50 @@ impl ProfileForm {
                     }
                     ui.add(password);
                     ui.end_row();
+
+                    if self.profile.kind == Kind::Pulsar {
+                        ui.label("Audience");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.audience)
+                                .desired_width(FIELD_WIDTH)
+                                .hint_text(AUDIENCE_HINT),
+                        );
+                        ui.end_row();
+
+                        ui.label("");
+                        if ui.button(PASTE_CREDENTIALS).clicked() {
+                            self.credentials = Some(String::new());
+                        }
+                        ui.end_row();
+
+                        let mut filled = None;
+                        ui.label("");
+                        if let Some(pasted) = &mut self.credentials {
+                            ui.vertical(|ui| {
+                                ui.add(
+                                    egui::TextEdit::multiline(pasted)
+                                        .desired_width(FIELD_WIDTH)
+                                        .desired_rows(4)
+                                        .hint_text(CREDENTIALS_HINT),
+                                );
+                                if ui.button(FILL_CREDENTIALS).clicked() {
+                                    filled = Some(parse_credentials(pasted));
+                                }
+                            });
+                        }
+                        ui.end_row();
+                        match filled {
+                            Some(Ok(credentials)) => self.apply_credentials(credentials),
+                            Some(Err(error)) => self.error = Some(error),
+                            None => {}
+                        }
+
+                        if self.token_travels_plain() {
+                            ui.label("");
+                            ui.colored_label(ui.visuals().warn_fg_color, PLAIN_TOKEN_WARNING);
+                            ui.end_row();
+                        }
+                    }
                 }
 
                 ui.checkbox(&mut self.profile.cfg.read_only, "Read only");
@@ -378,7 +499,10 @@ impl ProfileForm {
                 match self.prepared(true) {
                     Ok((profile, password)) => {
                         self.error = None;
-                        answer = Some(FormAction::Save { profile, password });
+                        answer = Some(FormAction::Save {
+                            profile: Box::new(profile),
+                            password,
+                        });
                     }
                     Err(error) => self.error = Some(error),
                 }
@@ -440,11 +564,28 @@ impl ProfileForm {
     }
 
     /// Everything a user can type or pick in the form, to tell whether a frame changed any of it.
-    fn fields(&self) -> (Profile, String, String, bool) {
+    fn fields(
+        &self,
+    ) -> (
+        Profile,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        bool,
+    ) {
         (
             self.profile.clone(),
             self.password.clone(),
             self.database.clone(),
+            self.tenant.clone(),
+            self.namespace.clone(),
+            self.issuer_url.clone(),
+            self.audience.clone(),
+            self.credentials.clone(),
             self.api_key,
         )
     }
@@ -454,10 +595,23 @@ impl ProfileForm {
     /// thing that stops it otherwise. A test needs no name.
     fn prepared(&mut self, named: bool) -> Result<(Profile, Option<String>), String> {
         let typed = self.database.trim().to_owned();
+        let optional = |typed: &str| (!typed.trim().is_empty()).then(|| typed.trim().to_owned());
+        let tenant = optional(&self.tenant);
+        let namespace = optional(&self.namespace);
+        let issuer_url = optional(&self.issuer_url);
+        let audience = optional(&self.audience);
         self.profile.cfg.database = (!typed.is_empty()).then_some(typed);
+        let pulsar = self.profile.kind == Kind::Pulsar;
+        self.profile.cfg.tenant = pulsar.then_some(tenant).flatten();
+        self.profile.cfg.namespace = pulsar.then_some(namespace).flatten();
+        self.profile.cfg.issuer_url = pulsar.then_some(issuer_url).flatten();
+        self.profile.cfg.audience = pulsar.then_some(audience).flatten();
         if self.profile.cfg.auth == Auth::None {
             self.profile.cfg.user.clear();
             self.password.clear();
+            // A broker on None wants no token: its issuer and audience go with the login.
+            self.profile.cfg.issuer_url = None;
+            self.profile.cfg.audience = None;
         } else if self.is_api_key() {
             self.profile.cfg.user.clear();
         }
@@ -507,8 +661,39 @@ impl ProfileForm {
         }
     }
 
+    /// What the form calls the secret field: a Pulsar service account's client secret, an
+    /// Elasticsearch API key, any other profile's password.
+    fn secret_label(&self) -> &'static str {
+        match self.profile.kind {
+            Kind::Pulsar => "Client secret",
+            _ if self.is_api_key() => "API key",
+            _ => "Password",
+        }
+    }
+
+    /// Whether a Pulsar service account's token would travel over a plain-HTTP connection.
+    fn token_travels_plain(&self) -> bool {
+        self.profile.kind == Kind::Pulsar
+            && self.profile.cfg.auth != Auth::None
+            && PulsarConfig::from_conn(&self.profile.cfg)
+                .base_url
+                .starts_with("http://")
+    }
+
+    /// Fills the service-account fields a pasted `credentials.json` named; its secret goes to the
+    /// typed-password field, which the app writes to the credential store and never to the row.
+    fn apply_credentials(&mut self, credentials: Credentials) {
+        self.issuer_url = credentials.issuer_url;
+        self.profile.cfg.user = credentials.client_id;
+        self.password = credentials.client_secret;
+        self.audience = credentials.audience.unwrap_or_default();
+        self.profile.cfg.auth = Auth::Password;
+        self.auth_picked = true;
+    }
+
     /// The authentication choice of the profile's kind; picking None drops the user and password the
-    /// form held. Windows (NTLM) is a SQL Server choice, the API key an Elasticsearch one.
+    /// form held. Windows (NTLM) is a SQL Server choice, the API key an Elasticsearch one, the
+    /// service account a Pulsar one.
     fn draw_auth_choice(&mut self, ui: &mut egui::Ui) {
         let selected = match (self.profile.cfg.auth, self.is_api_key()) {
             (Auth::None, _) => NO_AUTH,
@@ -518,6 +703,7 @@ impl ProfileForm {
                 Kind::Mssql => SQL_SERVER_AUTH,
                 Kind::Elastic => BASIC_AUTH,
                 Kind::Redis => PASSWORD_AUTH,
+                Kind::Pulsar => SERVICE_ACCOUNT_AUTH,
             },
         };
         let choices: &[(Auth, &str)] = match self.profile.kind {
@@ -531,6 +717,10 @@ impl ProfileForm {
                 (Auth::Password, API_KEY_AUTH),
             ],
             Kind::Redis => &[(Auth::None, NO_AUTH), (Auth::Password, PASSWORD_AUTH)],
+            Kind::Pulsar => &[
+                (Auth::None, NO_AUTH),
+                (Auth::Password, SERVICE_ACCOUNT_AUTH),
+            ],
         };
         egui::ComboBox::from_id_salt("profile-auth")
             .selected_text(selected)
@@ -585,17 +775,76 @@ impl FieldLabels {
                 user: "User",
                 tls: "TLS",
             },
+            Kind::Pulsar => Self {
+                host: "Admin URL",
+                database: "",
+                database_hint: "",
+                user: "Client ID",
+                tls: "TLS",
+            },
         }
     }
 }
 
+/// The service-account fields a pasted Pulsar `credentials.json` names.
+struct Credentials {
+    /// The OAuth2 issuer the token is minted at.
+    issuer_url: String,
+    /// The OAuth2 client id.
+    client_id: String,
+    /// The OAuth2 client secret, kept out of the profile row.
+    client_secret: String,
+    /// The audience the token is minted for, None for the broker's default.
+    audience: Option<String>,
+}
+
+/// The `credentials.json` a Pulsar client is handed: issuer, client id and secret, under the
+/// snake_case a CE credential file writes or the camelCase the Pulsar client itself uses.
+fn parse_credentials(text: &str) -> Result<Credentials, String> {
+    let answer = || Err("That is not a JSON object.".to_owned());
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(text.trim()) else {
+        return answer();
+    };
+    let Some(object) = value.as_object() else {
+        return answer();
+    };
+    let field = |names: &[&str]| -> Option<String> {
+        names
+            .iter()
+            .find_map(|name| object.get(*name)?.as_str())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    };
+    let issuer = field(&["issuer_url", "issuerUrl"]).or_else(|| {
+        field(&["token_url", "tokenUrl"]).map(|url| {
+            url.trim_end_matches("/access_token")
+                .trim_end_matches('/')
+                .to_owned()
+        })
+    });
+    match (
+        issuer,
+        field(&["client_id", "clientId"]),
+        field(&["client_secret", "clientSecret", "secret"]),
+    ) {
+        (Some(issuer_url), Some(client_id), Some(client_secret)) => Ok(Credentials {
+            issuer_url,
+            client_id,
+            client_secret,
+            audience: field(&["audience"]),
+        }),
+        _ => Err("credentials.json holds no issuer_url, client_id and client_secret.".to_owned()),
+    }
+}
+
 /// Whether a new profile of `kind` at `host` starts with TLS on: SQL Server always, Elasticsearch
-/// when the address says `https://`, Redis never.
+/// and Pulsar when the address says `https://`, Redis never.
 fn default_encrypt(kind: Kind, host: &str) -> bool {
     match kind {
         Kind::Mssql => true,
         Kind::Redis => false,
-        Kind::Elastic => host
+        Kind::Elastic | Kind::Pulsar => host
             .trim_start()
             .get(..8)
             .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://")),
@@ -705,7 +954,31 @@ fn validate(profile: &Profile, named: bool) -> Result<(), String> {
         Kind::Mssql => connect::validate(&profile.cfg),
         Kind::Redis => validate_redis(&profile.cfg),
         Kind::Elastic => validate_address(&profile.cfg),
+        Kind::Pulsar => validate_pulsar(&profile.cfg),
     }
+}
+
+/// What a Pulsar connection needs to be worth saving: an address to knock on, and for a service
+/// account the issuer and client id its token is minted for. The secret stays optional: a saved
+/// profile keeps the one in the credential store.
+fn validate_pulsar(cfg: &ConnConfig) -> Result<(), String> {
+    validate_address(cfg)?;
+    if cfg.auth == Auth::None {
+        return Ok(());
+    }
+    if cfg
+        .issuer_url
+        .as_deref()
+        .unwrap_or_default()
+        .trim()
+        .is_empty()
+    {
+        return Err("Enter the issuer URL of the service account.".into());
+    }
+    if cfg.user.trim().is_empty() {
+        return Err("Enter the client id of the service account.".into());
+    }
+    Ok(())
 }
 
 /// An address to knock on: what every engine needs, whatever it asks for besides.
@@ -749,6 +1022,9 @@ mod tests {
     /// What the form names an Elasticsearch profile.
     const ELASTIC: &str = "Elasticsearch";
 
+    /// What the form names a Pulsar profile.
+    const PULSAR: &str = "Pulsar";
+
     /// A profile as the form gets it: pointing at a server nobody is on.
     fn profile(folder: &str, name: &str, environment: Environment) -> Profile {
         Profile {
@@ -767,6 +1043,8 @@ mod tests {
                 encrypt: true,
                 read_only: true,
                 auth: Auth::Password,
+
+                ..ConnConfig::default()
             },
             kind: Kind::Mssql,
             color: None,
@@ -790,6 +1068,26 @@ mod tests {
                 ..saved(id, "cache").cfg
             },
             ..saved(id, "cache")
+        }
+    }
+
+    /// A saved Pulsar profile: a plain-HTTP proxy, one tenant and namespace browsed, minting at a
+    /// service account whose secret is not in the row.
+    fn broker(id: i64) -> Profile {
+        Profile {
+            kind: Kind::Pulsar,
+            cfg: ConnConfig {
+                host: "http://pulsar-proxy.example.test".into(),
+                port: 80,
+                user: "ce-pulsar-dashboard-service".into(),
+                encrypt: false,
+                auth: Auth::Password,
+                tenant: Some("acerta".into()),
+                namespace: Some("ce-calendar".into()),
+                issuer_url: Some("https://t-signin.example.test/am/oauth2".into()),
+                ..saved(id, "broker").cfg
+            },
+            ..saved(id, "broker")
         }
     }
 
@@ -1048,7 +1346,7 @@ mod tests {
         let debug = format!(
             "{:?}",
             FormAction::Save {
-                profile: profile("", "example", Environment::Acceptance),
+                profile: Box::new(profile("", "example", Environment::Acceptance)),
                 password: Some("secret".into()),
             }
         );
@@ -1074,7 +1372,7 @@ mod tests {
         assert_eq!(
             press(&mut form, &ctx, "Save"),
             Some(FormAction::Save {
-                profile: stored.clone(),
+                profile: Box::new(stored.clone()),
                 password: None,
             })
         );
@@ -1104,10 +1402,10 @@ mod tests {
         assert_eq!(
             press(&mut form, &ctx, "Save"),
             Some(FormAction::Save {
-                profile: Profile {
+                profile: Box::new(Profile {
                     ai_local_only: true,
                     ..stored
-                },
+                }),
                 password: None,
             })
         );
@@ -1394,10 +1692,10 @@ mod tests {
         assert_eq!(
             press(&mut form, &ctx, "Save"),
             Some(FormAction::Save {
-                profile: Profile {
+                profile: Box::new(Profile {
                     color: Some([0x12, 0x34, 0x56]),
                     ..stored
-                },
+                }),
                 password: None,
             })
         );
@@ -1678,5 +1976,193 @@ mod tests {
         pick_kind(&mut form, &ctx, "Password", "None");
         pick_kind(&mut form, &ctx, "Redis", "SQL Server");
         assert_eq!(form.profile.cfg.auth, Auth::Password);
+    }
+
+    // A broker has no database and no login: a form that asks for those never gets the tenant, the
+    // namespace or the issuer its connection is built from.
+    #[test]
+    fn the_pulsar_form_asks_for_its_url_scope_and_service_account() {
+        let (mut form, ctx) = open(broker(1));
+        let (_, shapes) = frame(&mut form, &ctx, []);
+        let drawn = texts(&shapes);
+        for label in [
+            "Admin URL",
+            TENANT_LABEL,
+            NAMESPACE_LABEL,
+            ISSUER_LABEL,
+            "Client ID",
+            "Client secret",
+            "Audience",
+            SERVICE_ACCOUNT_AUTH,
+            PASTE_CREDENTIALS,
+        ] {
+            assert!(drawn.contains(&label), "{label} is missing");
+        }
+        assert!(!drawn.contains(&"Database"), "a broker has no database");
+        assert!(!drawn.contains(&WINDOWS_AUTH), "a broker has no NTLM");
+
+        // The broker's authentication is a choice of two; picking None puts the service account away.
+        let (mut form, ctx) = open(broker(1));
+        pick_kind(&mut form, &ctx, SERVICE_ACCOUNT_AUTH, NO_AUTH);
+        assert_eq!(form.profile.cfg.auth, Auth::None);
+        let (_, shapes) = frame(&mut form, &ctx, []);
+        let drawn = texts(&shapes);
+        assert!(
+            !drawn.contains(&ISSUER_LABEL),
+            "no service account, no issuer"
+        );
+        assert!(
+            !drawn.contains(&PASTE_CREDENTIALS),
+            "no service account, no paste"
+        );
+    }
+
+    // The kind selector has to offer a broker with the fields it is browsed by: a profile switched
+    // to Pulsar on the SQL Server port knocks on a port nothing listens on.
+    #[test]
+    fn the_pulsar_kind_is_offered_with_its_port_and_fields() {
+        let (mut form, ctx) = open(profile("", "example", Environment::Dev));
+        pick_kind(&mut form, &ctx, MSSQL, PULSAR);
+        assert_eq!(form.profile.kind, Kind::Pulsar);
+        assert_eq!(form.profile.cfg.port, 8080, "the port follows the engine");
+
+        let (_, shapes) = frame(&mut form, &ctx, []);
+        let drawn = texts(&shapes);
+        for label in ["Admin URL", TENANT_LABEL, NAMESPACE_LABEL] {
+            assert!(drawn.contains(&label), "{label} is missing");
+        }
+    }
+
+    // A plain-HTTP broker is allowed, but the bearer token crosses that wire in the clear: the form
+    // says so while a service account is set, and stops saying it the moment the connection is TLS.
+    #[test]
+    fn a_service_account_on_a_plain_url_is_warned_about_its_token() {
+        let (mut form, ctx) = open(broker(1));
+        let (_, shapes) = frame(&mut form, &ctx, []);
+        assert!(texts(&shapes).contains(&PLAIN_TOKEN_WARNING));
+
+        form.profile.cfg.host = "https://pulsar.example.test".into();
+        form.profile.cfg.encrypt = true;
+        let (_, shapes) = frame(&mut form, &ctx, []);
+        assert!(
+            !texts(&shapes).contains(&PLAIN_TOKEN_WARNING),
+            "a TLS connection carries no warning"
+        );
+
+        form.profile.cfg.host = "http://pulsar-proxy.example.test".into();
+        form.profile.cfg.encrypt = false;
+        form.profile.cfg.auth = Auth::None;
+        let (_, shapes) = frame(&mut form, &ctx, []);
+        assert!(
+            !texts(&shapes).contains(&PLAIN_TOKEN_WARNING),
+            "without a service account no token travels"
+        );
+    }
+
+    // The credentials.json a Pulsar client is handed is what an operator has in hand: pasting it has
+    // to fill the four fields, and its secret belongs to the credential store, never the row.
+    #[test]
+    fn pasting_credentials_json_fills_the_service_account_and_keeps_its_secret_out_of_the_row() {
+        let (mut form, ctx) = open(broker(1));
+        press(&mut form, &ctx, PASTE_CREDENTIALS);
+        type_in(
+            &mut form,
+            &ctx,
+            CREDENTIALS_HINT,
+            r#"{"issuer_url":"https://signin.example.test/am/oauth2","client_id":"ce-dashboard","client_secret":"hunter2","audience":"pulsar"}"#,
+        );
+        press(&mut form, &ctx, FILL_CREDENTIALS);
+
+        assert_eq!(form.issuer_url, "https://signin.example.test/am/oauth2");
+        assert_eq!(form.profile.cfg.user, "ce-dashboard");
+        assert_eq!(form.password, "hunter2");
+        assert_eq!(form.audience, "pulsar");
+        assert_eq!(form.profile.cfg.auth, Auth::Password);
+
+        let (profile, password) = form.prepared(true).expect("saved");
+        assert_eq!(
+            profile.cfg.issuer_url.as_deref(),
+            Some("https://signin.example.test/am/oauth2")
+        );
+        assert_eq!(profile.cfg.user, "ce-dashboard");
+        assert_eq!(profile.cfg.password, "", "the row holds no secret");
+        assert_eq!(password.as_deref(), Some("hunter2"), "the store is told");
+    }
+
+    // A paste that is not a credentials.json — no JSON, the wrong shape, or one of the three fields
+    // missing — leaves every field as it was and says what was wrong: half a service account saved is
+    // a profile that connects unauthenticated.
+    #[test]
+    fn a_paste_that_is_not_a_credentials_json_changes_nothing() {
+        for paste in [
+            "token=abc",
+            "[]",
+            r#"{"issuer_url":"https://signin.example.test/am/oauth2","client_id":"ce"}"#,
+            r#"{"issuer_url":"https://signin.example.test/am/oauth2","client_secret":"hunter2"}"#,
+            r#"{"client_id":"ce","client_secret":"hunter2"}"#,
+            r#"{"issuer_url":"","client_id":"ce","client_secret":"hunter2"}"#,
+        ] {
+            let (mut form, ctx) = open(broker(1));
+            press(&mut form, &ctx, PASTE_CREDENTIALS);
+            type_in(&mut form, &ctx, CREDENTIALS_HINT, paste);
+            press(&mut form, &ctx, FILL_CREDENTIALS);
+
+            assert!(form.error.is_some(), "{paste} was accepted");
+            assert_eq!(
+                form.issuer_url, "https://t-signin.example.test/am/oauth2",
+                "{paste} changed the issuer"
+            );
+            assert_eq!(form.profile.cfg.user, "ce-pulsar-dashboard-service");
+            assert!(form.password.is_empty(), "{paste} filled a secret");
+        }
+    }
+
+    // The camelCase the Pulsar client itself writes, a `token_url` in place of an issuer, a paste with
+    // a trailing newline and an audience left out all fill the same fields: the audience stays the
+    // broker's default and the secret still goes to the credential store.
+    #[test]
+    fn every_shape_of_credentials_json_fills_the_service_account() {
+        for (paste, issuer, audience) in [
+            (
+                r#"{"issuerUrl":"https://signin.example.test/am/oauth2","clientId":"ce","clientSecret":"hunter2"}"#,
+                "https://signin.example.test/am/oauth2",
+                "",
+            ),
+            (
+                "{\"token_url\":\"https://signin.example.test/am/oauth2/access_token\",\"client_id\":\"ce\",\"client_secret\":\"hunter2\",\"audience\":\"pulsar\"}\n",
+                "https://signin.example.test/am/oauth2",
+                "pulsar",
+            ),
+        ] {
+            let (mut form, ctx) = open(broker(1));
+            press(&mut form, &ctx, PASTE_CREDENTIALS);
+            type_in(&mut form, &ctx, CREDENTIALS_HINT, paste);
+            press(&mut form, &ctx, FILL_CREDENTIALS);
+
+            assert_eq!(form.issuer_url, issuer, "{paste}");
+            assert_eq!(form.profile.cfg.user, "ce", "{paste}");
+            assert_eq!(form.password, "hunter2", "{paste}");
+            assert_eq!(form.audience, audience, "{paste}");
+            assert!(form.error.is_none(), "{paste} was rejected");
+        }
+    }
+
+    // A service account without its issuer or client id cannot mint a token; the profile that saves
+    // without them connects unauthenticated and shows an empty broker.
+    #[test]
+    fn a_service_account_without_issuer_or_client_id_is_not_saved() {
+        let (mut form, _) = open(broker(1));
+        form.issuer_url.clear();
+        let error = form.prepared(true).expect_err("no issuer");
+        assert!(error.contains("issuer"), "{error}");
+
+        let (mut form, _) = open(broker(2));
+        form.profile.cfg.user.clear();
+        let error = form.prepared(true).expect_err("no client id");
+        assert!(error.contains("client id"), "{error}");
+
+        let (mut form, _) = open(broker(3));
+        form.profile.cfg.auth = Auth::None;
+        assert!(form.prepared(true).is_ok(), "no service account, no issuer");
     }
 }

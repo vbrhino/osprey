@@ -115,7 +115,8 @@ impl Store {
     pub fn profiles(&self) -> Result<Vec<Profile>, StoreError> {
         let mut statement = self.conn().prepare(
             "SELECT id, folder, name, environment, host, port, \"database\", \"user\", \
-             trust_cert, encrypt, read_only, ai_local_only, kind, color, auth FROM profiles",
+             trust_cert, encrypt, read_only, ai_local_only, kind, color, auth, \
+             tenant, \"namespace\", issuer_url, audience FROM profiles",
         )?;
         let mut profiles = statement
             .query_map([], row_to_profile)?
@@ -134,15 +135,18 @@ impl Store {
         self.conn().execute(
             "INSERT INTO profiles \
                  (id, folder, name, environment, host, port, \"database\", \"user\", \
-                  trust_cert, encrypt, read_only, ai_local_only, kind, color, auth) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                  trust_cert, encrypt, read_only, ai_local_only, kind, color, auth, \
+                  tenant, \"namespace\", issuer_url, audience) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
                  ON CONFLICT (id) DO UPDATE SET \
                  folder = excluded.folder, name = excluded.name, \
                  environment = excluded.environment, host = excluded.host, port = excluded.port, \
                  \"database\" = excluded.\"database\", \"user\" = excluded.\"user\", \
                  trust_cert = excluded.trust_cert, encrypt = excluded.encrypt, \
                  read_only = excluded.read_only, ai_local_only = excluded.ai_local_only, \
-                 kind = excluded.kind, color = excluded.color, auth = excluded.auth",
+                 kind = excluded.kind, color = excluded.color, auth = excluded.auth, \
+                 tenant = excluded.tenant, \"namespace\" = excluded.\"namespace\", \
+                 issuer_url = excluded.issuer_url, audience = excluded.audience",
             params![
                 profile.id,
                 profile.folder,
@@ -159,6 +163,10 @@ impl Store {
                 profile.kind.label(),
                 color_text(profile.color),
                 profile.cfg.auth.label(),
+                profile.cfg.tenant.as_deref(),
+                profile.cfg.namespace.as_deref(),
+                profile.cfg.issuer_url.as_deref(),
+                profile.cfg.audience.as_deref(),
             ],
         )?;
         Ok(profile
@@ -196,6 +204,10 @@ fn row_to_profile(row: &Row<'_>) -> rusqlite::Result<Profile> {
             encrypt: row.get(9)?,
             read_only: row.get(10)?,
             auth: Auth::parse(row.get_ref(14)?.as_str()?),
+            tenant: row.get(15)?,
+            namespace: row.get(16)?,
+            issuer_url: row.get(17)?,
+            audience: row.get(18)?,
         },
         kind,
         color: row
@@ -259,6 +271,8 @@ mod tests {
                 encrypt: true,
                 read_only: true,
                 auth: Auth::Password,
+
+                ..ConnConfig::default()
             },
             kind: Kind::Mssql,
             color: None,
@@ -341,6 +355,8 @@ mod tests {
                 encrypt: false,
                 read_only: false,
                 auth: Auth::None,
+
+                ..ConnConfig::default()
             },
             kind: Kind::Redis,
             color: Some([0x12, 0x34, 0x56]),
@@ -390,6 +406,8 @@ mod tests {
                 encrypt: false,
                 read_only: false,
                 auth: Auth::None,
+
+                ..ConnConfig::default()
             },
             kind: Kind::Redis,
             color: Some([0xff, 0x08, 0x00]),
@@ -410,6 +428,8 @@ mod tests {
                 encrypt: true,
                 read_only: true,
                 auth: Auth::Password,
+
+                ..ConnConfig::default()
             },
             kind: Kind::Mssql,
             color: None,
@@ -425,6 +445,49 @@ mod tests {
         expected[1].cfg.password.clear();
 
         assert_eq!(store.profiles().expect("profiles"), expected);
+    }
+
+    // A Pulsar profile's tenant, namespace, issuer and audience are columns of their own: one the
+    // INSERT or the SELECT leaves out silently loses the scope or the minting address on the next open.
+    #[test]
+    fn a_pulsar_profile_round_trips_its_scope_and_never_its_client_secret() {
+        let store = Store::open_in_memory().expect("in memory");
+        let broker = Profile {
+            id: None,
+            folder: "".into(),
+            name: "tst broker".into(),
+            environment: Environment::Test,
+            ai_local_only: false,
+            cfg: ConnConfig {
+                host: "http://pulsar-proxy.tst.example.test".into(),
+                port: 80,
+                database: None,
+                user: "ce-pulsar-dashboard-service".into(),
+                password: "hunter2".into(),
+                trust_cert: false,
+                encrypt: false,
+                read_only: true,
+                auth: Auth::Password,
+                tenant: Some("acerta".into()),
+                namespace: Some("ce-calendar".into()),
+                issuer_url: Some("https://t-signin.example.test/am/oauth2".into()),
+                audience: None,
+            },
+            kind: Kind::Pulsar,
+            color: None,
+        };
+
+        let id = store.save_profile(&broker).expect("save");
+
+        let loaded = store.profiles().expect("profiles").remove(0);
+        assert_eq!(loaded.id, Some(id));
+        assert_eq!(loaded.kind, Kind::Pulsar);
+        let mut expected = broker.cfg.clone();
+        expected.password.clear();
+        assert_eq!(loaded.cfg, expected);
+        assert!(loaded.cfg.password.is_empty(), "{:?}", loaded.cfg);
+        let stored = stored_columns(&store, id);
+        assert!(!stored.contains("hunter2"), "{stored}");
     }
 
     // Ordered by the columns alone, the labels put acc before dev and prod before tst.

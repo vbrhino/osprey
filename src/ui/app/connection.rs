@@ -148,6 +148,7 @@ impl App {
             Kind::Mssql => Backend::Sql((self.spawn_worker)()),
             Kind::Redis => Backend::Kv((self.spawn_kv)()),
             Kind::Elastic => Backend::Es((self.spawn_es)()),
+            Kind::Pulsar => Backend::Pulsar((self.spawn_pulsar)()),
         };
         let profile_id = profile.id.unwrap_or(NO_PROFILE);
         self.links.push(Link {
@@ -191,7 +192,7 @@ impl App {
                     return false;
                 }
                 Lookup::Locked => {
-                    self.ask_unlock(AfterUnlock::Connect(profile));
+                    self.ask_unlock(AfterUnlock::Connect(Box::new(profile)));
                     return false;
                 }
             },
@@ -398,7 +399,7 @@ impl App {
                     self.thread_stopped(profile_id);
                 }
             }
-            Backend::Kv(_) | Backend::Es(_) => {
+            Backend::Kv(_) | Backend::Es(_) | Backend::Pulsar(_) => {
                 let what = match command {
                     Command::Explain { .. } => "Explain",
                     _ => "This command",
@@ -421,7 +422,9 @@ impl App {
                     self.thread_stopped(profile_id);
                 }
             }
-            Backend::Sql(_) | Backend::Es(_) => self.fail_unsupported(profile_id, "Redis commands"),
+            Backend::Sql(_) | Backend::Es(_) | Backend::Pulsar(_) => {
+                self.fail_unsupported(profile_id, "Redis commands");
+            }
         }
     }
 
@@ -437,7 +440,7 @@ impl App {
                     self.thread_stopped(profile_id);
                 }
             }
-            Backend::Sql(_) | Backend::Kv(_) => {
+            Backend::Sql(_) | Backend::Kv(_) | Backend::Pulsar(_) => {
                 self.fail_unsupported(profile_id, "Elasticsearch commands");
             }
         }
@@ -633,7 +636,7 @@ impl App {
         match action {
             Some(FormAction::Save { profile, password }) => {
                 self.profile_form = None;
-                self.save(profile, password);
+                self.save(*profile, password);
             }
             Some(FormAction::Cancel) => self.profile_form = None,
             None => {}
@@ -755,6 +758,8 @@ fn new_profile(folder: String) -> Profile {
             encrypt: true,
             read_only: true,
             auth: Auth::Password,
+
+            ..ConnConfig::default()
         },
         kind: Kind::Mssql,
         color: None,

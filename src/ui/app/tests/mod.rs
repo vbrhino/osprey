@@ -26,6 +26,7 @@ use crate::es::worker::EsHandle;
 use crate::kv::protocol::KvCommand;
 use crate::kv::worker::KvHandle;
 use crate::model::result::{ColumnMeta, ResultSet};
+use crate::pulsar::worker::PulsarHandle;
 use crate::store::ai::AiProvider;
 use crate::store::profiles::Profile;
 use crate::store::profiles::{Auth, Environment, Kind};
@@ -186,9 +187,12 @@ fn app_on_workers(store: Option<Store>, store_error: Option<String>) -> (App, Wo
     }
     let workers = Workers::default();
     let app = App::with_worker(
-        queued_spawner(&workers),
-        dead_kv_spawner(),
-        dead_es_spawner(),
+        Spawners {
+            worker: queued_spawner(&workers),
+            kv: dead_kv_spawner(),
+            es: dead_es_spawner(),
+            pulsar: dead_pulsar_spawner(),
+        },
         ai_without_a_thread(),
         store,
         store_error,
@@ -284,9 +288,12 @@ fn app_on_es_workers() -> (App, EsWorkers) {
         }
     });
     let app = App::with_worker(
-        dead_spawner(),
-        dead_kv_spawner(),
-        spawn_es,
+        Spawners {
+            worker: dead_spawner(),
+            kv: dead_kv_spawner(),
+            es: spawn_es,
+            pulsar: dead_pulsar_spawner(),
+        },
         ai_without_a_thread(),
         Some(store),
         None,
@@ -302,6 +309,20 @@ fn dead_es_spawner() -> Box<dyn FnMut() -> EsHandle> {
         let (events, received) = mpsc::channel();
         drop((sent, events));
         EsHandle {
+            commands,
+            events: received,
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    })
+}
+
+/// A spawner whose Pulsar thread is not there: its commands go nowhere.
+fn dead_pulsar_spawner() -> Box<dyn FnMut() -> PulsarHandle> {
+    Box::new(|| {
+        let (commands, sent) = mpsc::channel();
+        let (events, received) = mpsc::channel();
+        drop((sent, events));
+        PulsarHandle {
             commands,
             events: received,
             cancel: Arc::new(AtomicBool::new(false)),
@@ -325,9 +346,12 @@ fn app_on_kv_worker_store(store: Option<Store>, store_error: Option<String>) -> 
     }
     let workers = KvWorkers::default();
     let app = App::with_worker(
-        dead_spawner(),
-        queued_kv_spawner(&workers),
-        dead_es_spawner(),
+        Spawners {
+            worker: dead_spawner(),
+            kv: queued_kv_spawner(&workers),
+            es: dead_es_spawner(),
+            pulsar: dead_pulsar_spawner(),
+        },
         ai_without_a_thread(),
         store,
         store_error,
@@ -547,6 +571,8 @@ fn profile(
             encrypt: true,
             read_only,
             auth: Auth::Password,
+
+            ..ConnConfig::default()
         },
         kind: Kind::Mssql,
         color: None,
@@ -994,6 +1020,7 @@ mod paused;
 mod plan;
 mod preferences;
 mod profile_tls;
+mod pulsar;
 mod readonly_default;
 mod recents;
 mod reconnect;

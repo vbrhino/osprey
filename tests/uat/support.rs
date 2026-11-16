@@ -91,6 +91,7 @@ fn test_password(kind: Kind) -> String {
         Kind::Mssql => "MSSQL_TEST_PASSWORD",
         Kind::Redis => "REDIS_TEST_PASSWORD",
         Kind::Elastic => "ES_TEST_PASSWORD",
+        Kind::Pulsar => "PULSAR_TEST_PASSWORD",
     };
     std::env::var(variable).unwrap_or_default()
 }

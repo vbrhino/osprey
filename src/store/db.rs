@@ -171,6 +171,12 @@ CREATE TABLE recent_objects (
     PRIMARY KEY (server_name, "database", "schema", name)
 );
 "#,
+    r#"
+ALTER TABLE profiles ADD COLUMN tenant TEXT;
+ALTER TABLE profiles ADD COLUMN "namespace" TEXT;
+ALTER TABLE profiles ADD COLUMN issuer_url TEXT;
+ALTER TABLE profiles ADD COLUMN audience TEXT;
+"#,
 ];
 
 /// The file name of the store inside the data dir.
@@ -480,7 +486,7 @@ mod tests {
 
     // Without user_version the next open runs migration 1 again and dies on CREATE TABLE.
     #[test]
-    fn the_migrations_create_every_table_and_record_version_nine() {
+    fn the_migrations_create_every_table_and_record_version_ten() {
         let store = Store::open_in_memory().expect("in memory");
 
         assert_eq!(
@@ -513,7 +519,7 @@ mod tests {
             .conn()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("user_version");
-        assert_eq!(version, 9);
+        assert_eq!(version, 10);
     }
 
     // A migration that only runs on a fresh file, or a NOT NULL column without a default,
@@ -545,7 +551,7 @@ mod tests {
             .conn()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("user_version");
-        assert_eq!(version, 9);
+        assert_eq!(version, 10);
         assert_eq!(
             names(
                 store.conn(),
@@ -657,7 +663,7 @@ mod tests {
             .conn()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("user_version");
-        assert_eq!(version, 9);
+        assert_eq!(version, 10);
         let profiles = store.profiles().expect("profiles of the older build");
         assert_eq!(
             profiles
@@ -706,7 +712,7 @@ mod tests {
             .conn()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("user_version");
-        assert_eq!(version, 9, "the store is on the newest schema");
+        assert_eq!(version, 10, "the store is on the newest schema");
         assert_eq!(
             store.favorite_tables("example.test").expect("stars"),
             BTreeMap::from([(
@@ -759,7 +765,7 @@ mod tests {
             .conn()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("user_version");
-        assert_eq!(version, 9, "the store is on the newest schema");
+        assert_eq!(version, 10, "the store is on the newest schema");
         assert_eq!(
             store.favorite_tables("example.test").expect("stars"),
             BTreeMap::from([(
@@ -904,7 +910,7 @@ mod tests {
 
         assert_eq!(
             error.to_string(),
-            "store: written by a newer osprey: schema 99, this build knows 9"
+            "store: written by a newer osprey: schema 99, this build knows 10"
         );
     }
 
@@ -920,7 +926,58 @@ mod tests {
             .conn()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("user_version");
-        assert_eq!(version, 9);
+        assert_eq!(version, 10);
+    }
+
+    // A profile column the migration leaves out, or lands on another table, makes every Pulsar
+    // profile of an existing store lose its tenant, its namespace or the issuer it mints at.
+    #[test]
+    fn a_version_nine_file_gains_the_pulsar_columns_and_keeps_its_profiles() {
+        let file = TempPath::new("v9");
+        {
+            let other = Connection::open(file.path()).expect("older build opens");
+            for script in &MIGRATIONS[..9] {
+                other.execute_batch(script).expect("older migration");
+            }
+            other
+                .pragma_update(None, "user_version", 9u32)
+                .expect("older version");
+            other
+                .execute(
+                    "INSERT INTO profiles \
+                     (folder, name, environment, host, port, \"database\", \"user\", \
+                      trust_cert, encrypt, read_only, kind) \
+                     VALUES ('', 'broker', 'local', '127.0.0.1', 8080, NULL, '', 0, 0, 1, 'pulsar')",
+                    [],
+                )
+                .expect("profile of the older build");
+        }
+
+        let store = Store::open(file.path()).expect("open a version nine store");
+
+        let version: u32 = store
+            .conn()
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .expect("user_version");
+        assert_eq!(version, 10, "the store is on the newest schema");
+        let mut broker = store.profiles().expect("profile of the older build")[0].clone();
+        assert_eq!(broker.kind, Kind::Pulsar);
+        assert_eq!(broker.cfg.tenant, None, "the new column starts empty");
+
+        broker.cfg.tenant = Some("acerta".to_owned());
+        broker.cfg.namespace = Some("ce-calendar".to_owned());
+        broker.cfg.issuer_url = Some("https://t-signin.example.test/am/oauth2".to_owned());
+        broker.cfg.audience = Some("pulsar".to_owned());
+        store.save_profile(&broker).expect("save");
+
+        let saved = &store.profiles().expect("profiles after the save")[0];
+        assert_eq!(saved.cfg.tenant.as_deref(), Some("acerta"));
+        assert_eq!(saved.cfg.namespace.as_deref(), Some("ce-calendar"));
+        assert_eq!(
+            saved.cfg.issuer_url.as_deref(),
+            Some("https://t-signin.example.test/am/oauth2")
+        );
+        assert_eq!(saved.cfg.audience.as_deref(), Some("pulsar"));
     }
 
     // A migration that renumbers profiles strands their keychain entries `profile-<id>`, and one

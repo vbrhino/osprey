@@ -134,6 +134,8 @@ fn redis_on(stub: &Stub, id: i64, auth: Auth) -> Profile {
             encrypt: false,
             read_only: true,
             auth,
+
+            ..ConnConfig::default()
         },
         kind: Kind::Redis,
         color: None,
@@ -191,6 +193,8 @@ fn windows_on(server: &Refusing, id: i64) -> Profile {
             encrypt: false,
             read_only: true,
             auth: Auth::Windows,
+
+            ..ConnConfig::default()
         },
         kind: Kind::Mssql,
         color: None,

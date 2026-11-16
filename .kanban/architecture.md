@@ -148,6 +148,7 @@ One SQLite file `<data dir>/osprey/store.sqlite3`, WAL, `PRAGMA user_version` mi
 | `tabs.profile_id` (v3) | `INTEGER` (NULL = no connection) | — |
 | `recent_objects` (v9) | `server_name`, `database`, `schema`, `name`, `last_used` (unix ms), `uses` | `(server_name, database, schema, name)` |
 | `schema_marks` (v8) | `server_name`, `database`, `schema`, `mark` (`favorite` \| `hidden`) | `(server_name, database, schema)` |
+| `profiles.tenant`, `profiles.namespace`, `profiles.issuer_url`, `profiles.audience` (v10) | `TEXT` (NULL = the engine does not use it, or its default) | — |
 
 Passwords: keychain service `osprey`, account `profile-<id>`. `ConnConfig`'s `Debug` prints `***` for a
 password, so no panic, log or `{:?}` leaks one.
@@ -225,6 +226,11 @@ src/
   es/console.rs     R-13          es/readonly.rs     R-14
   es/reply.rs       R-15          es/protocol.rs, es/worker.rs R-16
   ui/index_tree.rs  R-17          ui/link.rs Backend verbs R-12, Es R-18, indices R-19
+  pulsar/mod.rs     pub mod console; pub mod protocol; pub mod readonly; pub mod reply; pub mod token; pub mod worker;
+  pulsar/{console,readonly,reply,protocol,token,worker}.rs   Y-33
+  engine/http.rs    Y-33 (base64, percent_decode, encode_non_ascii, excerpt — the HTTP text bits es and pulsar share)
+  model/json.rs     Y-33 (flatten, JsonKind, meta, push_cell — a server's JSON as the grid reads it)
+  tests/live_pulsar.rs  Y-33 (ignored; PULSAR_TEST_URL, loopback only)
 examples/bench_ingest.rs   M-14
 tests/live.rs              M-08, M-15, N-08, N-09 (ignored; MSSQL_TEST_HOST/PORT/PASSWORD, user sa)
 tests/live_redis.rs        Q-21 (ignored; REDIS_TEST_*)
@@ -298,6 +304,10 @@ pub struct ConnConfig {
     pub host: String, pub port: u16, pub database: Option<String>,
     pub user: String, pub password: String, pub trust_cert: bool, pub encrypt: bool,
     pub read_only: bool,
+    // Pulsar only (v10); NULL in the row for every other engine. `user`/`password` are its OAuth2
+    // client id and secret, the secret living in the credential store as for every other engine.
+    pub tenant: Option<String>, pub namespace: Option<String>,
+    pub issuer_url: Option<String>, pub audience: Option<String>,
 }
 impl std::fmt::Debug for ConnConfig { /* … */ }
 impl ConnConfig {
@@ -1161,6 +1171,53 @@ impl IndexTree { pub fn new() -> Self; pub fn reset(&mut self); pub fn request(&
 // ui/tabs.rs: Tab gains `pub index: Option<String>`;
 // Tabs::open_index(profile_id, index) -> usize: reuses that profile's tab of the index, else adds one titled
 // the index with `GET /<index>/_search` + body `{"size": 1000, "query": {"match_all": {}}}`.
+
+// pulsar/console.rs
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Method { Get, Head, Post, Put, Delete }
+impl Method { pub fn name(self) -> &'static str; pub fn parse(word: &str) -> Option<Self>; }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PulsarRequest { pub method: Method, pub path: String /* starts with '/', query string kept */ }
+/// One `METHOD path` per line, `#` and `//` comments skipped; a Pulsar read never carries a body, so
+/// text that is not a request line names its line.
+pub fn parse_console(text: &str) -> Result<Vec<PulsarRequest>, String>;
+
+// pulsar/readonly.rs
+/// The gate: Ok when `req` is a GET on an entry of the allow list (analysis §4, 15 calls) carrying only
+/// that entry's query keys. Path and query keys are percent-decoded before they are judged; anything the
+/// list does not name is refused. No override exists for a Pulsar connection.
+pub fn check(req: &PulsarRequest) -> Result<(), crate::sql::readonly::Refused>;
+
+// pulsar/protocol.rs
+pub struct PulsarConfig { pub base_url: String, pub tenant: String, pub namespace: String,
+                          pub issuer_url: String, pub client_id: String, pub client_secret: String,
+                          pub audience: String, pub insecure: bool }  // Debug: client_secret as ***
+impl PulsarConfig { pub fn from_conn(cfg: &ConnConfig) -> Self; pub fn service_account(&self) -> bool;
+                    pub fn scope(&self) -> String; }  // "tenant/namespace" | "tenant" | ""
+/// Not `Debug`: a derived one would print the client secret.
+pub enum PulsarCommand { Connect(PulsarConfig), Execute { query_id: u64, script: String }, Disconnect, Shutdown }
+
+// pulsar/token.rs
+/// An access token and the moment it is minted again; its value is never formatted (`Debug` prints `***`).
+pub struct Token { /* private */ }
+impl Token { pub fn usable(&self, now: Instant) -> bool; pub fn header(&self) -> String; }  // "Bearer …"
+/// `POST <issuer>/access_token`, form `grant_type=client_credentials&audience=…`, the client id and
+/// secret as basic auth. No `expires_in` → 300 s; a lifetime above 86 400 s is clamped to it; a token
+/// shorter than twice the renew window renews at half its lifetime.
+pub fn mint(agent: &ureq::Agent, config: &PulsarConfig) -> Result<Token, String>;
+
+// pulsar/reply.rs
+/// A broker's JSON as result sets: one row per object of a top-level array, one `value` column per name
+/// of a list of names, `path`,`value` leaves for an object, one cell for a bare value.
+pub fn shape(body: &serde_json::Value) -> Vec<ResultSet>;
+
+// pulsar/worker.rs
+pub struct PulsarHandle { pub commands: Sender<PulsarCommand>, pub events: Receiver<Event>,
+                          pub cancel: Arc<AtomicBool> }
+pub fn spawn(notify: impl Fn() + Send + 'static) -> PulsarHandle;
+// Connected { server: "Pulsar <version>" } from GET /admin/v2/brokers/version; test_connect gives the same.
+// Every request goes through readonly::check before a socket is opened, and the agent follows no redirect.
+// A 401 mints one fresh token and retries once; a second 401 fails the query.
 ```
 
 ## Point-and-click search, server health, install
