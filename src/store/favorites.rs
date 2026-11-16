@@ -93,6 +93,7 @@ impl Store {
         )?;
         Ok(())
     }
+
     /// The marked schemas of every database on `server_name`: database → schema → mark.
     pub fn schema_marks(
         &self,

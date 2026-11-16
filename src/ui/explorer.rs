@@ -429,7 +429,6 @@ impl Explorer {
             });
     }
 
-    /// One schema: a branch for every kind of object it holds.
     /// The schemas of a database, in the order the user works in them: favourites first with their
     /// star, the unmarked ones plain when there is no favourite and under a collapsed
     /// `Other schemas (n)` when there is one, and the hidden ones under a collapsed `Hidden (n)`.
