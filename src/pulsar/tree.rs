@@ -61,7 +61,9 @@ impl TopicNode {
             }
             TopicNode::Topics { tenant, namespace } => vec![
                 get(format!("/admin/v2/persistent/{tenant}/{namespace}")),
-                get(format!("/admin/v2/persistent/{tenant}/{namespace}/partitioned")),
+                get(format!(
+                    "/admin/v2/persistent/{tenant}/{namespace}/partitioned"
+                )),
             ],
             TopicNode::Topic { topic } => {
                 vec![get(format!("/admin/v2/persistent/{topic}/partitions"))]
@@ -77,7 +79,11 @@ impl TopicNode {
             return vec![get(format!("/admin/v2/persistent/{topic}/stats"))];
         }
         (0..partitions.min(MAX_STATS))
-            .map(|part| get(format!("/admin/v2/persistent/{topic}-partition-{part}/stats")))
+            .map(|part| {
+                get(format!(
+                    "/admin/v2/persistent/{topic}-partition-{part}/stats"
+                ))
+            })
             .collect()
     }
 }
@@ -125,13 +131,11 @@ pub fn children(node: &TopicNode, bodies: &[Value]) -> Vec<Item> {
                 let name = path.rsplit('/').next().unwrap_or(&path).to_owned();
                 // A partition of a topic the partitioned list names is that topic's row, not a row
                 // of its own; a topic whose own name only looks like a partition keeps its row.
-                let part = partition_base(&path).filter(|base| partitioned.iter().any(|b| b == base));
+                let part =
+                    partition_base(&path).filter(|base| partitioned.iter().any(|b| b == base));
                 let (name, base) = match part {
-                    Some(base) => (
-                        base.rsplit('/').next().unwrap_or(base).to_owned(),
-                        true,
-                    ),
-                    None => (name, partitioned.iter().any(|b| *b == path)),
+                    Some(base) => (base.rsplit('/').next().unwrap_or(base).to_owned(), true),
+                    None => (name, partitioned.contains(&path)),
                 };
                 let detail = if base {
                     PARTITIONED.to_owned()
@@ -164,7 +168,9 @@ pub fn detail(metadata: &Value, stats: &[Value]) -> TopicDetail {
             let backlog = entry["msgBacklog"].as_u64().unwrap_or_default();
             let consumers = match entry["numberOfConsumers"].as_u64() {
                 Some(count) => count,
-                None => entry["consumers"].as_array().map_or(0, |list| list.len() as u64),
+                None => entry["consumers"]
+                    .as_array()
+                    .map_or(0, |list| list.len() as u64),
             };
             match subscriptions.iter_mut().find(|held| held.name == *name) {
                 Some(held) => {
@@ -232,8 +238,7 @@ fn without_scheme(topic: &str) -> String {
 /// /orders-partition-2` is a partition of `public/default/orders`.
 fn partition_base(path: &str) -> Option<&str> {
     let (base, number) = path.rsplit_once("-partition-")?;
-    (!base.is_empty() && number.chars().all(|digit| digit.is_ascii_digit()))
-        .then_some(base)
+    (!base.is_empty() && number.chars().all(|digit| digit.is_ascii_digit())).then_some(base)
 }
 
 /// One GET on `path`: the tree reads nothing else of a broker.
@@ -400,8 +405,18 @@ mod tests {
             tenant: "public".to_owned(),
             namespace: "default".to_owned(),
         };
-        let items = children(&node, &[serde_json::json!(["public/default/bare"]), serde_json::json!([])]);
+        let items = children(
+            &node,
+            &[
+                serde_json::json!(["public/default/bare"]),
+                serde_json::json!([]),
+            ],
+        );
         assert_eq!(items[0].name, "bare");
-        assert!(detail(&serde_json::json!(null), &[serde_json::json!("nope")]).subscriptions.is_empty());
+        assert!(
+            detail(&serde_json::json!(null), &[serde_json::json!("nope")])
+                .subscriptions
+                .is_empty()
+        );
     }
 }

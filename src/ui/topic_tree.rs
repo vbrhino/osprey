@@ -126,13 +126,13 @@ impl TopicTree {
             self.scope = scope.to_owned();
             self.stale = true;
         }
+        let node = self.root();
         if matches!(
-            self.nodes.get(""),
+            self.nodes.get(&node.key()),
             Some(Loaded::Loading(_) | Loaded::Ready(_))
         ) {
             return None;
         }
-        let node = self.root();
         let request_id = self.take_id();
         self.nodes.insert(node.key(), Loaded::Loading(request_id));
         Some(PulsarCommand::List { request_id, node })
@@ -244,7 +244,12 @@ impl TopicTree {
     }
 
     /// Stores `loaded` for `node`, and only when `request_id` is the one pending for it.
-    fn store(&mut self, node: &TopicNode, request_id: u64, loaded: impl FnOnce() -> Loaded) -> bool {
+    fn store(
+        &mut self,
+        node: &TopicNode,
+        request_id: u64,
+        loaded: impl FnOnce() -> Loaded,
+    ) -> bool {
         let key = node.key();
         let awaited = matches!(
             self.nodes.get(&key),
@@ -465,13 +470,7 @@ impl TopicTree {
     }
 
     /// One row of the tree, always one text line high: the rows a frame skips take that height.
-    fn show_row(
-        &self,
-        ui: &mut egui::Ui,
-        row: &Row,
-        height: f32,
-        toggled: &mut Option<TopicNode>,
-    ) {
+    fn show_row(&self, ui: &mut egui::Ui, row: &Row, height: f32, toggled: &mut Option<TopicNode>) {
         ui.horizontal(|ui| {
             ui.add_space(ui.spacing().indent * f32::from(row.indent));
             match row.level {
@@ -565,21 +564,22 @@ fn name_and_detail(
     } else {
         (text_width(ui, &font, name) + NAME_SLACK).min(room)
     };
-    let response = ui.allocate_ui_with_layout(
-        egui::vec2(name_width, height),
-        egui::Layout::left_to_right(egui::Align::Center),
-        |ui| {
-            let shown = elide_middle(name, name_width - NAME_SLACK, |text| {
-                text_width(ui, &font, text)
-            });
-            ui.add(
-                egui::Label::new(shown.as_ref())
-                    .truncate()
-                    .sense(egui::Sense::click()),
-            )
-        },
-    )
-    .inner;
+    let response = ui
+        .allocate_ui_with_layout(
+            egui::vec2(name_width, height),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                let shown = elide_middle(name, name_width - NAME_SLACK, |text| {
+                    text_width(ui, &font, text)
+                });
+                ui.add(
+                    egui::Label::new(shown.as_ref())
+                        .truncate()
+                        .sense(egui::Sense::click()),
+                )
+            },
+        )
+        .inner;
     if !detail.is_empty() && ui.available_width() > NAME_SLACK {
         ui.add(egui::Label::new(egui::RichText::new(detail).weak()).truncate());
     }
@@ -763,11 +763,7 @@ mod tests {
             },
             "the tenant's caret lists its namespaces"
         );
-        assert!(tree.apply(&children_answer(
-            request_id,
-            &node,
-            &[item("default", "")]
-        )));
+        assert!(tree.apply(&children_answer(request_id, &node, &[item("default", "")])));
 
         let drawn = frame(&mut tree, &ctx, Vec::new());
         let opened = frame(&mut tree, &ctx, click_at(drawn.center(icons::CARET_RIGHT)));
@@ -861,6 +857,14 @@ mod tests {
             !tree.apply(&children_answer(first, &TopicNode::Tenants, &[])),
             "the answer of the old root counts for nothing"
         );
+
+        let mut tree = TopicTree::new();
+        let (id, node) = asked(tree.request("acerta/ce-calendar"));
+        assert!(tree.apply(&children_answer(id, &node, &[])));
+        assert!(
+            tree.request("acerta/ce-calendar").is_none(),
+            "a scoped root is listed once, not asked for again every frame"
+        );
     }
 
     // One pending id per node: an id shared by two nodes, or an answer stored under another node,
@@ -868,9 +872,17 @@ mod tests {
     #[test]
     fn a_listing_answer_counts_only_for_the_node_that_asked_for_it() {
         let (mut tree, ctx, drawn) = listed(&[item("public", ""), item("pulsar", "")]);
-        let first = frame(&mut tree, &ctx, click_at(drawn.centers(icons::CARET_RIGHT)[0]));
+        let first = frame(
+            &mut tree,
+            &ctx,
+            click_at(drawn.centers(icons::CARET_RIGHT)[0]),
+        );
         let drawn = frame(&mut tree, &ctx, Vec::new());
-        let second = frame(&mut tree, &ctx, click_at(drawn.centers(icons::CARET_RIGHT)[0]));
+        let second = frame(
+            &mut tree,
+            &ctx,
+            click_at(drawn.centers(icons::CARET_RIGHT)[0]),
+        );
         let ((id_public, _), (id_pulsar, _)) = (first.asks()[0].clone(), second.asks()[0].clone());
         assert_ne!(id_public, id_pulsar);
 
@@ -884,7 +896,10 @@ mod tests {
             )
         };
         assert!(!tree.apply(&namespaces(id_pulsar, "public")), "pulsar's id");
-        assert!(!tree.apply(&namespaces(id_public + 99, "public")), "nobody awaits");
+        assert!(
+            !tree.apply(&namespaces(id_public + 99, "public")),
+            "nobody awaits"
+        );
         assert!(tree.apply(&namespaces(id_public, "public")));
 
         let drawn = frame(&mut tree, &ctx, Vec::new());
@@ -905,10 +920,8 @@ mod tests {
     // and topics left in the order the broker answered them shuffle under the user's cursor.
     #[test]
     fn expanding_a_namespace_lists_its_topics_once_and_sorted() {
-        let (mut tree, ctx, drawn) = open_namespace(&[
-            item("orders", PARTITIONED),
-            item("audit", ""),
-        ]);
+        let (mut tree, ctx, drawn) =
+            open_namespace(&[item("orders", PARTITIONED), item("audit", "")]);
         let texts = drawn.texts();
         let at = |wanted: &str| texts.iter().position(|text| *text == wanted);
         assert!(
@@ -971,7 +984,11 @@ mod tests {
             answer: TopicAnswer::Topic(TopicDetail::default()),
         }));
         let drawn = frame(&mut tree, &ctx, Vec::new());
-        assert!(drawn.texts().contains(&NO_SUBSCRIPTIONS), "{:?}", drawn.texts());
+        assert!(
+            drawn.texts().contains(&NO_SUBSCRIPTIONS),
+            "{:?}",
+            drawn.texts()
+        );
         assert!(!drawn.texts().contains(&LOADING));
     }
 
@@ -979,8 +996,7 @@ mod tests {
     // that is case-sensitive hides the topic the user types in lower case.
     #[test]
     fn the_filter_narrows_the_topics_and_away_the_namespaces_without_one() {
-        let (mut tree, ctx, drawn) =
-            open_namespace(&[item("Orders", ""), item("audit", "")]);
+        let (mut tree, ctx, drawn) = open_namespace(&[item("Orders", ""), item("audit", "")]);
         frame(&mut tree, &ctx, click_at(drawn.center(FILTER)));
         frame(&mut tree, &ctx, typed("OR"));
         let drawn = frame(&mut tree, &ctx, Vec::new());
@@ -1048,7 +1064,11 @@ mod tests {
         for _ in 0..8 {
             drawn = frame(&mut tree, &ctx, Vec::new());
         }
-        assert!(drawn.texts().contains(&last.as_str()), "{:?}", drawn.texts());
+        assert!(
+            drawn.texts().contains(&last.as_str()),
+            "{:?}",
+            drawn.texts()
+        );
     }
 
     // A new connection must start collapsed, unfiltered and with its own answers: a reset that keeps
