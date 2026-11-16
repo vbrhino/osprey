@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [Y-27]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -26,9 +26,9 @@ As a user who finds a table with Ctrl+P, I want Alt+Enter to show it in the tree
 
 ## Acceptance criteria
 
-- [ ] kittest: palette on `pay.PayRun`, Alt+Enter → the palette closes, database and `pay` are open, the `PayRun` row is on screen and highlighted; in filtered view the `Tables` chip of `pay` is lit
-- [ ] test: palette rows for a table, view, procedure and function draw the same glyph and colour as the tree
-- [ ] the palette's hint line names Alt+Enter
+- [x] kittest: palette on `pay.PayRun`, Alt+Enter → the palette closes, database and `pay` are open, the `PayRun` row is on screen and highlighted; in filtered view the `Tables` chip of `pay` is lit
+- [x] test: palette rows for a table, view, procedure and function draw the same glyph and colour as the tree
+- [x] the palette's hint line names Alt+Enter
 
 ## Artifacts
 
@@ -44,3 +44,4 @@ As a user who finds a table with Ctrl+P, I want Alt+Enter to show it in the tree
 - 2026-11-16 `3-review-plan` — accept.
 - 2026-11-16 18:56 kanban-flow: implement on local
 - 2026-11-16 19:26 kanban-flow: facets accept after 2 round(s) on local; merged; functional review: overseer
+- 2026-11-16 19:51 overseer: functional accept — functional accept: Alt+Enter in the palette reveals, opens, scrolls and lights the row (and the kind chip in both views), shared glyph map, hint names Alt+Enter. Overseer fixed red-after-merge: the reveal app test required full light on a wall-clock fade; now accepts half to full strength (a81c482). → 6-done
