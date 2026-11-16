@@ -715,6 +715,7 @@ fn a_restart_comes_up_with_the_saved_preferences_and_their_text_size() {
                 wrap: true,
                 tab_width: TabWidth::Two,
             },
+            reconnect_at_start: true,
         },
         "the next start reads every choice back, the switch it turned off included"
     );
@@ -881,6 +882,28 @@ fn the_grid_menu_marks_the_format_the_grid_draws_now() {
         marked(&mut app, &ctx, &["2026-11-16", "16/11/2026"]),
         ["16/11/2026"],
         "the `Dates` submenu marks the format it chose, not the one it started with"
+    );
+}
+
+// a `Start` entry bound to a copy the app never saves, or writing under a name the start does not
+// read, leaves the switch marked and the connections away anyway.
+#[test]
+fn the_start_submenu_writes_the_switch_the_next_start_reads() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    let ctx = ctx_as_app();
+
+    choose(&mut app, &ctx, START, RECONNECT_AT_START);
+
+    assert!(
+        !app.preferences.reconnect_at_start,
+        "the entry switches the app"
+    );
+    assert!(
+        !store(&app)
+            .preferences()
+            .expect("read back")
+            .reconnect_at_start,
+        "and writes the one setting the next start reads"
     );
 }
 

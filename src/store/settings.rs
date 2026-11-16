@@ -58,6 +58,12 @@ const WRAP_LINES_SETTING: &str = "wrap_lines";
 /// The `app_settings` name of what Tab inserts in the editor.
 const TAB_WIDTH_SETTING: &str = "tab_width";
 
+/// The `app_settings` name of bringing back the connections the app had when it last closed.
+const RECONNECT_AT_START_SETTING: &str = "reconnect_at_start";
+
+/// The `app_settings` name of the profiles whose connections the app had open when it last closed.
+const OPEN_PROFILES_SETTING: &str = "open_profiles";
+
 /// How every object tree in the app shows the kinds of object a schema holds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TreeView {
@@ -281,6 +287,8 @@ pub struct Preferences {
     pub null: NullDisplay,
     /// How every SQL editor draws and indents its buffer.
     pub editor: EditorPrefs,
+    /// Whether the app opens the connections it had open when it last closed.
+    pub reconnect_at_start: bool,
 }
 
 impl Default for Preferences {
@@ -297,6 +305,7 @@ impl Default for Preferences {
             dates: DateFormat::Iso,
             null: NullDisplay::Null,
             editor: EditorPrefs::default(),
+            reconnect_at_start: true,
         }
     }
 }
@@ -405,6 +414,7 @@ impl Store {
                     .and_then(TabWidth::parse)
                     .unwrap_or_default(),
             },
+            reconnect_at_start: flag(self.conn(), RECONNECT_AT_START_SETTING, true)?,
         })
     }
 
@@ -437,6 +447,11 @@ impl Store {
             conn,
             TAB_WIDTH_SETTING,
             preferences.editor.tab_width.label(),
+        )?;
+        put_setting(
+            conn,
+            RECONNECT_AT_START_SETTING,
+            on_off(preferences.reconnect_at_start),
         )?;
         transaction.commit()?;
         Ok(())
@@ -480,6 +495,28 @@ impl Store {
     /// `Tree` submenu of the Preferences menu share.
     pub fn set_tree_view(&self, view: TreeView) -> Result<(), StoreError> {
         put_setting(self.conn(), TREE_VIEW_SETTING, view.label())
+    }
+
+    /// The profiles whose connections the app had open when it last closed, in the order it held
+    /// them; none when it closed without a connection, was never closed, or wrote text this build
+    /// cannot read.
+    pub fn open_profiles(&self) -> Result<Vec<i64>, StoreError> {
+        Ok(setting(self.conn(), OPEN_PROFILES_SETTING)?
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|id| id.trim().parse().ok())
+            .collect())
+    }
+
+    /// Stores the profiles whose connections the app has open, as the list the next start reads
+    /// back; an empty list says it closed without a connection.
+    pub fn set_open_profiles(&self, ids: &[i64]) -> Result<(), StoreError> {
+        let list = ids
+            .iter()
+            .map(i64::to_string)
+            .collect::<Vec<String>>()
+            .join(",");
+        put_setting(self.conn(), OPEN_PROFILES_SETTING, &list)
     }
 
     /// The snippets the user wrote, in the order they were saved; none if none were saved or the
@@ -697,6 +734,7 @@ mod tests {
                     wrap: false,
                     tab_width: TabWidth::Four,
                 },
+                reconnect_at_start: true,
             }
         );
 
@@ -715,6 +753,7 @@ mod tests {
                 wrap: true,
                 tab_width: TabWidth::Two,
             },
+            reconnect_at_start: false,
         };
         store.set_preferences(&chosen).expect("save");
         assert_eq!(store.preferences().expect("read back"), chosen);
@@ -818,6 +857,33 @@ mod tests {
             CellFormat::default(),
             "every grid choice reads its default"
         );
+    }
+
+    // Two ids that read back as one connect one profile twice and leaves the other closed; a list
+    // that is never cleared reconnects a connection the user closed before quitting.
+    #[test]
+    fn open_profiles_round_trips_and_an_empty_list_reads_as_no_open_connection() {
+        let store = Store::open_in_memory().expect("in memory");
+        assert_eq!(
+            store.open_profiles().expect("never written"),
+            Vec::<i64>::new()
+        );
+
+        store.set_open_profiles(&[3, 1]).expect("two");
+        assert_eq!(store.open_profiles().expect("two"), [3, 1]);
+
+        store.set_open_profiles(&[]).expect("none");
+        assert_eq!(store.open_profiles().expect("none"), Vec::<i64>::new());
+
+        // text this build did not write: keep the ids it can read, drop what it cannot
+        store
+            .conn()
+            .execute(
+                "UPDATE app_settings SET value = '4, ,x,5' WHERE name = 'open_profiles'",
+                [],
+            )
+            .expect("mixed text");
+        assert_eq!(store.open_profiles().expect("mixed"), [4, 5]);
     }
 
     // A choice that does not read back, or a never-made choice that reads as one, shows the welcome

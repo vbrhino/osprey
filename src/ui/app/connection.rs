@@ -175,7 +175,6 @@ impl App {
     /// it, or when a Redis profile describes a database its server cannot have. The connection of a
     /// profile that is already open is left as it is.
     fn open_connection(&mut self, profile: Profile) -> bool {
-        let profile_id = profile.id.unwrap_or(NO_PROFILE);
         let password = match profile.id {
             _ if profile.cfg.auth == Auth::None => String::new(),
             Some(id) if self.session_passwords.contains_key(&id) => {
@@ -199,6 +198,14 @@ impl App {
             // A profile that was never saved has no id, so no keychain entry to read.
             None => String::new(),
         };
+        self.open_with_password(profile, password)
+    }
+
+    /// Opens the connection `profile` describes with `password` on a thread of its own, keeping no
+    /// password in the link; false when the engine cannot take the configuration. The connection of
+    /// a profile that is already open is left as it is.
+    fn open_with_password(&mut self, profile: Profile, password: String) -> bool {
+        let profile_id = profile.id.unwrap_or(NO_PROFILE);
         let mut cfg = profile.cfg.clone();
         if profile.cfg.auth == Auth::None {
             cfg.user.clear();
@@ -326,6 +333,55 @@ impl App {
         let profile_id = profile.id.unwrap_or(NO_PROFILE);
         if self.open_connection(profile) {
             self.focus_link(profile_id);
+        }
+    }
+
+    /// Opens the connections the app had when it last closed, one attempt each, in the order it
+    /// held them. A profile is only reopened when its password is stored, or it needs none: a start
+    /// never opens a password prompt, and never sends an empty password a server would refuse.
+    /// A connection that fails is left failed under its row until the user asks again. The tabs the
+    /// store saved already name the connection they run on, so a reconnect opens its connection
+    /// without touching them.
+    pub(super) fn reconnect_at_start(&mut self) {
+        if !self.preferences.reconnect_at_start {
+            return;
+        }
+        let ids = match self.store.as_ref().map(|store| store.open_profiles()) {
+            Some(Ok(ids)) => ids,
+            // a store that is not there, or cannot read the list, reconnects nothing
+            _ => return,
+        };
+        for id in ids {
+            let Some(profile) = self.saved_profile(id).cloned() else {
+                continue;
+            };
+            let password = match profile.cfg.auth {
+                Auth::None => String::new(),
+                // the same read the connect path makes, without the prompt or the unlock it would
+                // open: a profile the store holds no password for stays closed
+                _ => match self.read_password(id) {
+                    Lookup::Found(Some(password)) => password,
+                    _ => continue,
+                },
+            };
+            self.open_with_password(profile, password);
+        }
+    }
+
+    /// Writes the profiles whose connections the app has open, so the next start can bring them
+    /// back; a store that refuses says so in the status line. A connection made from a profile the
+    /// store has no row for has no id to bring back.
+    pub(super) fn save_open_profiles(&mut self) {
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        let ids: Vec<i64> = self
+            .links
+            .iter()
+            .filter_map(|link| link.profile.id)
+            .collect();
+        if let Err(error) = store.set_open_profiles(&ids) {
+            self.profile_error = Some(format!("the open connections are not saved: {error}"));
         }
     }
 
