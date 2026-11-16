@@ -8,7 +8,7 @@ keywords = ["sql-server", "mssql", "elasticsearch", "gui", "database"]
 categories = ["database", "gui"]
 
 [dependencies]
-tiberius = { version = "=0.13.0", default-features = false, features = ["tds80", "rustls", "chrono", "rust_decimal"] }
+tiberius = { version = "=0.13.0", default-features = false, features = ["tds80", "rustls", "chrono", "rust_decimal", "sspi-rs", "winauth"] }
 tokio = { version = "1", features = ["rt", "net", "time", "sync"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 futures-util = "0.3"
