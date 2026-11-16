@@ -79,6 +79,12 @@ pub const PENCIL_SIMPLE: &str = "\u{E3B4}";
 pub const FUNCTION: &str = "\u{EBE4}";
 /// A list of things.
 pub const LIST: &str = "\u{E2F0}";
+/// A SQL Server database.
+pub const FILE_SQL: &str = "\u{ED4E}";
+/// A Redis server.
+pub const STACK: &str = "\u{E466}";
+/// An Elasticsearch cluster.
+pub const BINOCULARS: &str = "\u{EA64}";
 
 /// Every icon, so a test can check the shipped fonts carry all of them.
 pub const ALL: &[&str] = &[
@@ -120,6 +126,9 @@ pub const ALL: &[&str] = &[
     PENCIL_SIMPLE,
     FUNCTION,
     LIST,
+    FILE_SQL,
+    STACK,
+    BINOCULARS,
 ];
 
 #[cfg(test)]
@@ -127,10 +136,10 @@ mod tests {
     use super::*;
 
     // An icon const left out of `ALL` never has its codepoint checked against the fonts, so a wrong
-    // one ships as a box in the UI: `ALL` has to hold all 38 the card asks for.
+    // one ships as a box in the UI: `ALL` has to hold all 41 the card asks for.
     #[test]
     fn all_holds_every_icon_const() {
-        assert_eq!(ALL.len(), 38, "{ALL:?}");
+        assert_eq!(ALL.len(), 41, "{ALL:?}");
     }
 
     // A codepoint outside the Phosphor range draws a letter or a box where the icon belongs, and a
