@@ -49,3 +49,4 @@ As a user writing SQL all day, I want to set the editor's font size, line number
 - 2026-11-16 overseer: round 1 timed out at 60 min with 2 commits, tree clean, build green; resumed in the same worktree with a continue note.
 - 2026-11-16 21:31 kanban-flow: implement on local
 - 2026-11-16 21:31 kanban-flow: implement on local
+- 2026-11-16 22:16 kanban-flow: facets accept after 1 round(s) on local; merged; functional review: overseer
