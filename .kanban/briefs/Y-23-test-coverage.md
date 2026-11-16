@@ -1,16 +1,8 @@
----
-id: Y-23
-title: New query from a database, schema or table in the tree
-type: build
-complexity: mechanical
-depends_on: [Y-21]
-reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
----
+# Review brief Y-23 — facet: test-coverage
 
+You review ONE facet of card Y-23. You do not fix anything; you do not commit.
+
+## The card
 ## Story
 
 As a user browsing a SQL Server, I want "New query" on the context menu of a database, schema, table or view, so that I can write my own query at any moment in a fresh tab that already runs on that connection and database.
@@ -33,14 +25,19 @@ As a user browsing a SQL Server, I want "New query" on the context menu of a dat
 - [ ] app test: when the connection's current database is not `sales`, exactly one `Command::UseDatabase("sales")` goes to that connection; when it already is `sales`, none
 - [ ] app test: a `NewQuery` on a read-only profile opens the tab as well (the run gate still refuses writes at run time)
 
-## Artifacts
 
-- brief (= plan): `.kanban/briefs/Y-23.md`
-- reports: `.kanban/reports/Y-23-*.md`
+## What to judge (only this facet)
 
-## Log
+Judge only this card's commits: `git diff build...HEAD`. For every acceptance criterion and its edge
+cases: is there a test that would FAIL if that behaviour broke? Missing = finding. For every test: which
+plausible bug would it catch? A test that catches none (restates the implementation, asserts trivia,
+tests a private helper, duplicates another test's bug) is a finding just like a missing one. UI drawing
+code (`show*`) is exempt; its pure helpers are not.
 
-- 2026-11-16 `1-requirement` — owner 2026-11-16: "ik wil ten alle tijden een 'eigen query' kunnen uitvoeren -> right click op een schema of tabel moet een query window openen, specifiek voor die connectie/schema/tabel."
-- 2026-11-16 `2-plan` — brief written by the overseer (plan = brief). Database context is per connection (one connection per profile), so the tab switches the connection with `UseDatabase`, as the existing `Use database` menu does.
-- 2026-11-16 `3-review-plan` — accept.
-- 2026-11-16 15:48 kanban-flow: implement on local
+## How
+- The change is on this branch: `git log --oneline -5`, `git diff main...HEAD`.
+- You may run `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test -q`.
+
+## Report
+Findings as a short list: file:line — problem — why it matters. Only actionable findings; no praise.
+Then one line exactly: `VERDICT: accept` or `VERDICT: rework` (rework only for real defects in this facet, not taste).
