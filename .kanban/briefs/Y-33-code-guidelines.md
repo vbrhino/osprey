@@ -1,16 +1,8 @@
----
-id: Y-33
-title: Pulsar engine: profile, token, worker, read-only gate
-type: build
-complexity: hard
-depends_on: [Y-32]
-reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
----
+# Review brief Y-33 — facet: code-guidelines
 
+You review ONE facet of card Y-33. You do not fix anything; you do not commit.
+
+## The card
 ## Story
 
 As a CE developer, I want a Pulsar profile that connects to a broker's admin REST with a service account, strictly read-only, so that Osprey can browse Pulsar next to my databases.
@@ -39,16 +31,17 @@ As a CE developer, I want a Pulsar profile that connects to a broker's admin RES
 - [ ] a profile with `Kind::Pulsar` round-trips through the store and export/import (secret only when sealed)
 - [ ] `cargo tree` shows no new crypto crate family and no `native-tls`/OpenSSL
 
-## Artifacts
 
-- brief (= plan): `.kanban/briefs/Y-33.md`
-- design: `.kanban/architecture.md` (section "Object tree views")
-- renders: https://claude.ai/artifact/4yBTFVL3HsyTzoZ9pgxFoX
-- reports: `.kanban/reports/Y-33-*.md`
+## What to judge (only this facet)
 
-## Log
+Judge only this card's commits: `git diff build...HEAD`, against `## Standards` above and the brief's
+Standards section. Idiomatic Rust: borrow instead of clone, no needless `String` allocation on hot paths,
+`match` over chains of `if let`, no dead code, no `#[allow(..)]` to silence clippy.
 
-- 2026-11-16 `1-requirement` — owner 2026-11-16: "service account route dan maar voor pulsar" after Z-02 (`~/Agent/ce/mssql-ui/pulsar-analysis.md`: admin REST v2 over ureq, OAuth2 client_credentials, allow list).
-- 2026-11-16 `2-plan` — brief written by the overseer (plan = brief).
-- 2026-11-16 `3-review-plan` — accept.
-- 2026-11-16 23:03 kanban-flow: implement on local
+## How
+- The change is on this branch: `git log --oneline -5`, `git diff main...HEAD`.
+- You may run `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test -q`.
+
+## Report
+Findings as a short list: file:line — problem — why it matters. Only actionable findings; no praise.
+Then one line exactly: `VERDICT: accept` or `VERDICT: rework` (rework only for real defects in this facet, not taste).
