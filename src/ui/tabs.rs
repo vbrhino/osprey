@@ -1,16 +1,18 @@
 //! Editor tabs, each keeping its own results and plans.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use crate::es::index_query::IndexQuery;
 use crate::model::plan::Plan;
 use crate::model::result::ResultSet;
 use crate::sql::table_query::TableQuery;
+use crate::store::profiles::{Environment, Kind};
 use crate::store::tabs::SavedTab;
 use crate::ui::details_view::Details;
 use crate::ui::editor::Editor;
 use crate::ui::icons;
+use crate::ui::profiles::environment_color;
 use crate::ui::session::Status;
 use crate::ui::theme;
 
@@ -25,6 +27,18 @@ const CLOSE_TAB: &str = "Close tab";
 
 /// What the button that opens a tab is called.
 const NEW_TAB: &str = "New tab";
+
+/// What the row of tabs bound to no connection at all is called.
+const NO_CONNECTION: &str = "No connection";
+
+/// What a profile with no folder is grouped under, the name the connection tree gives it.
+const NO_FOLDER: &str = "(no folder)";
+
+/// Air between the edge of the environment band and its label, above and below.
+const BAND_PADDING: f32 = 3.0;
+
+/// Air between the edge of the environment band and its label, at the left.
+const BAND_INSET: f32 = 8.0;
 
 /// Characters a tab title may hold.
 const TITLE_LIMIT: usize = 40;
@@ -157,6 +171,25 @@ impl Tab {
     }
 }
 
+/// What the tab bar needs to know of the profile a tab is bound to.
+pub struct TabOwner {
+    /// Folder the profile lives in, "" for no folder, shown as `(no folder)`.
+    pub folder: String,
+    /// Environment the profile points at.
+    pub environment: Environment,
+    /// The colour the tab carries its profile in.
+    pub color: egui::Color32,
+    /// Which kind of datasource the profile points at.
+    pub kind: Kind,
+    /// Name of the profile, which the band under the bar names.
+    pub name: String,
+}
+
+/// The group the bar's rows choose tabs by: the folder of a tab's profile as the connection tree
+/// names it, and the environment it points at. A tab bound to no profile the app knows sits in
+/// [`NO_CONNECTION`] with no environment, and a group without an environment is a whole folder.
+type Group = (String, Option<Environment>);
+
 /// The editor tabs: which one is shown, and which one the running query belongs to.
 pub struct Tabs {
     tabs: Vec<Tab>,
@@ -173,6 +206,8 @@ pub struct Tabs {
     /// The id the next tab of these `Tabs` gets: raised for every tab, restored ones included, so
     /// an id never comes back with a new tab.
     next_id: u64,
+    /// The tab last shown in each group, kept by tab id because indices shift when a tab closes.
+    shown_in: HashMap<Group, u64>,
 }
 
 impl Tabs {
@@ -187,6 +222,7 @@ impl Tabs {
             draft: String::new(),
             draft_focused: false,
             next_id: 1,
+            shown_in: HashMap::new(),
         };
         let restored: Vec<Tab> = saved
             .into_iter()
@@ -448,24 +484,99 @@ impl Tabs {
             .collect()
     }
 
-    /// Draws the tab strip: every title starts with a dot in the colour of the profile its tab is
-    /// bound to, weak for a tab bound to no profile the app knows; a click shows a tab, `×` closes
-    /// it, `+` opens one, a double click renames it in place, and the tab a query runs in shows a
-    /// spinner. `color_of` says what a profile id is drawn in.
+    /// Draws the tab bar in three rows: the folders holding open tabs, `No connection` last; the
+    /// environments of the shown tab's folder as pills, the shown one filled stronger; and the tabs of
+    /// that folder and environment, each starting with the kind glyph of its profile and carrying a
+    /// dot in its colour, weak for a tab bound to no profile the app knows. A click on a folder or an
+    /// environment shows the tab last shown there, else its first; a click shows a tab, `×` closes it,
+    /// `+` opens one on the connection of the tab shown, a double click renames it in place, and the
+    /// tab a query runs in shows a spinner. Under the rows a band names the environment of the shown
+    /// tab in its colour. `owner_of` says what a profile id is.
     pub fn show_bar(
         &mut self,
         ui: &mut egui::Ui,
-        color_of: impl Fn(Option<i64>) -> Option<egui::Color32>,
+        owner_of: impl Fn(Option<i64>) -> Option<TabOwner>,
     ) {
+        let owners: Vec<Option<TabOwner>> = self
+            .tabs
+            .iter()
+            .map(|tab| owner_of(tab.profile_id))
+            .collect();
+        let shown_owner = owners.get(self.active).and_then(Option::as_ref);
+        let chosen = group_of(shown_owner);
+        if let Some(tab) = self.tabs.get(self.active) {
+            // The group of the tab on screen keeps that tab, by id: a folder or environment clicked
+            // back comes to the tab the user left there, not to whichever one sits in its place.
+            self.shown_in.insert(chosen.clone(), tab.id);
+            self.shown_in.insert((chosen.0.clone(), None), tab.id);
+        }
+
         let active = self.active;
         let renaming = self.renaming;
         let mut shown = None;
         let mut closed = None;
         let mut titled: Option<String> = None;
         let mut opened = false;
+        let mut picked: Option<Group> = None;
 
-        ui.horizontal(|ui| {
+        // Row 1: the folders holding open tabs, in the order the connection tree lists them, and
+        // `No connection` last, only when a tab bound to no profile is open.
+        let mut listed: Vec<&str> = owners
+            .iter()
+            .flatten()
+            .map(|owner| owner.folder.as_str())
+            .collect();
+        listed.sort_unstable();
+        listed.dedup();
+        let unbound = owners.iter().any(Option::is_none);
+        row(ui, "folders", |ui| {
+            for listed in listed {
+                let folder = folder_label(listed);
+                if ui.selectable_label(chosen.0 == folder, &folder).clicked() {
+                    picked = Some((folder, None));
+                }
+            }
+            if unbound
+                && ui
+                    .selectable_label(chosen.1.is_none(), NO_CONNECTION)
+                    .clicked()
+            {
+                picked = Some((NO_CONNECTION.to_owned(), None));
+            }
+        });
+
+        // Row 2: the environments the shown folder holds a tab for, in the order the profile form
+        // lists them; a tab of no connection has no environment to choose from.
+        if let (Some(chosen_environment), Some(owner)) = (chosen.1, shown_owner) {
+            let folder = chosen.0.clone();
+            row(ui, "environments", |ui| {
+                for environment in Environment::ALL {
+                    if !owners.iter().flatten().any(|other| {
+                        other.folder == owner.folder && other.environment == environment
+                    }) {
+                        continue;
+                    }
+                    let label = environment.label();
+                    let color = environment_color(environment);
+                    let pill = if environment == chosen_environment {
+                        theme::pill_selected(ui, label, color)
+                    } else {
+                        theme::pill(ui, label, color)
+                    };
+                    if pill.interact(egui::Sense::click()).clicked() {
+                        picked = Some((folder.clone(), Some(environment)));
+                    }
+                }
+            });
+        }
+
+        // Row 3: the tabs of the chosen folder and environment, in the order they were opened.
+        row(ui, "tabs", |ui| {
             for (index, tab) in self.tabs.iter_mut().enumerate() {
+                let owner = owners.get(index).and_then(Option::as_ref);
+                if group_of(owner) != chosen {
+                    continue;
+                }
                 if renaming == Some(index) {
                     // Only the frame the box appears in asks for the keyboard: asking every frame
                     // takes it back from the editor whenever the user clicks away.
@@ -474,8 +585,11 @@ impl Tabs {
                     }
                     self.draft_focused = true;
                 } else {
+                    if let Some(owner) = owner {
+                        theme::icon_label(ui, icons::kind_icon(owner.kind), owner.kind.display());
+                    }
                     let weak = ui.visuals().weak_text_color();
-                    colour_dot(ui, color_of(tab.profile_id).unwrap_or(weak));
+                    colour_dot(ui, owner.map_or(weak, |owner| owner.color));
                     let title = ui
                         .selectable_label(index == active, &tab.title)
                         .on_hover_text(&tab.title);
@@ -499,6 +613,15 @@ impl Tabs {
             }
         });
 
+        if let Some(owner) = shown_owner {
+            band(ui, owner.environment, &owner.name);
+        }
+
+        if let Some(group) = picked {
+            if let Some(index) = self.tab_in(&owners, &group) {
+                self.select(index);
+            }
+        }
         if let Some(index) = shown {
             self.select(index);
         }
@@ -518,6 +641,89 @@ impl Tabs {
             }
         }
     }
+
+    /// The tab a click on `group` shows: the one last shown there while it is still open, else the
+    /// first tab of that group. A group naming no environment is a whole folder, so any of its
+    /// environments counts as one of its tabs.
+    fn tab_in(&self, owners: &[Option<TabOwner>], group: &Group) -> Option<usize> {
+        let remembered = self.shown_in.get(group).copied();
+        let mut first = None;
+        for (index, tab) in self.tabs.iter().enumerate() {
+            let tab_group = group_of(owners.get(index).and_then(Option::as_ref));
+            let of_group = if group.1.is_some() {
+                tab_group == *group
+            } else {
+                tab_group.0 == group.0
+            };
+            if !of_group {
+                continue;
+            }
+            first.get_or_insert(index);
+            if remembered == Some(tab.id) {
+                return Some(index);
+            }
+        }
+        first
+    }
+}
+
+/// The group a tab bound to `owner` is shown in; a tab bound to no profile the app knows is in
+/// `No connection`.
+fn group_of(owner: Option<&TabOwner>) -> Group {
+    match owner {
+        Some(owner) => (folder_label(&owner.folder), Some(owner.environment)),
+        None => (NO_CONNECTION.to_owned(), None),
+    }
+}
+
+/// The name a folder is listed under, which for a profile with no folder is the name the connection
+/// tree gives it.
+fn folder_label(folder: &str) -> String {
+    if folder.is_empty() {
+        NO_FOLDER.to_owned()
+    } else {
+        folder.to_owned()
+    }
+}
+
+/// One row of the bar: one line high, scrolling sideways when it is wider than the panel. `name`
+/// tells the rows apart, so each scrolls on its own.
+fn row(ui: &mut egui::Ui, name: &str, add: impl FnOnce(&mut egui::Ui)) {
+    egui::ScrollArea::horizontal().id_salt(name).show(ui, |ui| {
+        ui.horizontal(add);
+    });
+}
+
+/// The band under the bar: filled with the colour of the shown tab's environment over the whole
+/// panel, and naming that environment and the profile the tab runs on.
+fn band(ui: &mut egui::Ui, environment: Environment, profile: &str) {
+    let color = environment_color(environment);
+    let text_color = theme::fill_text_color(color);
+    let height = ui.text_style_height(&egui::TextStyle::Small) + 2.0 * BAND_PADDING;
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), height),
+        egui::Sense::hover(),
+    );
+    ui.painter().rect_filled(rect, 0.0, color);
+    let label = egui::RichText::new(format!(
+        "{} · {profile}",
+        environment.label().to_uppercase()
+    ))
+    .small()
+    .strong()
+    .color(text_color);
+    let text = egui::Rect::from_min_size(
+        rect.left_center()
+            + egui::vec2(
+                BAND_INSET,
+                -0.5 * ui.text_style_height(&egui::TextStyle::Small),
+            ),
+        egui::vec2(
+            (rect.width() - 2.0 * BAND_INSET).max(0.0),
+            ui.text_style_height(&egui::TextStyle::Small),
+        ),
+    );
+    ui.put(text, egui::Label::new(label).selectable(false));
 }
 
 /// Whether the table a tab browses is `query`'s table: same database, schema and name, however
@@ -1404,12 +1610,19 @@ mod tests {
             events,
             ..Default::default()
         };
-        ctx.run_ui(input, |ui| tabs.show_bar(ui, colour_of))
+        ctx.run_ui(input, |ui| tabs.show_bar(ui, owner_of))
     }
 
-    /// The colour the app draws a profile id in: every profile these tests know is amber.
-    fn colour_of(profile_id: Option<i64>) -> Option<egui::Color32> {
-        profile_id.map(|_| egui::Color32::from_rgb(0xe3, 0xb3, 0x41))
+    /// What the app knows of every profile id these tests use: folder `A`, environment Test, amber,
+    /// SQL Server, named `shop`.
+    fn owner_of(profile_id: Option<i64>) -> Option<TabOwner> {
+        profile_id.map(|_| TabOwner {
+            folder: "A".to_owned(),
+            environment: Environment::Test,
+            color: egui::Color32::from_rgb(0xe3, 0xb3, 0x41),
+            kind: Kind::Mssql,
+            name: "shop".to_owned(),
+        })
     }
 
     /// The text an idle strip draws, from the second frame: egui lays a widget out in the frame
@@ -1418,6 +1631,23 @@ mod tests {
         let ctx = egui::Context::default();
         strip(tabs, &ctx, Vec::new());
         strip(tabs, &ctx, Vec::new())
+    }
+
+    /// The colour of every dot the strip draws, from the second frame: egui lays a widget out in the
+    /// frame after the one that added it.
+    fn dots(tabs: &mut Tabs, ctx: &egui::Context) -> Vec<egui::Color32> {
+        strip(tabs, ctx, Vec::new());
+        let output = run(tabs, ctx, Vec::new());
+        let dots = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Circle(dot) => Some(dot.fill),
+                _ => None,
+            })
+            .collect();
+        output.drop_without_applying_deltas();
+        dots
     }
 
     /// The centre of the drawn `wanted`, to click on it.
@@ -1551,25 +1781,20 @@ mod tests {
             },
         ]);
         let ctx = egui::Context::default();
-        strip(&mut tabs, &ctx, Vec::new());
-        let output = run(&mut tabs, &ctx, Vec::new());
-        let dots: Vec<egui::Color32> = output
-            .shapes
-            .iter()
-            .filter_map(|clipped| match &clipped.shape {
-                egui::Shape::Circle(dot) => Some(dot.fill),
-                _ => None,
-            })
-            .collect();
-        output.drop_without_applying_deltas();
+
+        let bound = dots(&mut tabs, &ctx);
+        tabs.select(1);
+        let loose = dots(&mut tabs, &ctx);
 
         assert_eq!(
-            dots,
-            [
-                egui::Color32::from_rgb(0xe3, 0xb3, 0x41),
-                egui::Style::default().visuals.weak_text_color()
-            ],
-            "{dots:?}"
+            bound,
+            [egui::Color32::from_rgb(0xe3, 0xb3, 0x41)],
+            "{bound:?}"
+        );
+        assert_eq!(
+            loose,
+            [egui::Style::default().visuals.weak_text_color()],
+            "{loose:?}"
         );
     }
 }

@@ -3,6 +3,8 @@
 //! The codepoints are the Phosphor *regular* set, which `assets/fonts/Phosphor.ttf` carries and
 //! [`crate::ui::theme::fonts`] puts behind both font families.
 
+use crate::store::profiles::Kind;
+
 /// A favourite.
 pub const STAR: &str = "\u{E46A}";
 /// Pinned to the top.
@@ -89,6 +91,15 @@ pub const FILE_SQL: &str = "\u{ED4E}";
 pub const STACK: &str = "\u{E466}";
 /// An Elasticsearch cluster.
 pub const BINOCULARS: &str = "\u{EA64}";
+
+/// The glyph a datasource of `kind` is drawn with, in the connection tree and in the tab bar.
+pub fn kind_icon(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Mssql => FILE_SQL,
+        Kind::Redis => STACK,
+        Kind::Elastic => BINOCULARS,
+    }
+}
 
 /// Every icon, so a test can check the shipped fonts carry all of them.
 pub const ALL: &[&str] = &[
