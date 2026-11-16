@@ -11,8 +11,9 @@ use super::panels::{HISTORY_LIMIT, RECENT_LIMIT};
 use super::view::{
     AI_TAB, ALL_SETTINGS, CANCEL, CANCELLING, CONNECTIONS_PANEL, CONNECTIONS_WIDTH, DATES, EDITOR,
     GRID, HIDE_CONNECTIONS, HIDE_SIDE, HISTORY_TAB, LINE_NUMBERS, NULL, NUMBERS, OVERRIDE,
-    PLAN_TAB, PREFERENCES, READ_ONLY, RECENT, ROW_COUNTS, SETTINGS, SHOW_CONNECTIONS, SHOW_SIDE,
-    SIDE_PANEL, SIDE_WIDTH, STICKY_PATH, TEXT_SIZE, TREE, WRAP_LINES, status_text,
+    PLAN_TAB, PREFERENCES, READ_ONLY, RECENT, RECONNECT_AT_START, ROW_COUNTS, SETTINGS,
+    SHOW_CONNECTIONS, SHOW_SIDE, SIDE_PANEL, SIDE_WIDTH, START, STICKY_PATH, TEXT_SIZE, TREE,
+    WRAP_LINES, status_text,
 };
 use super::*;
 use crate::ai::runner::{AiCommand, AiEvent, AiHandle};
@@ -993,7 +994,9 @@ mod paused;
 mod plan;
 mod preferences;
 mod profile_tls;
+mod readonly_default;
 mod recents;
+mod reconnect;
 mod redis;
 mod refresh;
 mod run;

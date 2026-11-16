@@ -885,6 +885,28 @@ fn the_grid_menu_marks_the_format_the_grid_draws_now() {
     );
 }
 
+// a `Start` entry bound to a copy the app never saves, or writing under a name the start does not
+// read, leaves the switch marked and the connections away anyway.
+#[test]
+fn the_start_submenu_writes_the_switch_the_next_start_reads() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    let ctx = ctx_as_app();
+
+    choose(&mut app, &ctx, START, RECONNECT_AT_START);
+
+    assert!(
+        !app.preferences.reconnect_at_start,
+        "the entry switches the app"
+    );
+    assert!(
+        !store(&app)
+            .preferences()
+            .expect("read back")
+            .reconnect_at_start,
+        "and writes the one setting the next start reads"
+    );
+}
+
 // an editor size that reaches the grid and the trees as well, or one that never reaches the
 // editor's own text, turns one knob into three.
 #[test]

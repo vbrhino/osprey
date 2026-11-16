@@ -330,10 +330,11 @@ impl App {
     }
 
     /// Opens the connections the app had when it last closed, one attempt each, in the order it
-    /// held them. A profile whose password the store cannot give without asking is left closed, so
-    /// a start never opens a password prompt, and a connection that fails is left failed under its
-    /// row until the user asks again. The tabs the store saved already name the connection they run
-    /// on, so a reconnect opens its connection without touching them.
+    /// held them. A profile is only reopened when its password is stored, or it needs none: a start
+    /// never opens a password prompt, and never sends an empty password a server would refuse.
+    /// A connection that fails is left failed under its row until the user asks again. The tabs the
+    /// store saved already name the connection they run on, so a reconnect opens its connection
+    /// without touching them.
     pub(super) fn reconnect_at_start(&mut self) {
         if !self.preferences.reconnect_at_start {
             return;
@@ -348,11 +349,17 @@ impl App {
                 continue;
             };
             let needs_password = profile.cfg.auth != Auth::None;
-            if needs_password && !matches!(self.read_password(id), Lookup::Found(_)) {
+            if needs_password && !self.password_is_stored(id) {
                 continue;
             }
             self.open_connection(profile);
         }
+    }
+
+    /// Whether the password store holds a password for `id`: the same read the connect path makes,
+    /// without the prompt or the unlock it would open.
+    fn password_is_stored(&self, id: i64) -> bool {
+        matches!(self.read_password(id), Lookup::Found(Some(_)))
     }
 
     /// Writes the profiles whose connections the app has open, so the next start can bring them

@@ -864,7 +864,10 @@ mod tests {
     #[test]
     fn open_profiles_round_trips_and_an_empty_list_reads_as_no_open_connection() {
         let store = Store::open_in_memory().expect("in memory");
-        assert_eq!(store.open_profiles().expect("never written"), Vec::<i64>::new());
+        assert_eq!(
+            store.open_profiles().expect("never written"),
+            Vec::<i64>::new()
+        );
 
         store.set_open_profiles(&[3, 1]).expect("two");
         assert_eq!(store.open_profiles().expect("two"), [3, 1]);
