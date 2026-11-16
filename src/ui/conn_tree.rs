@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use crate::store::profiles::Profile;
+use crate::store::profiles::{Kind, Profile};
 use crate::ui::icons;
 use crate::ui::link::Link;
 use crate::ui::profiles::{grouped, profile_color};
@@ -188,8 +188,8 @@ fn edge_hint(ui: &egui::Ui, view: egui::Rect, top: bool) {
     );
 }
 
-/// One profile: its colour, name, environment, lock and plugs; expanded, the object tree of a SQL
-/// connection or the key tree of a Redis one.
+/// One profile: its colour, kind, name, environment, lock and plugs; expanded, the object tree of
+/// a SQL connection or the key tree of a Redis one.
 fn show_profile(
     ui: &mut egui::Ui,
     id: i64,
@@ -209,6 +209,7 @@ fn show_profile(
 
     let header = state.show_header(ui, |ui| {
         colour_dot(ui, profile_color(profile));
+        kind_glyph(ui, profile.kind);
         let name = ui.add(egui::Label::new(&profile.name).sense(egui::Sense::click()));
         theme::pill(ui, profile.environment.label(), profile_color(profile));
         if profile.cfg.read_only {
@@ -303,6 +304,16 @@ fn colour_dot(ui: &mut egui::Ui, color: egui::Color32) {
         egui::Sense::hover(),
     );
     ui.painter().circle_filled(rect.center(), DOT_RADIUS, color);
+}
+
+/// The glyph a profile row carries for the kind of datasource it points at, named after the kind.
+fn kind_glyph(ui: &mut egui::Ui, kind: Kind) {
+    let glyph = match kind {
+        Kind::Mssql => icons::FILE_SQL,
+        Kind::Redis => icons::STACK,
+        Kind::Elastic => icons::BINOCULARS,
+    };
+    theme::icon_label(ui, glyph, kind.display());
 }
 
 /// The profile a connection was made from, None for a connection the store has no profile for.
@@ -464,17 +475,21 @@ mod tests {
         /// indent before the row's colour dot, and nothing else in the row.
         fn arrow_of(&self, ctx: &egui::Context, wanted: &str) -> egui::Pos2 {
             let name = self.rect(wanted);
-            let dot = self
-                .dots
-                .iter()
-                .find(|(dot, _)| (dot.center().y - name.center().y).abs() < 2.0)
-                .map(|(dot, _)| *dot)
-                .unwrap_or_else(|| panic!("the row of {wanted} carries a colour dot"));
+            let dot = self.dot_on_row(name.center().y);
             let spacing = ctx.global_style();
             egui::pos2(
                 dot.left() - spacing.spacing.item_spacing.x - spacing.spacing.indent / 2.0,
                 name.center().y,
             )
+        }
+
+        /// The colour dot drawn on the row whose centre sits at `y`.
+        fn dot_on_row(&self, y: f32) -> egui::Rect {
+            self.dots
+                .iter()
+                .find(|(dot, _)| (dot.center().y - y).abs() < 2.0)
+                .map(|(dot, _)| *dot)
+                .unwrap_or_else(|| panic!("the row at y {y} carries a colour dot"))
         }
 
         /// The profiles a frame asked a connection for.
@@ -1125,8 +1140,9 @@ mod tests {
     }
 
     // the row says what it is before anything is clicked: plugs that stay closed on an open
-    // connection, a missing lock on a read-only one, a row that never names its environment, or a
-    // dot in the environment colour instead of the profile's own hides what the row points at.
+    // connection, a missing lock on a read-only one, a row that never names its environment, a kind
+    // glyph missing or drawn over the name instead of beside it, or a dot in the environment colour
+    // instead of the profile's own hides what the row points at.
     #[test]
     fn a_row_carries_its_colour_its_lock_and_its_plugs() {
         let ctx = ctx_without_animation();
@@ -1134,7 +1150,11 @@ mod tests {
         open.color = Some([0x12, 0x34, 0x56]);
         let mut writable = profile(2, "clients", "cache", Environment::Local);
         writable.cfg.read_only = false;
-        let profiles = [open.clone(), writable.clone()];
+        writable.kind = Kind::Redis;
+        let mut search = profile(3, "clients", "search", Environment::Test);
+        search.cfg.read_only = false;
+        search.kind = Kind::Elastic;
+        let profiles = [open.clone(), writable, search];
         let mut links = [link(&open)];
 
         let drawn = panel(&profiles, &mut links, &ctx);
@@ -1165,6 +1185,46 @@ mod tests {
         assert!(
             dots.contains(&environment),
             "the environment colour: {dots:?}"
+        );
+
+        for (name, glyph) in [
+            ("example", icons::FILE_SQL),
+            ("cache", icons::STACK),
+            ("search", icons::BINOCULARS),
+        ] {
+            assert_eq!(
+                drawn.texts().iter().filter(|text| **text == glyph).count(),
+                1,
+                "only the {name} row carries {glyph:?}"
+            );
+            let name = drawn.rect(name);
+            let glyph = drawn.rect(glyph);
+            assert!(
+                (glyph.center().y - name.center().y).abs() < 2.0,
+                "{glyph:?} is on the row of {name:?}"
+            );
+            assert!(
+                drawn.dot_on_row(name.center().y).right() <= glyph.left()
+                    && glyph.right() <= name.left(),
+                "{glyph:?} sits between the colour dot and the name"
+            );
+        }
+
+        // what the glyph says when the pointer rests on it: the kind, not the glyph.
+        ctx.global_style_mut(|style| style.interaction.tooltip_delay = 0.0);
+        let redis = drawn.center(icons::STACK);
+        frame(
+            &profiles,
+            &mut links,
+            &mut String::new(),
+            &ctx,
+            vec![egui::Event::PointerMoved(redis)],
+        );
+        let drawn = frame(&profiles, &mut links, &mut String::new(), &ctx, Vec::new());
+        assert!(
+            drawn.texts().contains(&Kind::Redis.display()),
+            "hovering the glyph names its kind: {:?}",
+            drawn.texts()
         );
     }
 

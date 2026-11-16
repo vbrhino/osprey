@@ -28,9 +28,15 @@ fn new_form() -> egui_kittest::Harness<'static, App> {
     })
 }
 
-/// Picks `kind` in the Kind selector, which shows SQL Server on a new profile.
+/// Picks `kind` in the Kind selector, which shows SQL Server on a new profile. A tree row names its
+/// kind the same way, so the query has to say it wants the selector.
 fn pick(harness: &mut egui_kittest::Harness<'_, App>, kind: &str) {
-    harness.get_by_value("SQL Server").click();
+    harness
+        .get_by(|node| {
+            node.role() == egui::accesskit::Role::ComboBox
+                && node.value().as_deref() == Some("SQL Server")
+        })
+        .click();
     harness.run_steps(2);
     harness.get_by_label(kind).click();
     harness.run_steps(2);
