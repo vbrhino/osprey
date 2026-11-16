@@ -512,8 +512,8 @@ fn a_starred_table_shows_its_star_in_the_tree() {
     assert!(
         drawn
             .iter()
-            .any(|text| text == &format!("{}Invoice", icons::STAR)),
-        "the starred row is one label of star and name: {drawn:?}"
+            .any(|text| text == &format!("{}{}Invoice", icons::STAR, icons::TABLE)),
+        "the starred row is one label of star, kind glyph and name: {drawn:?}"
     );
 }
 

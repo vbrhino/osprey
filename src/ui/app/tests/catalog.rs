@@ -87,7 +87,8 @@ fn editor_text(app: &mut App, ctx: &egui::Context) -> egui::Pos2 {
 }
 
 /// Where the tree draws `label`: a branch that was just opened is only laid out a frame later,
-/// so the search runs over the frames it may need.
+/// so the search runs over the frames it may need. The tree draws a kind glyph in front of the
+/// names of its rows, and a test names a row by its name.
 fn tree_text(app: &mut App, ctx: &egui::Context, label: &str) -> egui::Pos2 {
     for _ in 0..4 {
         let output = ctx.run_ui(window_input(Vec::new()), |ui| app.show_panels(ui));
@@ -95,7 +96,9 @@ fn tree_text(app: &mut App, ctx: &egui::Context, label: &str) -> egui::Pos2 {
             .shapes
             .iter()
             .find_map(|clipped| match &clipped.shape {
-                egui::Shape::Text(text) if text.galley.text() == label => {
+                egui::Shape::Text(text)
+                    if text.galley.text() == label || name_of(text.galley.text()) == label =>
+                {
                     Some(clipped.shape.visual_bounding_rect().center())
                 }
                 _ => None,

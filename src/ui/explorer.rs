@@ -852,6 +852,24 @@ pub fn select_top_sql(database: &str, table: &TableRef) -> String {
     )
 }
 
+/// The glyphs the object tree draws in front of a name; a test or a scenario names a row by its
+/// name, so it matches a painted label with these left out.
+pub const MARKS: [&str; 6] = [
+    icons::DATABASE,
+    icons::FOLDER_SIMPLE,
+    icons::TABLE,
+    icons::EYE,
+    icons::TERMINAL,
+    icons::FUNCTION,
+];
+
+/// What a painted tree label says, without the kind glyphs in front of its name.
+pub fn name_of(text: &str) -> String {
+    MARKS
+        .iter()
+        .fold(text.to_owned(), |name, mark| name.replace(mark, ""))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -902,24 +920,6 @@ mod tests {
         name: String,
         rect: egui::Rect,
         parts: Vec<(String, egui::Color32)>,
-    }
-
-    /// The glyphs the tree draws in front of a name; a test names a row by its name, so the name of
-    /// a painted label is what is left of it once these are gone.
-    const MARKS: [&str; 6] = [
-        icons::DATABASE,
-        icons::FOLDER_SIMPLE,
-        icons::TABLE,
-        icons::EYE,
-        icons::TERMINAL,
-        icons::FUNCTION,
-    ];
-
-    /// What a painted label says, without the kind glyphs in front of its name.
-    fn name_of(text: &str) -> String {
-        MARKS
-            .iter()
-            .fold(text.to_owned(), |name, mark| name.replace(mark, ""))
     }
 
     /// What one frame of the tree did: what it asked the app to do, and what it painted where.

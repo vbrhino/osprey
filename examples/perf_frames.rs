@@ -36,7 +36,7 @@ use osprey::store::profiles::{Auth, Environment, Kind, Profile};
 use osprey::store::secrets::SecretError;
 use osprey::ui::app::{App, Keychain};
 use osprey::ui::editor::Editor;
-use osprey::ui::explorer::{Explorer, ExplorerAction};
+use osprey::ui::explorer::{Explorer, ExplorerAction, name_of};
 use osprey::ui::grid::{GridView, column_widths, show_grid};
 use osprey::ui::key_tree::{KeyTree, KeyTreeAction};
 use osprey::ui::theme;
@@ -457,7 +457,10 @@ fn key_tree(keys: usize, frames: usize) -> Result<Vec<Duration>, Box<dyn Error>>
 fn explorer(tables: usize, frames: usize) -> Result<Vec<Duration>, Box<dyn Error>> {
     let mut harness = Harness::builder()
         .with_size(WINDOW)
-        .with_context_setup(|ctx| ctx.global_style_mut(|style| style.animation_time = 0.0))
+        .with_context_setup(|ctx| {
+            theme::install(ctx);
+            ctx.global_style_mut(|style| style.animation_time = 0.0);
+        })
         .build_ui_state(
             |ui, state: &mut ExplorerState| {
                 let shown = state
@@ -925,11 +928,12 @@ fn painted<S>(harness: &Harness<'_, S>) -> Vec<(String, egui::Rect)> {
         .collect()
 }
 
-/// Clicks the painted text `wanted`.
+/// Clicks the painted text `wanted`: the tree draws a kind glyph in front of the names of its rows,
+/// and the scenario names a row by its name.
 fn click(harness: &mut Harness<'_, ExplorerState>, wanted: &str) -> Result<(), Box<dyn Error>> {
     let rect = painted(harness)
         .into_iter()
-        .find(|(shown, _)| shown == wanted)
+        .find(|(shown, _)| shown == wanted || name_of(shown) == wanted)
         .map(|(_, rect)| rect)
         .ok_or_else(|| format!("`{wanted}` is not on screen"))?;
     let pos = rect.center();

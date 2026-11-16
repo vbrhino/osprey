@@ -381,6 +381,7 @@ mod tests {
     use crate::kv::protocol::KvCommand;
     use crate::store::profiles::{Auth, Environment, Kind};
     use crate::ui::explorer::ExplorerAction;
+    use crate::ui::explorer::name_of;
     use crate::ui::index_tree::IndexTreeAction;
     use crate::ui::key_tree::KeyTreeAction;
     use crate::ui::link::Backend;
@@ -457,11 +458,12 @@ mod tests {
             self.painted.iter().map(|(text, _)| text.as_str()).collect()
         }
 
-        /// Where this frame drew `wanted`.
+        /// Where this frame drew `wanted`: the object tree draws a kind glyph in front of the names
+        /// of its rows, and a test names a row by its name.
         fn rect(&self, wanted: &str) -> egui::Rect {
             self.painted
                 .iter()
-                .find(|(text, _)| text == wanted)
+                .find(|(text, _)| text == wanted || name_of(text) == wanted)
                 .map(|(_, rect)| *rect)
                 .unwrap_or_else(|| panic!("{wanted} is drawn: {:?}", self.texts()))
         }
