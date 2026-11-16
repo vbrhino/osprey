@@ -707,11 +707,7 @@ impl App {
             }
             PaletteAction::InsertName(name) => self.insert_at_cursor(&name),
             PaletteAction::Diagnostic(title) => self.open_diagnostic(&title),
-            PaletteAction::Reveal {
-                schema,
-                name,
-                kind,
-            } => {
+            PaletteAction::Reveal { schema, name, kind } => {
                 let Some(profile_id) = self.sync_active_tab() else {
                     return;
                 };
@@ -724,7 +720,7 @@ impl App {
                 {
                     explorer.reveal(&database, &schema, kind, &name);
                 }
-            },
+            }
         }
     }
 }

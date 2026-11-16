@@ -1,4 +1,18 @@
 use super::*;
+use crate::ui::palette::PaletteAction;
+
+/// Tables of `pay` the tree lists: sixty, so the last of them sits below the fold of the panel and
+/// reaching it is a scroll and not a glance.
+const TABLES: [&str; 60] = [
+    "t000", "t001", "t002", "t003", "t004", "t005", "t006", "t007", "t008", "t009", "t010", "t011",
+    "t012", "t013", "t014", "t015", "t016", "t017", "t018", "t019", "t020", "t021", "t022", "t023",
+    "t024", "t025", "t026", "t027", "t028", "t029", "t030", "t031", "t032", "t033", "t034", "t035",
+    "t036", "t037", "t038", "t039", "t040", "t041", "t042", "t043", "t044", "t045", "t046", "t047",
+    "t048", "t049", "t050", "t051", "t052", "t053", "t054", "t055", "t056", "t057", "t058", "t059",
+];
+
+/// The last of [`TABLES`]: the row the reveal scrolls to.
+const LAST_TABLE: &str = "t059";
 
 // a lost connection reopens inside the next run, which says `Connected` ahead of its rows: a UI that
 // ended the running tab on it loses the rows, and one that kept its tree lists what the dropped
@@ -724,5 +738,60 @@ fn the_confirm_writes_switch_of_a_tree_belongs_to_that_connection() {
     assert!(
         !confirmed(&app, 102),
         "and not the connection the tab on screen runs on"
+    );
+}
+
+// the quick search found the object; Alt+Enter has to put it in the tree of the connection the tab
+// runs on: a wish that reaches no explorer leaves the user looking at a branch that never opened.
+#[test]
+fn alt_enter_in_the_palette_shows_the_object_in_the_tree() {
+    let (mut app, sent, events) = app_on_test_channels();
+    connect_to(&mut app, "example.test", "Sales");
+    let ctx = egui::Context::default();
+    // a branch opens with an animation, and egui clips a body that is still animating to the height
+    // it had the frame before
+    ctx.global_style_mut(|style| style.animation_time = 0.0);
+
+    frame(&mut app, &ctx, Vec::new());
+    let (request_id, node) = sent_explore(&sent);
+    events
+        .send(Event::Explored {
+            request_id,
+            node,
+            items: vec![item("Sales")],
+        })
+        .unwrap();
+    app.drain_events();
+    frame(&mut app, &ctx, Vec::new());
+    let database = text_center(&ctx, |ui| app.show_panels(ui), "Sales");
+    frame(&mut app, &ctx, press_and_release(database));
+    answer_contents(
+        &mut app,
+        &sent,
+        &events,
+        &(0..60)
+            .map(|at| ("pay", TABLES[at], ObjectKind::Table))
+            .collect::<Vec<_>>(),
+    );
+    frame(&mut app, &ctx, Vec::new());
+    frame(&mut app, &ctx, Vec::new());
+    let drawn = frame(&mut app, &ctx, Vec::new());
+    assert!(
+        names(&drawn, "Sales") && !names(&drawn, LAST_TABLE),
+        "the schema is closed and its last row is nowhere: {drawn:?}"
+    );
+
+    app.apply_palette_action(PaletteAction::Reveal {
+        schema: "pay".to_owned(),
+        name: LAST_TABLE.to_owned(),
+        kind: ObjectKind::Table,
+    });
+    // the frame of the ask opens the branch; egui lands a scroll target two frames later
+    frame(&mut app, &ctx, Vec::new());
+    frame(&mut app, &ctx, Vec::new());
+    let drawn = frame(&mut app, &ctx, Vec::new());
+    assert!(
+        names(&drawn, LAST_TABLE),
+        "the revealed row is on screen: {drawn:?}"
     );
 }

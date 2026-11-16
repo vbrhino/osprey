@@ -547,9 +547,11 @@ fn lower(text: &str) -> impl Iterator<Item = char> {
 /// then `schema.name`; a diagnostic is `Diagnostics: <title>`.
 fn row_label(ui: &egui::Ui, row: Row<'_>) -> egui::WidgetText {
     match row {
-        Row::Object(object) => {
-            marked(ui, object.kind, format!("{}.{}", object.schema, object.name))
-        }
+        Row::Object(object) => marked(
+            ui,
+            object.kind,
+            format!("{}.{}", object.schema, object.name),
+        ),
         Row::Diagnostic(label) => format!("{} {label}", icons::HARD_DRIVES).into(),
     }
 }

@@ -363,6 +363,23 @@ impl Rows {
     }
 }
 
+/// One schema's list as a frame draws it, as far as revealing one of its rows matters: which
+/// objects it holds, in which schema of which database, and how tall its rows are.
+struct List<'a> {
+    /// Database the list belongs to, as the tree names it.
+    database: &'a str,
+    /// Schema the list belongs to.
+    schema: &'a str,
+    /// Every object of the database, in the order its contents answer holds them.
+    contents: &'a Contents,
+    /// The windows of that list this frame draws.
+    rows: &'a Rows,
+    /// How many lines each drawn row takes; `None` stands for one line per row.
+    spans: Option<&'a [usize]>,
+    /// The height of one row of the list.
+    height: f32,
+}
+
 /// One header row a frame laid out: the label of its row, where the frame laid it out, and whether
 /// it is the header of a database or of a schema under one.
 struct StickyHeader {
@@ -711,21 +728,15 @@ impl Explorer {
     /// The reveal of one schema's list: the row asked for is scrolled into view once, from the
     /// fixed height of the rows above it, and starts fading in the frame that found it. A list that
     /// holds no such row spends the wish: there is nothing left for it to show.
-    fn reveal_row(
-        &mut self,
-        ui: &mut egui::Ui,
-        database: &str,
-        schema: &str,
-        contents: &Contents,
-        rows: &Rows,
-        spans: Option<&[usize]>,
-        height: f32,
-        now_ms: i64,
-    ) {
+    fn reveal_row(&mut self, ui: &mut egui::Ui, list: &List<'_>, now_ms: i64) {
         let at = match self.reveal.as_ref() {
-            Some(wish) if !wish.scrolled && wish.is_schema(database, schema) => {
-                (0..rows.len()).find(|row| {
-                    wish.is_row(database, schema, &contents.objects[rows.index_of(contents, *row)])
+            Some(wish) if !wish.scrolled && wish.is_schema(list.database, list.schema) => {
+                (0..list.rows.len()).find(|row| {
+                    wish.is_row(
+                        list.database,
+                        list.schema,
+                        &list.contents.objects[list.rows.index_of(list.contents, *row)],
+                    )
                 })
             }
             _ => return,
@@ -735,15 +746,14 @@ impl Explorer {
             return;
         };
         let above: f32 = (0..at)
-            .map(|row| spans.map_or(1, |spans| spans[row]) as f32)
+            .map(|row| list.spans.map_or(1, |spans| spans[row]) as f32)
             .sum::<f32>()
-            * height;
+            * list.height;
         let left = ui.cursor().min;
         let rect = egui::Rect::from_min_size(
             egui::pos2(left.x, left.y + above),
-            egui::vec2(ui.available_width(), height),
+            egui::vec2(ui.available_width(), list.height),
         );
-        eprintln!("reveal_row rect {rect:?} clip {:?} cursor {:?}", ui.clip_rect(), ui.cursor());
         if !ui.clip_rect().intersects(rect) {
             // the jump is not a glide: rows hundreds of lines away are reached, not walked past.
             ui.scroll_to_rect_animation(
@@ -872,7 +882,11 @@ impl Explorer {
         let contents = Node::Contents {
             database: database.name.clone(),
         };
-        if self.reveal.as_ref().is_some_and(|wish| wish.database == name) {
+        if self
+            .reveal
+            .as_ref()
+            .is_some_and(|wish| wish.database == name)
+        {
             // the same salt in the same ui as the header below derives its id from
             open_branch(ui, ui.make_persistent_id(("contents", name)));
         }
@@ -1060,7 +1074,11 @@ impl Explorer {
         frame: &mut Frame<'_>,
     ) {
         let id = ui.make_persistent_id(("schema", database, schema.name.as_str()));
-        if self.reveal.as_ref().is_some_and(|wish| wish.is_schema(database, &schema.name)) {
+        if self
+            .reveal
+            .as_ref()
+            .is_some_and(|wish| wish.is_schema(database, &schema.name))
+        {
             // the same salt in the same ui as the header of this row derives its id from
             open_branch(ui, id);
             self.light_revealed_kind(database, &schema.name, frame);
@@ -1219,42 +1237,37 @@ impl Explorer {
         let height = branch_row_height(ui);
         self.reveal_row(
             ui,
-            database,
-            &schema.name,
-            contents,
-            &rows,
-            spans.as_deref(),
-            height,
+            &List {
+                database,
+                schema: &schema.name,
+                contents,
+                rows: &rows,
+                spans: spans.as_deref(),
+                height,
+            },
             frame.now_ms,
         );
         if rows.is_empty() {
             return;
         }
         let lit = self.lit_of(frame.now_ms);
-        show_rows(
-            ui,
-            height,
-            rows.len(),
-            spans.as_deref(),
-            |ui, row| {
-                let object = &contents.objects[rows.index_of(contents, row)];
-                let top = ui.cursor().min.y;
-                if let Some(lit) = lit {
-                    if self
-                        .reveal
-                        .as_ref()
-                        .is_some_and(|wish| wish.is_row(database, &schema.name, object))
-                    {
-                        let band = egui::Rect::from_min_size(
-                            egui::pos2(ui.cursor().min.x, top),
-                            egui::vec2(ui.available_width(), height),
-                        );
-                        lit_row(ui, band, lit);
-                    }
-                }
-                self.show_object(ui, database, &schema.name, object, frame);
-            },
-        );
+        show_rows(ui, height, rows.len(), spans.as_deref(), |ui, row| {
+            let object = &contents.objects[rows.index_of(contents, row)];
+            let top = ui.cursor().min.y;
+            if let Some(lit) = lit
+                && self
+                    .reveal
+                    .as_ref()
+                    .is_some_and(|wish| wish.is_row(database, &schema.name, object))
+            {
+                let band = egui::Rect::from_min_size(
+                    egui::pos2(ui.cursor().min.x, top),
+                    egui::vec2(ui.available_width(), height),
+                );
+                lit_row(ui, band, lit);
+            }
+            self.show_object(ui, database, &schema.name, object, frame);
+        });
     }
 
     /// The windows of the contents list the list under one schema draws: one per kind its chips
@@ -4763,14 +4776,7 @@ mod tests {
         let favorites = BTreeMap::new();
         let mut explorer = Explorer::new();
         let tables = named(1_000, "table");
-        let drawn = tree_at_rows(
-            &ctx,
-            &mut explorer,
-            &favorites,
-            &["Sales"],
-            &tables,
-            &[],
-        );
+        let drawn = tree_at_rows(&ctx, &mut explorer, &favorites, &["Sales"], &tables, &[]);
         assert!(
             !drawn.texts().contains(&"table 999"),
             "the row is under a closed schema before it is revealed"
@@ -4787,7 +4793,13 @@ mod tests {
             "the revealed row is on screen: {:?}",
             drawn.texts()
         );
-        let lit = ctx.global_style().visuals.selection.stroke.color.gamma_multiply(0.35);
+        let lit = ctx
+            .global_style()
+            .visuals
+            .selection
+            .stroke
+            .color
+            .gamma_multiply(0.35);
         assert!(drawn.lit_in("table 999", lit), "and lit");
     }
 
@@ -4814,8 +4826,17 @@ mod tests {
         frame_look(&mut explorer, &ctx, &mut look, &favorites, Vec::new());
         frame_look(&mut explorer, &ctx, &mut look, &favorites, Vec::new());
         let drawn = frame_look(&mut explorer, &ctx, &mut look, &favorites, Vec::new());
-        let lit = ctx.global_style().visuals.selection.stroke.color.gamma_multiply(0.35);
-        assert!(drawn.lit_in("table 999", lit), "the row is lit when it is found");
+        let lit = ctx
+            .global_style()
+            .visuals
+            .selection
+            .stroke
+            .color
+            .gamma_multiply(0.35);
+        assert!(
+            drawn.lit_in("table 999", lit),
+            "the row is lit when it is found"
+        );
 
         look.now_ms = LIT_MS;
         let drawn = frame_look(&mut explorer, &ctx, &mut look, &favorites, Vec::new());
@@ -4865,4 +4886,3 @@ mod tests {
         );
     }
 }
-
