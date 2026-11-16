@@ -47,3 +47,4 @@ As a user browsing a SQL Server, I want databases, schemas, tables, views, proce
 - 2026-11-16 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-16 `3-review-plan` — accept: interface fixed in architecture.md, glyph map decided once for Y-19..Y-21.
 - 2026-11-16 14:40 kanban-flow: implement on local
+- 2026-11-16 14:54 kanban-flow: facets accept after 1 round(s) on local; merged; functional review: overseer
