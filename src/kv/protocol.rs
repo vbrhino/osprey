@@ -103,10 +103,35 @@ impl KvConfig {
     }
 }
 
+/// Where a paged read of one key's value starts.
+#[derive(Clone, Debug, PartialEq)]
+pub enum KeyCursor {
+    /// The first page of the value.
+    Start,
+    /// The cursor a `HSCAN` or `SSCAN` reply came back with.
+    Scan(u64),
+    /// The index the next `LRANGE` or `ZRANGE` window starts at.
+    Index(u64),
+    /// The id of the oldest stream entry shown; the next page starts below it.
+    Stream(String),
+}
+
 /// A request for the Redis thread. Not `Debug`: a derived `Debug` would print the password.
 pub enum KvCommand {
     /// Open a connection with these settings.
     Connect(KvConfig),
+    /// Read one page of the value of `key` as a result set under `query_id`, bounded by the
+    /// worker's own page size.
+    ReadKey {
+        /// Identifies this read so the UI can ignore events of older ones.
+        query_id: u64,
+        /// The key as the key tree shows it: bytes written by `escape_bytes`.
+        key: String,
+        /// The type the server reported for the key.
+        kind: String,
+        /// Where this page starts.
+        from: KeyCursor,
+    },
     /// Run `script` as one query, one command per non-empty line, reported under `query_id`.
     Execute {
         /// Identifies this query so the UI can ignore events of older ones.

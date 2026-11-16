@@ -17,9 +17,12 @@ use crate::engine::{Handle, Uplink};
 use crate::kv::command::{escape_bytes, is_comment, parse_line, unescape, words};
 use crate::kv::health;
 use crate::kv::memory::{self, KeyUsage};
-use crate::kv::protocol::{KvCommand, KvConfig};
+use crate::kv::protocol::{KvCommand, KvConfig, KeyCursor};
 use crate::kv::readonly::check_read_only;
-use crate::kv::reply::shape;
+use crate::kv::reply::{
+    PAGE_ENTRIES, count_of, length_command, page_end_id, page_entries, scan_cursor, shape,
+    string_read, view_command,
+};
 use crate::model::result::ResultSet;
 
 /// How long one connect attempt may take before the UI is told it failed.
@@ -175,7 +178,10 @@ enum Revived {
 fn reopens(cmd: &KvCommand) -> bool {
     matches!(
         cmd,
-        KvCommand::Execute { .. } | KvCommand::Scan { .. } | KvCommand::Analyse { .. }
+        KvCommand::Execute { .. }
+            | KvCommand::ReadKey { .. }
+            | KvCommand::Scan { .. }
+            | KvCommand::Analyse { .. }
     )
 }
 
@@ -188,6 +194,10 @@ fn failure_of(cmd: &KvCommand, message: String) -> Option<Event> {
             message,
         }),
         KvCommand::Analyse { query_id, .. } => Some(Event::QueryFailed {
+            query_id: *query_id,
+            message,
+        }),
+        KvCommand::ReadKey { query_id, .. } => Some(Event::QueryFailed {
             query_id: *query_id,
             message,
         }),
@@ -292,6 +302,33 @@ fn handle(cmd: KvCommand, slot: &mut Slot, uplink: Uplink<'_>) -> bool {
                 // The single-use override: for this command alone the gate is not asked, whatever
                 // the connection itself allows.
                 Some(open) => execute(open, query_id, &script, allow_write, uplink),
+            };
+            match ended {
+                Ended::Reported => true,
+                Ended::Lost => {
+                    slot.lose();
+                    true
+                }
+                Ended::Gone => false,
+            }
+        }
+        KvCommand::ReadKey {
+            query_id,
+            key,
+            kind,
+            from,
+        } => {
+            // A cancel flag left over from the query before it may not stop this one before its
+            // first command goes out.
+            uplink.cancel.store(false, Ordering::Relaxed);
+            let ended = match slot.open() {
+                None => {
+                    return uplink.send(Event::QueryFailed {
+                        query_id,
+                        message: NOT_CONNECTED.to_owned(),
+                    });
+                }
+                Some(open) => read_key(open, query_id, &key, &kind, from, uplink),
             };
             match ended {
                 Ended::Reported => true,
@@ -568,6 +605,163 @@ enum Ended {
     Lost,
     /// The UI went away; the Redis thread ends.
     Gone,
+}
+
+/// One page of a key's value: its rows, how many entries of the key they are, what the key holds,
+/// and where the next page starts.
+struct Page {
+    set: ResultSet,
+    entries: u64,
+    total: Option<u64>,
+    next: Option<KeyCursor>,
+}
+
+/// Reads page `from` of `key` and ships it as one result set under `query_id`: the set opens with
+/// the first page and every further page appends to it. Nothing here reads a whole collection or a
+/// whole string — `HGETALL`, `SMEMBERS` and an unbounded `GET` are as unbounded as `KEYS`.
+fn read_key(
+    open: &mut Connection,
+    query_id: u64,
+    key: &str,
+    kind: &str,
+    from: KeyCursor,
+    uplink: Uplink<'_>,
+) -> Ended {
+    let started = Instant::now();
+    let first = from == KeyCursor::Start;
+    let page = match read_page(open, key, kind, from) {
+        Ok(page) => page,
+        Err(failure) => {
+            let reported = uplink.send(Event::QueryFailed {
+                query_id,
+                message: failure.message,
+            });
+            return match (reported, failure.lost) {
+                (false, _) => Ended::Gone,
+                (true, true) => Ended::Lost,
+                (true, false) => Ended::Reported,
+            };
+        }
+    };
+    if first {
+        let columns = page.set.columns().to_vec();
+        if !uplink.send(Event::ResultStarted {
+            query_id,
+            set_index: 0,
+            columns,
+        }) {
+            return Ended::Gone;
+        }
+    }
+    let total_rows = page.set.row_count() as u64;
+    if !uplink.send(Event::Rows {
+        query_id,
+        set_index: 0,
+        rows: page.set,
+    }) || !uplink.send(Event::KeyPage {
+        query_id,
+        entries: page.entries,
+        total: page.total,
+        next: page.next,
+    }) {
+        return Ended::Gone;
+    }
+    if !uplink.send(Event::QueryDone {
+        query_id,
+        elapsed: started.elapsed(),
+        total_rows,
+    }) {
+        return Ended::Gone;
+    }
+    Ended::Reported
+}
+
+/// Reads page `from` of `key`: how large the key is first, so the status line has a total and a
+/// long string has a length to cut at, then the page itself.
+fn read_page(
+    open: &mut Connection,
+    key: &str,
+    kind: &str,
+    from: KeyCursor,
+) -> Result<Page, Failure> {
+    let kind = kind.to_ascii_lowercase();
+    let size = match length_command(key, &kind) {
+        None => None,
+        Some(line) => count_of(&run_line(open, &line)?.1),
+    };
+    // A string is one value, not a collection: its length decides whether the whole of it or its
+    // first megabyte is read.
+    if kind == "string" {
+        let size = size.ok_or_else(|| {
+            Failure::kept(format!("{key} is not a string the app can read: no length"))
+        })?;
+        let (words, reply) = run_line(open, &string_read(key, size))?;
+        let entries = match &reply {
+            Value::BulkString(bytes) => u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+            _ => 0,
+        };
+        return Ok(Page {
+            set: shape(&words, &reply),
+            entries,
+            total: Some(size),
+            next: None,
+        });
+    }
+    let (words, reply) = run_line(open, &view_command(key, &kind, &from))?;
+    let entries = page_entries(&kind, &reply);
+    let next = next_page(&kind, &from, &reply, size, entries);
+    Ok(Page {
+        set: shape(&words, &reply),
+        entries,
+        total: size,
+        next,
+    })
+}
+
+/// Runs one command line the app built itself; the words are what [`shape`] classifies the reply by.
+fn run_line(open: &mut Connection, line: &str) -> Result<(Vec<String>, Value), Failure> {
+    let args = parse_line(line).map_err(Failure::kept)?;
+    let words = words(&args);
+    let mut command = redis::cmd(&words[0]);
+    for arg in &args[1..] {
+        command.arg(arg);
+    }
+    let reply = command
+        .query::<Value>(&mut open.con)
+        .map_err(|error| Failure::of(&open.con, &error))?;
+    Ok((words, reply))
+}
+
+/// Where the page after this one starts; None when the key is read to its end. A scan stops when
+/// its cursor comes back 0, a window when it came back short or reached the count of the key, a
+/// stream when it came back short, because the ids below it have no order the app can skip by.
+fn next_page(
+    kind: &str,
+    from: &KeyCursor,
+    reply: &Value,
+    total: Option<u64>,
+    entries: u64,
+) -> Option<KeyCursor> {
+    let full = usize::try_from(entries).is_ok_and(|entries| entries >= PAGE_ENTRIES);
+    match kind {
+        "hash" | "set" => match scan_cursor(reply) {
+            None | Some(0) => None,
+            Some(cursor) => Some(KeyCursor::Scan(cursor)),
+        },
+        "list" | "zset" => {
+            let start = match from {
+                KeyCursor::Index(index) => *index,
+                _ => 0,
+            };
+            let next = start + entries;
+            (full && total.is_none_or(|total| next < total)).then_some(KeyCursor::Index(next))
+        }
+        "stream" => full
+            .then(|| page_end_id(reply))
+            .flatten()
+            .map(KeyCursor::Stream),
+        _ => None,
+    }
 }
 
 /// The keys under `prefix`, each with its type: `SCAN` rounds until the cursor comes back to 0 or

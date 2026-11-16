@@ -95,6 +95,7 @@ impl Session {
             // the completion catalog and the key tree are not part of the session, and a result set
             // is not: the tab that ran the query is where its sets appear.
             Event::ResultStarted { .. }
+            | Event::KeyPage { .. }
             | Event::Paused { .. }
             | Event::Explored { .. }
             | Event::ExploreFailed { .. }

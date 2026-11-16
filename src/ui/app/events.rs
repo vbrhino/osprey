@@ -1,5 +1,7 @@
 //! The events the connections report: applied to the tree and to the tab that ran the query.
 
+use crate::kv::protocol::KeyCursor;
+
 use super::*;
 
 impl App {
@@ -177,6 +179,17 @@ impl App {
                 rows,
             } => {
                 self.add_rows(profile_id, query_id, set_index, rows);
+                return;
+            }
+            // How far a key is read belongs to the tab that read it: `Load more` continues from the
+            // cursor this page left, and the status line divides what it shows by what the key holds.
+            Event::KeyPage {
+                query_id,
+                entries,
+                total,
+                next,
+            } => {
+                self.file_key_page(profile_id, query_id, entries, total, next);
                 return;
             }
             // The plans belong to the tab that asked for them: one of a query the user replaced
@@ -431,6 +444,27 @@ impl App {
         {
             *seen += received;
         }
+    }
+
+    /// Files the paging a page of a key tab left in the tab that read it; a tab that closed, or
+    /// moved on to another query, takes none of it.
+    pub(super) fn file_key_page(
+        &mut self,
+        profile_id: i64,
+        query_id: u64,
+        entries: u64,
+        total: Option<u64>,
+        next: Option<KeyCursor>,
+    ) {
+        let Some(tab) = self.tabs.running(profile_id, query_id) else {
+            return;
+        };
+        let Some(key) = tab.key_tab_mut() else {
+            return;
+        };
+        key.shown += entries;
+        key.total = total;
+        key.next = next;
     }
 
     /// Files a message of the running query in the tab that ran it.

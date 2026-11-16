@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use crate::es::index_query::IndexQuery;
+use crate::kv::protocol::KeyCursor;
 use crate::model::plan::Plan;
 use crate::model::result::ResultSet;
 use crate::sql::table_query::TableQuery;
@@ -103,10 +104,26 @@ pub enum TabSource {
     Free,
     /// A browse of one table.
     Table(TableQuery),
-    /// One key of a key-value store.
-    Key(String),
+    /// One key of a key-value store, and how far its value has been read.
+    Key(KeyTab),
     /// A search on an index whose console text has not been typed over.
     Index(IndexQuery),
+}
+
+/// One key of a key-value store as its tab shows it: the name, the type the server reported, and
+/// the paging state of the read that filled the grid.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeyTab {
+    /// The key as the key tree shows it: bytes written by `escape_bytes`.
+    pub key: String,
+    /// The type the server reported for the key.
+    pub kind: String,
+    /// Entries of the key on screen; for a string, the bytes of its value.
+    pub shown: u64,
+    /// Entries the key holds; None when the server would not say.
+    pub total: Option<u64>,
+    /// Where the next page starts; None when the value is read to its end.
+    pub next: Option<KeyCursor>,
 }
 
 impl Tab {
@@ -129,6 +146,22 @@ impl Tab {
     /// The key this tab shows; None for any other kind of tab.
     pub fn key(&self) -> Option<&str> {
         match &self.source {
+            TabSource::Key(key) => Some(&key.key),
+            _ => None,
+        }
+    }
+
+    /// The key this tab shows and how far it is read; None for any other kind of tab.
+    pub fn key_tab(&self) -> Option<&KeyTab> {
+        match &self.source {
+            TabSource::Key(key) => Some(key),
+            _ => None,
+        }
+    }
+
+    /// The paging state of the key this tab shows, for change; None for any other kind of tab.
+    pub fn key_tab_mut(&mut self) -> Option<&mut KeyTab> {
+        match &mut self.source {
             TabSource::Key(key) => Some(key),
             _ => None,
         }
@@ -430,8 +463,9 @@ impl Tabs {
     }
 
     /// Shows the tab of `profile_id` for `key`, adding one titled with the key when no tab of that
-    /// connection shows it yet; returns the index of the tab shown.
-    pub fn open_key(&mut self, profile_id: i64, key: &str) -> usize {
+    /// connection shows it yet; returns the index of the tab shown. A tab that already shows the key
+    /// keeps the pages it read.
+    pub fn open_key(&mut self, profile_id: i64, key: &str, kind: &str) -> usize {
         if let Some(index) = self
             .tabs
             .iter()
@@ -442,7 +476,13 @@ impl Tabs {
         }
         let index = self.tabs.len();
         let mut tab = self.fresh_tab(key.to_owned(), String::new(), Some(profile_id));
-        tab.source = TabSource::Key(key.to_owned());
+        tab.source = TabSource::Key(KeyTab {
+            key: key.to_owned(),
+            kind: kind.to_owned(),
+            shown: 0,
+            total: None,
+            next: None,
+        });
         tab.console_folded = true;
         self.tabs.push(tab);
         self.active = index;
@@ -489,7 +529,31 @@ impl Tabs {
         tab.messages.clear();
         tab.statistics = None;
         tab.order = None;
+        // A key tab starts its value over: a cursor kept from the query before would append the
+        // second page of the old read to the first page of the new one.
+        if let Some(key) = tab.key_tab_mut() {
+            key.shown = 0;
+            key.total = None;
+            key.next = None;
+        }
         tab.status = Status::Running { rows: 0 };
+        self.running.retain(|(owner, _, _)| *owner != profile_id);
+        self.running.push((profile_id, index, query_id));
+        true
+    }
+
+    /// Marks the active tab as running `query_id` on top of what it already shows: its sets, its
+    /// order and its paging stay, only its row count starts over. False for a tab bound to another
+    /// connection.
+    pub fn continue_run(&mut self, profile_id: i64, query_id: u64) -> bool {
+        let index = self.active;
+        if self.tabs[index]
+            .profile_id
+            .is_some_and(|owner| owner != profile_id)
+        {
+            return false;
+        }
+        self.tabs[index].status = Status::Running { rows: 0 };
         self.running.retain(|(owner, _, _)| *owner != profile_id);
         self.running.push((profile_id, index, query_id));
         true
