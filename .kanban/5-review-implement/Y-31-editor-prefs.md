@@ -45,3 +45,4 @@ As a user writing SQL all day, I want to set the editor's font size, line number
 - 2026-11-16 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-16 `3-review-plan` — accept.
 - 2026-11-16 20:30 kanban-flow: implement on local
+- 2026-11-16 21:30 kanban-flow: STOPPED for the overseer: implement ended rc=3 (no report)
