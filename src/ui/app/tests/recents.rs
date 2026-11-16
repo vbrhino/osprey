@@ -79,7 +79,7 @@ fn ctx_open_at_once() -> egui::Context {
 // A table the user works in is only one click away when every way of reaching it is remembered:
 // the tree, `New query` and the palette each have to touch it, and touching it again is one row.
 #[test]
-fn every_way_a_table_opens_records_it_once() {
+fn a_table_opened_by_tree_query_or_palette_is_recorded_once() {
     /// One way the user opens the table.
     type Way = fn(&mut App);
 
@@ -242,6 +242,61 @@ fn clicking_a_recent_row_opens_its_rows() {
     );
 }
 
+/// The age the frame draws beside the recent row named `name`: a row paints its age just before
+/// its label.
+fn age_beside(drawn: &[String], name: &str) -> String {
+    let at = drawn
+        .iter()
+        .position(|shown| shown == name || name_of(shown) == name)
+        .unwrap_or_else(|| panic!("{name} is drawn: {drawn:?}"));
+    drawn[at - 1].clone()
+}
+
+// the age counts whole days, not clock ticks: 23 h is still today, 24 h is already yesterday, and a
+// store clock ahead of this one must not read as a negative age.
+#[test]
+fn the_age_of_a_recent_row_counts_whole_days() {
+    let (mut app, sent, events) = app_on_test_channels();
+    connect_to(&mut app, "example.test", "Sales");
+    let now = now_ms();
+    {
+        let store = store(&app);
+        for (name, then) in [
+            ("Fresh", now),
+            ("Almost yesterday", now - (DAY - 60_000)),
+            ("Exactly yesterday", now - DAY),
+            ("Almost two days", now - (2 * DAY - 60_000)),
+            ("Two days", now - 2 * DAY),
+            ("From the future", now + DAY),
+        ] {
+            seeded(store, "Sales", "dbo", name, then);
+        }
+    }
+    events
+        .send(Event::ContextChanged(test_key("Sales")))
+        .unwrap();
+    app.drain_events();
+
+    let ctx = ctx_open_at_once();
+    tree_open_to_sales(&mut app, &sent, &events, &ctx);
+    let drawn = open_branch(&mut app, &ctx, &recent_header());
+
+    for (name, age) in [
+        ("Fresh", "today"),
+        ("Almost yesterday", "today"),
+        ("Exactly yesterday", "yesterday"),
+        ("Almost two days", "yesterday"),
+        ("Two days", "2 d"),
+        ("From the future", "today"),
+    ] {
+        assert_eq!(
+            age_beside(&drawn, name),
+            age,
+            "the age of {name}: {drawn:?}"
+        );
+    }
+}
+
 // a database the user opened nothing in has no recent branch: an empty one takes the place of the
 // schemas and says nothing.
 #[test]
@@ -314,5 +369,115 @@ fn a_refused_touch_still_opens_the_table_and_says_so() {
     assert!(
         status_says(&mut app, "recent tables are not saved"),
         "the touch that failed is said"
+    );
+}
+
+// a script the tree generates for a table is the user opening that table, so the recent list
+// remembers it too; a procedure, which the branch never lists, is not remembered.
+#[test]
+fn scripting_a_table_records_it_and_a_procedure_does_not() {
+    use crate::sql::script_as::{ScriptAs, ScriptColumn, ScriptSubject};
+
+    let (mut app, sent, events) = app_on_test_channels();
+    connect_to(&mut app, "example.test", "Sales");
+
+    for (kind, name, subject) in [
+        (
+            ScriptAs::Select,
+            TABLE.to_owned(),
+            ScriptSubject::Table {
+                schema: "dbo".to_owned(),
+                name: TABLE.to_owned(),
+                is_table: true,
+                columns: vec![ScriptColumn {
+                    name: "id".to_owned(),
+                    type_name: "int".to_owned(),
+                    ..ScriptColumn::default()
+                }],
+                primary_key: None,
+                foreign_keys: Vec::new(),
+            },
+        ),
+        (
+            ScriptAs::Exec,
+            "Report".to_owned(),
+            ScriptSubject::Routine {
+                schema: "dbo".to_owned(),
+                name: "Report".to_owned(),
+                parameters: Vec::new(),
+            },
+        ),
+    ] {
+        app.apply_explorer_action(
+            APP_PROFILE,
+            ExplorerAction::ScriptAs {
+                database: "Sales".to_owned(),
+                schema: "dbo".to_owned(),
+                name: name.clone(),
+                kind,
+            },
+        );
+        let Ok(Command::ScriptSubject { request_id, .. }) = sent.try_recv() else {
+            panic!("a script asks for what it is generated from");
+        };
+        events
+            .send(Event::ScriptSubject {
+                request_id,
+                subject: Box::new(subject),
+            })
+            .unwrap();
+        app.drain_events();
+    }
+
+    let recents = store(&app)
+        .recent_objects("example.test", RECENT_LIMIT)
+        .expect("recents");
+    assert_eq!(
+        recents
+            .get("Sales")
+            .map(|rows| rows.iter().map(|row| row.name.as_str()).collect::<Vec<_>>()),
+        Some(vec![TABLE]),
+        "the scripted table is remembered, the scripted procedure is not"
+    );
+}
+
+// a recent list the store cannot read is said, and the read that works again retires it: a failure
+// that stays in the status line reads as a tree that is still broken.
+#[test]
+fn a_recent_list_that_cannot_be_read_is_said_and_retired() {
+    let broken = Store::open_in_memory().expect("in memory store");
+    broken
+        .conn()
+        .execute("DROP TABLE recent_objects", [])
+        .expect("recent_objects gone");
+    let (mut app, _sent, events) = app_on_channels(Some(broken), None);
+
+    events
+        .send(Event::ContextChanged(test_key("Sales")))
+        .unwrap();
+    app.drain_events();
+    assert!(
+        status_says(&mut app, "recent tables are not shown"),
+        "the read that failed is said"
+    );
+
+    store(&app)
+        .conn()
+        .execute(
+            "CREATE TABLE recent_objects (server_name TEXT NOT NULL, \"database\" TEXT NOT NULL, \
+             \"schema\" TEXT NOT NULL, name TEXT NOT NULL, last_used INTEGER NOT NULL, \
+             uses INTEGER NOT NULL DEFAULT 1, \
+             PRIMARY KEY (server_name, \"database\", \"schema\", name))",
+            [],
+        )
+        .expect("the table back");
+    events
+        .send(Event::ContextChanged(test_key("Sales")))
+        .unwrap();
+    app.drain_events();
+
+    assert!(
+        !status_says(&mut app, "recent tables are not shown"),
+        "the read that works again retires the failure"
     );
 }

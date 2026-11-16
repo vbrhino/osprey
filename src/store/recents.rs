@@ -39,7 +39,7 @@ impl Store {
         // The query already groups and orders what the tree wants, so the lists stay as they come in.
         let mut by_database: BTreeMap<String, Vec<RecentObject>> = BTreeMap::new();
         let rows = statement.query_map(
-            params![server_name, i64::try_from(limit).unwrap_or(i64::MAX),],
+            params![server_name, i64::try_from(limit).unwrap_or(i64::MAX)],
             row_to_recent,
         )?;
         for row in rows {
@@ -195,6 +195,27 @@ mod tests {
                 .collect::<Vec<_>>(),
             [500, 400],
             "the limit cuts the oldest of that database, not of the server"
+        );
+    }
+
+    // Without a tiebreak, two tables opened in one moment come back in whatever order the query
+    // feels like, so the tree trades their rows between two frames.
+    #[test]
+    fn tables_used_at_the_same_moment_keep_one_order() {
+        let store = Store::open_in_memory().expect("in memory");
+        for name in ["Zip", "Contract", "Invoice"] {
+            seed(&store, "example.test", "Sales", "dbo", name, 500);
+        }
+
+        let recents = store.recent_objects("example.test", 10).expect("recents");
+
+        assert_eq!(
+            recents["Sales"]
+                .iter()
+                .map(|object| object.name.as_str())
+                .collect::<Vec<_>>(),
+            ["Contract", "Invoice", "Zip"],
+            "the same moment is ordered by name"
         );
     }
 

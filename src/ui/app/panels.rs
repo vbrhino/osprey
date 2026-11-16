@@ -150,7 +150,7 @@ impl App {
             return;
         };
         let key = DbKey {
-            server_name: server_name.clone(),
+            server_name,
             database: database.to_owned(),
         };
         match self
@@ -158,7 +158,7 @@ impl App {
             .as_ref()
             .map(|store| store.touch_object(&key, schema, name))
         {
-            Some(Ok(())) => self.reload_recents(profile_id, &server_name),
+            Some(Ok(())) => self.reload_recents(profile_id, &key.server_name),
             Some(Err(error)) if self.is_active(profile_id) => {
                 self.recents_error = Some(format!("recent tables are not saved: {error}"));
             }
@@ -581,14 +581,22 @@ impl App {
             return;
         };
         let script = subject.and_then(|subject| {
+            // A table or view the user scripted is one they opened; a procedure is not.
+            let opened = match &subject {
+                ScriptSubject::Table { schema, name, .. } => Some((schema.clone(), name.clone())),
+                ScriptSubject::Routine { .. } => None,
+            };
             let name = match &subject {
                 ScriptSubject::Table { name, .. } | ScriptSubject::Routine { name, .. } => name,
             };
             let title = format!("{} {name}", kind.label());
-            script(kind, &database, &subject).map(|text| (title, text))
+            script(kind, &database, &subject).map(|text| (title, text, opened))
         });
         match script {
-            Ok((title, text)) => {
+            Ok((title, text, opened)) => {
+                if let Some((schema, name)) = opened {
+                    self.touch_recent(profile_id, &database, &schema, &name);
+                }
                 self.definition_error = None;
                 self.tabs.add_for(Some(profile_id));
                 let tab = self.tabs.active();

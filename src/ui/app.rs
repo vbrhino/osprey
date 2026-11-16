@@ -666,7 +666,7 @@ impl App {
                     return;
                 };
                 let table = TableRef { schema, name };
-                if let Some(profile_id) = self.sync_active_tab() {
+                if let Some(profile_id) = self.tabs.active().profile_id {
                     self.touch_recent(profile_id, &database, &table.schema, &table.name);
                 }
                 let sql = select_top_sql(&database, &table);

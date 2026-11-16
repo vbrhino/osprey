@@ -10,6 +10,7 @@ use crate::sql::script_as::ScriptAs;
 use crate::store::favorites::{SchemaMark, TableRef};
 use crate::store::recents::RecentObject;
 use crate::store::settings::TreeView;
+use crate::ui::history::DAY_MS;
 use crate::ui::icons;
 use crate::ui::theme::{self, Tone};
 use crate::ui::tree::TreeCtx;
@@ -43,9 +44,6 @@ const FAVORITES: &str = "Favorites";
 
 /// Header of the branch holding the tables and views the user opened last in a database.
 const RECENT: &str = "Recent";
-
-/// Milliseconds in a day: what the age of a recent row counts in.
-const DAY_MS: i64 = 86_400_000;
 
 /// Header of the branch holding the schemas of a database the user left unmarked.
 const OTHER_SCHEMAS: &str = "Other schemas";
@@ -1363,13 +1361,14 @@ fn show_recent_row(
     });
 }
 
-/// How long ago an object was opened: `today`, `yesterday`, or `N d` for anything older.
-fn age_text(now_ms: i64, then_ms: i64) -> String {
-    let days = now_ms.saturating_sub(then_ms).max(0) / DAY_MS;
+/// How long ago an object was opened: `today`, `yesterday`, or `N d` for anything older; a store
+/// clock ahead of this one reads as `today`.
+fn age_text(now_ms: i64, then_ms: i64) -> Cow<'static, str> {
+    let days = now_ms.saturating_sub(then_ms) / DAY_MS;
     match days {
-        0 => "today".to_owned(),
-        1 => "yesterday".to_owned(),
-        days => format!("{days} d"),
+        0 => Cow::Borrowed("today"),
+        1 => Cow::Borrowed("yesterday"),
+        days => Cow::Owned(format!("{days} d")),
     }
 }
 
