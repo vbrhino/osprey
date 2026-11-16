@@ -397,6 +397,7 @@ impl Editor {
                 Some(held)
                     if held.kind == kind
                         && held.text == text
+                        && held.font == font
                         && held.pixels_per_point == pixels_per_point
                         && held.wrap_width == wrap_width =>
                 {
@@ -1616,6 +1617,7 @@ fn paint_bracket_match(
 mod tests {
     use super::*;
     use crate::db::catalog::{Item, ObjectKind};
+    use crate::store::settings::TabWidth;
 
     /// A candidate is shown by its label, which is not always what accepting inserts.
     fn label(name: &str) -> String {
@@ -2773,6 +2775,274 @@ mod tests {
         editor.set_text(text.to_owned());
         show(&mut editor, &ctx, &[], []);
         settle(&mut editor, &ctx, &[])
+    }
+
+    /// An editor drawn in a 1200×800 window: what it shows, and the width it had to draw in.
+    struct Shown {
+        ctx: egui::Context,
+        editor: Editor,
+        width: f32,
+        shapes: Vec<egui::epaint::ClippedShape>,
+    }
+
+    impl Shown {
+        /// An editor with `prefs` and `text`, drawn once.
+        fn new(prefs: EditorPrefs, text: &str) -> Self {
+            let mut editor = Editor::new();
+            editor.set_prefs(prefs);
+            editor.set_text(text.to_owned());
+            Self {
+                ctx: egui::Context::default(),
+                editor,
+                width: 0.0,
+                shapes: Vec::new(),
+            }
+        }
+
+        /// One frame with `events`, then the shapes it left on screen.
+        fn frame(&mut self, events: Vec<egui::Event>) -> &mut Self {
+            let ctx = self.ctx.clone();
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    screen_rect: Some(egui::Rect::from_min_max(
+                        egui::pos2(0.0, 0.0),
+                        egui::pos2(1200.0, 800.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    self.width = ui.available_width();
+                    self.editor.show(ui, &[]);
+                },
+            );
+            output.textures_delta.clear();
+            self.shapes = output.shapes;
+            self
+        }
+
+        /// The rows of the buffer `text` as they are drawn.
+        fn rows(&self, text: &str) -> Vec<egui::Rect> {
+            drawn_rows(&self.shapes, text)
+        }
+    }
+
+    /// The rows of the buffer as they are drawn: the galley's rows moved to the shape on screen.
+    fn drawn_rows(shapes: &[egui::epaint::ClippedShape], text: &str) -> Vec<egui::Rect> {
+        shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(shape) if shape.galley.text() == text => Some(
+                    shape
+                        .galley
+                        .rows
+                        .iter()
+                        .map(|placed| placed.rect().translate(shape.pos.to_vec2()))
+                        .collect(),
+                ),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    /// Where the gutter draws the number of line `line`, when it draws one.
+    fn number_at(shapes: &[egui::epaint::ClippedShape], line: usize) -> Option<egui::Pos2> {
+        rect_of(shapes, &line.to_string()).map(|rect| rect.center())
+    }
+
+    /// The numbers the gutter draws, by what they say.
+    fn numbers(shapes: &[egui::epaint::ClippedShape]) -> Vec<usize> {
+        (1..=99)
+            .filter(|line| number_at(shapes, *line).is_some())
+            .collect()
+    }
+
+    // a gutter that counts visual rows numbers a wrapped line twice; one that paints its numbers on
+    // a fixed grid leaves them off the lines they number.
+    #[test]
+    fn the_gutter_numbers_every_line_of_the_buffer_on_its_own_row() {
+        let buffer = "SELECT 1\nSELECT 2\nSELECT 3";
+        let mut shown = Shown::new(EditorPrefs::default(), buffer);
+        shown.frame(Vec::new());
+        let shapes = &shown.shapes;
+        let rows = shown.rows(buffer);
+        assert_eq!(rows.len(), 3, "three lines, three rows: {rows:?}");
+        for line in 1..=3 {
+            let number = number_at(shapes, line)
+                .unwrap_or_else(|| panic!("line {line} is numbered: {:?}", drawn(shapes)));
+            let row = rows[line - 1];
+            assert!(
+                (number.y - row.center().y).abs() < 1.0,
+                "number {line} stands on its own line: {number:?} against {row:?}"
+            );
+            assert!(
+                number.x < row.min.x,
+                "the number sits left of the line it numbers: {number:?} against {row:?}"
+            );
+        }
+        assert_eq!(
+            numbers(shapes),
+            [1, 2, 3],
+            "one number per line of the buffer"
+        );
+    }
+
+    // a number on every visual row numbers one wrapped line twice, and numbers that keep to the
+    // line count leave the lines below a wrapped one on the wrong row.
+    #[test]
+    fn a_wrapped_line_keeps_one_number_and_the_lines_below_it_follow() {
+        let long = "SELECT ".to_owned() + &"x".repeat(400);
+        let buffer = format!("SELECT 1\n{long}\nSELECT 3");
+        let mut shown = Shown::new(
+            EditorPrefs {
+                wrap: true,
+                ..EditorPrefs::default()
+            },
+            &buffer,
+        );
+        shown.frame(Vec::new());
+        let shapes = &shown.shapes;
+        let rows = shown.rows(&buffer);
+        assert!(
+            rows.len() > 4,
+            "the long line is broken into several rows: {} rows in {:.0}",
+            rows.len(),
+            shown.width
+        );
+        assert_eq!(
+            numbers(shapes),
+            [1, 2, 3],
+            "the wrapped line is numbered once"
+        );
+        let second = number_at(shapes, 2).expect("line 2 is numbered");
+        assert!(
+            (second.y - rows[1].center().y).abs() < 1.0,
+            "the number of a wrapped line stands on its first row: {second:?} against {:?}",
+            rows[1]
+        );
+        let third = number_at(shapes, 3).expect("line 3 is numbered");
+        assert!(
+            (third.y - rows[rows.len() - 1].center().y).abs() < 1.0,
+            "the line below a wrapped one follows it down: {third:?} against {:?}",
+            rows[rows.len() - 1]
+        );
+    }
+
+    // a switch that only stops numbering leaves the strip of space beside the buffer, and one that
+    // takes the buffer with it moves the text the user is reading.
+    #[test]
+    fn switching_line_numbers_off_takes_the_gutter_out_of_the_editor() {
+        let buffer = "SELECT 1\nSELECT 2";
+        let mut on = Shown::new(EditorPrefs::default(), buffer);
+        on.frame(Vec::new());
+        let mut off = Shown::new(
+            EditorPrefs {
+                line_numbers: false,
+                ..EditorPrefs::default()
+            },
+            buffer,
+        );
+        off.frame(Vec::new());
+        assert_eq!(numbers(&on.shapes), [1, 2], "the gutter numbers the buffer");
+        assert!(
+            numbers(&off.shapes).is_empty(),
+            "without the switch: {:?}",
+            drawn(&off.shapes)
+        );
+        let left = |shown: &Shown| shown.rows(buffer).first().map_or(0.0, |row| row.min.x);
+        assert!(
+            left(&off) < left(&on),
+            "the buffer moves left into the space the gutter had: {:.1} against {:.1}",
+            left(&off),
+            left(&on)
+        );
+    }
+
+    // a buffer that always wraps ignores the choice the user made; one that never wraps cannot be
+    // read in full, because nothing scrolls it sideways.
+    #[test]
+    fn wrap_off_runs_a_long_line_out_of_the_editor_and_on_breaks_it_at_its_width() {
+        let buffer = "SELECT 1\n".to_owned() + &"x".repeat(600);
+        let mut off = Shown::new(EditorPrefs::default(), &buffer);
+        off.frame(Vec::new());
+        let rows = off.rows(&buffer);
+        assert_eq!(rows.len(), 2, "wrap off keeps both lines whole: {rows:?}");
+        assert!(
+            rows[1].width() > off.width,
+            "the long line runs past the editor, into the scroll area: {:.0} in {:.0}",
+            rows[1].width(),
+            off.width
+        );
+
+        // the part that does not fit is reached by scrolling: the wheel moves the line sideways
+        let before = rows[1].min.x;
+        off.frame(vec![
+            egui::Event::PointerMoved(egui::pos2(600.0, rows[1].center().y)),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(-10.0, 0.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        off.frame(Vec::new());
+        let after = off.rows(&buffer)[1].min.x;
+        assert!(
+            after < before,
+            "the long line scrolls to its end: {before:.0} against {after:.0}"
+        );
+
+        let mut on = Shown::new(
+            EditorPrefs {
+                wrap: true,
+                ..EditorPrefs::default()
+            },
+            &buffer,
+        );
+        on.frame(Vec::new());
+        let rows = on.rows(&buffer);
+        assert!(
+            rows.len() > 2,
+            "wrap on breaks the long line at the editor's width: {} rows",
+            rows.len()
+        );
+        assert!(
+            rows.iter().all(|row| row.width() <= on.width),
+            "no row of a wrapped buffer runs past the editor: {rows:?} in {:.0}",
+            on.width
+        );
+    }
+
+    // Tab that indents everything lost the snippets; Tab that only expands left the user without
+    // the indent the width was chosen for.
+    #[test]
+    fn tab_inserts_the_chosen_width_and_a_snippet_still_comes_first() {
+        for (width, indent) in [
+            (TabWidth::Two, "  "),
+            (TabWidth::Four, "    "),
+            (TabWidth::Eight, "        "),
+        ] {
+            let ctx = egui::Context::default();
+            let mut editor = Editor::new();
+            editor.set_prefs(EditorPrefs {
+                tab_width: width,
+                ..EditorPrefs::default()
+            });
+            type_and_dismiss(&mut editor, &ctx, "SELECT 1");
+            show(&mut editor, &ctx, &[], tab());
+            assert_eq!(editor.text, format!("SELECT 1{indent}"), "{width:?}");
+        }
+
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new();
+        editor.set_prefs(EditorPrefs {
+            tab_width: TabWidth::Two,
+            ..EditorPrefs::default()
+        });
+        type_and_dismiss(&mut editor, &ctx, "sel");
+        show(&mut editor, &ctx, &[], tab());
+        assert_eq!(editor.text, "SELECT \nFROM \nWHERE ");
     }
 
     /// The colour the last occurrence of `needle` is drawn in, read off the glyph mesh.

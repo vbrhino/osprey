@@ -468,6 +468,35 @@ fn look(ctx: &egui::Context) -> (f32, f32, egui::Vec2, f32) {
     )
 }
 
+/// The size `wanted` is drawn at in one frame over the whole window: the editor's buffer, a grid
+/// cell and a tree row all answer by the text they show, a tree row by its name behind the glyph.
+fn drawn_font(ctx: &egui::Context, app: &mut App, wanted: &str) -> f32 {
+    let output = ctx.run_ui(window_input(Vec::new()), |ui| {
+        app.show_menu(ui);
+        app.show_panels(ui);
+        app.show_editor(ui);
+        app.show_results(ui);
+    });
+    let painted = output.shapes.clone();
+    output.drop_without_applying_deltas();
+    painted
+        .iter()
+        .find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(shape)
+                if shape.galley.text() == wanted || name_of(shape.galley.text()) == wanted =>
+            {
+                shape
+                    .galley
+                    .job
+                    .sections
+                    .first()
+                    .map(|section| section.format.font_id.size)
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{wanted} is drawn: {:?}", text_of(&painted)))
+}
+
 // a choice in the Preferences menu that reaches the store but not the trees, or a `View options`
 // menu that still marks the view the app no longer draws, shows the user two answers to one question.
 #[test]
@@ -852,5 +881,49 @@ fn the_grid_menu_marks_the_format_the_grid_draws_now() {
         marked(&mut app, &ctx, &["2026-11-16", "16/11/2026"]),
         ["16/11/2026"],
         "the `Dates` submenu marks the format it chose, not the one it started with"
+    );
+}
+
+// an editor size that reaches the grid and the trees as well, or one that never reaches the
+// editor's own text, turns one knob into three.
+#[test]
+fn the_editor_font_size_draws_the_editor_bigger_and_leaves_the_grid_and_the_trees_alone() {
+    let (mut app, sent, events) = app_on_test_channels();
+    let ctx = ctx_as_app();
+    open_tree(&mut app, &sent, &events, &ctx, Some(TABLE_ROWS));
+    open_grid(&mut app, &sent, &events);
+    app.tabs.active().editor.set_text("SELECT 1".to_owned());
+
+    let drawn = |app: &mut App, wanted: &str| drawn_font(&ctx, app, wanted);
+    let before = (
+        drawn(&mut app, "SELECT 1"),
+        drawn(&mut app, "1234567"),
+        drawn(&mut app, TABLE),
+    );
+
+    pick(&mut app, &ctx, &[PREFERENCES, EDITOR, "Big"]);
+
+    let after = (
+        drawn(&mut app, "SELECT 1"),
+        drawn(&mut app, "1234567"),
+        drawn(&mut app, TABLE),
+    );
+    assert!(
+        after.0 > before.0,
+        "the editor's buffer is drawn larger than it was: {before:?} against {after:?}"
+    );
+    assert_eq!(
+        (after.1, after.2),
+        (before.1, before.2),
+        "the grid's cells and the tree's rows keep the size they had"
+    );
+    assert_eq!(
+        store(&app)
+            .preferences()
+            .expect("read back")
+            .editor
+            .font_size,
+        EditorFontSize::Big,
+        "and the choice is kept for the next start"
     );
 }
