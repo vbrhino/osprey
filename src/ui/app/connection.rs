@@ -10,6 +10,7 @@ use crate::db::protocol::Command;
 use crate::engine::Caps;
 use crate::es::protocol::EsCommand;
 use crate::kv::protocol::KvCommand;
+use crate::pulsar::protocol::PulsarCommand;
 use crate::store::db::Store;
 use crate::store::profiles::{Auth, Environment, Kind, Profile};
 use crate::ui::conn_tree::TreeAction;
@@ -19,6 +20,7 @@ use crate::ui::link::{Backend, HealthPoll, Link, Unsupported};
 use crate::ui::password_prompt::{PasswordPrompt, PromptAction};
 use crate::ui::profiles::{FormAction, ProfileForm};
 use crate::ui::session::{Session, Status};
+use crate::ui::topic_tree::TopicTreeAction;
 use crate::ui::tree::Tree;
 use crate::ui::tree::TreeAsk;
 
@@ -446,6 +448,24 @@ impl App {
         }
     }
 
+    /// Sends `command` to the Pulsar thread of `profile_id`; a thread that has stopped ends the
+    /// query it was running. A connection on another engine fails the tab instead.
+    pub(super) fn send_pulsar(&mut self, profile_id: i64, command: PulsarCommand) {
+        let Some(link) = self.link(profile_id) else {
+            return;
+        };
+        match &link.backend {
+            Backend::Pulsar(handle) => {
+                if handle.commands.send(command).is_err() {
+                    self.thread_stopped(profile_id);
+                }
+            }
+            Backend::Sql(_) | Backend::Kv(_) | Backend::Es(_) => {
+                self.fail_unsupported(profile_id, "Pulsar commands");
+            }
+        }
+    }
+
     /// Fails the tab of `profile_id` with `"<what> is not available on <engine>"`, the engine being
     /// the one its connection runs on.
     pub(super) fn fail_unsupported(&mut self, profile_id: i64, what: &str) {
@@ -619,6 +639,9 @@ impl App {
                 }
                 TreeAsk::Indices(IndexTreeAction::Open(index)) => {
                     self.open_index_tab(profile_id, &index);
+                }
+                TreeAsk::Topics(TopicTreeAction::Send(command)) => {
+                    self.send_pulsar(profile_id, command);
                 }
             },
         }

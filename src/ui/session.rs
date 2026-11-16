@@ -120,6 +120,8 @@ impl Session {
             | Event::ScanFailed { .. }
             | Event::EsListed { .. }
             | Event::EsListFailed { .. }
+            | Event::PulsarListed { .. }
+            | Event::PulsarListFailed { .. }
             | Event::Health(_)
             | Event::HealthFailed(_) => {}
             // The worker keeps streaming to a query the UI replaced, and to one it gave up on —

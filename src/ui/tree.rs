@@ -10,6 +10,7 @@ use crate::store::settings::TreeView;
 use crate::ui::explorer::{Explorer, ExplorerAction, KindChips};
 use crate::ui::index_tree::{IndexTree, IndexTreeAction};
 use crate::ui::key_tree::{KeyTree, KeyTreeAction};
+use crate::ui::topic_tree::{TopicTree, TopicTreeAction};
 
 /// What the app decides about every object tree it draws: which of the two views it draws, which
 /// kinds the grouped view's chip row lights, the switches of the Preferences menu, and the moment
@@ -31,7 +32,9 @@ pub struct TreeLook<'a> {
 
 /// What a frame of a tree reads from the app.
 pub struct TreeCtx<'a> {
-    /// The database queries of this connection run in, drawn bold in an object tree.
+    /// The database queries of this connection run in, drawn bold in an object tree; for a Pulsar
+    /// connection it is the tenant and namespace the profile browses, which is where its topic tree
+    /// roots.
     pub current_db: Option<&'a str>,
     /// The starred tables per database.
     pub favorites: &'a BTreeMap<String, Vec<TableRef>>,
@@ -61,6 +64,8 @@ pub enum TreeAsk {
     Keys(KeyTreeAction),
     /// Asked by the index tree.
     Indices(IndexTreeAction),
+    /// Asked by the topic tree.
+    Topics(TopicTreeAction),
 }
 
 /// The tree a link holds.
@@ -71,8 +76,8 @@ pub enum Tree {
     Keys(KeyTree),
     /// The indices of an Elasticsearch cluster.
     Indices(IndexTree),
-    /// The tenants, namespaces and topics of a Pulsar broker, listed by the card that builds that tree.
-    Topics,
+    /// The tenants, namespaces and topics of a Pulsar broker.
+    Topics(TopicTree),
 }
 
 impl Tree {
@@ -82,7 +87,7 @@ impl Tree {
             TreeKind::Objects => Tree::Objects(Explorer::new()),
             TreeKind::Keys => Tree::Keys(KeyTree::new()),
             TreeKind::Indices => Tree::Indices(IndexTree::new()),
-            TreeKind::Topics => Tree::Topics,
+            TreeKind::Topics => Tree::Topics(TopicTree::new()),
         }
     }
 
@@ -92,7 +97,7 @@ impl Tree {
             Tree::Objects(tree) => tree.reset(),
             Tree::Keys(tree) => tree.reset(),
             Tree::Indices(tree) => tree.reset(),
-            Tree::Topics => {}
+            Tree::Topics(tree) => tree.reset(),
         }
     }
 
@@ -102,7 +107,7 @@ impl Tree {
             Tree::Objects(tree) => tree.apply(ev),
             Tree::Keys(tree) => tree.apply(ev),
             Tree::Indices(tree) => tree.apply(ev),
-            Tree::Topics => false,
+            Tree::Topics(tree) => tree.apply(ev),
         }
     }
 
@@ -123,7 +128,16 @@ impl Tree {
                 .map(TreeAsk::Objects)
                 .collect(),
             Tree::Keys(tree) => tree.show(ui).into_iter().map(TreeAsk::Keys).collect(),
-            Tree::Topics => Vec::new(),
+            Tree::Topics(tree) => {
+                let scope = ctx.current_db.unwrap_or_default();
+                let mut asks: Vec<TreeAsk> = tree
+                    .request(scope)
+                    .map(|command| TreeAsk::Topics(TopicTreeAction::Send(command)))
+                    .into_iter()
+                    .collect();
+                asks.extend(tree.show(ui).into_iter().map(TreeAsk::Topics));
+                asks
+            }
             Tree::Indices(tree) => {
                 let mut asks: Vec<TreeAsk> = tree
                     .request()
@@ -159,6 +173,14 @@ impl Tree {
             _ => None,
         }
     }
+
+    /// The topic tree, None on an engine that browses another way.
+    pub fn topics_mut(&mut self) -> Option<&mut TopicTree> {
+        match self {
+            Tree::Topics(tree) => Some(tree),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -176,12 +198,13 @@ mod tests {
                 tree.explorer_mut().is_some(),
                 tree.keys_mut().is_some(),
                 tree.indices_mut().is_some(),
+                tree.topics_mut().is_some(),
             );
             let expected = match kind {
-                Kind::Mssql => (true, false, false),
-                Kind::Redis => (false, true, false),
-                Kind::Elastic => (false, false, true),
-                Kind::Pulsar => (false, false, false),
+                Kind::Mssql => (true, false, false, false),
+                Kind::Redis => (false, true, false, false),
+                Kind::Elastic => (false, false, true, false),
+                Kind::Pulsar => (false, false, false, true),
             };
             assert_eq!(held, expected, "{kind:?}");
         }

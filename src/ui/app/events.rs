@@ -320,6 +320,13 @@ impl App {
                 }
                 return;
             }
+            // A topic listing answer belongs to the topic tree of its own connection.
+            Event::PulsarListed { .. } | Event::PulsarListFailed { .. } => {
+                if let Some(link) = self.link_mut(profile_id) {
+                    link.tree.apply(&event);
+                }
+                return;
+            }
             Event::Health(_) | Event::HealthFailed(_) => {
                 self.apply_health(profile_id, event);
                 return;

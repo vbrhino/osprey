@@ -21,6 +21,7 @@ use crate::pulsar::protocol::{Method, PulsarCommand, PulsarConfig, PulsarRequest
 use crate::pulsar::readonly::check;
 use crate::pulsar::reply::shape;
 use crate::pulsar::token::{self, Token};
+use crate::pulsar::tree::{self, TopicAnswer, TopicNode};
 
 /// How long one request may take, connect to last byte, before it fails.
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -132,6 +133,24 @@ fn handle(cmd: PulsarCommand, broker: &mut Option<Broker>, uplink: Uplink<'_>) -
                 Some(open) => execute(open, query_id, &script, uplink),
             }
         }
+        PulsarCommand::List { request_id, node } => {
+            let answer = match broker.as_mut() {
+                None => Err(NOT_CONNECTED.to_owned()),
+                Some(open) => list(open, &node),
+            };
+            uplink.send(match answer {
+                Ok(answer) => Event::PulsarListed {
+                    request_id,
+                    node,
+                    answer,
+                },
+                Err(message) => Event::PulsarListFailed {
+                    request_id,
+                    node,
+                    message,
+                },
+            })
+        }
         PulsarCommand::Disconnect => {
             *broker = None;
             uplink.send(Event::Disconnected)
@@ -240,6 +259,34 @@ fn execute(open: &mut Broker, query_id: u64, script: &str, uplink: Uplink<'_>) -
         }),
         Err(message) => uplink.send(Event::QueryFailed { query_id, message }),
     }
+}
+
+/// Reads one node of the topic tree: its requests, each judged by the gate like every other request,
+/// and what the broker answers shaped into what the tree shows. A topic asks its partition count
+/// first, because a partitioned topic keeps its stats on its partitions and answers its bare name
+/// with "Topic not found".
+fn list(open: &mut Broker, node: &TopicNode) -> Result<TopicAnswer, String> {
+    let mut bodies = Vec::new();
+    for req in node.requests() {
+        bodies.push(body(open, &req)?);
+    }
+    Ok(match node {
+        TopicNode::Topic { topic } => {
+            let metadata = &bodies[0];
+            let partitions = metadata["partitions"].as_u64().unwrap_or_default();
+            let mut stats = Vec::new();
+            for req in TopicNode::stats_requests(topic, partitions) {
+                stats.push(body(open, &req)?);
+            }
+            TopicAnswer::Topic(tree::detail(metadata, &stats))
+        }
+        node => TopicAnswer::Children(tree::children(node, &bodies)),
+    })
+}
+
+/// One request's body as JSON, the gate judging it before a byte goes out.
+fn body(open: &mut Broker, req: &PulsarRequest) -> Result<Value, String> {
+    success_json(&request(open, req)?)
 }
 
 /// Sends one request to the broker: the gate judges it first, refusing every method that is not a

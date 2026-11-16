@@ -6,4 +6,5 @@ pub mod protocol;
 pub mod readonly;
 pub mod reply;
 pub mod token;
+pub mod tree;
 pub mod worker;
