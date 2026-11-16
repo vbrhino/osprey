@@ -47,3 +47,4 @@ As a user with tabs open on several clients and environments, I want the tab bar
 - 2026-11-16 `1-requirement` — owner 2026-11-16: "elke connectie die we openen, maakt een tab ... iets meer tree-based ... iets duidelijkers om aan te geven op welke omgeving we bezig zijn. Misschien 3 lagen? <Folder> <Omgeving> <bestaande tabs>"
 - 2026-11-16 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-16 `3-review-plan` — accept.
+- 2026-11-16 15:11 kanban-flow: implement on local
