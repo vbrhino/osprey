@@ -49,6 +49,8 @@ pub const GEAR: &str = "\u{E270}";
 pub const KEY: &str = "\u{E2D6}";
 /// A folder of profiles.
 pub const FOLDER: &str = "\u{E24A}";
+/// A schema: a folder of objects.
+pub const FOLDER_SIMPLE: &str = "\u{E25A}";
 /// SQL, or a script.
 pub const CODE: &str = "\u{E1BC}";
 /// Dismiss what is here.
@@ -63,6 +65,8 @@ pub const ARROW_CLOCKWISE: &str = "\u{E036}";
 pub const MAGNIFYING_GLASS: &str = "\u{E30C}";
 /// A query tab.
 pub const TERMINAL_WINDOW: &str = "\u{EAE8}";
+/// A procedure: a command that runs.
+pub const TERMINAL: &str = "\u{E47E}";
 /// The plan a query takes.
 pub const FLOW_ARROW: &str = "\u{E6EC}";
 /// Done, or yes.
@@ -111,6 +115,7 @@ pub const ALL: &[&str] = &[
     GEAR,
     KEY,
     FOLDER,
+    FOLDER_SIMPLE,
     CODE,
     X,
     PLUS,
@@ -118,6 +123,7 @@ pub const ALL: &[&str] = &[
     ARROW_CLOCKWISE,
     MAGNIFYING_GLASS,
     TERMINAL_WINDOW,
+    TERMINAL,
     FLOW_ARROW,
     CHECK,
     HARD_DRIVES,
@@ -136,10 +142,10 @@ mod tests {
     use super::*;
 
     // An icon const left out of `ALL` never has its codepoint checked against the fonts, so a wrong
-    // one ships as a box in the UI: `ALL` has to hold all 41 the card asks for.
+    // one ships as a box in the UI: `ALL` has to hold all 43 the card asks for.
     #[test]
     fn all_holds_every_icon_const() {
-        assert_eq!(ALL.len(), 41, "{ALL:?}");
+        assert_eq!(ALL.len(), 43, "{ALL:?}");
     }
 
     // A codepoint outside the Phosphor range draws a letter or a box where the icon belongs, and a

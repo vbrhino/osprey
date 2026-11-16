@@ -30,6 +30,7 @@ use crate::store::profiles::{Auth, Environment, Kind};
 use crate::ui::ai_panel::AiAction;
 use crate::ui::conn_tree::TreeAction;
 use crate::ui::explorer::ExplorerAction;
+use crate::ui::explorer::name_of;
 use crate::ui::history::HistoryAction;
 use crate::ui::icons;
 use crate::ui::index_tree::IndexTreeAction;
@@ -744,7 +745,8 @@ fn frame_of(
     text_of(&shapes)
 }
 
-/// Where `pane` draws `wanted` in `ctx`, in the same context as the frames around it.
+/// Where `pane` draws `wanted` in `ctx`, in the same context as the frames around it. The object
+/// tree draws a kind glyph in front of the names of its rows, and a test names a row by its name.
 fn text_center(
     ctx: &egui::Context,
     mut pane: impl FnMut(&mut egui::Ui),
@@ -756,7 +758,9 @@ fn text_center(
     shapes
         .iter()
         .find_map(|clipped| match &clipped.shape {
-            egui::Shape::Text(text) if text.galley.text() == wanted => {
+            egui::Shape::Text(text)
+                if text.galley.text() == wanted || name_of(text.galley.text()) == wanted =>
+            {
                 Some(clipped.shape.visual_bounding_rect().center())
             }
             _ => None,
@@ -888,9 +892,12 @@ fn sent_explore(sent: &Receiver<Command>) -> (u64, Node) {
     }
 }
 
-/// Whether `drawn` names `text`.
+/// Whether `drawn` names `text`: the object tree draws a kind glyph in front of the names of its
+/// rows, and a test names a row by its name.
 fn names(drawn: &[String], text: &str) -> bool {
-    drawn.iter().any(|shown| shown == text)
+    drawn
+        .iter()
+        .any(|shown| shown == text || name_of(shown) == text)
 }
 
 /// The rectangles `pane` paints: their fill, their stroke and where they are.
