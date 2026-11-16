@@ -308,16 +308,7 @@ pub fn show_grid(
                 }
             }
         }
-        copy_shortcut(
-            ui,
-            rs,
-            view.order,
-            selection,
-            extent,
-            &pick,
-            view.formats,
-            &types,
-        );
+        copy_shortcut(ui, rs, view, selection, extent, &pick, &types);
     }
 
     let modifiers = ui.input(|input| input.modifiers);
@@ -446,7 +437,7 @@ pub fn show_grid(
                     }
                     number.context_menu(|ui| {
                         if pick.rows.contains(&display) {
-                            copy_menu(ui, rs, view.order, &pick, selection, extent, view.formats);
+                            copy_menu(ui, rs, view, &pick, selection, extent);
                         }
                     });
                     if leading.is_some() {
@@ -515,15 +506,7 @@ pub fn show_grid(
                         }
                         response.context_menu(|ui| {
                             if pick.rows.contains(&display) || in_block(selection, extent, cell) {
-                                copy_menu(
-                                    ui,
-                                    rs,
-                                    view.order,
-                                    &pick,
-                                    selection,
-                                    extent,
-                                    view.formats,
-                                );
+                                copy_menu(ui, rs, view, &pick, selection, extent);
                             }
                             if view.filterable && Some(col) != match_col {
                                 if ui.button(FILTER_ON_VALUE).clicked() {
@@ -864,17 +847,22 @@ fn picked_text(
 fn copy_menu(
     ui: &mut egui::Ui,
     rs: &ResultSet,
-    order: Option<&[u32]>,
+    view: &GridView<'_>,
     pick: &RowPick,
     selection: Option<Selection>,
     extent: Option<Selection>,
-    formats: CellFormat,
 ) {
     for (label, header) in [(COPY, false), (COPY_WITH_HEADER, true)] {
         if ui.button(label).clicked() {
-            if let Some(text) =
-                picked_text(rs, order, pick, selection, extent, Some(header), formats)
-            {
+            if let Some(text) = picked_text(
+                rs,
+                view.order,
+                pick,
+                selection,
+                extent,
+                Some(header),
+                view.formats,
+            ) {
                 ui.ctx().copy_text(text);
             }
             ui.close();
@@ -925,11 +913,10 @@ fn arrow_move(
 fn copy_shortcut(
     ui: &mut egui::Ui,
     rs: &ResultSet,
-    order: Option<&[u32]>,
+    view: &GridView<'_>,
     selection: Option<Selection>,
     extent: Option<Selection>,
     pick: &RowPick,
-    formats: CellFormat,
     types: &[ColumnType],
 ) {
     let row = ui.input_mut(|input| {
@@ -945,21 +932,22 @@ fn copy_shortcut(
         if let Some(current) = selection {
             let text = picked_tsv(
                 rs,
-                order,
+                view.order,
                 &[current.row],
                 0..rs.columns().len(),
                 false,
-                formats,
+                view.formats,
             );
             ui.ctx().copy_text(text);
         }
     } else if copy {
-        if let Some(text) = picked_text(rs, order, pick, selection, extent, None, formats) {
+        if let Some(text) = picked_text(rs, view.order, pick, selection, extent, None, view.formats)
+        {
             ui.ctx().copy_text(text);
         } else if let Some(current) = selection {
-            let cell = rs.cell(source_row(order, current.row), current.col);
+            let cell = rs.cell(source_row(view.order, current.row), current.col);
             let text = unmarked(cell.unwrap_or_default());
-            let shown = formats.display(&text, column_type(types, current.col));
+            let shown = view.formats.display(&text, column_type(types, current.col));
             ui.ctx().copy_text(shown.into_owned());
         }
     }
@@ -982,6 +970,7 @@ fn take_copy(input: &mut egui::InputState) -> bool {
 mod tests {
     use super::*;
     use crate::model::export::{Format, export};
+    use crate::model::format::{DateFormat, NullDisplay, NumberFormat};
     use crate::model::result::ColumnMeta;
 
     fn table(columns: &[&str], cells: &[Option<&str>]) -> ResultSet {
@@ -2178,6 +2167,55 @@ mod tests {
         )
         .copied;
         assert_eq!(cell, "b1");
+    }
+
+    /// A `bigint` and a `date` of two rows, the second one's number NULL.
+    fn typed_two() -> ResultSet {
+        let rs = [("n", "bigint"), ("day", "date")]
+            .map(|(name, type_name)| ColumnMeta {
+                name: name.to_owned(),
+                type_name: type_name.to_owned(),
+            })
+            .to_vec();
+        let mut set = ResultSet::new(rs);
+        for cell in [
+            Some("1234567"),
+            Some("2026-11-16"),
+            None,
+            Some("2026-12-01"),
+        ] {
+            set.push_cell(|text| match cell {
+                Some(value) => {
+                    text.push_str(value);
+                    true
+                }
+                None => false,
+            })
+            .unwrap();
+        }
+        set
+    }
+
+    // the plain copy hands over what the grid shows, in the formats the user picked; a NULL is an
+    // empty field even while the grid draws `∅`, so a spreadsheet never gets the drawn symbol.
+    #[test]
+    fn the_plain_copy_of_a_selection_uses_the_formats_and_copies_null_as_an_empty_field() {
+        let ctx = egui::Context::default();
+        let rs = typed_two();
+        let view = GridView {
+            formats: CellFormat {
+                numbers: NumberFormat::Dot,
+                dates: DateFormat::DayMonthYear,
+                null: NullDisplay::Symbol,
+            },
+            ..GridView::default()
+        };
+        click_number(&ctx, &rs, &view, "1", egui::Modifiers::NONE);
+        click_number(&ctx, &rs, &view, "2", egui::Modifiers::SHIFT);
+        assert_eq!(
+            copy_now(&ctx, &rs, &view),
+            "n\tday\n1.234.567\t16/11/2026\n\t01/12/2026"
+        );
     }
 
     // a focused text edit owns Ctrl+C: a grid that also answers overwrites what the edit copied

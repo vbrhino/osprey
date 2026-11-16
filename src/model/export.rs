@@ -266,7 +266,7 @@ fn write_tsv(
     }
     out.write_all(b"\n")?;
     for row in rows {
-        for col in 0..rs.columns().len() {
+        for (col, ty) in types.iter().enumerate() {
             if col > 0 {
                 out.write_all(b"\t")?;
             }
@@ -275,7 +275,7 @@ fn write_tsv(
                     // the guard reads the canonical text: a grouped number is still a number
                     let guard = options.formula_guard && needs_guard(rs, col, value);
                     tsv_field(
-                        &formats.display(value, types[col]),
+                        &formats.display(value, *ty),
                         if guard { "'" } else { "" },
                         out,
                     )?;
