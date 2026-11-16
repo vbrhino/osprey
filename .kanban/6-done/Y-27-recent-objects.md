@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [Y-26]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -29,11 +29,11 @@ As a user who works in the same handful of tables every day, I want a `Recent` b
 
 ## Acceptance criteria
 
-- [ ] store test: touching `dbo.Contract` twice keeps one row with count 2 and the later time; the list is newest first, capped at the limit asked; another server sees none
-- [ ] store test: migration 9 on a v8 file keeps its rows; `user_version` 9
-- [ ] app test: opening a table tab, a New query on a table and a palette Enter on a table each touch it once
-- [ ] kittest: `Recent` shows above `★ Favorites` with the newest first and its age; clicking one opens its rows like a tree click; no `Recent` row when the list is empty
-- [ ] a store write that fails does not stop the table from opening (said where favourites say theirs)
+- [x] store test: touching `dbo.Contract` twice keeps one row with count 2 and the later time; the list is newest first, capped at the limit asked; another server sees none
+- [x] store test: migration 9 on a v8 file keeps its rows; `user_version` 9
+- [x] app test: opening a table tab, a New query on a table and a palette Enter on a table each touch it once
+- [x] kittest: `Recent` shows above `★ Favorites` with the newest first and its age; clicking one opens its rows like a tree click; no `Recent` row when the list is empty
+- [x] a store write that fails does not stop the table from opening (said where favourites say theirs)
 
 ## Artifacts
 
@@ -49,3 +49,4 @@ As a user who works in the same handful of tables every day, I want a `Recent` b
 - 2026-11-16 `3-review-plan` — accept.
 - 2026-11-16 18:33 kanban-flow: implement on local
 - 2026-11-16 18:56 kanban-flow: facets accept after 3 round(s) on local; merged; functional review: overseer
+- 2026-11-16 19:51 overseer: functional accept — functional accept: migration 9 recent_objects, touch once per open (tree, New query, palette), Recent above Favorites newest first with age, none when empty, refused write still opens and says so. → 6-done
