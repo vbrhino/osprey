@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: []
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -30,12 +30,12 @@ As a user whose SQL Server access is granted to my domain account (IntelliJ: "Wi
 
 ## Acceptance criteria
 
-- [ ] store test: a SQL Server profile saved with `Auth::Windows` reopens with `Auth::Windows`; existing rows still read `password`
-- [ ] test: `ConnConfig` with `auth = Windows`, user `ACME\\ada` builds a tiberius config whose auth equals `AuthMethod::windows("ACME\\ada", pw)`; with `Password` it equals `AuthMethod::sql_server(user, pw)`
-- [ ] kittest: the SQL Server form offers `SQL Server login` / `Windows (NTLM)`; picking Windows shows the `DOMAIN\user` hint and saves `Auth::Windows`; Redis and Elasticsearch forms do not offer it
-- [ ] test: export then import of a Windows profile keeps `Auth::Windows`
-- [ ] live (`tests/live.rs`, ignored, local SQL Server 127.0.0.1:14330): a Windows profile `OSPREY\nobody` sends an NTLM login and gets `ConnectFailed` carrying the server's login error (the container has no domain), within the connect timeout, with exactly one login attempt
-- [ ] a failed Windows login is never retried by the app on its own (no reconnect loop, no second attempt from the health widget or the test-connection button without a click)
+- [x] store test: a SQL Server profile saved with `Auth::Windows` reopens with `Auth::Windows`; existing rows still read `password`
+- [x] test: `ConnConfig` with `auth = Windows`, user `ACME\\ada` builds a tiberius config whose auth equals `AuthMethod::windows("ACME\\ada", pw)`; with `Password` it equals `AuthMethod::sql_server(user, pw)`
+- [x] kittest: the SQL Server form offers `SQL Server login` / `Windows (NTLM)`; picking Windows shows the `DOMAIN\user` hint and saves `Auth::Windows`; Redis and Elasticsearch forms do not offer it
+- [x] test: export then import of a Windows profile keeps `Auth::Windows`
+- [x] live (`tests/live.rs`, ignored, local SQL Server 127.0.0.1:14330): a Windows profile `OSPREY\nobody` sends an NTLM login and gets `ConnectFailed` carrying the server's login error (the container has no domain), within the connect timeout, with exactly one login attempt
+- [x] a failed Windows login is never retried by the app on its own (no reconnect loop, no second attempt from the health widget or the test-connection button without a click)
 
 ## Artifacts
 
@@ -51,3 +51,4 @@ As a user whose SQL Server access is granted to my domain account (IntelliJ: "Wi
 - 2026-11-16 `3-review-plan` — accept.
 - 2026-11-16 15:56 kanban-flow: implement on local
 - 2026-11-16 16:17 kanban-flow: facets accept after 2 round(s) on local; merged; functional review: overseer
+- 2026-11-16 16:18 overseer: functional accept — functional accept: Auth::Windows (SQL Server only) → AuthMethod::windows via sspi 0.23 in vendored tiberius; form choice SQL Server login / Windows (NTLM) with DOMAIN\user hint; export/import keeps it; live NTLM attempt against local SQL refused once (overseer re-ran: green); no automatic re-login. → 6-done
