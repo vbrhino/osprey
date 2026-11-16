@@ -187,10 +187,12 @@ fn app_on_workers(store: Option<Store>, store_error: Option<String>) -> (App, Wo
     }
     let workers = Workers::default();
     let app = App::with_worker(
-        queued_spawner(&workers),
-        dead_kv_spawner(),
-        dead_es_spawner(),
-        dead_pulsar_spawner(),
+        App::spawners(
+            queued_spawner(&workers),
+            dead_kv_spawner(),
+            dead_es_spawner(),
+            dead_pulsar_spawner(),
+        ),
         ai_without_a_thread(),
         store,
         store_error,
@@ -286,10 +288,12 @@ fn app_on_es_workers() -> (App, EsWorkers) {
         }
     });
     let app = App::with_worker(
-        dead_spawner(),
-        dead_kv_spawner(),
-        spawn_es,
-        dead_pulsar_spawner(),
+        App::spawners(
+            dead_spawner(),
+            dead_kv_spawner(),
+            spawn_es,
+            dead_pulsar_spawner(),
+        ),
         ai_without_a_thread(),
         Some(store),
         None,
@@ -342,10 +346,12 @@ fn app_on_kv_worker_store(store: Option<Store>, store_error: Option<String>) -> 
     }
     let workers = KvWorkers::default();
     let app = App::with_worker(
-        dead_spawner(),
-        queued_kv_spawner(&workers),
-        dead_es_spawner(),
-        dead_pulsar_spawner(),
+        App::spawners(
+            dead_spawner(),
+            queued_kv_spawner(&workers),
+            dead_es_spawner(),
+            dead_pulsar_spawner(),
+        ),
         ai_without_a_thread(),
         store,
         store_error,

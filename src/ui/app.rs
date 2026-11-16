@@ -360,6 +360,18 @@ pub struct App {
     transfer: transfer::Transfer,
 }
 
+/// The thread spawners an app opens its connections on, one per engine.
+struct Spawners {
+    /// Spawns the SQL Server thread of a SQL Server connection.
+    worker: Box<dyn FnMut() -> WorkerHandle>,
+    /// Spawns the Redis thread of a Redis connection.
+    kv: Box<dyn FnMut() -> KvHandle>,
+    /// Spawns the Elasticsearch thread of an Elasticsearch connection.
+    es: Box<dyn FnMut() -> EsHandle>,
+    /// Spawns the Pulsar thread of a Pulsar connection.
+    pulsar: Box<dyn FnMut() -> PulsarHandle>,
+}
+
 impl App {
     /// Starts a DB thread for every connection the app opens, each asking the window for a repaint
     /// whenever it sends an event, and opens the store the profiles and history live in.
@@ -386,15 +398,32 @@ impl App {
         keychain: Keychain,
     ) -> Self {
         Self::with_worker(
-            spawn_worker,
-            spawn_kv,
-            spawn_es,
-            spawn_pulsar,
+            Spawners {
+                worker: spawn_worker,
+                kv: spawn_kv,
+                es: spawn_es,
+                pulsar: spawn_pulsar,
+            },
             ai,
             store,
             None,
             keychain,
         )
+    }
+
+    /// The four thread spawners an app opens its connections on, one per engine.
+    fn spawners(
+        worker: Box<dyn FnMut() -> WorkerHandle>,
+        kv: Box<dyn FnMut() -> KvHandle>,
+        es: Box<dyn FnMut() -> EsHandle>,
+        pulsar: Box<dyn FnMut() -> PulsarHandle>,
+    ) -> Spawners {
+        Spawners {
+            worker,
+            kv,
+            es,
+            pulsar,
+        }
     }
 
     /// Installs the theme and starts the AI thread; every connection the app opens later gets its
@@ -413,30 +442,32 @@ impl App {
         let pulsar_ctx = ctx.clone();
         let ai_ctx = ctx.clone();
         let mut app = Self::with_worker(
-            Box::new(move || {
-                worker::spawn({
-                    let ctx = worker_ctx.clone();
-                    move || ctx.request_repaint()
-                })
-            }),
-            Box::new(move || {
-                crate::kv::worker::spawn({
-                    let ctx = kv_ctx.clone();
-                    move || ctx.request_repaint()
-                })
-            }),
-            Box::new(move || {
-                crate::es::worker::spawn({
-                    let ctx = es_ctx.clone();
-                    move || ctx.request_repaint()
-                })
-            }),
-            Box::new(move || {
-                crate::pulsar::worker::spawn({
-                    let ctx = pulsar_ctx.clone();
-                    move || ctx.request_repaint()
-                })
-            }),
+            Self::spawners(
+                Box::new(move || {
+                    worker::spawn({
+                        let ctx = worker_ctx.clone();
+                        move || ctx.request_repaint()
+                    })
+                }),
+                Box::new(move || {
+                    crate::kv::worker::spawn({
+                        let ctx = kv_ctx.clone();
+                        move || ctx.request_repaint()
+                    })
+                }),
+                Box::new(move || {
+                    crate::es::worker::spawn({
+                        let ctx = es_ctx.clone();
+                        move || ctx.request_repaint()
+                    })
+                }),
+                Box::new(move || {
+                    crate::pulsar::worker::spawn({
+                        let ctx = pulsar_ctx.clone();
+                        move || ctx.request_repaint()
+                    })
+                }),
+            ),
             runner::spawn(move || ai_ctx.request_repaint()),
             store,
             store_error,
@@ -453,10 +484,7 @@ impl App {
     /// connection it opens on a thread of its own for its profile's engine. Its tabs and providers
     /// are the ones the store saved, and so are the connections it starts out with.
     fn with_worker(
-        spawn_worker: Box<dyn FnMut() -> WorkerHandle>,
-        spawn_kv: Box<dyn FnMut() -> KvHandle>,
-        spawn_es: Box<dyn FnMut() -> EsHandle>,
-        spawn_pulsar: Box<dyn FnMut() -> PulsarHandle>,
+        spawners: Spawners,
         ai: AiHandle,
         store: Option<Store>,
         store_error: Option<String>,
@@ -504,10 +532,10 @@ impl App {
         let results_of = tabs.active().id;
         let mut app = Self {
             links: Vec::new(),
-            spawn_worker,
-            spawn_kv,
-            spawn_es,
-            spawn_pulsar,
+            spawn_worker: spawners.worker,
+            spawn_kv: spawners.kv,
+            spawn_es: spawners.es,
+            spawn_pulsar: spawners.pulsar,
             ai,
             tabs,
             store,

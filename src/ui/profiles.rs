@@ -119,9 +119,10 @@ enum Test {
 /// What the profile form answered.
 #[derive(Clone, PartialEq)]
 pub enum FormAction {
-    /// Write this profile, and its password only when the form typed a new one.
+    /// Write this profile, and its password only when the form typed a new one. The profile is
+    /// boxed: it is the only variant carrying one, and it carries the whole connection's settings.
     Save {
-        profile: Profile,
+        profile: Box<Profile>,
         password: Option<String>,
     },
     /// Leave the profile as it is and close the form.
@@ -498,7 +499,10 @@ impl ProfileForm {
                 match self.prepared(true) {
                     Ok((profile, password)) => {
                         self.error = None;
-                        answer = Some(FormAction::Save { profile, password });
+                        answer = Some(FormAction::Save {
+                            profile: Box::new(profile),
+                            password,
+                        });
                     }
                     Err(error) => self.error = Some(error),
                 }
@@ -1339,7 +1343,7 @@ mod tests {
         let debug = format!(
             "{:?}",
             FormAction::Save {
-                profile: profile("", "example", Environment::Acceptance),
+                profile: Box::new(profile("", "example", Environment::Acceptance)),
                 password: Some("secret".into()),
             }
         );
@@ -1365,7 +1369,7 @@ mod tests {
         assert_eq!(
             press(&mut form, &ctx, "Save"),
             Some(FormAction::Save {
-                profile: stored.clone(),
+                profile: Box::new(stored.clone()),
                 password: None,
             })
         );
@@ -1395,10 +1399,10 @@ mod tests {
         assert_eq!(
             press(&mut form, &ctx, "Save"),
             Some(FormAction::Save {
-                profile: Profile {
+                profile: Box::new(Profile {
                     ai_local_only: true,
                     ..stored
-                },
+                }),
                 password: None,
             })
         );
@@ -1685,10 +1689,10 @@ mod tests {
         assert_eq!(
             press(&mut form, &ctx, "Save"),
             Some(FormAction::Save {
-                profile: Profile {
+                profile: Box::new(Profile {
                     color: Some([0x12, 0x34, 0x56]),
                     ..stored
-                },
+                }),
                 password: None,
             })
         );
@@ -2099,17 +2103,17 @@ mod tests {
     // without them connects unauthenticated and shows an empty broker.
     #[test]
     fn a_service_account_without_issuer_or_client_id_is_not_saved() {
-        let (mut form, ctx) = open(broker(1));
+        let (mut form, _) = open(broker(1));
         form.issuer_url.clear();
-        let error = form.prepared(true).err().expect("no issuer");
+        let error = form.prepared(true).expect_err("no issuer");
         assert!(error.contains("issuer"), "{error}");
 
-        let (mut form, ctx) = open(broker(2));
+        let (mut form, _) = open(broker(2));
         form.profile.cfg.user.clear();
-        let error = form.prepared(true).err().expect("no client id");
+        let error = form.prepared(true).expect_err("no client id");
         assert!(error.contains("client id"), "{error}");
 
-        let (mut form, ctx) = open(broker(3));
+        let (mut form, _) = open(broker(3));
         form.profile.cfg.auth = Auth::None;
         assert!(form.prepared(true).is_ok(), "no service account, no issuer");
     }

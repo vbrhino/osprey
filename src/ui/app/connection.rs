@@ -192,7 +192,7 @@ impl App {
                     return false;
                 }
                 Lookup::Locked => {
-                    self.ask_unlock(AfterUnlock::Connect(profile));
+                    self.ask_unlock(AfterUnlock::Connect(Box::new(profile)));
                     return false;
                 }
             },
@@ -636,7 +636,7 @@ impl App {
         match action {
             Some(FormAction::Save { profile, password }) => {
                 self.profile_form = None;
-                self.save(profile, password);
+                self.save(*profile, password);
             }
             Some(FormAction::Cancel) => self.profile_form = None,
             None => {}

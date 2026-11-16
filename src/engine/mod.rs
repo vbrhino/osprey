@@ -327,6 +327,26 @@ mod tests {
         );
     }
 
+    // Every request of a Pulsar script is classified too: a gate that stopped at the first line lets
+    // the delete after a tenant list through unasked.
+    #[test]
+    fn a_pulsar_script_is_classified_request_by_request() {
+        assert!(
+            Kind::Pulsar
+                .check_read_only("GET /admin/v2/tenants\nGET /admin/v2/namespaces/public")
+                .is_ok()
+        );
+        assert!(
+            Kind::Pulsar
+                .check_read_only("GET /admin/v2/tenants\nDELETE /admin/v2/persistent/a/b/c")
+                .is_err()
+        );
+        assert!(
+            Kind::Pulsar.check_read_only("tenants").is_err(),
+            "text that is no request is no read"
+        );
+    }
+
     // Text the console cannot parse is a request the gate cannot read: passed as a read, it reaches
     // the worker unclassified on a read-only connection.
     #[test]

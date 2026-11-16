@@ -95,8 +95,11 @@ mod tests {
 
     use super::*;
 
+    /// One set as the grid would read it: its column names and its rows of cells.
+    type Cells = (Vec<String>, Vec<Vec<Option<String>>>);
+
     /// The cells of every set, as the grid would read them.
-    fn cells(sets: &[ResultSet]) -> Vec<(Vec<String>, Vec<Vec<Option<String>>>)> {
+    fn cells(sets: &[ResultSet]) -> Vec<Cells> {
         sets.iter()
             .map(|set| {
                 (

@@ -97,8 +97,8 @@ impl Secrets {
 
 /// What waits for the vault to be unlocked.
 pub(super) enum AfterUnlock {
-    /// Connect this profile.
-    Connect(Profile),
+    /// Connect this profile; boxed, the only variant carrying one.
+    Connect(Box<Profile>),
     /// Store this password for this profile.
     Save(i64, Zeroizing<String>),
     /// Move every password out of the vault to this store.
@@ -452,7 +452,7 @@ impl App {
         };
         let done = match then {
             AfterUnlock::Connect(profile) => {
-                self.connect(profile);
+                self.connect(*profile);
                 Ok(())
             }
             AfterUnlock::Save(id, password) => self.write_password(id, password.to_string()),
