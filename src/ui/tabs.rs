@@ -698,10 +698,9 @@ fn row(ui: &mut egui::Ui, name: &str, add: impl FnOnce(&mut egui::Ui)) {
 /// panel, and naming that environment and the profile the tab runs on.
 fn band(ui: &mut egui::Ui, environment: Environment, profile: &str) {
     let color = environment_color(environment);
-    let text_color = theme::fill_text_color(color);
-    let height = ui.text_style_height(&egui::TextStyle::Small) + 2.0 * BAND_PADDING;
+    let line = ui.text_style_height(&egui::TextStyle::Small);
     let (rect, _) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), height),
+        egui::vec2(ui.available_width(), line + 2.0 * BAND_PADDING),
         egui::Sense::hover(),
     );
     ui.painter().rect_filled(rect, 0.0, color);
@@ -711,17 +710,10 @@ fn band(ui: &mut egui::Ui, environment: Environment, profile: &str) {
     ))
     .small()
     .strong()
-    .color(text_color);
+    .color(theme::fill_text_color(color));
     let text = egui::Rect::from_min_size(
-        rect.left_center()
-            + egui::vec2(
-                BAND_INSET,
-                -0.5 * ui.text_style_height(&egui::TextStyle::Small),
-            ),
-        egui::vec2(
-            (rect.width() - 2.0 * BAND_INSET).max(0.0),
-            ui.text_style_height(&egui::TextStyle::Small),
-        ),
+        rect.left_center() + egui::vec2(BAND_INSET, -0.5 * line),
+        egui::vec2((rect.width() - 2.0 * BAND_INSET).max(0.0), line),
     );
     ui.put(text, egui::Label::new(label).selectable(false));
 }

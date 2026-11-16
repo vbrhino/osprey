@@ -1426,8 +1426,17 @@ fn the_bar_names_the_environment_of_the_profile_its_tab_runs_on() {
     })
     .into_iter()
     .filter(|rect| rect.fill == environment_color(Environment::Production))
-    .count();
-    assert_eq!(bands, 1, "one band in the colour of the shown environment");
+    .collect::<Vec<_>>();
+    assert_eq!(
+        bands.len(),
+        1,
+        "one band in the colour of the shown environment"
+    );
+    assert!(
+        bands[0].rect.width() > 400.0,
+        "the band spans the editor panel: {:?}",
+        bands[0].rect
+    );
 }
 
 // Cmd+W (Ctrl+W elsewhere) closes the tab on screen, as the tab's own X does.
