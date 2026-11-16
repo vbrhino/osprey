@@ -1,16 +1,8 @@
----
-id: Y-24
-title: One object list per database, filter across all schemas
-type: build
-complexity: hard
-depends_on: [Y-23]
-reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
----
+# Review brief Y-24 — facet: architecture
 
+You review ONE facet of card Y-24. You do not fix anything; you do not commit.
+
+## The card
 ## Story
 
 As a user of a database with many schemas and thousands of tables, I want the tree to load all objects of a database at once and the filter to search all its schemas, so that I find a table without opening its branch first.
@@ -39,16 +31,19 @@ As a user of a database with many schemas and thousands of tables, I want the tr
 - [ ] Y-21 still holds: favourite schemas first, `Other schemas (n)`, `Hidden (n)`; a hit in a hidden schema shows under `Hidden (n)`
 - [ ] query text: one statement, metadata views only (`sys.objects`, `sys.schemas`, `sys.partitions` with `index_id < 2`), no `dm_` view, no `COUNT(*)` on a user table
 
-## Artifacts
 
-- brief (= plan): `.kanban/briefs/Y-24.md`
-- design: `.kanban/architecture.md` (section "Object tree views")
-- renders: https://claude.ai/artifact/4yBTFVL3HsyTzoZ9pgxFoX
-- reports: `.kanban/reports/Y-24-*.md`
+## What to judge (only this facet)
 
-## Log
+Judge only this card's commits: `git diff build...HEAD`. The card fills the file(s) `architecture.md`
+assigns to it and implements the exact public signatures listed there; nothing else changes (no other
+module, no `Cargo.toml`, no `lib.rs`/`mod.rs` beyond what the card names). Threading rules hold: the UI
+never blocks, the DB thread owns the client, channels are `std::sync::mpsc`. Over-engineering (extra
+abstractions, traits, generics nobody needs) is a finding as much as a gap.
 
-- 2026-11-16 `1-requirement` — owner 2026-11-16 after the tree review (3 reviewers, renders at claude.ai/artifact/4yBTFVL3HsyTzoZ9pgxFoX): "A en B beide bouwen, via personalisatie selecteerbaar: A = grouped view, B = filtered view; right click op een tabel -> 'View options -> ...', geldt voor de hele app. E1, E2 (als geen extra load op de database), E3."
-- 2026-11-16 `2-plan` — brief written by the overseer (plan = brief).
-- 2026-11-16 `3-review-plan` — accept.
-- 2026-11-16 16:17 kanban-flow: implement on local
+## How
+- The change is on this branch: `git log --oneline -5`, `git diff main...HEAD`.
+- You may run `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test -q`.
+
+## Report
+Findings as a short list: file:line — problem — why it matters. Only actionable findings; no praise.
+Then one line exactly: `VERDICT: accept` or `VERDICT: rework` (rework only for real defects in this facet, not taste).
