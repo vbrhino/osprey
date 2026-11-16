@@ -16,6 +16,7 @@ use crate::ui::editor::EditorAction;
 use crate::ui::explorer::ExplorerAction;
 use crate::ui::history::HistoryAction;
 use crate::ui::profiles::profile_color;
+use crate::ui::tabs::TabOwner;
 
 use super::{byte_at, cached_objects, editor_caret, named};
 
@@ -333,7 +334,13 @@ impl App {
                 profiles
                     .iter()
                     .find(|profile| profile.id == Some(profile_id))
-                    .map(profile_color)
+                    .map(|profile| TabOwner {
+                        folder: profile.folder.clone(),
+                        environment: profile.environment,
+                        color: profile_color(profile),
+                        kind: profile.kind,
+                        name: profile.name.clone(),
+                    })
             })
         });
         self.sync_active_tab();

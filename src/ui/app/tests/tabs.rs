@@ -1403,6 +1403,42 @@ fn a_tab_in_the_strip_carries_the_colour_of_its_profile() {
     );
 }
 
+// the rows and the band are built from the profile a tab is bound to: a band taken from the
+// connection on screen, or from nothing, tells the user they work on another environment.
+#[test]
+fn the_bar_names_the_environment_of_the_profile_its_tab_runs_on() {
+    let (mut app, workers) = app_on_test_workers();
+    connect(
+        &mut app,
+        &workers,
+        stored_profile(Environment::Production, false),
+        "shop",
+    );
+
+    let drawn = texts(|ui| {
+        app.show_editor(ui);
+    });
+    assert!(names(&drawn, "PRODUCTION · seed"), "{drawn:?}");
+    assert!(names(&drawn, "prod"), "{drawn:?}");
+
+    let bands = rects(|ui| {
+        app.show_editor(ui);
+    })
+    .into_iter()
+    .filter(|rect| rect.fill == environment_color(Environment::Production))
+    .collect::<Vec<_>>();
+    assert_eq!(
+        bands.len(),
+        1,
+        "one band in the colour of the shown environment"
+    );
+    assert!(
+        bands[0].rect.width() > 400.0,
+        "the band spans the editor panel: {:?}",
+        bands[0].rect
+    );
+}
+
 // Cmd+W (Ctrl+W elsewhere) closes the tab on screen, as the tab's own X does.
 #[test]
 fn command_w_closes_the_tab_on_screen() {

@@ -405,16 +405,49 @@ impl Uat {
             .unwrap_or_default()
     }
 
+    /// The row of the connection bar: the row of its `Disconnect` button.
+    fn bar_row(&self) -> Option<f64> {
+        self.harness
+            .query_by_label("Disconnect")
+            .and_then(|node| node.accesskit_node().bounding_box())
+            .map(|bar| (bar.y0 + bar.y1) / 2.0)
+    }
+
+    /// Clicks the pill of `environment` in the tab bar: the connection bar and every profile row of
+    /// the tree carry a pill of the same name, and the tab bar's is the first one under the bar.
+    pub fn click_tab_pill(&mut self, environment: &str) {
+        let wanted = format!("environment {environment}");
+        let deadline = Instant::now() + FIND;
+        loop {
+            let bar = self.bar_row();
+            let pill = bar.and_then(|row| {
+                self.harness
+                    .query_all_by_label(&wanted)
+                    .filter(|node| f64::from(node.rect().center().y) > row)
+                    .min_by(|left, right| {
+                        left.rect().center().y.total_cmp(&right.rect().center().y)
+                    })
+            });
+            if let Some(node) = pill {
+                node.click();
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{}: no `{wanted}` pill in the tab bar within {FIND:?}",
+                self.scenario
+            );
+            self.harness.step();
+            std::thread::sleep(TICK);
+        }
+        self.harness.run_steps(2);
+    }
+
     /// The labels and values of the connection bar: everything drawn on the row of its `Disconnect`
     /// button. Two connections can be open at once, so only the bar says which one the tab on
     /// screen runs in.
     pub fn bar_texts(&self) -> Vec<String> {
-        let Some(row) = self
-            .harness
-            .query_by_label("Disconnect")
-            .and_then(|node| node.accesskit_node().bounding_box())
-            .map(|bar| (bar.y0 + bar.y1) / 2.0)
-        else {
+        let Some(row) = self.bar_row() else {
             return Vec::new();
         };
         self.harness

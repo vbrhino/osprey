@@ -310,12 +310,7 @@ fn colour_dot(ui: &mut egui::Ui, color: egui::Color32) {
 
 /// The glyph a profile row carries for the kind of datasource it points at, named after the kind.
 fn kind_glyph(ui: &mut egui::Ui, kind: Kind) {
-    let glyph = match kind {
-        Kind::Mssql => icons::FILE_SQL,
-        Kind::Redis => icons::STACK,
-        Kind::Elastic => icons::BINOCULARS,
-    };
-    theme::icon_label(ui, glyph, kind.display());
+    theme::icon_label(ui, icons::kind_icon(kind), kind.display());
 }
 
 /// The profile a connection was made from, None for a connection the store has no profile for.

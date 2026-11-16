@@ -42,6 +42,8 @@ const LIGHT_TEXT: Color32 = Color32::from_rgb(0xf2, 0xf4, 0xf8);
 const RADIUS: u8 = 6;
 /// How much of the pill's colour its fill carries: about a third.
 const PILL_ALPHA: u8 = 89;
+/// How much of its colour the selected pill carries: filled, so it stands out from the rest.
+const PILL_SELECTED_ALPHA: u8 = 200;
 /// The accent behind selected text, where the text has to stay readable.
 const SELECTION_ALPHA: u8 = 115;
 /// How much of the accent a matching bracket carries.
@@ -178,7 +180,17 @@ pub fn icon_label(ui: &mut Ui, icon: &str, name: &str) -> Response {
 
 /// A rounded label with a fill tinted from `color` and text readable on it.
 pub fn pill(ui: &mut Ui, text: &str, color: Color32) -> Response {
-    let text_color = pill_text_color(ui, color);
+    pill_filled(ui, text, color, PILL_ALPHA)
+}
+
+/// The selected one of a row of pills: the same rounded label, filled stronger.
+pub fn pill_selected(ui: &mut Ui, text: &str, color: Color32) -> Response {
+    pill_filled(ui, text, color, PILL_SELECTED_ALPHA)
+}
+
+/// A rounded label carrying `color` in its fill at `alpha`, with text readable on that fill.
+fn pill_filled(ui: &mut Ui, text: &str, color: Color32, alpha: u8) -> Response {
+    let text_color = pill_text_color(ui, color, alpha);
     let galley = ui.painter().layout_job(LayoutJob::simple(
         text.to_owned(),
         TextStyle::Small.resolve(ui.style()),
@@ -191,7 +203,7 @@ pub fn pill(ui: &mut Ui, text: &str, color: Color32) -> Response {
     ui.painter().rect(
         rect,
         radius,
-        Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), PILL_ALPHA),
+        Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha),
         Stroke::new(1.0, color),
         StrokeKind::Inside,
     );
@@ -203,11 +215,20 @@ pub fn pill(ui: &mut Ui, text: &str, color: Color32) -> Response {
     response
 }
 
-/// The text colour that survives the tint: light on a dark pill, dark on a light one.
-fn pill_text_color(ui: &Ui, color: Color32) -> Color32 {
-    let tint = PILL_ALPHA as f32 / 255.0;
+/// The text colour that survives the fill: light on a dark pill, dark on a light one.
+fn pill_text_color(ui: &Ui, color: Color32, alpha: u8) -> Color32 {
+    let tint = alpha as f32 / 255.0;
     let over_panel = tint * luminance(color) + (1.0 - tint) * luminance(ui.visuals().panel_fill);
     if over_panel < 0.5 {
+        LIGHT_TEXT
+    } else {
+        DARK_TEXT
+    }
+}
+
+/// The text colour readable straight on a surface filled with `color`.
+pub fn fill_text_color(color: Color32) -> Color32 {
+    if luminance(color) < 0.5 {
         LIGHT_TEXT
     } else {
         DARK_TEXT
@@ -253,8 +274,9 @@ mod tests {
         output
     }
 
-    /// The shapes of the frame that draws `pill(ui, text, color)` on a `panel` of this colour.
-    fn pill_frame(panel: Color32, text: &str, color: Color32) -> egui::FullOutput {
+    /// The shapes of the frame that draws the pill of `text` in `color` on a `panel` of this colour;
+    /// `selected` draws the pill of the environment the user works in.
+    fn pill_frame(panel: Color32, text: &str, color: Color32, selected: bool) -> egui::FullOutput {
         let ctx = egui::Context::default();
         install(&ctx);
         ctx.style_mut_of(egui::Theme::Dark, |style| {
@@ -264,7 +286,11 @@ mod tests {
         for t in [1.0, 2.0] {
             output = drop_frame(ctx.run_pass(screen(t), |ctx| {
                 egui::Window::new("under test").show(ctx, |ui| {
-                    pill(ui, text, color);
+                    if selected {
+                        pill_selected(ui, text, color);
+                    } else {
+                        pill(ui, text, color);
+                    }
                 });
             }));
         }
@@ -451,7 +477,7 @@ mod tests {
     #[test]
     fn pill_tints_a_full_round_frame_and_keeps_the_text_light() {
         let red = Color32::from_rgb(210, 0, 0);
-        let output = pill_frame(Color32::from_rgb(0x1e, 0x20, 0x26), "prod", red);
+        let output = pill_frame(Color32::from_rgb(0x1e, 0x20, 0x26), "prod", red, false);
         let frame = output
             .shapes
             .iter()
@@ -482,9 +508,31 @@ mod tests {
     #[test]
     fn pill_text_goes_dark_when_the_pill_reads_light() {
         let yellow = Color32::from_rgb(230, 210, 0);
-        let output = pill_frame(Color32::from_rgb(0xf2, 0xf2, 0xf2), "tst", yellow);
+        let output = pill_frame(Color32::from_rgb(0xf2, 0xf2, 0xf2), "tst", yellow, false);
         let text = drawn_text(&output, "tst");
         assert!(luminance(text) < 0.5, "{text:?}");
+    }
+
+    // A selected pill tinted like every other pill names no environment the user works in, and one
+    // whose text no longer survives its stronger fill loses the label it carries.
+    #[test]
+    fn the_selected_pill_is_filled_stronger_and_keeps_its_text_readable() {
+        let red = Color32::from_rgb(210, 0, 0);
+        let output = pill_frame(Color32::from_rgb(0x1e, 0x20, 0x26), "prod", red, true);
+        let frame = output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) if rect.stroke.color == red => Some(rect.clone()),
+                _ => None,
+            })
+            .expect("the pill's frame");
+        assert_eq!(
+            frame.fill,
+            Color32::from_rgba_unmultiplied(red.r(), red.g(), red.b(), PILL_SELECTED_ALPHA)
+        );
+        let text = drawn_text(&output, "prod");
+        assert!(luminance(text) > 0.5, "{text:?}");
     }
 
     /// The text `output` draws.
