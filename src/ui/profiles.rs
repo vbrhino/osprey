@@ -129,10 +129,14 @@ pub struct ProfileForm {
 }
 
 impl ProfileForm {
-    /// A form on `profile`, without a typed password and without an error.
-    pub fn new(profile: Profile) -> Self {
+    /// A form on `profile`, without a typed password and without an error. A SQL Server profile
+    /// always has a login, so one that arrives on None opens on the login the server knows itself.
+    pub fn new(mut profile: Profile) -> Self {
         let database = profile.cfg.database.clone().unwrap_or_default();
         let api_key = profile.id.is_some() && profile.cfg.user.is_empty();
+        if profile.kind == Kind::Mssql && profile.cfg.auth == Auth::None {
+            profile.cfg.auth = Auth::Password;
+        }
         Self {
             profile,
             password: String::new(),
@@ -1614,6 +1618,25 @@ mod tests {
         };
         assert_eq!(profile.cfg.auth, Auth::Windows);
         assert_eq!(profile.cfg.user, r"ACME\ada");
+    }
+
+    // A SQL Server profile has no login-less authentication: one that arrives on None, from an older
+    // file or another PC, would otherwise save a login with no user and no password.
+    #[test]
+    fn a_sql_server_profile_on_none_opens_on_a_password() {
+        let mut none = saved(1, "example");
+        none.cfg.auth = Auth::None;
+        let (mut form, ctx) = open(none);
+
+        let (_, shapes) = frame(&mut form, &ctx, []);
+        assert!(
+            texts(&shapes).contains(&"SQL Server login"),
+            "the choice reads SQL Server login"
+        );
+        let Some(FormAction::Save { profile, .. }) = press(&mut form, &ctx, "Save") else {
+            panic!("a SQL Server profile saves");
+        };
+        assert_eq!(profile.cfg.auth, Auth::Password);
     }
 
     // NTLM is a SQL Server login: offered for Redis or Elasticsearch it saves a profile whose
