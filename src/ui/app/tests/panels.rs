@@ -1202,3 +1202,138 @@ fn a_store_that_reads_no_starred_tables_still_shows_the_schema_marks() {
         "and the status line says one thing, not two: {drawn:?}"
     );
 }
+
+// the tree is where the user is looking when they want to write their own query: a tab that takes
+// the place of the one on screen loses what they typed there, and a tab bound to another connection
+// runs somewhere else than the row they picked.
+#[test]
+fn new_query_from_a_table_shows_a_fresh_tab_prefilled_for_it() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    connect_to(&mut app, "example.test", "sales");
+    app.tabs.active().editor.set_text("SELECT 1".to_owned());
+
+    app.apply_explorer_action(
+        APP_PROFILE,
+        ExplorerAction::NewQuery {
+            database: "sales".to_owned(),
+            schema: Some("dbo".to_owned()),
+            table: Some("orders".to_owned()),
+        },
+    );
+
+    let text = "SELECT TOP (1000) *\nFROM [dbo].[orders];\n";
+    assert_eq!(
+        app.tabs.ids().count(),
+        2,
+        "a tab of its own, not the one on screen"
+    );
+    let shown = app.tabs.active();
+    assert_eq!(shown.title, "orders", "named for its table");
+    assert_eq!(
+        shown.profile_id,
+        Some(APP_PROFILE),
+        "bound to the connection the tree hangs under"
+    );
+    assert_eq!(shown.editor.text, text);
+    assert_eq!(
+        shown.editor.revealing(),
+        Some(text.chars().count()),
+        "the cursor waits at the end of the prefill"
+    );
+    assert_eq!(
+        app.tabs.saved()[0].sql,
+        "SELECT 1",
+        "the tab shown before it keeps what the user typed"
+    );
+}
+
+// a query on a schema or a database has nothing to prefill, so its tab says where it runs: a tab
+// named for nothing, or prefilled with a table the row did not name, leaves the user guessing.
+#[test]
+fn new_query_from_a_schema_or_a_database_titles_its_tab_and_leaves_it_empty() {
+    for (schema, table, title) in [(Some("dbo"), None, "sales.dbo"), (None, None, "sales")] {
+        let (mut app, _sent, _events) = app_on_test_channels();
+        connect_to(&mut app, "example.test", "sales");
+
+        app.apply_explorer_action(
+            APP_PROFILE,
+            ExplorerAction::NewQuery {
+                database: "sales".to_owned(),
+                schema: schema.map(str::to_owned),
+                table: table.map(str::to_owned),
+            },
+        );
+
+        let shown = app.tabs.active();
+        assert_eq!(shown.title, title, "the tab of {schema:?} {table:?}");
+        assert!(
+            shown.editor.text.is_empty(),
+            "nothing to prefill: {:?}",
+            shown.editor.text
+        );
+    }
+}
+
+// the tree names the database of its row, the connection runs in one of its own: only a connection
+// on another database has to move, and asking one that is already there costs a round trip.
+#[test]
+fn new_query_moves_the_connection_only_when_it_runs_in_another_database() {
+    let (mut app, sent, _events) = app_on_test_channels();
+    connect_to(&mut app, "example.test", "master");
+
+    app.apply_explorer_action(
+        APP_PROFILE,
+        ExplorerAction::NewQuery {
+            database: "sales".to_owned(),
+            schema: None,
+            table: None,
+        },
+    );
+    let moved: Vec<String> = sent
+        .try_iter()
+        .filter_map(|command| match command {
+            Command::UseDatabase(database) => Some(database),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(moved, ["sales"], "a connection on master moves to sales");
+
+    connect_to(&mut app, "example.test", "sales");
+    app.apply_explorer_action(
+        APP_PROFILE,
+        ExplorerAction::NewQuery {
+            database: "sales".to_owned(),
+            schema: Some("dbo".to_owned()),
+            table: Some("orders".to_owned()),
+        },
+    );
+    assert!(
+        sent.try_iter()
+            .all(|command| !matches!(command, Command::UseDatabase(_))),
+        "a connection already running in sales is not asked to move"
+    );
+}
+
+// a read-only connection still gets its query tab: what the tab may run is decided when the query
+// runs, not when the tab opens.
+#[test]
+fn new_query_on_a_read_only_connection_opens_its_tab_too() {
+    let (mut app, sent, _events) = app_on_test_channels();
+    connect_as(&mut app, Environment::Test, true, "sales");
+
+    app.apply_explorer_action(
+        APP_PROFILE,
+        ExplorerAction::NewQuery {
+            database: "sales".to_owned(),
+            schema: Some("dbo".to_owned()),
+            table: Some("orders".to_owned()),
+        },
+    );
+
+    assert_eq!(
+        app.tabs.active().editor.text,
+        "SELECT TOP (1000) *\nFROM [dbo].[orders];\n",
+        "the tab opens and is prefilled as on a writable connection"
+    );
+    assert!(no_run_sent(&sent), "opening the tab runs nothing");
+}

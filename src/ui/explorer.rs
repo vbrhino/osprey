@@ -2297,6 +2297,22 @@ mod tests {
             .collect()
     }
 
+    /// The `NewQuery`s of a frame, by the parts they carry.
+    fn queries_asked(drawn: &Drawn) -> Vec<(&str, Option<&str>, Option<&str>)> {
+        drawn
+            .actions
+            .iter()
+            .filter_map(|action| match action {
+                ExplorerAction::NewQuery {
+                    database,
+                    schema,
+                    table,
+                } => Some((database.as_str(), schema.as_deref(), table.as_deref())),
+                _ => None,
+            })
+            .collect()
+    }
+
     // a schema the user hid has to be out of the way and still reachable: drawn among the others it
     // costs the same hunt as before, and a branch that will not open loses it for good.
     #[test]
@@ -2759,5 +2775,55 @@ mod tests {
             "and the row comes back under its own branch: {:?}",
             drawn.texts()
         );
+    }
+
+    // a query of one's own starts where the user is looking: an entry missing from one kind of row,
+    // or one that names the wrong database or schema, opens a tab that runs somewhere else.
+    #[test]
+    fn new_query_asks_for_the_database_schema_or_table_of_its_row() {
+        let favorites = BTreeMap::new();
+        for (row, next, asked) in [
+            ("Sales", "Use database", ("Sales", None, None)),
+            (
+                "dbo",
+                &format!("{} {FAVORITE_SCHEMA}", icons::STAR)[..],
+                ("Sales", Some("dbo"), None),
+            ),
+            (
+                "Orders",
+                "Select top 1000",
+                ("Sales", Some("dbo"), Some("Orders")),
+            ),
+        ] {
+            let ctx = ctx_without_animation();
+            let mut explorer = Explorer::new();
+            let drawn = tree_at(&ctx, &mut explorer, &favorites, "Tables");
+
+            frame(
+                &mut explorer,
+                &ctx,
+                &favorites,
+                right_click_at(drawn.center(row)),
+            );
+            let drawn = frame(&mut explorer, &ctx, &favorites, Vec::new());
+            assert!(
+                drawn.texts().contains(&NEW_QUERY),
+                "{row} offers {NEW_QUERY}: {:?}",
+                drawn.texts()
+            );
+            assert!(
+                drawn.rect(NEW_QUERY).top() < drawn.rect(next).top(),
+                "{NEW_QUERY} is the first entry of the {row} menu: {:?}",
+                drawn.texts()
+            );
+
+            let drawn = frame(
+                &mut explorer,
+                &ctx,
+                &favorites,
+                click_at(drawn.center(NEW_QUERY)),
+            );
+            assert_eq!(queries_asked(&drawn), [asked], "the {row} row");
+        }
     }
 }
