@@ -34,12 +34,14 @@ use osprey::model::result::{ColumnMeta, ResultSet};
 use osprey::store::db::Store;
 use osprey::store::profiles::{Auth, Environment, Kind, Profile};
 use osprey::store::secrets::SecretError;
+use osprey::store::settings::TreeView;
 use osprey::ui::app::{App, Keychain};
 use osprey::ui::editor::Editor;
-use osprey::ui::explorer::{Explorer, ExplorerAction, name_of};
+use osprey::ui::explorer::{Explorer, ExplorerAction, GROUPED_KINDS, KindChips, name_of};
 use osprey::ui::grid::{GridView, column_widths, show_grid};
 use osprey::ui::key_tree::{KeyTree, KeyTreeAction};
 use osprey::ui::theme;
+use osprey::ui::tree::TreeCtx;
 
 /// Rows of the wide grid.
 const WIDE_ROWS: usize = 100_000;
@@ -70,7 +72,6 @@ const WINDOW: [f32; 2] = [1280.0, 720.0];
 /// Database, schema and branch of the object tree.
 const DATABASE: &str = "Sales";
 const SCHEMA: &str = "dbo";
-const BRANCH: &str = "Tables";
 /// Text a big cell repeats.
 const FILLER: &str = "lorem ipsum dolor sit amet ";
 /// Connections that stream at once in `app_stream_5_links`.
@@ -183,10 +184,12 @@ struct KeyTreeState {
     actions: Vec<KeyTreeAction>,
 }
 
-/// What the object tree harness keeps between frames: the tree and what its last frames asked for.
+/// What the object tree harness keeps between frames: the tree, what its last frames asked for, and
+/// the kinds the app's grouped chip row lights.
 struct ExplorerState {
     explorer: Explorer,
     actions: Vec<ExplorerAction>,
+    kinds: KindChips,
 }
 
 /// Runs the selected scenarios, printing a JSON line per scenario to stdout and a table to stderr.
@@ -463,23 +466,26 @@ fn explorer(tables: usize, frames: usize) -> Result<Vec<Duration>, Box<dyn Error
         })
         .build_ui_state(
             |ui, state: &mut ExplorerState| {
-                let shown = state.explorer.show(
-                    ui,
-                    None,
-                    &BTreeMap::new(),
-                    &BTreeMap::new(),
-                    &BTreeMap::new(),
-                );
+                let mut tree = TreeCtx {
+                    current_db: None,
+                    favorites: &BTreeMap::new(),
+                    schema_marks: &BTreeMap::new(),
+                    confirm_writes: &BTreeMap::new(),
+                    view: TreeView::Grouped,
+                    kinds: &mut state.kinds,
+                };
+                let shown = state.explorer.show(ui, &mut tree);
                 state.actions.extend(shown);
             },
             ExplorerState {
                 explorer: Explorer::new(),
                 actions: Vec::new(),
+                kinds: GROUPED_KINDS,
             },
         );
     let table_items = objects("table", tables);
     settle(&mut harness, &table_items)?;
-    for header in [DATABASE, SCHEMA, BRANCH] {
+    for header in [DATABASE, SCHEMA] {
         click(&mut harness, header)?;
         settle(&mut harness, &table_items)?;
     }

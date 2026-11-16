@@ -1302,8 +1302,8 @@ fn view_menu(ui: &mut egui::Ui, frame: &mut Frame<'_>) {
 }
 
 /// The chip of one kind: its glyph in the colour of the kind, its label where the row spells it
-/// out, and how many of it this frame counts. A kind with nothing to show is drawn weak, so a lit
-/// chip the filter emptied still reads as a chip.
+/// out, and how many of it this frame counts. A kind with nothing to show is drawn weak through and
+/// through, so a lit chip the filter emptied still reads as a chip and says it holds nothing.
 fn chip(ui: &egui::Ui, kind: ObjectKind, label: Option<&str>, count: u32) -> egui::WidgetText {
     let (glyph, tone) = mark_kind(kind);
     let body = egui::TextStyle::Body.resolve(ui.style());
@@ -1313,13 +1313,16 @@ fn chip(ui: &egui::Ui, kind: ObjectKind, label: Option<&str>, count: u32) -> egu
         ..Default::default()
     };
     let visuals = ui.visuals();
-    let mut job = egui::text::LayoutJob::default();
-    job.append(glyph, 0.0, format(theme::tone_color(tone)));
-    let name = if count == 0 {
-        visuals.weak_text_color()
-    } else {
-        visuals.text_color()
+    let shown = |strong| {
+        if count == 0 {
+            visuals.weak_text_color()
+        } else {
+            strong
+        }
     };
+    let mut job = egui::text::LayoutJob::default();
+    job.append(glyph, 0.0, format(shown(theme::tone_color(tone))));
+    let name = shown(visuals.text_color());
     if let Some(label) = label {
         job.append(label, MARK_GAP, format(name));
     }
@@ -2191,6 +2194,126 @@ mod tests {
                     && text
                         .chars()
                         .all(|c| c.is_ascii_digit() || "kMB.".contains(c))
+            })
+            .collect()
+    }
+
+    /// The objects of `Sales` its contents answer brings back: two schemas, each holding a table and
+    /// a view, and `dbo` also holding a procedure and a function.
+    fn two_schemas() -> Vec<DbObject> {
+        vec![
+            object("dbo", "Orders", ObjectKind::Table, None),
+            object("dbo", "RecentOrders", ObjectKind::View, None),
+            object("dbo", "new_order", ObjectKind::Procedure, None),
+            object("dbo", "total", ObjectKind::Function, None),
+            object("hr", "Absence", ObjectKind::Table, None),
+            object("hr", "AbsenceDays", ObjectKind::View, None),
+        ]
+    }
+
+    /// Is `painted` a chip: its kind glyph and a count, and nothing else.
+    fn is_chip(painted: &Painted) -> bool {
+        painted
+            .parts
+            .first()
+            .is_some_and(|(part, _)| KINDS.iter().any(|(kind, _)| mark_kind(*kind).0 == part))
+            && painted.name.chars().all(|digit| digit.is_ascii_digit())
+            && !painted.name.is_empty()
+    }
+
+    /// The chips drawn on the row named `row`: the kind of each and the count it carries, in the
+    /// order the row draws them.
+    fn chips_of_row(drawn: &Drawn, row: &str) -> Vec<(ObjectKind, String)> {
+        let line = drawn.rect(row);
+        drawn
+            .painted
+            .iter()
+            .filter(|painted| {
+                is_chip(painted)
+                    && painted.rect.center().y > line.top()
+                    && painted.rect.center().y < line.bottom()
+            })
+            .map(|painted| {
+                let glyph = painted.parts[0].0.as_str();
+                let kind = KINDS
+                    .iter()
+                    .find(|(kind, _)| mark_kind(*kind).0 == glyph)
+                    .expect("the glyph of a kind")
+                    .0;
+                (kind, painted.name.clone())
+            })
+            .collect()
+    }
+
+    /// Where the tree drew the chip of `kind` counting `count` on the row named `row`.
+    fn chip_on(drawn: &Drawn, row: &str, kind: ObjectKind, count: &str) -> egui::Rect {
+        let line = drawn.rect(row);
+        drawn
+            .painted
+            .iter()
+            .find(|painted| {
+                is_chip(painted)
+                    && painted.name == count
+                    && painted.parts[0].0 == mark_kind(kind).0
+                    && painted.rect.center().y > line.top()
+                    && painted.rect.center().y < line.bottom()
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "a {kind:?} chip counting {count} is drawn on the {row} row: {:?}",
+                    drawn.texts()
+                )
+            })
+            .rect
+    }
+
+    /// The parts of the chip of `kind` counting `count`, wherever the frame drew it.
+    fn chip_parts<'a>(
+        drawn: &'a Drawn,
+        kind: ObjectKind,
+        count: &str,
+    ) -> &'a [(String, egui::Color32)] {
+        let (glyph, _) = mark_kind(kind);
+        &drawn
+            .painted
+            .iter()
+            .find(|painted| {
+                painted.name.ends_with(count)
+                    && painted.parts.first().is_some_and(|(part, _)| part == glyph)
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "a {kind:?} chip counting {count} is drawn: {:?}",
+                    drawn.texts()
+                )
+            })
+            .parts
+    }
+
+    /// The `ScriptDefinition`s of a frame, by the parts they name.
+    fn defined(drawn: &Drawn) -> Vec<(&str, &str, &str)> {
+        drawn
+            .actions
+            .iter()
+            .filter_map(|action| match action {
+                ExplorerAction::ScriptDefinition {
+                    database,
+                    schema,
+                    name,
+                } => Some((database.as_str(), schema.as_str(), name.as_str())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The `SetTreeView`s of a frame.
+    fn views_asked(drawn: &Drawn) -> Vec<TreeView> {
+        drawn
+            .actions
+            .iter()
+            .filter_map(|action| match action {
+                ExplorerAction::SetTreeView(view) => Some(*view),
+                _ => None,
             })
             .collect()
     }
@@ -3833,5 +3956,362 @@ mod tests {
             );
             assert_eq!(queries_asked(&drawn), [asked], "the {row} row");
         }
+    }
+
+    // the kind branch rows are gone: a tree that still draws a `Tables` header, or lists kinds its
+    // chips do not light, costs the user the row per kind per schema the card removes, or shows
+    // kinds they turned off.
+    #[test]
+    fn the_grouped_view_lists_the_kinds_its_chips_light_under_every_open_schema() {
+        let ctx = ctx_without_animation();
+        let favorites = BTreeMap::new();
+        let mut look = Look::grouped();
+        let mut explorer = Explorer::new();
+
+        let drawn = tree_at_rows_look(
+            &ctx,
+            &mut explorer,
+            &mut look,
+            &favorites,
+            &["Sales", "dbo"],
+            &two_schemas(),
+            &[],
+        );
+
+        let rows: Vec<&str> = drawn
+            .texts()
+            .into_iter()
+            .filter(|text| !text.is_empty())
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                "filter objects",
+                "Sales",
+                "Tables2",
+                "Views2",
+                "Procs1",
+                "Fn1",
+                "dbo",
+                "Orders",
+                "RecentOrders",
+                "hr",
+            ],
+            "the chips count the whole database, the open schema lists its tables then its views in \
+             one list with no header between them, and the kinds its chips leave dark are missing: \
+             {:?}",
+            drawn.texts()
+        );
+
+        let procs = drawn.center("Procs1");
+        frame_look(&mut explorer, &ctx, &mut look, &favorites, click_at(procs));
+        let drawn = frame_look(&mut explorer, &ctx, &mut look, &favorites, Vec::new());
+        assert!(
+            drawn.texts().contains(&"new_order"),
+            "lighting the Procs chip adds the procedures to the same list: {:?}",
+            drawn.texts()
+        );
+    }
+
+    // a schema's chips belong to its own row: chips that light kinds for the whole database, or a
+    // row that offers a kind it holds none of, list objects the user never asked for.
+    #[test]
+    fn the_filtered_view_lights_kinds_on_the_row_of_its_own_schema() {
+        let ctx = ctx_without_animation();
+        let favorites = BTreeMap::new();
+        let mut look = Look::filtered();
+        let mut explorer = Explorer::new();
+        let rows = [
+            object("dbo", "Orders", ObjectKind::Table, None),
+            object("dbo", "Invoices", ObjectKind::Table, None),
+            object("dbo", "RecentOrders", ObjectKind::View, None),
+            object("dbo", "new_order", ObjectKind::Procedure, None),
+            object("hr", "Absence", ObjectKind::Table, None),
+            object("hr", "AbsenceDays", ObjectKind::View, None),
+            object("hr", "AbsenceLeft", ObjectKind::View, None),
+        ];
+
+        let drawn = tree_at_rows_look(
+            &ctx,
+            &mut explorer,
+            &mut look,
+            &favorites,
+            &["Sales", "dbo", "hr"],
+            &rows,
+            &[],
+        );
+
+        assert_eq!(
+            chips_of_row(&drawn, "dbo"),
+            [
+                (ObjectKind::Procedure, "1".to_owned()),
+                (ObjectKind::View, "1".to_owned()),
+                (ObjectKind::Table, "2".to_owned()),
+            ],
+            "the dbo row carries a chip per kind it holds, counting its own objects"
+        );
+        assert_eq!(
+            chips_of_row(&drawn, "hr"),
+            [
+                (ObjectKind::View, "2".to_owned()),
+                (ObjectKind::Table, "1".to_owned()),
+            ],
+            "and the hr row carries none for the kinds it holds none of"
+        );
+
+        let tables: Vec<&str> = ["Orders", "Invoices", "Absence"]
+            .into_iter()
+            .filter(|name| drawn.texts().contains(name))
+            .collect();
+        assert_eq!(
+            tables,
+            ["Orders", "Invoices", "Absence"],
+            "an opened schema lists tables and nothing else: {:?}",
+            drawn.texts()
+        );
+        for name in ["RecentOrders", "new_order", "AbsenceDays"] {
+            assert!(
+                !drawn.texts().contains(&name),
+                "{name} waits for its chip: {:?}",
+                drawn.texts()
+            );
+        }
+
+        let views = chip_on(&drawn, "dbo", ObjectKind::View, "1");
+        frame_look(
+            &mut explorer,
+            &ctx,
+            &mut look,
+            &favorites,
+            click_at(views.center()),
+        );
+        let drawn = frame_look(&mut explorer, &ctx, &mut look, &favorites, Vec::new());
+        assert!(
+            drawn.texts().contains(&"RecentOrders"),
+            "the Views chip of dbo lights dbo: {:?}",
+            drawn.texts()
+        );
+        assert!(
+            !drawn.texts().contains(&"AbsenceDays"),
+            "and not the views of hr: {:?}",
+            drawn.texts()
+        );
+    }
+
+    // a chip that counts the whole database while a filter runs, or one drawn as strong as a chip
+    // with hits, tells the user there is something to open where the filter left nothing.
+    #[test]
+    fn a_filter_leaves_only_hits_and_draws_an_emptied_chip_weak() {
+        let weak = egui::Context::default()
+            .style_of(egui::Theme::Dark)
+            .visuals
+            .weak_text_color();
+        for view in TreeView::ALL {
+            let ctx = ctx_without_animation();
+            let favorites = BTreeMap::new();
+            let mut look = match view {
+                TreeView::Grouped => Look::grouped(),
+                TreeView::Filtered => Look::filtered(),
+            };
+            let mut explorer = Explorer::new();
+            let drawn = tree_at_rows_look(
+                &ctx,
+                &mut explorer,
+                &mut look,
+                &favorites,
+                &["Sales", "dbo"],
+                &two_schemas(),
+                &[],
+            );
+            // the filtered view lights kinds per schema row: light the views of `dbo` there, where
+            // the grouped view already lights them on the row above the database
+            if view == TreeView::Filtered {
+                let views = chip_on(&drawn, "dbo", ObjectKind::View, "1");
+                frame_look(
+                    &mut explorer,
+                    &ctx,
+                    &mut look,
+                    &favorites,
+                    click_at(views.center()),
+                );
+            }
+
+            explorer.filter = "Recent".to_owned();
+            let drawn = frame_look(&mut explorer, &ctx, &mut look, &favorites, Vec::new());
+
+            assert!(
+                drawn.texts().contains(&"RecentOrders"),
+                "the hit is drawn in the {view:?} view: {:?}",
+                drawn.texts()
+            );
+            for name in ["Orders", "new_order", "total"] {
+                assert!(
+                    !drawn.texts().contains(&name),
+                    "{name} misses the filter in the {view:?} view: {:?}",
+                    drawn.texts()
+                );
+            }
+
+            let emptied = chip_parts(&drawn, ObjectKind::Table, "0");
+            assert!(
+                emptied.iter().all(|(_, color)| *color == weak),
+                "the chip of a kind the filter emptied is drawn weak: {emptied:?}"
+            );
+            let kept = chip_parts(&drawn, ObjectKind::View, "1");
+            assert_eq!(
+                kept[0].1,
+                theme::tone_color(Tone::Key),
+                "a chip with hits still reads in the colour of its kind: {kept:?}"
+            );
+        }
+    }
+
+    // the view is one choice for the app, taken from the row the user is looking at: an entry
+    // missing from one of the four menus, or one that asks for another view than it names, leaves
+    // the user hunting through menus for the setting they can see.
+    #[test]
+    fn the_view_options_menu_picks_the_view_of_every_row() {
+        for (row, before) in [
+            ("Sales", CONFIRM_WRITES),
+            ("dbo", HIDE_SCHEMA),
+            ("Orders", SCRIPT_AS),
+            ("RecentOrders", SCRIPT_AS),
+        ] {
+            let ctx = ctx_without_animation();
+            let favorites = BTreeMap::new();
+            let mut look = Look::grouped();
+            let mut explorer = Explorer::new();
+            let drawn = tree_at_rows_look(
+                &ctx,
+                &mut explorer,
+                &mut look,
+                &favorites,
+                &["Sales", "dbo"],
+                &two_schemas(),
+                &[],
+            );
+
+            frame_look(
+                &mut explorer,
+                &ctx,
+                &mut look,
+                &favorites,
+                right_click_at(drawn.center(row)),
+            );
+            let drawn = frame_look(&mut explorer, &ctx, &mut look, &favorites, Vec::new());
+            assert!(
+                drawn.texts().contains(&VIEW_OPTIONS),
+                "the {row} row offers {VIEW_OPTIONS}: {:?}",
+                drawn.texts()
+            );
+            assert!(
+                drawn.rect(VIEW_OPTIONS).top() > drawn.rect(before).top(),
+                "{VIEW_OPTIONS} is the last entry of the {row} menu: {:?}",
+                drawn.texts()
+            );
+
+            frame_look(
+                &mut explorer,
+                &ctx,
+                &mut look,
+                &favorites,
+                click_at(drawn.center(VIEW_OPTIONS)),
+            );
+            let drawn = frame_look(&mut explorer, &ctx, &mut look, &favorites, Vec::new());
+            for entry in [
+                view_entry(TreeView::Grouped),
+                view_entry(TreeView::Filtered),
+            ] {
+                assert!(
+                    drawn.texts().contains(&entry),
+                    "the {VIEW_OPTIONS} submenu offers {entry}: {:?}",
+                    drawn.texts()
+                );
+            }
+
+            let picked = drawn.center(view_entry(TreeView::Filtered));
+            let drawn = frame_look(&mut explorer, &ctx, &mut look, &favorites, click_at(picked));
+            assert_eq!(
+                views_asked(&drawn),
+                [TreeView::Filtered],
+                "the {row} row asks for the view its entry names"
+            );
+        }
+    }
+
+    // a procedure and a function are rows of the same list now: a row that lost its menu, or a menu
+    // that lost its entries, leaves the source of an object out of reach.
+    #[test]
+    fn a_procedure_or_function_row_keeps_its_script_menu() {
+        let ctx = ctx_without_animation();
+        let favorites = BTreeMap::new();
+        let mut look = Look::grouped();
+        look.kinds = [false, false, true, true];
+        let mut explorer = Explorer::new();
+        let drawn = tree_at_rows_look(
+            &ctx,
+            &mut explorer,
+            &mut look,
+            &favorites,
+            &["Sales", "dbo"],
+            &two_schemas(),
+            &[],
+        );
+
+        for (row, entries) in [
+            ("new_order", &[SCRIPT_DEFINITION, SCRIPT_AS][..]),
+            ("total", &[SCRIPT_DEFINITION][..]),
+        ] {
+            frame_look(
+                &mut explorer,
+                &ctx,
+                &mut look,
+                &favorites,
+                right_click_at(drawn.center(row)),
+            );
+            let drawn = frame_look(&mut explorer, &ctx, &mut look, &favorites, Vec::new());
+            for entry in entries {
+                assert!(
+                    drawn.texts().contains(entry),
+                    "the {row} row offers {entry}: {:?}",
+                    drawn.texts()
+                );
+            }
+
+            let asked = drawn.center(SCRIPT_DEFINITION);
+            let drawn = frame_look(&mut explorer, &ctx, &mut look, &favorites, click_at(asked));
+            assert_eq!(
+                defined(&drawn),
+                [("Sales", "dbo", row)],
+                "and its {SCRIPT_DEFINITION} names the row it was opened on"
+            );
+        }
+    }
+
+    // a procedure and a function have no arrow but cost what a table row costs: a list whose rows
+    // are not one height is scrolled to the wrong place, and its window lands on other rows.
+    #[test]
+    fn every_row_of_a_mixed_list_is_as_tall_as_a_branch_row() {
+        let ctx = ctx_without_animation();
+        let favorites = BTreeMap::new();
+        let mut look = Look::grouped();
+        look.kinds = [true; KIND_COUNT];
+        let mut explorer = Explorer::new();
+        let drawn = tree_at_rows_look(
+            &ctx,
+            &mut explorer,
+            &mut look,
+            &favorites,
+            &["Sales", "dbo"],
+            &two_schemas(),
+            &[],
+        );
+
+        let tables = drawn.rect("RecentOrders").top() - drawn.rect("Orders").top();
+        let leaves = drawn.rect("total").top() - drawn.rect("new_order").top();
+        assert!(
+            (leaves - tables).abs() < 0.5,
+            "a procedure and a function sit as far apart as two tables: {tables} vs {leaves}"
+        );
     }
 }

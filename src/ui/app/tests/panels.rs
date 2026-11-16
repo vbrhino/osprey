@@ -1,5 +1,6 @@
 use super::*;
 use crate::store::favorites::SchemaMark;
+use crate::store::settings::TreeView;
 use crate::ui::icons;
 
 // the tree's answers are not query events: an `Explored` the tree never saw leaves its branch
@@ -1350,4 +1351,139 @@ fn new_query_on_a_read_only_connection_opens_its_tab_too() {
         "the tab opens and is prefilled as on a writable connection"
     );
     assert!(no_run_sent(&sent), "opening the tab runs nothing");
+}
+
+/// The kinds whose chip the tree draws on the row named `row`, in the order the tree lists kinds:
+/// a chip is painted as its kind glyph and a count, and nothing else.
+fn chips_on(app: &mut App, ctx: &egui::Context, row: &str) -> Vec<&'static str> {
+    let output = ctx.run_ui(window_input(Vec::new()), |ui| app.show_panels(ui));
+    let shapes = output.shapes.clone();
+    output.drop_without_applying_deltas();
+    let line = shapes
+        .iter()
+        .find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) if name_of(text.galley.text()) == row => {
+                Some(clipped.shape.visual_bounding_rect())
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{row} is drawn"));
+    [icons::TABLE, icons::EYE, icons::TERMINAL, icons::FUNCTION]
+        .into_iter()
+        .filter(|glyph| {
+            shapes.iter().any(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => {
+                    let count = text.galley.text().strip_prefix(glyph).unwrap_or_default();
+                    let rect = clipped.shape.visual_bounding_rect();
+                    !count.is_empty()
+                        && count.bytes().all(|byte| byte.is_ascii_digit())
+                        && rect.center().y > line.top()
+                        && rect.center().y < line.bottom()
+                }
+                _ => false,
+            })
+        })
+        .collect()
+}
+
+// the view is one choice for the app: a tree that keeps drawing its old view after the choice, or a
+// second connection that keeps it too, shows the user two trees that disagree about kinds.
+#[test]
+fn choosing_filtered_view_in_a_tree_menu_saves_it_and_switches_every_tree() {
+    let (mut app, workers) = app_on_test_workers();
+    let (sent_shop, events_shop) = open_connection(
+        &mut app,
+        &workers,
+        profile(Some(41), "", "shop", Environment::Test, false),
+    );
+    let (sent_ops, events_ops) = open_connection(
+        &mut app,
+        &workers,
+        profile(Some(42), "", "ops", Environment::Test, false),
+    );
+    let ctx = egui::Context::default();
+    // a database opens with an animation, and egui clips a body that is still animating to the
+    // height it had the frame before; the test has no reason to sit out that animation
+    ctx.global_style_mut(|style| style.animation_time = 0.0);
+
+    frame(&mut app, &ctx, Vec::new());
+    answer_tree(&mut app, &sent_shop, &events_shop, vec![item("Sales")]);
+    answer_tree(&mut app, &sent_ops, &events_ops, vec![item("Reporting")]);
+    for (database, schema, table, view, sent, events) in [
+        (
+            "Sales",
+            "dbo",
+            "orders",
+            "all_orders",
+            &sent_shop,
+            &events_shop,
+        ),
+        (
+            "Reporting",
+            "staging",
+            "invoices",
+            "all_invoices",
+            &sent_ops,
+            &events_ops,
+        ),
+    ] {
+        frame(&mut app, &ctx, Vec::new());
+        let at = text_center(&ctx, |ui| app.show_panels(ui), database);
+        frame(&mut app, &ctx, press_and_release(at));
+        answer_contents(
+            &mut app,
+            sent,
+            events,
+            &[
+                (schema, table, ObjectKind::Table),
+                (schema, view, ObjectKind::View),
+            ],
+        );
+        frame(&mut app, &ctx, Vec::new());
+        let at = text_center(&ctx, |ui| app.show_panels(ui), schema);
+        frame(&mut app, &ctx, press_and_release(at));
+    }
+    let drawn = settled(&mut app, &ctx);
+    assert!(
+        names(&drawn, "Tables1") && names(&drawn, "Views1"),
+        "both trees draw the grouped view, one chip row per open database: {drawn:?}"
+    );
+
+    let row = text_center(&ctx, |ui| app.show_panels(ui), "orders");
+    frame(&mut app, &ctx, right_click_in(row));
+    let drawn = frame(&mut app, &ctx, Vec::new());
+    assert!(
+        names(&drawn, "View options"),
+        "a table row offers the view choice: {drawn:?}"
+    );
+    let options = text_center(&ctx, |ui| app.show_panels(ui), "View options");
+    frame(&mut app, &ctx, press_and_release(options));
+    let drawn = frame(&mut app, &ctx, Vec::new());
+    assert!(
+        names(&drawn, "Grouped view") && names(&drawn, "Filtered view"),
+        "its submenu lists both views: {drawn:?}"
+    );
+    let filtered = text_center(&ctx, |ui| app.show_panels(ui), "Filtered view");
+    frame(&mut app, &ctx, press_and_release(filtered));
+
+    assert_eq!(
+        store(&app).tree_view().expect("the view reads back"),
+        TreeView::Filtered,
+        "the choice is saved"
+    );
+    let drawn = settled(&mut app, &ctx);
+    assert!(
+        !names(&drawn, "Tables1"),
+        "the chip rows of the grouped view are gone: {drawn:?}"
+    );
+    assert_eq!(
+        chips_on(&mut app, &ctx, "dbo"),
+        [icons::TABLE, icons::EYE],
+        "the schema of the connection the choice was made on lights kinds per row"
+    );
+    assert_eq!(
+        chips_on(&mut app, &ctx, "staging"),
+        [icons::TABLE, icons::EYE],
+        "and so does the schema of the other connection, in the same frames"
+    );
 }
