@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [Y-19]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -29,12 +29,12 @@ As a user with tabs open on several clients and environments, I want the tab bar
 
 ## Acceptance criteria
 
-- [ ] kittest: tabs bound to profiles in folders `A` (Test, Production) and `B` (Test) plus one unbound tab: row 1 shows `A`, `B`, `No connection`; with a tab of `A`/Production shown, row 2 shows `Test` and `Production` pills of folder A, and row 3 shows only the tabs of A/Production
-- [ ] kittest: clicking folder `B` shows the last shown tab of B (else its first); clicking the `Test` pill of A shows the last shown tab of A/Test
-- [ ] kittest: the shown tab's environment colours the band under the bar (`environment_color`), and the band names it (e.g. `PRODUCTION · <profile name>`); an unbound tab shows no band and no environment row
-- [ ] each tab in row 3 starts with the kind glyph of its profile (Y-19 map), then the colour dot and title as now; close, rename, spinner and `+` work as before (existing tab tests pass unedited, or with only the row lookup adapted)
-- [ ] a profile without a folder groups under `(no folder)`, the name the connection tree uses
-- [ ] closing the last tab of an environment or folder removes that pill and shows the tab `Tabs::close` picks, as now
+- [x] kittest: tabs bound to profiles in folders `A` (Test, Production) and `B` (Test) plus one unbound tab: row 1 shows `A`, `B`, `No connection`; with a tab of `A`/Production shown, row 2 shows `Test` and `Production` pills of folder A, and row 3 shows only the tabs of A/Production
+- [x] kittest: clicking folder `B` shows the last shown tab of B (else its first); clicking the `Test` pill of A shows the last shown tab of A/Test
+- [x] kittest: the shown tab's environment colours the band under the bar (`environment_color`), and the band names it (e.g. `PRODUCTION · <profile name>`); an unbound tab shows no band and no environment row
+- [x] each tab in row 3 starts with the kind glyph of its profile (Y-19 map), then the colour dot and title as now; close, rename, spinner and `+` work as before (existing tab tests pass unedited, or with only the row lookup adapted)
+- [x] a profile without a folder groups under `(no folder)`, the name the connection tree uses
+- [x] closing the last tab of an environment or folder removes that pill and shows the tab `Tabs::close` picks, as now
 
 ## Artifacts
 
@@ -49,3 +49,4 @@ As a user with tabs open on several clients and environments, I want the tab bar
 - 2026-11-16 `3-review-plan` — accept.
 - 2026-11-16 15:11 kanban-flow: implement on local
 - 2026-11-16 15:48 kanban-flow: facets accept after 2 round(s) on local; merged; functional review: overseer
+- 2026-11-16 16:18 overseer: functional accept — functional accept: three rows (folders incl. No connection, environment pills in Environment::ALL order, tabs of folder+env with kind glyph), environment band PRODUCTION · profile, last shown tab per group by tab id; existing tab tests green. → 6-done
