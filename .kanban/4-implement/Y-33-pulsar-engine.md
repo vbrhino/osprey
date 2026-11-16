@@ -51,3 +51,4 @@ As a CE developer, I want a Pulsar profile that connects to a broker's admin RES
 - 2026-11-16 `1-requirement` — owner 2026-11-16: "service account route dan maar voor pulsar" after Z-02 (`~/Agent/ce/mssql-ui/pulsar-analysis.md`: admin REST v2 over ureq, OAuth2 client_credentials, allow list).
 - 2026-11-16 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-16 `3-review-plan` — accept.
+- 2026-11-16 23:03 kanban-flow: implement on local
