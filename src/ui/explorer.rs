@@ -2446,7 +2446,7 @@ mod tests {
             Vec::new(),
         );
         assert!(
-            !drawn.texts().iter().any(|text| *text == HIDE_SCHEMA),
+            !drawn.texts().contains(&HIDE_SCHEMA),
             "a hidden schema is not hidden a second time: {:?}",
             drawn.texts()
         );

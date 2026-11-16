@@ -816,6 +816,22 @@ fn store_that_reads_no_favorites(store: &Store) {
         .expect("favorite_tables gone");
 }
 
+/// A `schema_marks` that takes no write: the mark of every schema is refused, its rows kept.
+fn store_that_takes_no_marks(store: &Store) {
+    for (name, when) in [("refused", "INSERT"), ("unmark_refused", "DELETE")] {
+        store
+            .conn()
+            .execute(
+                &format!(
+                    "CREATE TRIGGER schema_marks_{name} BEFORE {when} ON schema_marks \
+                     BEGIN SELECT RAISE(ABORT, 'the store is read only'); END"
+                ),
+                [],
+            )
+            .expect("a trigger refusing every write");
+    }
+}
+
 /// A `db_settings` that reads empty and takes no insert: the setting of every database is
 /// unknown and no default can be stored for it.
 fn store_that_takes_no_settings(store: &Store) {
