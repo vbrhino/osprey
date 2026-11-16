@@ -1474,6 +1474,15 @@ impl Store { pub fn preferences(&self) -> Result<Preferences, StoreError>; pub f
 Cards add their fields as they land (Y-29 tree + text size, Y-30 grid, Y-31 editor, Y-32 start); `tree_view`
 keeps the key Y-25 wrote.
 
+## Pulsar (`src/pulsar/`)
+
+Admin REST v2 over `ureq`, read-only by an allow list on (method, path, query) that fails closed in the worker;
+GET only. Identity: a service account (OAuth2 `client_credentials`: issuer URL, client id, secret in the
+credential store, audience `pulsar`), token minted in-app and refreshed before expiry. No binary protocol, no
+`pulsar`/`oauth2` crate. Tree: tenant → namespace → topic → partitions/subscriptions. Message browser over
+`examinemessage` (never the subscription peek: it can create a subscription). Design and call list:
+`~/Agent/ce/mssql-ui/pulsar-analysis.md`. Glyph `BROADCAST` U+E0F2.
+
 ## Performance rules
 
 - Cell text is formatted once on the DB thread (`write_cell` into the arena). The UI never formats a cell.
