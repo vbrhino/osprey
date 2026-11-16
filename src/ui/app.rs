@@ -25,7 +25,7 @@ use crate::store::favorites::TableRef;
 use crate::store::history::DEFAULT_RETENTION_DAYS;
 use crate::store::profiles::Profile;
 use crate::store::secrets::{self, SecretError};
-use crate::store::settings::{DEFAULT_ROW_LIMIT, TreeView};
+use crate::store::settings::{DEFAULT_ROW_LIMIT, Preferences};
 use crate::store::tabs::SavedTab;
 use crate::ui::ai_panel::AiPanel;
 use crate::ui::details_view::Details;
@@ -187,8 +187,8 @@ pub struct App {
     deleting: Option<i64>,
     /// The filter box of the connections tree, kept by the app so it survives the frames.
     tree_filter: String,
-    /// How every object tree in the app shows kinds, as the store saved it.
-    tree_view: TreeView,
+    /// What the Preferences menu sets, as the store saved it; every choice applies at once.
+    preferences: Preferences,
     /// Which kinds the grouped view's chip row lights; one choice for the app, kept this session.
     tree_kinds: KindChips,
     /// The mapping types the app asked for to search an index tab.
@@ -418,6 +418,10 @@ impl App {
             store_error,
             keychain,
         );
+        // the text size the store saved, before the first frame is laid out
+        ctx.style_mut_of(egui::Theme::Dark, |style| {
+            theme::apply_size(style, app.preferences.text_size)
+        });
         app.diagnostics_dir = crate::diag::user_dir();
         app.welcome_if_unchosen();
         app
@@ -453,9 +457,9 @@ impl App {
                 .unwrap_or(false)
         };
         let (connections_folded, side_folded) = (folded(CONNECTIONS_PANEL), folded(SIDE_PANEL));
-        let tree_view = store
+        let preferences = store
             .as_ref()
-            .and_then(|store| store.tree_view().ok())
+            .and_then(|store| store.preferences().ok())
             .unwrap_or_default();
         let mut settings = Settings::new(ai_providers.clone());
         settings.history_retention_days = store
@@ -495,7 +499,7 @@ impl App {
             save_when_open: HashSet::new(),
             deleting: None,
             tree_filter: String::new(),
-            tree_view,
+            preferences,
             tree_kinds: GROUPED_KINDS,
             index_fields: search::IndexFields::default(),
             index_details: index_details::IndexDetailsStore::default(),

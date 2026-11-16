@@ -7,6 +7,7 @@ use egui::RichText;
 use crate::db::protocol::Command;
 use crate::engine::Kind;
 use crate::store::profiles::{Environment, Profile};
+use crate::store::settings::{Preferences, TextSize, TreeView};
 use crate::ui::conn_tree;
 use crate::ui::details_view::{Details, show_details};
 use crate::ui::filter_bar::{FilterBarAction, show_filter_bar};
@@ -176,6 +177,27 @@ fn remember_panel(ui: &egui::Ui, salt: &'static str, fit: PanelFit, shown: f32) 
 /// Button in the connection bar that opens the AI provider settings window.
 pub(super) const SETTINGS: &str = icons::GEAR;
 
+/// The menu right of `File`: the way the trees draw and the size of the text.
+pub(super) const PREFERENCES: &str = "Preferences";
+
+/// The submenu of the way every object tree draws.
+pub(super) const TREE: &str = "Tree";
+
+/// The `Tree` entry that pins the path of the header the tree scrolled past.
+const STICKY_PATH: &str = "Sticky path";
+
+/// The `Tree` entry that says how many rows a table holds on its row.
+const ROW_COUNTS: &str = "Row counts";
+
+/// The `Tree` entry that gives the objects opened last a branch of their own.
+const RECENT: &str = "Recent";
+
+/// The submenu of the size of the app's text.
+pub(super) const TEXT_SIZE: &str = "Text size";
+
+/// The menu entry that opens the Settings window.
+pub(super) const ALL_SETTINGS: &str = "All settings…";
+
 /// What the settings button is called: in the accessibility tree and on hover.
 pub(super) const SETTINGS_NAME: &str = "Settings";
 
@@ -318,7 +340,7 @@ impl App {
     }
 
     /// The menu bar: File, with the entries that open a plan file, compare schemas, and export or
-    /// import profiles.
+    /// import profiles; and Preferences, with the way the trees draw and the size of the text.
     pub(super) fn show_menu(&mut self, ui: &mut egui::Ui) {
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("File", |ui| {
@@ -340,7 +362,77 @@ impl App {
                     self.open_import();
                 }
             });
+            ui.menu_button(PREFERENCES, |ui| {
+                self.show_tree_preferences(ui);
+                self.show_text_size(ui);
+                ui.separator();
+                if ui.button(ALL_SETTINGS).clicked() {
+                    ui.close();
+                    self.settings_open = true;
+                }
+            });
         });
+    }
+    /// The `Tree` submenu: the two views, marked with the one every tree draws now, and the switches
+    /// of the pinned path, the row counts and the `Recent` branch. Every choice applies to every
+    /// tree at once and is saved.
+    fn show_tree_preferences(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button(TREE, |ui| {
+            let mut preferences = self.preferences;
+            for view in TreeView::ALL {
+                if ui
+                    .radio_value(&mut preferences.tree_view, view, view.entry())
+                    .clicked()
+                {
+                    self.save_preferences(preferences);
+                    ui.close();
+                }
+            }
+            ui.separator();
+            if ui
+                .checkbox(&mut preferences.sticky_path, STICKY_PATH)
+                .clicked()
+            {
+                self.save_preferences(preferences);
+            }
+            if ui
+                .checkbox(&mut preferences.row_counts, ROW_COUNTS)
+                .clicked()
+            {
+                self.save_preferences(preferences);
+            }
+            if ui.checkbox(&mut preferences.recent, RECENT).clicked() {
+                self.save_preferences(preferences);
+            }
+        });
+    }
+    /// The `Text size` submenu: the three presets, the one drawn now marked. The choice lands on the
+    /// style the same frame, so the next frame draws the rows the preset makes.
+    fn show_text_size(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button(TEXT_SIZE, |ui| {
+            let mut preferences = self.preferences;
+            for size in TextSize::ALL {
+                if ui
+                    .radio_value(&mut preferences.text_size, size, size.entry())
+                    .clicked()
+                {
+                    self.save_preferences(preferences);
+                    ui.ctx()
+                        .style_mut_of(egui::Theme::Dark, |style| theme::apply_size(style, size));
+                    ui.close();
+                }
+            }
+        });
+    }
+    /// Draws the app as `preferences` from now on and keeps it for the next start; a store that
+    /// refuses the write says so in the status line, the choice still stands this session.
+    pub(super) fn save_preferences(&mut self, preferences: Preferences) {
+        self.preferences = preferences;
+        if let Some(store) = self.store.as_ref()
+            && let Err(error) = store.set_preferences(&preferences)
+        {
+            self.settings_error = Some(format!("the preference is not saved: {error}"));
+        }
     }
     /// The bar of an open connection: where it is — the environment as a pill in the profile's
     /// colour, the profile, the database its queries run in — whether it may write, what the server
@@ -608,12 +700,16 @@ impl App {
                         profiles,
                         tree_filter,
                         connect_error,
-                        tree_view,
+                        preferences,
                         tree_kinds,
                         ..
                     } = self;
+                    let preferences = *preferences;
                     let mut look = TreeLook {
-                        view: *tree_view,
+                        view: preferences.tree_view,
+                        sticky_path: preferences.sticky_path,
+                        row_counts: preferences.row_counts,
+                        recent: preferences.recent,
                         kinds: tree_kinds,
                         now_ms: now_ms(),
                     };

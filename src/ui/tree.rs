@@ -12,11 +12,17 @@ use crate::ui::index_tree::{IndexTree, IndexTreeAction};
 use crate::ui::key_tree::{KeyTree, KeyTreeAction};
 
 /// What the app decides about every object tree it draws: which of the two views it draws, which
-/// kinds the grouped view's chip row lights, and the moment the frame is drawn, which is what a
-/// recent row counts its age from.
+/// kinds the grouped view's chip row lights, the switches of the Preferences menu, and the moment
+/// the frame is drawn, which is what a recent row counts its age from.
 pub struct TreeLook<'a> {
     /// Which view every object tree draws.
     pub view: TreeView,
+    /// Whether the path of the header the tree scrolled past is pinned at the top of the panel.
+    pub sticky_path: bool,
+    /// Whether a table row says how many rows its table holds.
+    pub row_counts: bool,
+    /// Whether the objects opened last get a `Recent` branch of their own.
+    pub recent: bool,
     /// Which kinds the grouped view's chip row lights.
     pub kinds: &'a mut KindChips,
     /// The moment the frame is drawn, in unix milliseconds.
@@ -39,6 +45,10 @@ pub struct TreeCtx<'a> {
     pub confirm_writes: &'a BTreeMap<String, bool>,
     /// Which view the app draws every object tree in.
     pub view: TreeView,
+    /// Whether a table row says how many rows its table holds.
+    pub row_counts: bool,
+    /// Whether the objects opened last get a `Recent` branch of their own.
+    pub recent: bool,
     /// Which kinds the grouped view's chip row lights; the tree lights kinds in it.
     pub kinds: &'a mut KindChips,
 }

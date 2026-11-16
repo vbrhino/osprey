@@ -213,15 +213,13 @@ impl App {
         }
     }
     /// Draws every object tree in the app in `view` and saves the choice: it is one setting for the
-    /// app, so the trees of every connection switch with it. A store that refuses the write is said
-    /// in the status line; the trees switch anyway.
+    /// app, shared with the `Tree` submenu of the Preferences menu, so the trees of every connection
+    /// switch with it. A store that refuses the write is said in the status line; the trees switch
+    /// anyway.
     fn set_tree_view(&mut self, view: TreeView) {
-        self.tree_view = view;
-        if let Some(store) = self.store.as_ref()
-            && let Err(error) = store.set_tree_view(view)
-        {
-            self.settings_error = Some(format!("the view is not saved: {error}"));
-        }
+        let mut preferences = self.preferences;
+        preferences.tree_view = view;
+        self.save_preferences(preferences);
     }
     /// A click on a table name: its rows get a tab of their own, bound to the connection the tree
     /// hangs under, and the query that tab generates goes through the same gate as SQL the user
