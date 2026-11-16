@@ -25,12 +25,12 @@ fn key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
 }
 
 /// Ctrl+P, the shortcut that opens the quick search.
-fn ctrl_p() -> egui::Event {
+pub(super) fn ctrl_p() -> egui::Event {
     key(egui::Key::P, egui::Modifiers::COMMAND)
 }
 
 /// Types `text` one character at a time, the way a keyboard does.
-fn typed(text: &str) -> Vec<egui::Event> {
+pub(super) fn typed(text: &str) -> Vec<egui::Event> {
     text.chars()
         .map(|letter| egui::Event::Text(letter.to_string()))
         .collect()

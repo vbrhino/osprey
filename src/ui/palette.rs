@@ -437,7 +437,7 @@ fn hit_label(ui: &egui::Ui, hit: &SearchHit) -> egui::WidgetText {
     marked(
         ui,
         hit.kind,
-        format!(
+        &format!(
             "{}.{}.{}  ·  {kind}  ·  {place}",
             hit.database, hit.schema, hit.object
         ),
@@ -550,7 +550,7 @@ fn row_label(ui: &egui::Ui, row: Row<'_>) -> egui::WidgetText {
         Row::Object(object) => marked(
             ui,
             object.kind,
-            format!("{}.{}", object.schema, object.name),
+            &format!("{}.{}", object.schema, object.name),
         ),
         Row::Diagnostic(label) => format!("{} {label}", icons::HARD_DRIVES).into(),
     }
@@ -558,28 +558,18 @@ fn row_label(ui: &egui::Ui, row: Row<'_>) -> egui::WidgetText {
 
 /// A row that names an object: the glyph of its kind in the colour the tree gives that kind, then
 /// `text` in the colour of ordinary text — one job, so the row reads as one line.
-fn marked(ui: &egui::Ui, kind: ObjectKind, text: String) -> egui::WidgetText {
+fn marked(ui: &egui::Ui, kind: ObjectKind, text: &str) -> egui::WidgetText {
     let (glyph, tone) = mark_kind(kind);
     let body = egui::TextStyle::Body.resolve(ui.style());
+    let format = |color| egui::TextFormat {
+        font_id: body.clone(),
+        color,
+        ..Default::default()
+    };
     let mut job = egui::text::LayoutJob::default();
-    job.append(
-        glyph,
-        0.0,
-        egui::TextFormat {
-            font_id: body.clone(),
-            color: theme::tone_color(tone),
-            ..Default::default()
-        },
-    );
-    job.append(
-        &format!(" {text}"),
-        0.0,
-        egui::TextFormat {
-            font_id: body,
-            color: ui.visuals().text_color(),
-            ..Default::default()
-        },
-    );
+    job.append(glyph, 0.0, format(theme::tone_color(tone)));
+    job.append(" ", 0.0, format(ui.visuals().text_color()));
+    job.append(text, 0.0, format(ui.visuals().text_color()));
     job.into()
 }
 
@@ -912,6 +902,26 @@ mod tests {
                 kind: ObjectKind::View,
             })
         );
+
+        // and the palette is gone: one left open over the editor answers the same keys again
+        let ctx = egui::Context::default();
+        let catalog = catalog();
+        let mut palette = Palette::new();
+        palette.open();
+        frame(&ctx, &mut palette, &catalog, &[]);
+        frame(
+            &ctx,
+            &mut palette,
+            &catalog,
+            &[egui::Event::Text("vw".to_owned())],
+        );
+        frame(
+            &ctx,
+            &mut palette,
+            &catalog,
+            &[key(egui::Key::Enter, egui::Modifiers::ALT)],
+        );
+        assert!(drawn(&frame(&ctx, &mut palette, &catalog, &[]).1).is_empty());
     }
 
     // the box names the key: an Alt+Enter nobody has heard of is a key nobody tries.

@@ -707,6 +707,33 @@ impl Explorer {
         })
     }
 
+    /// Spends a reveal whose row the answer cannot hold: the schema is not in what `node` listed, is
+    /// hidden by the tree's filter, or failed to list. Without this the tree holds a branch open for a
+    /// wish that can never land, and the user cannot close it.
+    fn spend_reveal_of(&mut self, node: &Node) {
+        let Some(wish) = self.reveal.as_ref() else {
+            return;
+        };
+        if wish.scrolled
+            || !matches!(node, Node::Contents { database } if database == &wish.database)
+        {
+            return;
+        }
+        let filtering = !self.filter.is_empty();
+        let hopeless = match self.loaded.get(node) {
+            Some(Loaded::Contents(contents)) => contents
+                .schemas
+                .iter()
+                .find(|schema| schema.name == wish.schema)
+                .is_none_or(|schema| filtering && schema.hits == 0),
+            Some(Loaded::Failed(_)) => true,
+            _ => false,
+        };
+        if hopeless {
+            self.reveal = None;
+        }
+    }
+
     /// Lights the chip that lists the revealed kind under this schema, in whichever chip row the
     /// view lights kinds: once per database in the grouped view, once per schema in the filtered.
     fn light_revealed_kind(&mut self, database: &str, schema: &str, frame: &mut Frame<'_>) {
@@ -885,6 +912,7 @@ impl Explorer {
         let contents = Node::Contents {
             database: database.name.clone(),
         };
+        self.spend_reveal_of(&contents);
         // the reveal holds the branch open until its row is found; after that the user owns it again
         let forced = self
             .reveal
@@ -1076,7 +1104,7 @@ impl Explorer {
         if self
             .reveal
             .as_ref()
-            .is_some_and(|wish| wish.is_schema(database, &schema.name))
+            .is_some_and(|wish| !wish.scrolled && wish.is_schema(database, &schema.name))
         {
             // the same salt in the same ui as the header of this row derives its id from
             open_branch(ui, id);
@@ -2959,9 +2987,10 @@ mod tests {
     }
 
     // the cache is keyed by node, not by connection: after a disconnect the next server would be
-    // drawn with the databases of the one just left, and its answers would be dropped as stale.
+    // drawn with the databases of the one just left, its answers dropped as stale, and a reveal still
+    // holding a branch open would never land.
     #[test]
-    fn reset_forgets_loaded_nodes_and_pending_requests() {
+    fn reset_forgets_loaded_nodes_pending_requests_and_a_reveal() {
         let mut explorer = Explorer::new();
         let loaded_node = Node::Databases;
         let pending_node = contents();
@@ -2979,6 +3008,12 @@ mod tests {
 
         assert_eq!(explorer.loaded.get(&loaded_node), None);
         assert_eq!(explorer.loaded.get(&pending_node), None);
+        explorer.reveal("Sales", "dbo", ObjectKind::Table, "orders");
+        explorer.reset();
+        assert!(
+            explorer.reveal.is_none(),
+            "a reveal in flight is gone with the connection it was asked on"
+        );
 
         let (fresh, _) = explore(explorer.request(loaded_node.clone()));
         assert_ne!(fresh, loaded_id, "ids are never reused");
@@ -4929,6 +4964,189 @@ mod tests {
         assert!(
             drawn.texts().contains(&"Absence"),
             "the revealed schema is opened where it sits: {:?}",
+            drawn.texts()
+        );
+    }
+
+    // the grouped view lists kinds on the database's own chip row: a reveal whose kind is switched
+    // off there has to light it, or the row it came for stays unlisted.
+    #[test]
+    fn a_revealed_row_lights_the_kind_the_grouped_view_lists() {
+        let ctx = ctx_without_animation();
+        let favorites = BTreeMap::new();
+        let mut look = Look::grouped();
+        // the user lists tables of `Sales` and no views
+        look.kinds[kind_index(ObjectKind::View)] = false;
+        let mut explorer = Explorer::new();
+        let mut rows = named(2, "table");
+        rows.push(object("dbo", "vw_total", ObjectKind::View, None));
+        let drawn = tree_at_rows_look(
+            &ctx,
+            &mut explorer,
+            &mut look,
+            &favorites,
+            &["Sales", "dbo"],
+            &rows,
+            &[],
+        );
+        assert!(drawn.texts().contains(&"table 0"));
+        assert!(
+            !drawn.texts().contains(&"vw_total"),
+            "the Views chip of `Sales` is off: {:?}",
+            drawn.texts()
+        );
+
+        explorer.reveal("Sales", "dbo", ObjectKind::View, "vw_total");
+        frame_look(&mut explorer, &ctx, &mut look, &favorites, Vec::new());
+        let drawn = frame_look(&mut explorer, &ctx, &mut look, &favorites, Vec::new());
+        assert!(
+            drawn.texts().contains(&"vw_total"),
+            "the reveal lights the Views chip it needs: {:?}",
+            drawn.texts()
+        );
+    }
+
+    // the filtered view lights tables by default, but a chip the user switched off has to light for a
+    // reveal too: the row asked for is otherwise hidden behind that choice.
+    #[test]
+    fn a_revealed_table_lights_the_tables_chip_of_its_schema() {
+        let ctx = ctx_without_animation();
+        let favorites = BTreeMap::new();
+        let mut look = Look::filtered();
+        let mut explorer = Explorer::new();
+        let rows = named(2, "table");
+        let drawn = tree_at_rows_look(
+            &ctx,
+            &mut explorer,
+            &mut look,
+            &favorites,
+            &["Sales", "dbo"],
+            &rows,
+            &[],
+        );
+        assert!(drawn.texts().contains(&"table 0"));
+        // the user switches the Tables chip of `dbo` off
+        let chip = chip_on(&drawn, "dbo", ObjectKind::Table, "2");
+        let drawn = frame_look(
+            &mut explorer,
+            &ctx,
+            &mut look,
+            &favorites,
+            click_at(chip.center()),
+        );
+        assert!(
+            !drawn.texts().contains(&"table 0"),
+            "`dbo` lists nothing with its Tables chip off: {:?}",
+            drawn.texts()
+        );
+
+        explorer.reveal("Sales", "dbo", ObjectKind::Table, "table 1");
+        frame_look(&mut explorer, &ctx, &mut look, &favorites, Vec::new());
+        let drawn = frame_look(&mut explorer, &ctx, &mut look, &favorites, Vec::new());
+        assert!(
+            drawn.texts().contains(&"table 1"),
+            "the reveal lights the Tables chip of `dbo` again: {:?}",
+            drawn.texts()
+        );
+    }
+
+    // a revealed schema can wait in the `Hidden` group too: the two groups are drawn apart, so the
+    // one that is not forced open hides the row the reveal came for.
+    #[test]
+    fn a_revealed_schema_opens_the_hidden_group() {
+        let ctx = ctx_without_animation();
+        let mut marks: BTreeMap<String, BTreeMap<String, SchemaMark>> = BTreeMap::new();
+        marks.insert(
+            "Sales".to_owned(),
+            [("hr".to_owned(), SchemaMark::Hidden)]
+                .into_iter()
+                .collect(),
+        );
+        let mut explorer = Explorer::new();
+        let drawn = tree_with_schemas(&ctx, &mut explorer, &marks, &two_schemas());
+        assert!(
+            drawn
+                .texts()
+                .iter()
+                .any(|text| text.starts_with(HIDDEN_SCHEMAS))
+                && !drawn.texts().contains(&"Absence"),
+            "`hr` waits in a closed group: {:?}",
+            drawn.texts()
+        );
+
+        explorer.reveal("Sales", "hr", ObjectKind::Table, "Absence");
+        frame_marked(
+            &mut explorer,
+            &ctx,
+            None,
+            &BTreeMap::new(),
+            &marks,
+            Vec::new(),
+        );
+        let drawn = frame_marked(
+            &mut explorer,
+            &ctx,
+            None,
+            &BTreeMap::new(),
+            &marks,
+            Vec::new(),
+        );
+        assert!(
+            drawn.texts().contains(&"Absence"),
+            "the revealed schema is opened where it sits: {:?}",
+            drawn.texts()
+        );
+    }
+
+    // once the revealed row is found the branch is the user's again: collapsing it has to stick, and
+    // the tree must not force it open or scroll to it again every frame.
+    #[test]
+    fn a_branch_collapses_again_once_its_row_was_revealed() {
+        let ctx = ctx_without_animation();
+        let favorites = BTreeMap::new();
+        let mut explorer = Explorer::new();
+        let tables = named(20, "table");
+        let drawn = tree_at_rows(&ctx, &mut explorer, &favorites, &["Sales"], &tables, &[]);
+        let schema = drawn.center("dbo");
+
+        explorer.reveal("Sales", "dbo", ObjectKind::Table, "table 19");
+        // the frame of the ask opens the branch; egui lands a scroll target two frames later.
+        frame(&mut explorer, &ctx, &favorites, Vec::new());
+        frame(&mut explorer, &ctx, &favorites, Vec::new());
+        let drawn = frame(&mut explorer, &ctx, &favorites, Vec::new());
+        assert!(
+            drawn.texts().contains(&"table 19"),
+            "the reveal opened the schema to its last row: {:?}",
+            drawn.texts()
+        );
+
+        // the user collapses the schema again
+        frame(&mut explorer, &ctx, &favorites, click_at(schema));
+        let drawn = frame(&mut explorer, &ctx, &favorites, Vec::new());
+        assert!(
+            !drawn.texts().contains(&"table 19"),
+            "the click closed it again and the tree lets it stay closed: {:?}",
+            drawn.texts()
+        );
+    }
+
+    // a reveal for a schema the answer does not hold can never land: the tree has to stop holding the
+    // database open for it, or the user cannot close the branch again.
+    #[test]
+    fn a_reveal_the_answer_cannot_hold_is_spent() {
+        let ctx = ctx_without_animation();
+        let favorites = BTreeMap::new();
+        let mut explorer = Explorer::new();
+        let tables = named(3, "table");
+        let drawn = tree_at_rows(&ctx, &mut explorer, &favorites, &["Sales"], &tables, &[]);
+        let database = drawn.center("Sales");
+
+        explorer.reveal("Sales", "ghost", ObjectKind::Table, "missing");
+        frame(&mut explorer, &ctx, &favorites, Vec::new());
+        let drawn = frame(&mut explorer, &ctx, &favorites, click_at(database));
+        assert!(
+            !drawn.texts().contains(&"dbo"),
+            "the database closes: the wish for a schema it does not hold is spent: {:?}",
             drawn.texts()
         );
     }

@@ -1,18 +1,66 @@
 use super::*;
-use crate::ui::palette::PaletteAction;
 
-/// Tables of `pay` the tree lists: sixty, so the last of them sits below the fold of the panel and
+/// Sixty tables of one schema: enough that the last of them sits below the fold of the panel and
 /// reaching it is a scroll and not a glance.
-const TABLES: [&str; 60] = [
-    "t000", "t001", "t002", "t003", "t004", "t005", "t006", "t007", "t008", "t009", "t010", "t011",
-    "t012", "t013", "t014", "t015", "t016", "t017", "t018", "t019", "t020", "t021", "t022", "t023",
-    "t024", "t025", "t026", "t027", "t028", "t029", "t030", "t031", "t032", "t033", "t034", "t035",
-    "t036", "t037", "t038", "t039", "t040", "t041", "t042", "t043", "t044", "t045", "t046", "t047",
-    "t048", "t049", "t050", "t051", "t052", "t053", "t054", "t055", "t056", "t057", "t058", "t059",
-];
+fn tables(count: usize) -> Vec<String> {
+    (0..count).map(|at| format!("t{at:03}")).collect()
+}
 
-/// The last of [`TABLES`]: the row the reveal scrolls to.
-const LAST_TABLE: &str = "t059";
+/// Alt+Enter: the palette's "show it in the tree".
+fn alt_enter() -> egui::Event {
+    egui::Event::Key {
+        key: egui::Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::ALT,
+    }
+}
+
+/// One frame of the panels with the quick search over them: the tree and the palette answer the same
+/// keys, which is how the app draws them.
+fn panels_and_search(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<String> {
+    let output = ctx.run_ui(window_input(events), |ui| {
+        app.show_panels(ui);
+        app.show_search(ui);
+    });
+    let drawn = output.shapes.clone();
+    output.drop_without_applying_deltas();
+    text_of(&drawn)
+}
+
+/// The rectangles one frame of the panels paints, in the context the test's frames share.
+fn panel_rects(app: &mut App, ctx: &egui::Context) -> Vec<egui::epaint::RectShape> {
+    let output = ctx.run_ui(window_input(Vec::new()), |ui| app.show_panels(ui));
+    let rects = output
+        .shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Rect(rect) => Some(rect.clone()),
+            _ => None,
+        })
+        .collect();
+    output.drop_without_applying_deltas();
+    rects
+}
+
+/// Whether any text of the frame contains `needle`: the palette names its rows `schema.name`, the
+/// tree of the grouped view names them bare, so one of them tells the two apart.
+fn shown(drawn: &[String], needle: &str) -> bool {
+    drawn.iter().any(|text| text.contains(needle))
+}
+
+/// Colours within a rounding step of each other: the light of a reveal fades with the clock, so the
+/// shade it paints depends on the milliseconds the frames of a test take.
+fn near(got: egui::Color32, want: egui::Color32) -> bool {
+    [
+        (got.r(), want.r()),
+        (got.g(), want.g()),
+        (got.b(), want.b()),
+    ]
+    .into_iter()
+    .all(|(got, want)| (got as i16 - want as i16).abs() <= 2)
+}
 
 // a lost connection reopens inside the next run, which says `Connected` ahead of its rows: a UI that
 // ended the running tab on it loses the rows, and one that kept its tree lists what the dropped
@@ -741,8 +789,10 @@ fn the_confirm_writes_switch_of_a_tree_belongs_to_that_connection() {
     );
 }
 
-// the quick search found the object; Alt+Enter has to put it in the tree of the connection the tab
-// runs on: a wish that reaches no explorer leaves the user looking at a branch that never opened.
+// Alt+Enter in the quick search shows the object in the tree of the connection its tab runs on: the
+// key, the palette closing and the row on screen and lit are one path. A `Reveal` that reaches no
+// explorer, a palette left open over the editor, or a tree that never asks for the frame that opens
+// the branch, all fail here.
 #[test]
 fn alt_enter_in_the_palette_shows_the_object_in_the_tree() {
     let (mut app, sent, events) = app_on_test_channels();
@@ -765,33 +815,63 @@ fn alt_enter_in_the_palette_shows_the_object_in_the_tree() {
     frame(&mut app, &ctx, Vec::new());
     let database = text_center(&ctx, |ui| app.show_panels(ui), "Sales");
     frame(&mut app, &ctx, press_and_release(database));
+    let tables = tables(60);
+    let last = "t059";
     answer_contents(
         &mut app,
         &sent,
         &events,
-        &(0..60)
-            .map(|at| ("pay", TABLES[at], ObjectKind::Table))
+        &tables
+            .iter()
+            .map(|name| ("pay", name.as_str(), ObjectKind::Table))
             .collect::<Vec<_>>(),
+    );
+    // the quick search reads the objects the DB thread read for `Sales`
+    seed(
+        &mut app,
+        &events,
+        "Sales",
+        tables.iter().map(|name| table("pay", name)).collect(),
     );
     frame(&mut app, &ctx, Vec::new());
     frame(&mut app, &ctx, Vec::new());
-    let drawn = frame(&mut app, &ctx, Vec::new());
+    let drawn = panels_and_search(&mut app, &ctx, Vec::new());
     assert!(
-        names(&drawn, "Sales") && !names(&drawn, LAST_TABLE),
+        names(&drawn, "Sales") && !names(&drawn, last),
         "the schema is closed and its last row is nowhere: {drawn:?}"
     );
 
-    app.apply_palette_action(PaletteAction::Reveal {
-        schema: "pay".to_owned(),
-        name: LAST_TABLE.to_owned(),
-        kind: ObjectKind::Table,
-    });
-    // the frame of the ask opens the branch; egui lands a scroll target two frames later
-    frame(&mut app, &ctx, Vec::new());
-    frame(&mut app, &ctx, Vec::new());
-    let drawn = frame(&mut app, &ctx, Vec::new());
+    // Ctrl+P, the object typed, Alt+Enter
+    panels_and_search(&mut app, &ctx, vec![catalog::ctrl_p()]);
+    panels_and_search(&mut app, &ctx, catalog::typed(last));
+    let drawn = panels_and_search(&mut app, &ctx, vec![alt_enter()]);
     assert!(
-        names(&drawn, LAST_TABLE),
-        "the revealed row is on screen: {drawn:?}"
+        shown(&drawn, "pay.t059"),
+        "the palette is open, typed: {drawn:?}"
+    );
+
+    // the frame of the ask opens the branch; egui lands a scroll target two frames later
+    panels_and_search(&mut app, &ctx, Vec::new());
+    panels_and_search(&mut app, &ctx, Vec::new());
+    let drawn = panels_and_search(&mut app, &ctx, Vec::new());
+    assert!(
+        !shown(&drawn, "pay.t059"),
+        "the palette closed on the key: {drawn:?}"
+    );
+    assert!(names(&drawn, last), "the row is on screen: {drawn:?}");
+
+    let centre = text_center(&ctx, |ui| app.show_panels(ui), last);
+    let lit = ctx
+        .global_style()
+        .visuals
+        .selection
+        .stroke
+        .color
+        .gamma_multiply(0.35);
+    assert!(
+        panel_rects(&mut app, &ctx)
+            .iter()
+            .any(|band| band.rect.contains(centre) && near(band.fill, lit)),
+        "and the row is painted in the highlight"
     );
 }
