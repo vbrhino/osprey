@@ -49,3 +49,4 @@ As a user whose SQL Server access is granted to my domain account (IntelliJ: "Wi
 - 2026-11-16 `1-requirement` — owner 2026-11-16: "de 'windows authentication' (zoals in intelliJ) ... die wil ik dus werkende hebben in Osprey" on the WSL laptop. Refined to a build card: NTLM with DOMAIN\user + password (tiberius 0.13 `sspi-rs`, pure Rust, already in vendor/tiberius); SSO is impossible from WSL. Client policy: the owner uses this account against these servers daily from IntelliJ; their call.
 - 2026-11-16 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-16 `3-review-plan` — accept.
+- 2026-11-16 15:56 kanban-flow: implement on local
