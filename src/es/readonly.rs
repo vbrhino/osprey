@@ -2,6 +2,7 @@
 //! are on the list of reads.
 
 use crate::engine::event::Refused;
+use crate::engine::http::percent_decode;
 use crate::es::console::{EsRequest, Method};
 
 /// Endpoints that only read with GET, HEAD or POST; an entry ending in `/` takes the part after it,
@@ -209,35 +210,6 @@ fn check_body(req: &EsRequest, path: &str, endpoint: &str) -> Result<(), Refused
             &format!("with {name} in the body changes or keeps state on the server"),
         )),
         None => Ok(()),
-    }
-}
-
-/// `text` with every `%XX` replaced; None when an escape is not hex or the result is not UTF-8.
-pub(crate) fn percent_decode(text: &str) -> Option<String> {
-    let bytes = text.as_bytes();
-    let mut decoded = Vec::with_capacity(text.len());
-    let mut at = 0;
-    while at < bytes.len() {
-        if bytes[at] == b'%' {
-            let high = hex_value(*bytes.get(at + 1)?)?;
-            let low = hex_value(*bytes.get(at + 2)?)?;
-            decoded.push(high * 16 + low);
-            at += 3;
-        } else {
-            decoded.push(bytes[at]);
-            at += 1;
-        }
-    }
-    String::from_utf8(decoded).ok()
-}
-
-/// The value of a hex digit.
-fn hex_value(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
     }
 }
 

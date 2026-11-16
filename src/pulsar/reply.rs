@@ -2,7 +2,7 @@
 
 use serde_json::Value;
 
-use crate::es::reply::{JsonKind, flatten, meta, push_cell};
+use crate::model::json::{JsonKind, flatten, meta, push_cell};
 use crate::model::result::ResultSet;
 
 /// The JSON answer of a broker request as result sets: one row per object of a top-level array with

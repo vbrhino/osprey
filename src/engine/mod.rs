@@ -2,6 +2,7 @@
 
 pub mod event;
 pub mod health;
+pub mod http;
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;

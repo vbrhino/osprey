@@ -14,8 +14,8 @@ use ureq::tls::TlsConfig;
 
 use crate::conn::config::{ConnConfig, DbKey};
 use crate::engine::event::Event;
+use crate::engine::http::encode_non_ascii;
 use crate::engine::{Handle, Uplink};
-use crate::es::worker::encode_non_ascii;
 use crate::pulsar::console::parse_console;
 use crate::pulsar::protocol::{Method, PulsarCommand, PulsarConfig, PulsarRequest};
 use crate::pulsar::readonly::check;
@@ -143,11 +143,13 @@ fn handle(cmd: PulsarCommand, broker: &mut Option<Broker>, uplink: Uplink<'_>) -
 }
 
 /// The HTTP agent for these settings: one budget per request, statuses read as answers, the
-/// certificate check off when the profile trusts any certificate.
+/// certificate check off when the profile trusts any certificate, and no redirect followed — a 3xx
+/// to a path the gate never judged would otherwise be fetched and answered as if it were asked for.
 fn agent(config: &PulsarConfig, timeout: Duration) -> Agent {
     Agent::config_builder()
         .timeout_global(Some(timeout))
         .http_status_as_error(false)
+        .max_redirects(0)
         .tls_config(
             TlsConfig::builder()
                 .disable_verification(config.insecure)
@@ -242,18 +244,11 @@ fn execute(open: &mut Broker, query_id: u64, script: &str, uplink: Uplink<'_>) -
     }
 }
 
-/// Sends one request to the broker. The gate judges it first, and the method is checked again here:
-/// even a gate that let a write through, this thread sends nothing but a GET. A broker that refuses
+/// Sends one request to the broker: the gate judges it first, refusing every method that is not a
+/// GET before a socket is opened, and [`send_once`] builds nothing but a GET. A broker that refuses
 /// the token once gets one freshly minted attempt, then the refusal.
 fn request(open: &mut Broker, req: &PulsarRequest) -> Result<Answer, String> {
     check(req).map_err(|refused| refused.to_string())?;
-    if req.method != Method::Get {
-        return Err(format!(
-            "{} {} can change data",
-            req.method.name(),
-            req.path
-        ));
-    }
     let url = format!("{}{}", open.config.base_url, encode_non_ascii(&req.path));
     let answer = send_once(open, &url)?;
     if answer.status != 401 || !open.config.service_account() {
@@ -301,20 +296,19 @@ fn send_once(open: &mut Broker, url: &str) -> Result<Answer, String> {
 }
 
 /// The `Authorization` header for one broker request: the token in hand while it is usable, a
-/// freshly minted one the moment it is not.
+/// freshly minted one the moment it is not, kept for the requests that follow.
 fn authorize(open: &mut Broker) -> Result<String, String> {
-    if open
+    if let Some(token) = open
         .token
         .as_ref()
-        .is_none_or(|token| !token.usable(Instant::now()))
+        .filter(|token| token.usable(Instant::now()))
     {
-        open.token = Some(token::mint(&open.agent, &open.config)?);
+        return Ok(token.header());
     }
-    Ok(open
-        .token
-        .as_ref()
-        .ok_or_else(|| "no token was minted".to_owned())?
-        .header())
+    let fresh = token::mint(&open.agent, &open.config)?;
+    let header = fresh.header();
+    open.token = Some(fresh);
+    Ok(header)
 }
 
 /// The body of a 2xx answer as JSON (an empty body is `null`, text that is not JSON a string);

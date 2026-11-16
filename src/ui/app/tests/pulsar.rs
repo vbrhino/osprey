@@ -68,12 +68,12 @@ fn app_on_pulsar_workers() -> (App, PulsarWorkers) {
         }
     });
     let app = App::with_worker(
-        App::spawners(
-            dead_spawner(),
-            dead_kv_spawner(),
-            dead_es_spawner(),
-            spawn_pulsar,
-        ),
+        Spawners {
+            worker: dead_spawner(),
+            kv: dead_kv_spawner(),
+            es: dead_es_spawner(),
+            pulsar: spawn_pulsar,
+        },
         ai_without_a_thread(),
         Some(store),
         None,

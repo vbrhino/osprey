@@ -8,7 +8,7 @@ use serde_json::Value;
 use ureq::Agent;
 use ureq::http::{self, Response};
 
-use crate::es::protocol::base64;
+use crate::engine::http::base64;
 use crate::pulsar::protocol::PulsarConfig;
 
 /// How long before its expiry a token is minted again.
@@ -90,7 +90,7 @@ pub fn mint(agent: &Agent, config: &PulsarConfig) -> Result<Token, String> {
         .to_owned();
     let seconds = answer["expires_in"]
         .as_u64()
-        .unwrap_or_else(|| LONGEST_LIFETIME.as_secs().min(UNKNOWN_LIFETIME.as_secs()));
+        .unwrap_or(UNKNOWN_LIFETIME.as_secs());
     let lifetime = Duration::from_secs(seconds).min(LONGEST_LIFETIME);
     // A token shorter than twice the renew window is renewed at half its lifetime, or it would be
     // minted again for every single request.

@@ -7,6 +7,7 @@ pub mod delta;
 pub mod export;
 pub mod filter;
 pub mod format;
+pub mod json;
 pub mod plan;
 pub mod result;
 pub mod schema_diff;

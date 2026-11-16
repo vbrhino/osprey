@@ -2,7 +2,7 @@
 //! query keys it carries are all on the list of reads. Anything the list does not name is refused.
 
 use crate::engine::event::Refused;
-use crate::es::readonly::percent_decode;
+use crate::engine::http::percent_decode;
 use crate::pulsar::protocol::{Method, PulsarRequest};
 
 /// One entry of the allow list: the path as `/`-separated segments, `*` standing for exactly one

@@ -411,21 +411,6 @@ impl App {
         )
     }
 
-    /// The four thread spawners an app opens its connections on, one per engine.
-    fn spawners(
-        worker: Box<dyn FnMut() -> WorkerHandle>,
-        kv: Box<dyn FnMut() -> KvHandle>,
-        es: Box<dyn FnMut() -> EsHandle>,
-        pulsar: Box<dyn FnMut() -> PulsarHandle>,
-    ) -> Spawners {
-        Spawners {
-            worker,
-            kv,
-            es,
-            pulsar,
-        }
-    }
-
     /// Installs the theme and starts the AI thread; every connection the app opens later gets its
     /// own thread, asking `ctx` for a repaint.
     fn start(
@@ -442,32 +427,32 @@ impl App {
         let pulsar_ctx = ctx.clone();
         let ai_ctx = ctx.clone();
         let mut app = Self::with_worker(
-            Self::spawners(
-                Box::new(move || {
+            Spawners {
+                worker: Box::new(move || {
                     worker::spawn({
                         let ctx = worker_ctx.clone();
                         move || ctx.request_repaint()
                     })
                 }),
-                Box::new(move || {
+                kv: Box::new(move || {
                     crate::kv::worker::spawn({
                         let ctx = kv_ctx.clone();
                         move || ctx.request_repaint()
                     })
                 }),
-                Box::new(move || {
+                es: Box::new(move || {
                     crate::es::worker::spawn({
                         let ctx = es_ctx.clone();
                         move || ctx.request_repaint()
                     })
                 }),
-                Box::new(move || {
+                pulsar: Box::new(move || {
                     crate::pulsar::worker::spawn({
                         let ctx = pulsar_ctx.clone();
                         move || ctx.request_repaint()
                     })
                 }),
-            ),
+            },
             runner::spawn(move || ai_ctx.request_repaint()),
             store,
             store_error,
