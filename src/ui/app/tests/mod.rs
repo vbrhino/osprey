@@ -17,7 +17,7 @@ use super::*;
 use crate::ai::runner::{AiCommand, AiEvent, AiHandle};
 use crate::ai::tasks::Task;
 use crate::conn::config::{ConnConfig, DbKey};
-use crate::db::catalog::{Item, Node, ObjectKind};
+use crate::db::catalog::{DbObject, Item, Node, ObjectKind};
 use crate::db::protocol::Command;
 use crate::es::protocol::EsCommand;
 use crate::es::worker::EsHandle;
@@ -915,6 +915,35 @@ fn sent_explore(sent: &Receiver<Command>) -> (u64, Node) {
         Ok(_) => panic!("the tree sends Command::Explore"),
         Err(_) => panic!("the tree sent nothing"),
     }
+}
+
+/// Answers the contents the tree just asked for with one object per (schema, name, kind).
+fn answer_contents(
+    app: &mut App,
+    sent: &Receiver<Command>,
+    events: &Sender<Event>,
+    objects: &[(&str, &str, ObjectKind)],
+) {
+    let (request_id, node) = sent_explore(sent);
+    let Node::Contents { database } = node else {
+        panic!("the tree asks a database for its contents");
+    };
+    events
+        .send(Event::Contents {
+            request_id,
+            database,
+            objects: objects
+                .iter()
+                .map(|(schema, name, kind)| DbObject {
+                    schema: (*schema).to_owned(),
+                    name: (*name).to_owned(),
+                    kind: *kind,
+                    rows: None,
+                })
+                .collect(),
+        })
+        .unwrap();
+    app.drain_events();
 }
 
 /// Whether `drawn` names `text`: the object tree draws a kind glyph in front of the names of its

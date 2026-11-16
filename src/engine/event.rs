@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use crate::conn::config::DbKey;
-use crate::db::catalog::{CatalogObject, Node, SchemaObject, SearchHit, TableDetails};
+use crate::db::catalog::{CatalogObject, DbObject, Node, SchemaObject, SearchHit, TableDetails};
 use crate::engine::health::Health;
 use crate::model::result::{ColumnMeta, ResultSet};
 use crate::sql::script_as::ScriptSubject;
@@ -104,6 +104,16 @@ pub enum Event {
         node: Node,
         /// Message to show the user.
         message: String,
+    },
+    /// Every object of one database, with its schema, kind and row count: the answer to a
+    /// [`Node::Contents`].
+    Contents {
+        /// Request this answers.
+        request_id: u64,
+        /// The database these objects live in.
+        database: String,
+        /// Its objects, in the order the server listed them.
+        objects: Vec<DbObject>,
     },
     /// The health of the server.
     Health(Health),

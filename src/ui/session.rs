@@ -98,6 +98,7 @@ impl Session {
             | Event::Paused { .. }
             | Event::Explored { .. }
             | Event::ExploreFailed { .. }
+            | Event::Contents { .. }
             | Event::UseFailed { .. }
             | Event::Plan { .. }
             | Event::Info { .. }

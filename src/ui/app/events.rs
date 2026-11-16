@@ -70,7 +70,7 @@ impl App {
                     return;
                 }
             }
-            Event::Explored { .. } | Event::ExploreFailed { .. } => {
+            Event::Explored { .. } | Event::ExploreFailed { .. } | Event::Contents { .. } => {
                 if self
                     .link_mut(profile_id)
                     .is_some_and(|link| link.tree.apply(&event))

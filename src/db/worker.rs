@@ -14,7 +14,7 @@ use tokio::time::timeout;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 
 use crate::conn::config::{ConnConfig, DbKey};
-use crate::db::catalog::{self, quote_ident};
+use crate::db::catalog::{self, Node, quote_ident};
 use crate::db::health;
 use crate::db::protocol::{Batcher, Command, Event};
 use crate::engine::Uplink;
@@ -358,6 +358,22 @@ async fn read<T>(
         .unwrap_or_else(|| Err(CANCELLED.to_owned()))
 }
 
+/// The answer to a catalog read that failed: the message as the user reads it, checked against the
+/// connection the worker still has, under the node that was asked.
+async fn explore_failed(
+    slot: &mut Slot,
+    request_id: u64,
+    node: Node,
+    message: String,
+    cancel: &AtomicBool,
+) -> Event {
+    Event::ExploreFailed {
+        request_id,
+        node,
+        message: checked(slot, message, cancel).await,
+    }
+}
+
 /// The connection of the fixed reads, opened on first use and moved into the database the main
 /// connection is in.
 async fn reader<'a>(
@@ -525,22 +541,50 @@ async fn handle(
                 message: "not connected".to_owned(),
             }),
             Some(connection) => {
-                let listed = read(connection, uplink.cancel, async |client| {
-                    catalog::children(client, &node).await
-                })
-                .await;
-                forget_failed_reader(connection, &listed);
-                let answer = match listed {
-                    Ok(items) => Event::Explored {
-                        request_id,
-                        node,
-                        items,
-                    },
-                    Err(message) => Event::ExploreFailed {
-                        request_id,
-                        node,
-                        message: checked(slot, message, uplink.cancel).await,
-                    },
+                let answer = match node {
+                    // One database, one list of its objects; every other node lists `Item`s. The
+                    // read differs, the failure of either is reported the same way.
+                    Node::Contents { database } => {
+                        let listed = read(connection, uplink.cancel, async |client| {
+                            catalog::contents(client, &database).await
+                        })
+                        .await;
+                        forget_failed_reader(connection, &listed);
+                        match listed {
+                            Ok(objects) => Event::Contents {
+                                request_id,
+                                database,
+                                objects,
+                            },
+                            Err(message) => {
+                                explore_failed(
+                                    slot,
+                                    request_id,
+                                    Node::Contents { database },
+                                    message,
+                                    uplink.cancel,
+                                )
+                                .await
+                            }
+                        }
+                    }
+                    node => {
+                        let listed = read(connection, uplink.cancel, async |client| {
+                            catalog::children(client, &node).await
+                        })
+                        .await;
+                        forget_failed_reader(connection, &listed);
+                        match listed {
+                            Ok(items) => Event::Explored {
+                                request_id,
+                                node,
+                                items,
+                            },
+                            Err(message) => {
+                                explore_failed(slot, request_id, node, message, uplink.cancel).await
+                            }
+                        }
+                    }
                 };
                 uplink.send(answer)
             }
