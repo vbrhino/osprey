@@ -444,7 +444,8 @@ impl Store {
 }
 
 // ui/grid.rs
-pub fn column_widths(rs: &ResultSet, sample_rows: usize, char_width: f32, min: f32, max: f32) -> Vec<f32>;
+pub fn column_widths(rs: &ResultSet, sample_rows: usize, char_width: f32, min: f32, max: f32,
+                     formats: CellFormat) -> Vec<f32>;
 
 // ui/editor.rs
 /// The SQL to run: the selected text if the selection is non-empty, else the whole buffer.
@@ -562,6 +563,25 @@ impl Format { pub const ALL: [Format; 5]; pub fn extension(self) -> &'static str
 /// Writes `rows` (all when None) of `rs` in `format`; `table` names the target of Insert ("[dbo].[t]").
 pub fn export(rs: &ResultSet, rows: Option<std::ops::Range<usize>>, format: Format, table: &str,
               out: &mut dyn std::io::Write) -> std::io::Result<()>;
+/// TSV of `rows` with every cell in its display form — the plain copy, and the only copy path that
+/// formats; `export` and every other format keep the canonical text.
+pub fn copy_tsv(rs: &ResultSet, rows: Option<std::ops::Range<usize>>, order: Option<&[u32]>,
+                formats: CellFormat, out: &mut dyn std::io::Write) -> std::io::Result<()>;
+
+// model/format.rs — how the grid and the plain copy show a cell; the arena keeps the canonical text
+pub enum NumberFormat { Plain, Comma, Dot }        // 1234.56 / 1,234.56 / 1.234,56
+pub enum DateFormat { Iso, DayMonthYear }          // 2026-11-16 / 16/11/2026
+pub enum NullDisplay { Null, Symbol, Empty }       // NULL / ∅ / nothing
+/// How far a column's server type matters for its display form.
+pub enum ColumnType { Integer, Decimal, Float, Date, DateTime, DateTimeOffset, Time, Other }
+impl ColumnType { pub fn parse(type_name: &str) -> Self; }
+pub struct CellFormat { pub numbers: NumberFormat, pub dates: DateFormat, pub null: NullDisplay }
+impl CellFormat {
+    /// Whether every cell is drawn as the server sent it.
+    pub fn is_canonical(&self) -> bool;
+    /// `text` of a column of `ty` in this form; the text itself when nothing was chosen.
+    pub fn display<'a>(&self, text: &'a str, ty: ColumnType) -> std::borrow::Cow<'a, str>;
+}
 
 // model/plan.rs — one showplan XML as a tree
 #[derive(Clone, Debug, PartialEq)]
@@ -594,8 +614,8 @@ impl ConfirmDialog {
 pub struct Selection { pub row: usize, pub col: usize }
 /// Draws the grid; clicking a cell selects it. Returns the selection after this frame.
 pub fn show_grid(ui: &mut egui::Ui, rs: &ResultSet, widths: &[f32], selected: Option<Selection>) -> Option<Selection>;
-/// TSV of one row (no header), for Ctrl+C on a row.
-pub fn row_tsv(rs: &ResultSet, row: usize) -> String;
+/// TSV of one row (no header) in `formats`, for Ctrl+C on a row.
+pub fn row_tsv(rs: &ResultSet, row: usize, formats: CellFormat) -> String;
 
 // ui/cell_view.rs
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -880,7 +900,8 @@ impl TableQuery {
 }
 
 // ui/grid.rs (show_grid changes)
-pub struct GridView<'a> { pub order: Option<&'a [u32]>, pub sorted: Option<(usize, bool)>, pub filterable: bool }
+pub struct GridView<'a> { pub order: Option<&'a [u32]>, pub sorted: Option<(usize, bool)>, pub filterable: bool,
+                         pub formats: CellFormat }
 pub enum GridAction { Sort(usize), FilterColumn(usize), FilterValue { col: usize, row: usize, exclude: bool } } // row = source row
 /// `Selection.row` is a display row; the caller maps it through `order`.
 pub fn show_grid(ui: &mut egui::Ui, rs: &ResultSet, widths: &[f32], selected: Option<Selection>,
@@ -1485,7 +1506,8 @@ credential store, audience `pulsar`), token minted in-app and refreshed before e
 
 ## Performance rules
 
-- Cell text is formatted once on the DB thread (`write_cell` into the arena). The UI never formats a cell.
+- Cell text is formatted once on the DB thread (`write_cell` into the arena). The UI never formats a
+  cell, except the display transform of visible cells when a non-default format is chosen.
 - No per-cell or per-row heap allocation on the hot path (`push_cell` appends to the arena).
 - Chunks: `max_rows` 2 000, `max_age` 50 ms (first rows reach the screen fast, big results stay cheap).
 - The grid renders only visible rows (`TableBuilder … body(|b| b.rows(h, n, …))`); column widths are computed

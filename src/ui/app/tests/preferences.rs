@@ -1,6 +1,7 @@
 use rusqlite::params;
 
 use super::*;
+use crate::model::format::{CellFormat, DateFormat, NullDisplay, NumberFormat};
 use crate::store::settings::{Preferences, TextSize, TreeView};
 
 /// The database every test here opens its tree to.
@@ -154,6 +155,88 @@ fn choose(app: &mut App, ctx: &egui::Context, group: &str, entry: &str) {
     click(app, ctx, PREFERENCES);
     click(app, ctx, group);
     click(app, ctx, entry);
+}
+
+/// Where the open menus draw `wanted`, taking the last shape with that text: a menu is an overlay
+/// over the panels, so a grid cell of the same name lies before its entry.
+fn menu_center(app: &mut App, ctx: &egui::Context, wanted: &str) -> egui::Pos2 {
+    let output = ctx.run_ui(window_input(Vec::new()), |ui| {
+        app.show_menu(ui);
+        app.show_panels(ui);
+    });
+    let drawn = output.shapes.clone();
+    output.drop_without_applying_deltas();
+    drawn
+        .iter()
+        .rev()
+        .find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) if text.galley.text() == wanted => {
+                Some(clipped.shape.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{wanted} is drawn in a menu: {:?}", text_of(&drawn)))
+}
+
+/// Clicks down a path of open menus: `Preferences`, `Grid`, `Numbers`, the entry of that submenu.
+fn pick(app: &mut App, ctx: &egui::Context, path: &[&str]) {
+    for entry in path {
+        let pos = menu_center(app, ctx, entry);
+        window(app, ctx, press_and_release(pos));
+    }
+}
+
+/// A `bigint` and a `date` of two rows, the second row's number NULL.
+fn grid_set() -> ResultSet {
+    let columns = [("n", "bigint"), ("day", "date")]
+        .map(|(name, type_name)| ColumnMeta {
+            name: name.to_owned(),
+            type_name: type_name.to_owned(),
+        })
+        .to_vec();
+    let mut set = ResultSet::new(columns);
+    for cell in [
+        Some("1234567"),
+        Some("2026-11-16"),
+        None,
+        Some("2026-12-01"),
+    ] {
+        set.push_cell(|text| match cell {
+            Some(value) => {
+                text.push_str(value);
+                true
+            }
+            None => false,
+        })
+        .expect("room");
+    }
+    set
+}
+
+/// Runs a query on the test connection and hands it the rows of [`grid_set`], the way the DB thread
+/// does, so the results area has a grid to draw.
+fn open_grid(app: &mut App, sent: &Receiver<Command>, events: &Sender<Event>) {
+    connect_to(app, "example.test", "shop");
+    app.run("SELECT n, day FROM shop.dbo.orders;".to_owned());
+    sent_execute(sent);
+    let query_id = link_mut(app).session.query_id;
+    let set = grid_set();
+    events
+        .send(Event::ResultStarted {
+            query_id,
+            set_index: 0,
+            columns: set.columns().to_vec(),
+        })
+        .unwrap();
+    events
+        .send(Event::Rows {
+            query_id,
+            set_index: 0,
+            rows: set,
+        })
+        .unwrap();
+    app.drain_events();
+    finish_query(app, events);
 }
 
 /// A press and a release of the right button at `pos`: what opens a row's context menu.
@@ -588,6 +671,9 @@ fn a_restart_comes_up_with_the_saved_preferences_and_their_text_size() {
             row_counts: false,
             recent: true,
             text_size: TextSize::Compact,
+            numbers: NumberFormat::Plain,
+            dates: DateFormat::Iso,
+            null: NullDisplay::Null,
         },
         "the next start reads every choice back, the switch it turned off included"
     );
@@ -641,5 +727,118 @@ fn all_settings_in_the_menu_opens_the_same_window_as_the_gear() {
     assert_eq!(
         from_gear, from_menu,
         "the gear of the connection bar opens the window the menu opened"
+    );
+}
+
+// a format that reaches the store but not the grid keeps the server's text on screen; one that
+// only switches by running the query again asks the user for a query they never made.
+#[test]
+fn the_grid_menu_draws_its_formats_on_the_rows_on_screen_and_null_as_the_menu_chose() {
+    let (mut app, sent, events) = app_on_test_channels();
+    open_grid(&mut app, &sent, &events);
+    let ctx = ctx_as_app();
+
+    let drawn = frame_of(|ui| app.show_results(ui), &ctx, Vec::new());
+    assert!(
+        names(&drawn, "1234567") && names(&drawn, "2026-11-16") && names(&drawn, "NULL"),
+        "an app that never chose a format draws the text the server sent: {drawn:?}"
+    );
+
+    pick(&mut app, &ctx, &[PREFERENCES, GRID, NUMBERS, "1.234,56"]);
+    let drawn = frame_of(|ui| app.show_results(ui), &ctx, Vec::new());
+    assert!(
+        names(&drawn, "1.234.567") && !names(&drawn, "1234567"),
+        "the rows on screen read in the number format the menu chose: {drawn:?}"
+    );
+
+    pick(&mut app, &ctx, &[PREFERENCES, GRID, DATES, "16/11/2026"]);
+    let drawn = frame_of(|ui| app.show_results(ui), &ctx, Vec::new());
+    assert!(
+        names(&drawn, "16/11/2026") && !names(&drawn, "2026-11-16"),
+        "and the day the way the user reads it: {drawn:?}"
+    );
+
+    pick(&mut app, &ctx, &[PREFERENCES, GRID, NULL, "∅"]);
+    let painted = colored(|ui| app.show_results(ui));
+    let weak = egui::Context::default()
+        .global_style()
+        .visuals
+        .weak_text_color();
+    assert!(
+        painted
+            .iter()
+            .any(|(text, color)| text == "∅" && *color == weak),
+        "NULL is drawn as ∅ in the weak colour: {painted:?}"
+    );
+
+    pick(&mut app, &ctx, &[PREFERENCES, GRID, NULL, "empty"]);
+    let drawn = frame_of(|ui| app.show_results(ui), &ctx, Vec::new());
+    assert!(
+        !names(&drawn, "NULL") && !names(&drawn, "∅") && names(&drawn, "1.234.567"),
+        "`empty` leaves the NULL cell without any text and keeps the rest: {drawn:?}"
+    );
+
+    assert!(
+        no_run_sent(&sent),
+        "switching a format draws the rows again, it never runs the query again"
+    );
+    let saved = store(&app).preferences().expect("read back");
+    assert_eq!(
+        (saved.numbers, saved.dates, saved.null),
+        (
+            NumberFormat::Dot,
+            DateFormat::DayMonthYear,
+            NullDisplay::Empty
+        ),
+        "and every grid choice is kept for the next start"
+    );
+}
+
+// widths sampled for the format the grid no longer draws size the columns for text that is not on
+// screen: `1.234.567` is wider than `1234567` and gets elided in a column measured for seven.
+#[test]
+fn a_format_switch_resamples_the_widths_of_the_grid_on_screen() {
+    let (mut app, sent, events) = app_on_test_channels();
+    open_grid(&mut app, &sent, &events);
+    let ctx = ctx_as_app();
+    frame_of(|ui| app.show_results(ui), &ctx, Vec::new());
+    let before = app.widths.clone();
+    assert_eq!(
+        app.width_formats,
+        CellFormat::default(),
+        "an app that never chose a format samples the text the server sent"
+    );
+
+    pick(&mut app, &ctx, &[PREFERENCES, GRID, NUMBERS, "1.234,56"]);
+    frame_of(|ui| app.show_results(ui), &ctx, Vec::new());
+    let after = app.widths.clone();
+    assert_eq!(
+        app.width_formats.numbers,
+        NumberFormat::Dot,
+        "the app knows which format its widths were sampled for"
+    );
+    assert!(
+        after[0][0] > before[0][0],
+        "the number column is measured on `1.234.567`, nine characters where the arena holds \
+         seven: {before:?} against {after:?}"
+    );
+}
+
+// a `Grid` submenu that marks the format the grid does not draw shows the user two answers to one
+// question.
+#[test]
+fn the_grid_menu_marks_the_format_the_grid_draws_now() {
+    let (mut app, sent, events) = app_on_test_channels();
+    open_grid(&mut app, &sent, &events);
+    let ctx = ctx_as_app();
+
+    pick(&mut app, &ctx, &[PREFERENCES, GRID, DATES, "16/11/2026"]);
+    click(&mut app, &ctx, PREFERENCES);
+    click(&mut app, &ctx, GRID);
+    click(&mut app, &ctx, DATES);
+    assert_eq!(
+        marked(&mut app, &ctx, &["2026-11-16", "16/11/2026"]),
+        ["16/11/2026"],
+        "the `Dates` submenu marks the format it chose, not the one it started with"
     );
 }

@@ -6,6 +6,7 @@ use super::super::export::{CLOSE, COPY, COPY_MAX_ROWS, Dialog, EXPORT, Export, e
 use super::*;
 use crate::model::copy_as::CopyAs;
 use crate::model::export::{ExportOptions, Format};
+use crate::model::format::{DateFormat, NumberFormat};
 use crate::ui::icons;
 
 thread_local! {
@@ -668,4 +669,78 @@ fn rows_appended_to_a_pinned_set_stay_out_of_the_pin() {
 
     assert_eq!(app.tabs.active().pinned[0].1.row_count(), 2);
     assert_eq!(app.tabs.active().sets[0].row_count(), 5);
+}
+
+/// A `bigint`, a `date` and a `varchar` of one row, all holding text a format could dress up.
+fn dressed_set() -> Arc<ResultSet> {
+    let columns = [("n", "bigint"), ("day", "date"), ("note", "nvarchar")]
+        .map(|(name, type_name)| ColumnMeta {
+            name: name.to_owned(),
+            type_name: type_name.to_owned(),
+        })
+        .to_vec();
+    let mut set = ResultSet::new(columns);
+    for value in ["1234567", "2026-11-16", "1234.5"] {
+        set.push_cell(|text| {
+            text.push_str(value);
+            true
+        })
+        .unwrap();
+    }
+    Arc::new(set)
+}
+
+// a grid format that leaked into the other copy paths or into a file would hand the user a number
+// their spreadsheet cannot read: only the grid and the plain copy dress a cell up.
+#[test]
+fn copy_as_insert_and_the_json_export_keep_the_canonical_text_under_grid_formats() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    app.tabs.active().sets = vec![dressed_set()];
+    let path = temp_file("Y-30-canonical.json");
+    save_to(&mut app, path.clone());
+
+    let insert = copy_of(&mut app, Format::Insert);
+    let json = copy_of(&mut app, Format::Json);
+    let copied_as: Vec<String> = CopyAs::ALL
+        .map(|kind| copy_as_of(&mut app, kind, 0))
+        .to_vec();
+
+    app.preferences.numbers = NumberFormat::Dot;
+    app.preferences.dates = DateFormat::DayMonthYear;
+    let ctx = egui::Context::default();
+    let drawn = frame_of(|ui| app.show_results(ui), &ctx, Vec::new());
+    assert!(
+        names(&drawn, "1.234.567") && names(&drawn, "16/11/2026"),
+        "the grid itself draws the chosen formats: {drawn:?}"
+    );
+
+    assert_eq!(
+        copy_of(&mut app, Format::Insert),
+        insert,
+        "Copy as INSERT writes the text the server sent"
+    );
+    assert_eq!(
+        copy_of(&mut app, Format::Json),
+        json,
+        "Copy as JSON writes the text the server sent"
+    );
+    for (kind, copied) in CopyAs::ALL.iter().zip(&copied_as) {
+        assert_eq!(
+            copy_as_of(&mut app, *kind, 0),
+            *copied,
+            "`Copy as {}` writes the text the server sent",
+            kind.label()
+        );
+    }
+
+    let menu = results_at(&mut app, &ctx, &export_menu_label());
+    frame_of(|ui| app.show_results(ui), &ctx, press_and_release(menu));
+    let entry = text_center(&ctx, |ui| app.show_results(ui), Format::Json.label());
+    frame_of(|ui| app.show_results(ui), &ctx, press_and_release(entry));
+    await_export(&mut app, |export| {
+        matches!(export, Export::Done { .. } | Export::Failed(_))
+    });
+    let written = std::fs::read_to_string(&path).unwrap_or_default();
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(written, json, "and so does the JSON file");
 }

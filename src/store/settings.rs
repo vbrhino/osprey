@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use rusqlite::{OptionalExtension, params};
 
 use crate::engine::Kind;
+use crate::model::format::{CellFormat, DateFormat, NullDisplay, NumberFormat};
 use crate::store::db::{Store, StoreError};
 
 /// The `app_settings` name of the user's snippets.
@@ -35,6 +36,15 @@ const RECENT_SETTING: &str = "recent";
 
 /// The `app_settings` name of the text size of the app.
 const TEXT_SIZE_SETTING: &str = "text_size";
+
+/// The `app_settings` name of how the grid spells a number.
+const NUMBERS_SETTING: &str = "numbers";
+
+/// The `app_settings` name of how the grid spells a date.
+const DATES_SETTING: &str = "dates";
+
+/// The `app_settings` name of what the grid draws for a NULL cell.
+const NULL_SETTING: &str = "null";
 
 /// How every object tree in the app shows the kinds of object a schema holds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -127,6 +137,12 @@ pub struct Preferences {
     pub recent: bool,
     /// How large the text of the app is.
     pub text_size: TextSize,
+    /// How the grid and the plain copy spell a number.
+    pub numbers: NumberFormat,
+    /// How the grid and the plain copy spell a date.
+    pub dates: DateFormat,
+    /// What the grid draws for a NULL cell.
+    pub null: NullDisplay,
 }
 
 impl Default for Preferences {
@@ -139,6 +155,20 @@ impl Default for Preferences {
             row_counts: true,
             recent: true,
             text_size: TextSize::Normal,
+            numbers: NumberFormat::Plain,
+            dates: DateFormat::Iso,
+            null: NullDisplay::Null,
+        }
+    }
+}
+
+impl Preferences {
+    /// How the grid and the plain copy show a cell, out of the grid choices of these preferences.
+    pub fn cell_format(&self) -> CellFormat {
+        CellFormat {
+            numbers: self.numbers,
+            dates: self.dates,
+            null: self.null,
         }
     }
 }
@@ -212,6 +242,18 @@ impl Store {
                 .as_deref()
                 .and_then(TextSize::parse)
                 .unwrap_or_default(),
+            numbers: setting(self.conn(), NUMBERS_SETTING)?
+                .as_deref()
+                .and_then(NumberFormat::parse)
+                .unwrap_or_default(),
+            dates: setting(self.conn(), DATES_SETTING)?
+                .as_deref()
+                .and_then(DateFormat::parse)
+                .unwrap_or_default(),
+            null: setting(self.conn(), NULL_SETTING)?
+                .as_deref()
+                .and_then(NullDisplay::parse)
+                .unwrap_or_default(),
         })
     }
 
@@ -226,6 +268,9 @@ impl Store {
         put_setting(conn, ROW_COUNTS_SETTING, on_off(preferences.row_counts))?;
         put_setting(conn, RECENT_SETTING, on_off(preferences.recent))?;
         put_setting(conn, TEXT_SIZE_SETTING, preferences.text_size.label())?;
+        put_setting(conn, NUMBERS_SETTING, preferences.numbers.label())?;
+        put_setting(conn, DATES_SETTING, preferences.dates.label())?;
+        put_setting(conn, NULL_SETTING, preferences.null.label())?;
         transaction.commit()?;
         Ok(())
     }
@@ -476,6 +521,9 @@ mod tests {
                 row_counts: true,
                 recent: true,
                 text_size: TextSize::Normal,
+                numbers: NumberFormat::Plain,
+                dates: DateFormat::Iso,
+                null: NullDisplay::Null,
             }
         );
 
@@ -485,6 +533,9 @@ mod tests {
             row_counts: false,
             recent: false,
             text_size: TextSize::Compact,
+            numbers: NumberFormat::Dot,
+            dates: DateFormat::DayMonthYear,
+            null: NullDisplay::Symbol,
         };
         store.set_preferences(&chosen).expect("save");
         assert_eq!(store.preferences().expect("read back"), chosen);
@@ -520,14 +571,53 @@ mod tests {
                 [],
             )
             .expect("unknown switch");
+        store
+            .conn()
+            .execute(
+                "UPDATE app_settings SET value = 'euro' WHERE name = 'numbers'",
+                [],
+            )
+            .expect("unknown number format");
         assert_eq!(
             store.preferences().expect("unknown text"),
             Preferences {
                 tree_view: TreeView::Grouped,
                 text_size: TextSize::Normal,
                 recent: true,
+                numbers: NumberFormat::Plain,
                 ..chosen
             }
+        );
+        assert_eq!(
+            store.preferences().expect("unknown text").cell_format(),
+            CellFormat {
+                numbers: NumberFormat::Plain,
+                dates: DateFormat::DayMonthYear,
+                null: NullDisplay::Symbol,
+            },
+            "the grid reads its three choices as one format"
+        );
+
+        // the same for the two choices beside it: a wrong wiring of one of them reads the text a
+        // later build wrote as a format this one does not have
+        store
+            .conn()
+            .execute(
+                "UPDATE app_settings SET value = 'mm/dd' WHERE name = 'dates'",
+                [],
+            )
+            .expect("unknown date format");
+        store
+            .conn()
+            .execute(
+                "UPDATE app_settings SET value = 'nil' WHERE name = 'null'",
+                [],
+            )
+            .expect("unknown null display");
+        assert_eq!(
+            store.preferences().expect("unknown text").cell_format(),
+            CellFormat::default(),
+            "every grid choice reads its default"
         );
     }
 

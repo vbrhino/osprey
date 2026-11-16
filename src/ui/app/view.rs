@@ -6,6 +6,7 @@ use egui::RichText;
 
 use crate::db::protocol::Command;
 use crate::engine::Kind;
+use crate::model::format::{DateFormat, NullDisplay, NumberFormat};
 use crate::store::profiles::{Environment, Profile};
 use crate::store::settings::{Preferences, TextSize, TreeView};
 use crate::ui::conn_tree;
@@ -195,6 +196,18 @@ pub(super) const RECENT: &str = "Recent";
 /// The submenu of the size of the app's text.
 pub(super) const TEXT_SIZE: &str = "Text size";
 
+/// The submenu of how the grid draws a cell.
+pub(super) const GRID: &str = "Grid";
+
+/// The `Grid` submenu of how a number is spelled.
+pub(super) const NUMBERS: &str = "Numbers";
+
+/// The `Grid` submenu of how a date is spelled.
+pub(super) const DATES: &str = "Dates";
+
+/// The `Grid` submenu of what a NULL cell shows.
+pub(super) const NULL: &str = "NULL";
+
 /// The menu entry that opens the Settings window.
 pub(super) const ALL_SETTINGS: &str = "All settings…";
 
@@ -320,6 +333,12 @@ impl App {
     /// column count than the set on hand are sampled again: the slot can hold the sample of a set
     /// that is no longer there.
     pub(super) fn ensure_widths(&mut self, slot: ResultsTab, char_width: f32) {
+        let formats = self.preferences.cell_format();
+        if formats != self.width_formats {
+            // another format draws every cell wider or narrower: the sample of the old one is gone
+            self.width_formats = formats;
+            self.widths.iter_mut().for_each(Vec::clear);
+        }
         let index = slot_index(self.tabs.active(), slot);
         let slots = slot_count(self.tabs.active());
         self.widths.resize(slots, Vec::new());
@@ -336,6 +355,7 @@ impl App {
             char_width,
             MIN_SAMPLED_WIDTH,
             MAX_SAMPLED_WIDTH,
+            formats,
         );
     }
 
@@ -365,6 +385,7 @@ impl App {
             ui.menu_button(PREFERENCES, |ui| {
                 self.show_tree_preferences(ui);
                 self.show_text_size(ui);
+                self.show_grid_preferences(ui);
                 ui.separator();
                 if ui.button(ALL_SETTINGS).clicked() {
                     ui.close();
@@ -419,6 +440,63 @@ impl App {
                     self.apply_text_size(ui.ctx());
                     ui.close();
                 }
+            }
+        });
+    }
+    /// The `Grid` submenu: how a number, a date and a NULL are drawn. Every choice applies to every
+    /// open result at once and is saved; the rows on screen are drawn again, the query is never run
+    /// again.
+    fn show_grid_preferences(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button(GRID, |ui| {
+            self.show_number_formats(ui);
+            self.show_date_formats(ui);
+            self.show_null_display(ui);
+        });
+    }
+    /// The `Numbers` submenu: the three ways a number groups its thousands and spells its decimal
+    /// point, the one the grid draws now marked.
+    fn show_number_formats(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button(NUMBERS, |ui| {
+            let mut preferences = self.preferences;
+            if choices(
+                ui,
+                &mut preferences.numbers,
+                &NumberFormat::ALL,
+                NumberFormat::entry,
+            ) {
+                self.save_preferences(preferences);
+                ui.close();
+            }
+        });
+    }
+    /// The `Dates` submenu: the two ways a day is spelled, the one the grid draws now marked.
+    fn show_date_formats(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button(DATES, |ui| {
+            let mut preferences = self.preferences;
+            if choices(
+                ui,
+                &mut preferences.dates,
+                &DateFormat::ALL,
+                DateFormat::entry,
+            ) {
+                self.save_preferences(preferences);
+                ui.close();
+            }
+        });
+    }
+    /// The `NULL` submenu: what stands for a cell the server sent no value for, the one the grid
+    /// draws now marked.
+    fn show_null_display(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button(NULL, |ui| {
+            let mut preferences = self.preferences;
+            if choices(
+                ui,
+                &mut preferences.null,
+                &NullDisplay::ALL,
+                NullDisplay::entry,
+            ) {
+                self.save_preferences(preferences);
+                ui.close();
             }
         });
     }
@@ -1077,6 +1155,7 @@ impl App {
                 } else {
                     &[]
                 },
+                formats: self.preferences.cell_format(),
             },
         );
         self.cell[index] = cell;
@@ -1296,6 +1375,21 @@ pub(super) fn status_text(status: &Status) -> Option<String> {
 /// How the bar names the confirm-before-write setting of the database queries run in.
 fn confirm_writes_label(on: bool) -> String {
     format!("Confirm writes: {}", if on { "on" } else { "off" })
+}
+
+/// The radio entries of one submenu, the choice drawn now marked; whether one of them was clicked.
+/// Every entry is drawn even after a click: a menu that stops halfway is not a menu.
+fn choices<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    value: &mut T,
+    all: &[T],
+    entry: impl Fn(T) -> &'static str,
+) -> bool {
+    let mut clicked = false;
+    for option in all {
+        clicked |= ui.radio_value(value, *option, entry(*option)).clicked();
+    }
+    clicked
 }
 
 /// Whether Esc was pressed this frame, taken out of the input so nothing else answers to it.

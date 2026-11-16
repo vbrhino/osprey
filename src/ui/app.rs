@@ -16,6 +16,7 @@ use crate::es::worker::EsHandle;
 use crate::kv::worker::KvHandle;
 use crate::model::aggregate::Aggregate;
 use crate::model::export::ExportOptions;
+use crate::model::format::CellFormat;
 use crate::model::plan::parse_showplan;
 use crate::model::result::{CapacityError, ColumnMeta, ResultSet};
 use crate::sql::script_as::ScriptAs;
@@ -269,6 +270,9 @@ pub struct App {
     /// retires them with it.
     results_of: u64,
     widths: Vec<Vec<f32>>,
+    /// The cell format `widths` was sampled for: another format draws wider and narrower cells, so
+    /// the sample starts over.
+    width_formats: CellFormat,
     /// Bytes of cell text a set may hold before its query fails: `ARENA_LIMIT`, the largest arena
     /// the grid can read. A test sets a smaller one to reach that failure without filling 4 GiB.
     append_limit: usize,
@@ -540,6 +544,7 @@ impl App {
             tab: ResultsTab::Set(0),
             results_of,
             widths: Vec::new(),
+            width_formats: preferences.cell_format(),
             append_limit: ARENA_LIMIT,
             paused: BTreeMap::new(),
             count_rows: Box::new(|cfg, query, ctx| {
