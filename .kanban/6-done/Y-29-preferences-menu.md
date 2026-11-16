@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [Y-28]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -27,12 +27,12 @@ As a user, I want a Preferences menu next to File with the tree options and the 
 
 ## Acceptance criteria
 
-- [ ] store test: each preference round-trips; missing values read the defaults (grouped, sticky on, row counts on, recent on, normal)
-- [ ] kittest: `Preferences` ▸ `Tree` ▸ `Filtered view` switches every tree, the same as the context menu (one setting, both places show it checked)
-- [ ] kittest: `Row counts` off → no count text at table rows; `Recent` off → no `Recent` branch; `Sticky path` off → no bar
-- [ ] kittest: `Text size` ▸ `Big` makes the body and monospace text larger and `Compact` smaller and tighter (item spacing and indent), and tree rows still line up with the virtualisation (a long list scrolls to its last row)
-- [ ] app test: a restart (new App on the same store) comes up with the saved choices
-- [ ] `All settings…` opens the same window the gear button opens
+- [x] store test: each preference round-trips; missing values read the defaults (grouped, sticky on, row counts on, recent on, normal)
+- [x] kittest: `Preferences` ▸ `Tree` ▸ `Filtered view` switches every tree, the same as the context menu (one setting, both places show it checked)
+- [x] kittest: `Row counts` off → no count text at table rows; `Recent` off → no `Recent` branch; `Sticky path` off → no bar
+- [x] kittest: `Text size` ▸ `Big` makes the body and monospace text larger and `Compact` smaller and tighter (item spacing and indent), and tree rows still line up with the virtualisation (a long list scrolls to its last row)
+- [x] app test: a restart (new App on the same store) comes up with the saved choices
+- [x] `All settings…` opens the same window the gear button opens
 
 ## Artifacts
 
@@ -48,3 +48,4 @@ As a user, I want a Preferences menu next to File with the tree options and the 
 - 2026-11-16 `3-review-plan` — accept.
 - 2026-11-16 19:26 kanban-flow: implement on local
 - 2026-11-16 19:58 kanban-flow: facets accept after 2 round(s) on local; merged; functional review: overseer
+- 2026-11-16 20:38 overseer: functional accept — functional accept: Preferences menu (Tree view/sticky/row counts/recent, Text size Compact/Normal/Big, All settings…) shares settings with the context menu, survives a restart, presets keep virtualised rows aligned; 1711 unit green. → 6-done
