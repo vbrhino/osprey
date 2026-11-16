@@ -556,6 +556,7 @@ mod tests {
         painted: Vec<(String, egui::Rect)>,
         dots: Vec<(egui::Rect, egui::Color32)>,
         bars: Vec<egui::Rect>,
+        strips: Vec<egui::Rect>,
         runs: Vec<(egui::Rect, Vec<(String, egui::Color32)>)>,
     }
 
@@ -575,14 +576,20 @@ mod tests {
                 .unwrap_or_else(|| panic!("{wanted} is drawn: {:?}", self.texts()))
         }
 
-        /// Where this frame drew `wanted` at or below `top`: a header row that scrolled out of view
-        /// is still painted, clipped, above the panel, and the pinned path draws the same label.
-        fn rect_below(&self, wanted: &str, top: f32) -> egui::Rect {
+        /// Where this frame drew `wanted` at or below `top`, if it drew it there at all: a header
+        /// row that scrolled out of view is still painted, clipped, above the panel, and the pinned
+        /// path draws the same label as the row it names.
+        fn below(&self, wanted: &str, top: f32) -> Option<egui::Rect> {
             self.painted
                 .iter()
                 .filter(|(text, _)| text == wanted || name_of(text) == wanted)
                 .map(|(_, rect)| *rect)
                 .find(|rect| rect.min.y >= top - 1.0)
+        }
+
+        /// Where this frame drew `wanted` at or below `top`.
+        fn rect_below(&self, wanted: &str, top: f32) -> egui::Rect {
+            self.below(wanted, top)
                 .unwrap_or_else(|| panic!("{wanted} is drawn below {top}: {:?}", self.texts()))
         }
 
@@ -803,6 +810,20 @@ mod tests {
                 _ => None,
             })
             .collect();
+        let strips = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect)
+                    if rect.fill.a() > 0
+                        && rect.corner_radius == egui::CornerRadius::ZERO
+                        && rect.rect.width() > 100.0 =>
+                {
+                    Some(rect.rect)
+                }
+                _ => None,
+            })
+            .collect();
         let runs = output
             .shapes
             .iter()
@@ -836,6 +857,7 @@ mod tests {
             painted,
             dots,
             bars,
+            strips,
             runs,
         }
     }
@@ -1664,6 +1686,97 @@ mod tests {
         drawn
     }
 
+    /// Answers what the trees in `drawn` asked for with two open databases: `Billing` holds five
+    /// tables in `public`, `Payroll` holds `rows` of them in `dbo`.
+    fn answer_two_databases(links: &mut [Link], drawn: &Drawn, rows: usize) {
+        let item = |name: &str| Item {
+            name: name.to_owned(),
+            detail: String::new(),
+        };
+        for action in &drawn.actions {
+            let TreeAction::Tree {
+                profile_id,
+                ask: TreeAsk::Objects(ExplorerAction::Send(Command::Explore { request_id, node })),
+            } = action
+            else {
+                continue;
+            };
+            let Some(link) = links
+                .iter_mut()
+                .find(|link| link_profile(link) == Some(*profile_id))
+            else {
+                continue;
+            };
+            let answer = match node {
+                Node::Databases => Event::Explored {
+                    request_id: *request_id,
+                    node: node.clone(),
+                    items: vec![item("Billing"), item("Payroll")],
+                },
+                Node::Contents { database } => {
+                    let payroll = database == "Payroll";
+                    Event::Contents {
+                        request_id: *request_id,
+                        database: database.clone(),
+                        objects: (0..if payroll { rows } else { 5 })
+                            .map(|row| DbObject {
+                                schema: if payroll { "dbo" } else { "public" }.to_owned(),
+                                name: format!("item-{row:04}"),
+                                kind: ObjectKind::Table,
+                                rows: None,
+                            })
+                            .collect(),
+                    }
+                }
+                Node::Columns { .. } => Event::Explored {
+                    request_id: *request_id,
+                    node: node.clone(),
+                    items: Vec::new(),
+                },
+                _ => continue,
+            };
+            link.tree.apply(&answer);
+        }
+    }
+
+    // a panel holding two open databases, the second one a long list: the path pinned at the top
+    // names the headers the rows on screen sit under, not the first header that scrolled out of
+    // view.
+    #[test]
+    fn the_pinned_path_names_the_headers_above_the_rows_on_screen() {
+        let ctx = ctx_without_animation();
+        let one = profile(1, "clients", "alpha", Environment::Test);
+        let profiles = [one.clone()];
+        let mut links = [Link {
+            tree: Tree::new(Kind::Mssql),
+            ..link(&one)
+        }];
+        let mut filter = String::new();
+        let size = egui::vec2(400.0, 800.0);
+        let mut drawn = frame_in(size, &profiles, &mut links, &mut filter, &ctx, Vec::new());
+        let top = drawn.rect(&format!("{} clients", icons::FOLDER)).min.y;
+        answer_two_databases(&mut links, &drawn, 500);
+        for header in ["Billing", "public", "Payroll", "dbo"] {
+            drawn = frame_in(size, &profiles, &mut links, &mut filter, &ctx, Vec::new());
+            let at = drawn.center(header);
+            drawn = frame_in(size, &profiles, &mut links, &mut filter, &ctx, click_at(at));
+            answer_two_databases(&mut links, &drawn, 500);
+        }
+
+        let drawn = scroll_down(&ctx, &profiles, &mut links, 4);
+        let database = drawn.rect_below("Payroll", top);
+        let schema = drawn.rect_below("dbo", top);
+        assert!(
+            database.max.x <= schema.min.x,
+            "the path of the rows on screen reads Payroll, then dbo: {database:?} {schema:?}"
+        );
+        assert!(
+            drawn.below("Billing", top).is_none() && drawn.below("public", top).is_none(),
+            "the path names the database the rows on screen sit in, not the first one that              scrolled out of view: {:?}",
+            drawn.texts()
+        );
+    }
+
     // a 500-table list scrolled into its middle has lost both of its headers: the path of the rows
     // on screen has to be pinned at the top of the panel, in the colours of the rows it names, and
     // only while those headers are out of view.
@@ -1673,9 +1786,9 @@ mod tests {
         let top = drawn.rect(&format!("{} clients", icons::FOLDER)).min.y;
         let row = drawn.rect("item-0001").min.y - drawn.rect("item-0000").min.y;
         assert!(
-            !drawn.texts().contains(&icons::CARET_RIGHT),
+            drawn.strips.is_empty(),
             "a list whose headers are on screen pins nothing: {:?}",
-            drawn.texts()
+            drawn.strips
         );
 
         let drawn = scroll_down(&ctx, &profiles, &mut links, 2);
@@ -1692,10 +1805,12 @@ mod tests {
             "the path is one row: {database:?} {caret:?} {schema:?}"
         );
 
+        assert_eq!(drawn.strips.len(), 1, "one strip is pinned over the panel");
+        let strip = drawn.strips[0];
         assert!(
-            schema.min.y < top + row,
-            "the path is pinned in the first row of the panel, not somewhere in the list: \
-             {schema:?}, the panel starts at {top} and one row is {row} tall"
+            strip.min.y <= top && strip.max.y > top && strip.max.y <= top + row,
+            "the strip covers the first row of the panel and no more: {strip:?}, the panel starts \
+             at {top} and one row is {row} tall"
         );
 
         assert_eq!(
@@ -1725,7 +1840,9 @@ mod tests {
         let size = egui::vec2(400.0, 800.0);
         let mut filter = String::new();
 
-        for wanted in ["Sales", "dbo"] {
+        // clicking the database brings everything under it on screen, so nothing is pinned any
+        // more; clicking the schema leaves the database it sits in pinned above it.
+        for (wanted, pinned_above) in [("Sales", false), ("dbo", true)] {
             let mut drawn = scroll_down(&ctx, &profiles, &mut links, 2);
             let pinned = drawn.rect_below(wanted, top);
             drawn = frame_in(
@@ -1746,10 +1863,11 @@ mod tests {
                 "clicking {wanted} in the pinned path makes its row the first on screen: \
                  {row:?}, the top of the list is at {top}"
             );
-            assert!(
-                !drawn.texts().contains(&icons::CARET_RIGHT),
-                "with its header back on screen the path is not pinned: {:?}",
-                drawn.texts()
+            assert_eq!(
+                drawn.strips.len(),
+                usize::from(pinned_above),
+                "clicking {wanted} leaves {pinned_above} path pinned above the rows on screen: {:?}",
+                drawn.strips
             );
         }
     }
