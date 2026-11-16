@@ -223,7 +223,7 @@ impl App {
             return;
         };
         let key = DbKey {
-            server_name: server_name.clone(),
+            server_name,
             database: database.to_owned(),
         };
         match self
@@ -231,11 +231,11 @@ impl App {
             .as_ref()
             .map(|store| store.set_schema_mark(&key, schema, mark))
         {
-            Some(Ok(())) => self.reload_favorites(profile_id, &server_name),
-            Some(Err(error)) => {
+            Some(Ok(())) => self.reload_favorites(profile_id, &key.server_name),
+            Some(Err(error)) if self.is_active(profile_id) => {
                 self.favorites_error = Some(format!("schema marks are not saved: {error}"));
             }
-            None => {}
+            _ => {}
         }
     }
     /// Carries out what the query log asked for, against the editor, the worker and the store.

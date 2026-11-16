@@ -342,6 +342,44 @@ mod tests {
         );
     }
 
+    // A row written by a newer build names a mark this build does not know; guessing at it would
+    // hide or promote a schema nobody asked for.
+    #[test]
+    fn a_mark_this_build_does_not_know_is_left_out() {
+        let store = Store::open_in_memory().expect("in memory");
+        // Past the CHECK of migration 8, the way a newer build's own table lets it through.
+        store
+            .conn()
+            .execute("DROP TABLE schema_marks", [])
+            .expect("schema_marks away");
+        store
+            .conn()
+            .execute(
+                "CREATE TABLE schema_marks (server_name TEXT NOT NULL, \"database\" TEXT NOT NULL, \
+                 \"schema\" TEXT NOT NULL, mark TEXT NOT NULL)",
+                [],
+            )
+            .expect("schema_marks back without the check");
+        store
+            .conn()
+            .execute(
+                "INSERT INTO schema_marks VALUES \
+                 ('example.test', 'Sales', 'audit', 'pinned'), \
+                 ('example.test', 'Sales', 'sales', 'favorite')",
+                [],
+            )
+            .expect("rows of a newer build");
+
+        assert_eq!(
+            store.schema_marks("example.test").expect("marks"),
+            BTreeMap::from([(
+                "Sales".to_owned(),
+                BTreeMap::from([("sales".to_owned(), SchemaMark::Favorite)])
+            )]),
+            "the mark it knows is read, the one it does not is left out"
+        );
+    }
+
     /// Every mark in the store, whatever the queries below filter on.
     fn all_marks(store: &Store) -> Vec<String> {
         let mut statement = store

@@ -816,6 +816,14 @@ fn store_that_reads_no_favorites(store: &Store) {
         .expect("favorite_tables gone");
 }
 
+/// A `schema_marks` that reads nothing: the panel has nothing to show for the marks.
+fn store_that_reads_no_marks(store: &Store) {
+    store
+        .conn()
+        .execute("DROP TABLE schema_marks", [])
+        .expect("schema_marks gone");
+}
+
 /// A `schema_marks` that takes no write: the mark of every schema is refused, its rows kept.
 fn store_that_takes_no_marks(store: &Store) {
     for (name, when) in [("refused", "INSERT"), ("unmark_refused", "DELETE")] {

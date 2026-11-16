@@ -785,34 +785,35 @@ fn schema_menu(
     mark: Option<SchemaMark>,
     frame: &mut Frame<'_>,
 ) {
-    let favorite_entry = if mark == Some(SchemaMark::Favorite) {
-        UNSTAR.to_owned()
-    } else {
-        format!("{} {FAVORITE_SCHEMA}", icons::STAR)
+    // One entry: it asks for `wanted` where the schema does not carry it yet, and for no mark where
+    // it already does.
+    let mut entry = |entry: Cow<str>, wanted: SchemaMark| {
+        if ui.button(entry.as_ref()).clicked() {
+            let asked = (mark != Some(wanted)).then_some(wanted);
+            frame.actions.push(ExplorerAction::SetSchemaMark {
+                database: database.to_owned(),
+                schema: schema.to_owned(),
+                mark: asked,
+            });
+            ui.close();
+        }
     };
-    if ui.button(favorite_entry).clicked() {
-        let asked = (mark != Some(SchemaMark::Favorite)).then_some(SchemaMark::Favorite);
-        frame.actions.push(ExplorerAction::SetSchemaMark {
-            database: database.to_owned(),
-            schema: schema.to_owned(),
-            mark: asked,
-        });
-        ui.close();
-    }
-    let hide_entry = if mark == Some(SchemaMark::Hidden) {
-        UNHIDE_SCHEMA
-    } else {
-        HIDE_SCHEMA
-    };
-    if ui.button(hide_entry).clicked() {
-        let asked = (mark != Some(SchemaMark::Hidden)).then_some(SchemaMark::Hidden);
-        frame.actions.push(ExplorerAction::SetSchemaMark {
-            database: database.to_owned(),
-            schema: schema.to_owned(),
-            mark: asked,
-        });
-        ui.close();
-    }
+    entry(
+        if mark == Some(SchemaMark::Favorite) {
+            Cow::Borrowed(UNSTAR)
+        } else {
+            Cow::Owned(format!("{} {FAVORITE_SCHEMA}", icons::STAR))
+        },
+        SchemaMark::Favorite,
+    );
+    entry(
+        Cow::Borrowed(if mark == Some(SchemaMark::Hidden) {
+            UNHIDE_SCHEMA
+        } else {
+            HIDE_SCHEMA
+        }),
+        SchemaMark::Hidden,
+    );
 }
 
 /// The `Script as` submenu of `schema`.`name`, one entry per script in `kinds`.
@@ -2359,6 +2360,176 @@ mod tests {
             drawn.texts().contains(&"dbo") && drawn.texts().contains(&"staging"),
             "opening the branch shows every one of them: {:?}",
             drawn.texts()
+        );
+    }
+
+    // the three branches have a fixed order, and a mark belongs to one database: `Hidden` above
+    // `Other schemas` puts what the user hides in the way of the rest, and a lookup that drops the
+    // database hides `staging` here because another database hid it.
+    #[test]
+    fn hidden_schemas_sit_below_the_other_schemas() {
+        let ctx = ctx_without_animation();
+        let marks = BTreeMap::from([
+            (
+                "Sales".to_owned(),
+                BTreeMap::from([
+                    ("audit".to_owned(), SchemaMark::Hidden),
+                    ("sales".to_owned(), SchemaMark::Favorite),
+                ]),
+            ),
+            (
+                "Northwind".to_owned(),
+                BTreeMap::from([("staging".to_owned(), SchemaMark::Hidden)]),
+            ),
+        ]);
+        let mut explorer = Explorer::new();
+        let schemas = [item("audit"), item("sales"), item("staging")];
+        let drawn = tree_with_schemas(&ctx, &mut explorer, &marks, &schemas);
+
+        let favorite = format!("{}sales", icons::STAR);
+        let other = drawn.center(&branch(OTHER_SCHEMAS, 1));
+        let hidden = drawn.center(&branch(HIDDEN_SCHEMAS, 1));
+        assert!(
+            other.y > drawn.center(&favorite).y,
+            "the favourite above the branches: {:?}",
+            drawn.texts()
+        );
+        assert!(
+            hidden.y > other.y,
+            "`{HIDDEN_SCHEMAS}` below `{OTHER_SCHEMAS}`: {:?}",
+            drawn.texts()
+        );
+
+        let drawn = frame_marked(
+            &mut explorer,
+            &ctx,
+            None,
+            &BTreeMap::new(),
+            &marks,
+            click_at(other),
+        );
+        assert!(
+            drawn.texts().contains(&"staging"),
+            "a mark of another database hides nothing here: {:?}",
+            drawn.texts()
+        );
+    }
+
+    // a database whose every schema is marked has no leftovers to gather: without the guard the tree
+    // draws an `Other schemas (0)` header that opens on nothing.
+    #[test]
+    fn a_database_without_unmarked_schemas_gets_no_other_schemas_branch() {
+        let ctx = ctx_without_animation();
+        let marks = BTreeMap::from([(
+            "Sales".to_owned(),
+            BTreeMap::from([
+                ("audit".to_owned(), SchemaMark::Hidden),
+                ("sales".to_owned(), SchemaMark::Favorite),
+            ]),
+        )]);
+        let mut explorer = Explorer::new();
+        let drawn = tree_with_schemas(&ctx, &mut explorer, &marks, &[item("audit"), item("sales")]);
+
+        assert!(
+            !drawn
+                .texts()
+                .iter()
+                .any(|text| text.starts_with(OTHER_SCHEMAS)),
+            "no branch of nothing: {:?}",
+            drawn.texts()
+        );
+        assert!(
+            drawn.texts().contains(&branch(HIDDEN_SCHEMAS, 1).as_str()),
+            "the hidden branch is still drawn: {:?}",
+            drawn.texts()
+        );
+    }
+
+    // the favourite mark is set from the same menu: an entry that asks for the wrong mark, or a
+    // `Remove favorite` that re-marks instead of removing, leaves a schema out of first place.
+    #[test]
+    fn the_schema_menu_marks_a_schema_favourite_and_removes_it() {
+        let ctx = ctx_without_animation();
+        let schemas = [item("audit"), item("dbo")];
+        let favorite_entry = format!("{} {FAVORITE_SCHEMA}", icons::STAR);
+        let mut explorer = Explorer::new();
+        let drawn = tree_with_schemas(&ctx, &mut explorer, &BTreeMap::new(), &schemas);
+
+        frame_marked(
+            &mut explorer,
+            &ctx,
+            None,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            right_click_at(drawn.center("dbo")),
+        );
+        let drawn = frame_marked(
+            &mut explorer,
+            &ctx,
+            None,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            Vec::new(),
+        );
+        let favorite = drawn.center(&favorite_entry);
+        let drawn = frame_marked(
+            &mut explorer,
+            &ctx,
+            None,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            click_at(favorite),
+        );
+        assert_eq!(
+            marks_asked(&drawn),
+            [("Sales", "dbo", Some(SchemaMark::Favorite))],
+            "Favorite schema asks for the favourite mark"
+        );
+
+        // A context of its own: the menu the first half opened is still on the screen of the old one.
+        let ctx = ctx_without_animation();
+        let marks = BTreeMap::from([(
+            "Sales".to_owned(),
+            BTreeMap::from([("dbo".to_owned(), SchemaMark::Favorite)]),
+        )]);
+        let mut explorer = Explorer::new();
+        let drawn = tree_with_schemas(&ctx, &mut explorer, &marks, &schemas);
+
+        frame_marked(
+            &mut explorer,
+            &ctx,
+            None,
+            &BTreeMap::new(),
+            &marks,
+            right_click_at(drawn.center(&format!("{}dbo", icons::STAR))),
+        );
+        let drawn = frame_marked(
+            &mut explorer,
+            &ctx,
+            None,
+            &BTreeMap::new(),
+            &marks,
+            Vec::new(),
+        );
+        assert!(
+            !drawn.texts().contains(&favorite_entry.as_str()),
+            "a favourite is not made a favourite a second time: {:?}",
+            drawn.texts()
+        );
+
+        let remove = drawn.center(UNSTAR);
+        let drawn = frame_marked(
+            &mut explorer,
+            &ctx,
+            None,
+            &BTreeMap::new(),
+            &marks,
+            click_at(remove),
+        );
+        assert_eq!(
+            marks_asked(&drawn),
+            [("Sales", "dbo", None)],
+            "Remove favorite asks to remove the mark"
         );
     }
 

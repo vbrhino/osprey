@@ -1094,4 +1094,111 @@ fn a_schema_mark_the_store_refuses_leaves_the_tree_as_it_was() {
         held,
         "and the store still holds them"
     );
+
+    app.apply_explorer_action(
+        APP_PROFILE,
+        ExplorerAction::SetSchemaMark {
+            database: "Sales".to_owned(),
+            schema: "audit".to_owned(),
+            mark: None,
+        },
+    );
+
+    assert!(
+        status_says(&mut app, "schema marks are not saved: "),
+        "the unmark the store refuses is said the same way"
+    );
+    assert_eq!(
+        link_mut(&mut app).schema_marks,
+        held,
+        "and removing a mark that stays put moves nothing in the tree"
+    );
+}
+
+// the tree reads two lists from the store: a marks table it cannot read may not take the starred
+// tables with it, and the reason belongs where the favourites show theirs.
+#[test]
+fn a_store_that_reads_no_schema_marks_still_shows_the_starred_tables() {
+    let (mut app, _sent, events) = app_on_test_channels();
+    store(&app)
+        .set_favorite_table(
+            &test_key("reporting"),
+            &TableRef {
+                schema: "dbo".to_owned(),
+                name: "Invoice".to_owned(),
+            },
+            true,
+        )
+        .expect("a starred table");
+    store_that_reads_no_marks(store(&app));
+
+    events
+        .send(Event::ContextChanged(test_key("reporting")))
+        .unwrap();
+    app.drain_events();
+
+    assert_eq!(
+        link_mut(&mut app)
+            .favorites
+            .get("reporting")
+            .map(|tables| tables.len()),
+        Some(1),
+        "the starred tables are still read"
+    );
+    assert!(
+        link_mut(&mut app).schema_marks.is_empty(),
+        "and there are no marks to draw"
+    );
+    assert!(
+        status_says(&mut app, "schema marks are not shown: "),
+        "the reason is said where favourites show theirs"
+    );
+}
+
+// the other half of the same read: stars the store will not hand over may not cost the tree its
+// marked schemas, and with both gone the status line names one thing, not two.
+#[test]
+fn a_store_that_reads_no_starred_tables_still_shows_the_schema_marks() {
+    let (mut app, _sent, events) = app_on_test_channels();
+    store(&app)
+        .set_schema_mark(&test_key("reporting"), "sales", Some(SchemaMark::Favorite))
+        .expect("a marked schema");
+    store_that_reads_no_favorites(store(&app));
+
+    events
+        .send(Event::ContextChanged(test_key("reporting")))
+        .unwrap();
+    app.drain_events();
+
+    assert_eq!(
+        link_mut(&mut app).schema_marks,
+        BTreeMap::from([(
+            "reporting".to_owned(),
+            BTreeMap::from([("sales".to_owned(), SchemaMark::Favorite)])
+        )]),
+        "the marks are still read"
+    );
+    assert!(
+        status_says(&mut app, "favorites are not shown: "),
+        "and the stars are said missing"
+    );
+
+    store_that_reads_no_marks(store(&app));
+    events
+        .send(Event::ContextChanged(test_key("reporting")))
+        .unwrap();
+    app.drain_events();
+    let drawn = texts(|ui| app.show_status(ui));
+    assert!(
+        drawn
+            .iter()
+            .any(|text| text.starts_with("favorites are not shown: ")),
+        "with both reads failing the stars are named: {drawn:?}"
+    );
+    assert!(
+        !drawn
+            .iter()
+            .any(|text| text.starts_with("schema marks are not shown: ")),
+        "and the status line says one thing, not two: {drawn:?}"
+    );
 }
