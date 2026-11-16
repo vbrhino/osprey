@@ -43,3 +43,4 @@ As a user who finds a table with Ctrl+P, I want Alt+Enter to show it in the tree
 - 2026-11-16 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-16 `3-review-plan` — accept.
 - 2026-11-16 18:56 kanban-flow: implement on local
+- 2026-11-16 19:26 kanban-flow: facets accept after 2 round(s) on local; merged; functional review: overseer
