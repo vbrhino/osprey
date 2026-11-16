@@ -1,16 +1,8 @@
----
-id: Y-30
-title: Number, date and NULL format for the grid
-type: build
-complexity: hard
-depends_on: [Y-29]
-reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
----
+# Review brief Y-30 — facet: architecture
 
+You review ONE facet of card Y-30. You do not fix anything; you do not commit.
+
+## The card
 ## Story
 
 As a Belgian user, I want numbers with a decimal comma and dot thousands, dates as I read them and NULL drawn my way, so that results read naturally and paste into Excel as numbers.
@@ -34,16 +26,19 @@ As a Belgian user, I want numbers with a decimal comma and dot thousands, dates 
 - [ ] kittest: NULL `∅` draws `∅` in the weak colour; switching formats redraws open results without re-running the query
 - [ ] perf: with the defaults the grid does no per-cell work beyond today's (formatting returns the borrowed text); the 1M-row grid bench stays within 5% (release)
 
-## Artifacts
 
-- brief (= plan): `.kanban/briefs/Y-30.md`
-- design: `.kanban/architecture.md` (section "Object tree views")
-- renders: https://claude.ai/artifact/4yBTFVL3HsyTzoZ9pgxFoX
-- reports: `.kanban/reports/Y-30-*.md`
+## What to judge (only this facet)
 
-## Log
+Judge only this card's commits: `git diff build...HEAD`. The card fills the file(s) `architecture.md`
+assigns to it and implements the exact public signatures listed there; nothing else changes (no other
+module, no `Cargo.toml`, no `lib.rs`/`mod.rs` beyond what the card names). Threading rules hold: the UI
+never blocks, the DB thread owns the client, channels are `std::sync::mpsc`. Over-engineering (extra
+abstractions, traits, generics nobody needs) is a finding as much as a gap.
 
-- 2026-11-16 `1-requirement` — owner 2026-11-16: "naast 'File' ook Preferences: 'Table -> View Options', 'Font -> Compact/Normal/Big', en nadenken over customization"; owner picked from the proposals: number format, date + NULL, editor settings, prod read-only by default, reconnect at start.
-- 2026-11-16 `2-plan` — brief written by the overseer (plan = brief).
-- 2026-11-16 `3-review-plan` — accept.
-- 2026-11-16 19:58 kanban-flow: implement on local
+## How
+- The change is on this branch: `git log --oneline -5`, `git diff main...HEAD`.
+- You may run `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test -q`.
+
+## Report
+Findings as a short list: file:line — problem — why it matters. Only actionable findings; no praise.
+Then one line exactly: `VERDICT: accept` or `VERDICT: rework` (rework only for real defects in this facet, not taste).
