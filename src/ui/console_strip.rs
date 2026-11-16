@@ -28,7 +28,8 @@ pub fn show_strip(ui: &mut egui::Ui, command: &str, font: &egui::FontId) -> bool
     let response = response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(CONSOLE);
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), CONSOLE));
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), CONSOLE));
 
     let visuals = ui.style().interact(&response);
     if response.hovered() {
@@ -59,6 +60,17 @@ pub fn show_strip(ui: &mut egui::Ui, command: &str, font: &egui::FontId) -> bool
         font.clone(),
         visuals.fg_stroke.color,
     );
+    // The command is what the strip stands for: named beside the button, so a screen reader reads
+    // it and a test can look for it, without taking the click the strip answers to.
+    ui.interact(
+        egui::Rect::from_min_max(
+            egui::pos2(text_left, rect.min.y),
+            egui::pos2(text_left + text_width(ui, font, shown.as_ref()), rect.max.y),
+        ),
+        ui.scope_id().with("command"),
+        egui::Sense::hover(),
+    )
+    .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, shown.as_ref().to_owned()));
     ui.painter().text(
         egui::pos2(rect.max.x - MARGIN, center),
         egui::Align2::RIGHT_CENTER,

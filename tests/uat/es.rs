@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use osprey::conn::config::ConnConfig;
 use osprey::store::profiles::{Environment, Kind, Profile};
+use osprey::ui::console_strip::CONSOLE;
 use osprey::ui::icons;
 
 use crate::support::Uat;
@@ -57,6 +58,11 @@ fn an_index_opens_as_hits_and_a_delete_is_refused() {
 
     uat.click(&format!("{} shop-orders-2026", icons::TABLE));
     uat.wait_for("1000 rows in", ANSWER);
+    assert!(
+        uat.sees("GET /shop-orders-2026/_search"),
+        "the request is folded to one strip"
+    );
+    assert!(uat.editor_text().is_empty(), "no editor above the grid");
     assert!(uat.sees_exactly("_id"), "hits open with their id column");
     assert!(
         uat.sees_exactly("customer_id"),
@@ -100,6 +106,8 @@ fn finding_paid_orders_of_one_customer_without_a_query() {
     uat.type_text("42");
     uat.shot("chips");
     uat.click("Apply");
+    uat.wait_for("GET /shop-orders-2026/_search", ANSWER);
+    uat.click(CONSOLE);
     uat.wait_for_editor("\"customer_id\": 42", ANSWER);
     uat.wait_for(" rows in", ANSWER);
     assert!(!uat.sees("1000 rows in"), "the hits are narrowed");
