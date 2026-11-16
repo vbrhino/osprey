@@ -175,7 +175,6 @@ impl App {
     /// it, or when a Redis profile describes a database its server cannot have. The connection of a
     /// profile that is already open is left as it is.
     fn open_connection(&mut self, profile: Profile) -> bool {
-        let profile_id = profile.id.unwrap_or(NO_PROFILE);
         let password = match profile.id {
             _ if profile.cfg.auth == Auth::None => String::new(),
             Some(id) if self.session_passwords.contains_key(&id) => {
@@ -199,6 +198,14 @@ impl App {
             // A profile that was never saved has no id, so no keychain entry to read.
             None => String::new(),
         };
+        self.open_with_password(profile, password)
+    }
+
+    /// Opens the connection `profile` describes with `password` on a thread of its own, keeping no
+    /// password in the link; false when the engine cannot take the configuration. The connection of
+    /// a profile that is already open is left as it is.
+    fn open_with_password(&mut self, profile: Profile, password: String) -> bool {
+        let profile_id = profile.id.unwrap_or(NO_PROFILE);
         let mut cfg = profile.cfg.clone();
         if profile.cfg.auth == Auth::None {
             cfg.user.clear();
@@ -348,18 +355,17 @@ impl App {
             let Some(profile) = self.saved_profile(id).cloned() else {
                 continue;
             };
-            let needs_password = profile.cfg.auth != Auth::None;
-            if needs_password && !self.password_is_stored(id) {
-                continue;
-            }
-            self.open_connection(profile);
+            let password = match profile.cfg.auth {
+                Auth::None => String::new(),
+                // the same read the connect path makes, without the prompt or the unlock it would
+                // open: a profile the store holds no password for stays closed
+                _ => match self.read_password(id) {
+                    Lookup::Found(Some(password)) => password,
+                    _ => continue,
+                },
+            };
+            self.open_with_password(profile, password);
         }
-    }
-
-    /// Whether the password store holds a password for `id`: the same read the connect path makes,
-    /// without the prompt or the unlock it would open.
-    fn password_is_stored(&self, id: i64) -> bool {
-        matches!(self.read_password(id), Lookup::Found(Some(_)))
     }
 
     /// Writes the profiles whose connections the app has open, so the next start can bring them
