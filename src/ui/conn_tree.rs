@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use crate::store::profiles::{Kind, Profile};
+use crate::ui::explorer::{StickyPath, branch_row_height};
 use crate::ui::icons;
 use crate::ui::link::Link;
 use crate::ui::profiles::{grouped, profile_color};
@@ -45,6 +46,13 @@ const DOT_RADIUS: f32 = 4.0;
 
 /// How far the edge hints reach into the panel, and how tall their fade is.
 const HINT_HEIGHT: f32 = 20.0;
+
+/// How far the pinned path sits from the left edge of the strip it is drawn on.
+const PATH_INSET: f32 = 8.0;
+
+/// Where a click on the pinned path asked the panel to scroll, kept between frames because the
+/// scroll area that can take it is already closed when the click lands.
+const SCROLLED_TO: &str = "sticky path scroll";
 
 /// What the connections panel asks the app to do.
 pub enum TreeAction {
@@ -110,6 +118,20 @@ pub fn show_tree(
     let scrolled = egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            // A click on the pinned path is applied here, where the panel's scroll area can still
+            // take it; the frame that drew the path had already closed it.
+            let pending = ui
+                .ctx()
+                .data_mut(|data| data.remove_temp::<ScrolledTo>(egui::Id::unique(SCROLLED_TO)));
+            if let Some(ScrolledTo(Some(rect))) = pending {
+                // The jump a click on the path asks for: the header it names lands at the top of the
+                // panel the frame after the click, without a glide over the rows in between.
+                ui.scroll_to_rect_animation(
+                    rect,
+                    Some(egui::Align::TOP),
+                    egui::style::ScrollAnimation::none(),
+                );
+            }
             for (label, members) in listed(profiles, filter) {
                 let folder = members
                     .first()
@@ -144,9 +166,85 @@ pub fn show_tree(
             }
         });
     edge_hints(ui, &scrolled);
+    sticky_path(ui, &scrolled, &pinned_paths(links));
 
     actions
 }
+
+/// The header paths every object tree in the panel laid out this frame: a tree that drew nothing
+/// this frame has none, since its paths were taken with the frame before.
+fn pinned_paths(links: &mut [Link]) -> Vec<StickyPath> {
+    links
+        .iter_mut()
+        .filter_map(|link| link.tree.explorer_mut())
+        .flat_map(|explorer| explorer.take_sticky_paths())
+        .collect()
+}
+
+/// The path of the deepest header the list has scrolled past, drawn on a strip over the top of the
+/// scroll area, so a long list never loses its bearings; clicking a part of it scrolls back to the
+/// header that part names.
+fn sticky_path(
+    ui: &mut egui::Ui,
+    scrolled: &egui::scroll_area::ScrollAreaOutput<()>,
+    paths: &[StickyPath],
+) {
+    let view = scrolled.inner_rect;
+    let Some(path) = paths
+        .iter()
+        .filter(|path| path.rect().max.y <= view.min.y)
+        .max_by(|a, b| a.rect().max.y.total_cmp(&b.rect().max.y))
+    else {
+        return;
+    };
+
+    let height = branch_row_height(ui);
+    let strip = egui::Rect::from_min_size(view.min, egui::vec2(view.width(), height));
+    let painter = ui.painter();
+    painter.rect_filled(strip, 0, ui.visuals().panel_fill);
+    painter.line_segment(
+        [strip.left_bottom(), strip.right_bottom()],
+        egui::Stroke::new(1.0, ui.visuals().window_stroke.color),
+    );
+
+    let mut scrolled_to = None;
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .id_salt("sticky path")
+            .max_rect(strip)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+        |ui| {
+            let text = ui.text_style_height(&egui::TextStyle::Body);
+            ui.add_space(((height - text).max(0.0) / 2.0).round());
+            ui.horizontal(|ui| {
+                ui.add_space(PATH_INSET);
+                for (level, part) in path.levels.iter().enumerate() {
+                    if level > 0 {
+                        ui.weak(icons::CARET_RIGHT);
+                    }
+                    let response = ui.add(
+                        egui::Label::new(part.label.clone())
+                            .truncate()
+                            .sense(egui::Sense::click()),
+                    );
+                    if response.clicked() {
+                        scrolled_to = Some(part.rect);
+                    }
+                }
+            });
+        },
+    );
+    if let Some(rect) = scrolled_to {
+        ui.ctx().data_mut(|data| {
+            data.insert_temp(egui::Id::unique(SCROLLED_TO), ScrolledTo(Some(rect)));
+        });
+    }
+}
+
+/// Where a click on the pinned path asked the panel to scroll, for the frame that shows the scroll
+/// area again.
+#[derive(Clone, Default)]
+struct ScrolledTo(Option<egui::Rect>);
 
 /// A fade and a caret on the top edge of the scroll area when it is scrolled down, and on the
 /// bottom edge while content continues below.
@@ -458,6 +556,7 @@ mod tests {
         painted: Vec<(String, egui::Rect)>,
         dots: Vec<(egui::Rect, egui::Color32)>,
         bars: Vec<egui::Rect>,
+        runs: Vec<(egui::Rect, Vec<(String, egui::Color32)>)>,
     }
 
     impl Drawn {
@@ -474,6 +573,17 @@ mod tests {
                 .find(|(text, _)| text == wanted || name_of(text) == wanted)
                 .map(|(_, rect)| *rect)
                 .unwrap_or_else(|| panic!("{wanted} is drawn: {:?}", self.texts()))
+        }
+
+        /// Where this frame drew `wanted` at or below `top`: a header row that scrolled out of view
+        /// is still painted, clipped, above the panel, and the pinned path draws the same label.
+        fn rect_below(&self, wanted: &str, top: f32) -> egui::Rect {
+            self.painted
+                .iter()
+                .filter(|(text, _)| text == wanted || name_of(text) == wanted)
+                .map(|(_, rect)| *rect)
+                .find(|rect| rect.min.y >= top - 1.0)
+                .unwrap_or_else(|| panic!("{wanted} is drawn below {top}: {:?}", self.texts()))
         }
 
         /// The centre of the `wanted` text: the point to click to hit it.
@@ -500,6 +610,15 @@ mod tests {
                 .find(|(dot, _)| (dot.center().y - y).abs() < 2.0)
                 .map(|(dot, _)| *dot)
                 .unwrap_or_else(|| panic!("the row at y {y} carries a colour dot"))
+        }
+
+        /// The parts of the text this frame painted at `rect`, each in the colour it is painted in.
+        fn runs_at(&self, rect: egui::Rect) -> &[(String, egui::Color32)] {
+            self.runs
+                .iter()
+                .find(|(at, _)| *at == rect)
+                .map(|(_, runs)| runs.as_slice())
+                .unwrap_or_else(|| panic!("{rect:?} is painted in parts"))
         }
 
         /// The profiles a frame asked a connection for.
@@ -596,9 +715,24 @@ mod tests {
         )
     }
 
-    /// `frame` in a window of `size`.
+    /// `frame_at` in a window of `size` at the frame time egui assumes when a test gives it none.
     fn frame_in(
         size: egui::Vec2,
+        profiles: &[Profile],
+        links: &mut [Link],
+        filter: &mut String,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> Drawn {
+        frame_at(size, 1.0 / 60.0, profiles, links, filter, ctx, events)
+    }
+
+    /// One frame of the panel in a window of `size` that advanced `dt` seconds: egui's scroll
+    /// physics read a frame time, and without one a wheel notch keeps its momentum for hundreds of
+    /// frames.
+    fn frame_at(
+        size: egui::Vec2,
+        dt: f32,
         profiles: &[Profile],
         links: &mut [Link],
         filter: &mut String,
@@ -609,6 +743,7 @@ mod tests {
         let output = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                predicted_dt: dt,
                 focused: true,
                 events,
                 ..Default::default()
@@ -668,12 +803,40 @@ mod tests {
                 _ => None,
             })
             .collect();
+        let runs = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if clipped.shape.visual_bounding_rect().is_finite() => {
+                    let job = &text.galley.job;
+                    let runs = job
+                        .sections
+                        .iter()
+                        .map(|section| {
+                            let color = if section.format.color == egui::Color32::PLACEHOLDER {
+                                text.fallback_color
+                            } else {
+                                section.format.color
+                            };
+                            (
+                                job.text[section.byte_range.start.0..section.byte_range.end.0]
+                                    .to_owned(),
+                                color,
+                            )
+                        })
+                        .collect();
+                    Some((clipped.shape.visual_bounding_rect(), runs))
+                }
+                _ => None,
+            })
+            .collect();
         output.drop_without_applying_deltas();
         Drawn {
             actions,
             painted,
             dots,
             bars,
+            runs,
         }
     }
 
@@ -1464,5 +1627,130 @@ mod tests {
             "the end is reached"
         );
         assert!(end.texts().contains(&icons::CARET_UP), "scrolled down");
+    }
+
+    /// One wheel notch of `delta` points, as the panel's scroll area sees it.
+    fn wheel(delta: f32) -> egui::Event {
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, delta),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    /// The panel of `long_panel` scrolled down `notches` notches of 2 000 px, at the frame that
+    /// draws it where it lands.
+    fn scroll_down(
+        ctx: &egui::Context,
+        profiles: &[Profile],
+        links: &mut [Link],
+        notches: usize,
+    ) -> Drawn {
+        let size = egui::vec2(400.0, 800.0);
+        let mut filter = String::new();
+        let over = egui::pos2(100.0, 400.0);
+        let mut drawn = frame_at(size, 0.1, profiles, links, &mut filter, ctx, Vec::new());
+        let mut events = vec![egui::Event::PointerMoved(over)];
+        for _ in 0..notches {
+            events.push(wheel(-2_000.0));
+            drawn = frame_at(size, 0.1, profiles, links, &mut filter, ctx, events);
+            events = vec![egui::Event::PointerMoved(over)];
+        }
+        for _ in 0..6 {
+            drawn = frame_at(size, 0.1, profiles, links, &mut filter, ctx, Vec::new());
+        }
+        drawn
+    }
+
+    // a 500-table list scrolled into its middle has lost both of its headers: the path of the rows
+    // on screen has to be pinned at the top of the panel, in the colours of the rows it names, and
+    // only while those headers are out of view.
+    #[test]
+    fn a_scrolled_tree_pins_the_path_of_the_rows_on_screen() {
+        let (ctx, profiles, mut links, drawn) = long_panel(Kind::Mssql, 500);
+        let top = drawn.rect(&format!("{} clients", icons::FOLDER)).min.y;
+        let row = drawn.rect("item-0001").min.y - drawn.rect("item-0000").min.y;
+        assert!(
+            !drawn.texts().contains(&icons::CARET_RIGHT),
+            "a list whose headers are on screen pins nothing: {:?}",
+            drawn.texts()
+        );
+
+        let drawn = scroll_down(&ctx, &profiles, &mut links, 2);
+        let database = drawn.rect_below("Sales", top);
+        let schema = drawn.rect_below("dbo", top);
+        let caret = drawn.rect_below(icons::CARET_RIGHT, top);
+        assert!(
+            database.max.x <= caret.min.x && caret.max.x <= schema.min.x,
+            "the path reads database, caret, schema: {database:?} {caret:?} {schema:?}"
+        );
+        assert!(
+            (database.center().y - schema.center().y).abs() < 2.0
+                && (caret.center().y - schema.center().y).abs() < 2.0,
+            "the path is one row: {database:?} {caret:?} {schema:?}"
+        );
+
+        assert!(
+            schema.min.y < top + row,
+            "the path is pinned in the first row of the panel, not somewhere in the list: \
+             {schema:?}, the panel starts at {top} and one row is {row} tall"
+        );
+
+        assert_eq!(
+            drawn.runs_at(database)[0],
+            (
+                icons::DATABASE.to_owned(),
+                theme::tone_color(theme::Tone::Keyword)
+            ),
+            "the pinned database carries the colour of its row"
+        );
+        assert_eq!(
+            drawn.runs_at(schema)[0],
+            (
+                icons::FOLDER_SIMPLE.to_owned(),
+                theme::tone_color(theme::Tone::Variable)
+            ),
+            "the pinned schema carries the colour of its row"
+        );
+    }
+
+    // the pinned path is the way back to where you were: every part of it scrolls to the header it
+    // names, and one part scrolling to another header's row would drop the user somewhere else.
+    #[test]
+    fn clicking_a_part_of_the_pinned_path_scrolls_to_its_header() {
+        let (ctx, profiles, mut links, drawn) = long_panel(Kind::Mssql, 500);
+        let top = drawn.rect(&format!("{} clients", icons::FOLDER)).min.y;
+        let size = egui::vec2(400.0, 800.0);
+        let mut filter = String::new();
+
+        for wanted in ["Sales", "dbo"] {
+            let mut drawn = scroll_down(&ctx, &profiles, &mut links, 2);
+            let pinned = drawn.rect_below(wanted, top);
+            drawn = frame_in(
+                size,
+                &profiles,
+                &mut links,
+                &mut filter,
+                &ctx,
+                click_at(pinned.center()),
+            );
+            for _ in 0..3 {
+                drawn = frame_in(size, &profiles, &mut links, &mut filter, &ctx, Vec::new());
+            }
+
+            let row = drawn.rect(wanted);
+            assert!(
+                (row.min.y - top).abs() < 12.0,
+                "clicking {wanted} in the pinned path makes its row the first on screen: \
+                 {row:?}, the top of the list is at {top}"
+            );
+            assert!(
+                !drawn.texts().contains(&icons::CARET_RIGHT),
+                "with its header back on screen the path is not pinned: {:?}",
+                drawn.texts()
+            );
+        }
     }
 }
