@@ -80,6 +80,9 @@ pub struct Tab {
     pub details: Option<Details>,
     /// What the server said while the query of this tab ran, in the order it said it.
     pub messages: Vec<TabMessage>,
+    /// Whether this tab's console is folded to its one-line strip; only a generated tab has one, and
+    /// a tab that stops being generated loses it.
+    console_folded: bool,
 }
 
 /// One thing the server said besides rows.
@@ -147,15 +150,38 @@ impl Tab {
         }
     }
 
+    /// Whether this tab draws its console as one line rather than the editor: a generated tab the
+    /// user has not unfolded.
+    pub fn folds_console(&self) -> bool {
+        self.console_folded
+    }
+
+    /// Opens this tab's console buffer on the screen; the fold is gone for the rest of the tab's life.
+    pub fn unfold_console(&mut self) {
+        self.console_folded = false;
+    }
+
+    /// Stops this tab being a generated one: its buffer is the user's own, so it has no request to
+    /// fold back to.
+    fn free_console(&mut self) {
+        self.source = TabSource::Free;
+        self.console_folded = false;
+    }
+
     /// Turns the tab into a free query tab when its editor no longer holds exactly the SQL of the
-    /// table it browses, or the console request of the index search it holds.
+    /// table it browses, or the console request of the index search it holds. A key tab holds the
+    /// command the app wrote when the key was opened, which is nothing the tab can build again, so
+    /// any hand edit of its buffer is the user writing their own console.
     pub fn sync_table(&mut self) {
         if let Some(query) = self.index()
             && query
                 .console(&BTreeMap::new())
                 .is_ok_and(|text| self.editor.text != text)
         {
-            self.source = TabSource::Free;
+            self.free_console();
+        }
+        if matches!(self.source, TabSource::Key(_)) {
+            self.free_console();
         }
         // A query with a filter that is not finished typing has no SQL to compare against: the tab
         // keeps its table, because the editor cannot have been edited into that SQL.
@@ -163,7 +189,7 @@ impl Tab {
             return;
         };
         if self.editor.text != sql {
-            self.source = TabSource::Free;
+            self.free_console();
         }
     }
 }
@@ -372,6 +398,7 @@ impl Tabs {
             source: TabSource::Free,
             order: None,
             details: None,
+            console_folded: false,
         }
     }
 
@@ -416,6 +443,7 @@ impl Tabs {
         let index = self.tabs.len();
         let mut tab = self.fresh_tab(key.to_owned(), String::new(), Some(profile_id));
         tab.source = TabSource::Key(key.to_owned());
+        tab.console_folded = true;
         self.tabs.push(tab);
         self.active = index;
         index
@@ -438,6 +466,7 @@ impl Tabs {
         let script = query.console(&BTreeMap::new()).unwrap_or_default();
         let mut tab = self.fresh_tab(index.to_owned(), script, Some(profile_id));
         tab.source = TabSource::Index(query);
+        tab.console_folded = true;
         self.tabs.push(tab);
         self.active = position;
         position

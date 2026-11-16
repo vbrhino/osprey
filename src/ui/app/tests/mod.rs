@@ -999,6 +999,7 @@ mod aggregate;
 mod ai;
 mod catalog;
 mod connection;
+mod console_strip;
 mod ctrl_a;
 mod details;
 mod diag;

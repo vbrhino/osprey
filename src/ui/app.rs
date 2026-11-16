@@ -931,10 +931,7 @@ impl eframe::App for App {
         egui::Panel::bottom("status").show(ui, |ui| self.show_status(ui));
         self.show_cell_viewer(ui);
         self.show_panels(ui);
-        let asked = egui::Panel::top("editor")
-            .resizable(true)
-            .show(ui, |ui| self.show_editor(ui))
-            .inner;
+        let asked = self.show_console(ui);
         egui::CentralPanel::default().show(ui, |ui| self.show_results(ui));
 
         self.show_search(ui);
