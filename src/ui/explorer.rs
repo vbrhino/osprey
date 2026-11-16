@@ -1338,14 +1338,17 @@ fn show_recent_row(
     let starred = is_favorite(frame.favorites, database, &object.schema, &object.name);
     let label = object_label(ui, ObjectKind::Table, &object.name, starred, filter);
     let response = ui
-        .with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.weak(age_text(frame.now_ms, object.last_used));
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.add(
-                    egui::Label::new(label)
-                        .truncate()
-                        .sense(egui::Sense::click()),
-                )
+        .horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.weak(age_text(frame.now_ms, object.last_used));
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(
+                        egui::Label::new(label)
+                            .truncate()
+                            .sense(egui::Sense::click()),
+                    )
+                })
+                .inner
             })
             .inner
         })
