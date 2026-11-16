@@ -1020,6 +1020,7 @@ mod paused;
 mod plan;
 mod preferences;
 mod profile_tls;
+mod pulsar;
 mod readonly_default;
 mod recents;
 mod reconnect;
