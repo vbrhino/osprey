@@ -830,4 +830,25 @@ mod tests {
         let added = import(&same, &file, Choice::KeepBoth);
         assert!(matches!(added[0].password, PasswordChange::Erase));
     }
+
+    // A replaced profile that reaches the same host and user under another authentication gets a
+    // different secret: the SQL login's password is not the domain account's.
+    #[test]
+    fn replacing_a_profile_with_a_windows_one_drops_the_stored_password() {
+        let source = Store::open_in_memory().expect("store");
+        let mut windows = profile("orders", "example.test", true);
+        windows.cfg.user = r"ACME\ada".into();
+        windows.cfg.auth = Auth::Windows;
+        save(&source, &windows, &[]);
+        let file = file_of(&source, None);
+
+        let target = Store::open_in_memory().expect("store");
+        let mut sql_login = profile("orders", "example.test", true);
+        sql_login.cfg.user = r"ACME\ada".into();
+        save(&target, &sql_login, &[]);
+
+        let applied = import(&target, &file, Choice::Replace);
+        assert_eq!(applied.len(), 1);
+        assert!(matches!(applied[0].password, PasswordChange::Erase));
+    }
 }

@@ -510,24 +510,25 @@ impl ProfileForm {
                 Kind::Redis => PASSWORD_AUTH,
             },
         };
-        let choices: &[&str] = match self.profile.kind {
-            Kind::Mssql => &[SQL_SERVER_AUTH, WINDOWS_AUTH],
-            Kind::Elastic => &[NO_AUTH, BASIC_AUTH, API_KEY_AUTH],
-            Kind::Redis => &[NO_AUTH, PASSWORD_AUTH],
+        let choices: &[(Auth, &str)] = match self.profile.kind {
+            Kind::Mssql => &[
+                (Auth::Password, SQL_SERVER_AUTH),
+                (Auth::Windows, WINDOWS_AUTH),
+            ],
+            Kind::Elastic => &[
+                (Auth::None, NO_AUTH),
+                (Auth::Password, BASIC_AUTH),
+                (Auth::Password, API_KEY_AUTH),
+            ],
+            Kind::Redis => &[(Auth::None, NO_AUTH), (Auth::Password, PASSWORD_AUTH)],
         };
         egui::ComboBox::from_id_salt("profile-auth")
             .selected_text(selected)
             .show_ui(ui, |ui| {
-                for choice in choices {
-                    if ui.selectable_label(selected == *choice, *choice).clicked() {
-                        self.profile.cfg.auth = if *choice == WINDOWS_AUTH {
-                            Auth::Windows
-                        } else if *choice == NO_AUTH {
-                            Auth::None
-                        } else {
-                            Auth::Password
-                        };
-                        self.api_key = *choice == API_KEY_AUTH;
+                for (auth, label) in choices {
+                    if ui.selectable_label(selected == *label, *label).clicked() {
+                        self.profile.cfg.auth = *auth;
+                        self.api_key = *label == API_KEY_AUTH;
                         self.auth_picked = true;
                     }
                 }
@@ -1598,6 +1599,10 @@ mod tests {
         assert!(
             texts(&shapes).contains(&"SQL Server login"),
             "the choice reads SQL Server login"
+        );
+        assert!(
+            !texts(&shapes).contains(&r"DOMAIN\user"),
+            "a SQL login is not asked for a domain"
         );
 
         pick_kind(&mut form, &ctx, "SQL Server login", "Windows (NTLM)");

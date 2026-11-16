@@ -144,13 +144,13 @@ mod tests {
         assert_eq!(cfg.display_name(), "app@db.internal:14330");
     }
 
-    // Every setting asked for must reach the Config: tiberius defaults to no auth, no database,
-    // no trust bypass and Required encryption, so only the bypass and the database prove the setters ran.
+    // Every setting asked for must reach the Config: tiberius defaults to no database, no trust
+    // bypass and Required encryption, so only the bypass and the database prove the setters ran.
     #[test]
     fn to_tiberius_applies_every_setting_the_config_asks_for() {
         let debug = tiberius_debug(&fixture());
         assert!(
-            debug.contains(r#"auth: SqlServer(SqlServerAuth { user: "app""#),
+            debug.contains(&format!("auth: {:?}", AuthMethod::sql_server("app", "pw"))),
             "{debug}"
         );
         assert!(
@@ -159,6 +159,22 @@ mod tests {
         );
         assert!(debug.contains("bypass: true"), "{debug}");
         assert!(debug.contains("encryption: Required"), "{debug}");
+    }
+
+    // A SQL Server profile that arrives on None, from an older file, still needs a login: an
+    // authentication the driver does not know leaves the Config with `AuthMethod::None`, which no
+    // server accepts.
+    #[test]
+    fn to_tiberius_logs_in_with_a_sql_login_for_a_profile_on_no_authentication() {
+        let cfg = ConnConfig {
+            auth: Auth::None,
+            ..fixture()
+        };
+        let debug = tiberius_debug(&cfg);
+        assert!(
+            debug.contains(&format!("auth: {:?}", AuthMethod::sql_server("app", "pw"))),
+            "{debug}"
+        );
     }
 
     // Settings not asked for must stay off: tiberius already defaults to `encryption: Required`,
