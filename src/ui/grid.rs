@@ -1,5 +1,6 @@
 //! The result grid: column widths, a table that draws only visible rows and columns, and the selected cell.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use egui::RichText;
@@ -261,6 +262,7 @@ pub fn show_grid(
     let cols = rs.columns().len();
     // the server type behind each column, once a frame and only while a format rebuilds a cell
     let types = column_types(rs, view.formats);
+    let null_text = view.formats.null.text();
     let match_col = rs
         .columns()
         .iter()
@@ -488,8 +490,8 @@ pub fn show_grid(
                                     }
                                 }
                                 None => {
-                                    if !view.formats.null.text().is_empty() {
-                                        ui.weak(view.formats.null.text());
+                                    if !null_text.is_empty() {
+                                        ui.weak(null_text);
                                     }
                                 }
                             }
@@ -956,9 +958,13 @@ fn copy_shortcut(
             ui.ctx().copy_text(text);
         } else if let Some(current) = selection {
             let cell = rs.cell(source_row(view.order, current.row), current.col);
-            let text = unmarked(cell.unwrap_or_default());
-            let shown = view.formats.display(&text, column_type(types, current.col));
-            ui.ctx().copy_text(shown.into_owned());
+            let raw = unmarked(cell.unwrap_or_default());
+            // at most one copy: the format's own String when it rebuilt the cell, its text otherwise
+            let shown = match view.formats.display(&raw, column_type(types, current.col)) {
+                Cow::Borrowed(text) => text.to_owned(),
+                Cow::Owned(text) => text,
+            };
+            ui.ctx().copy_text(shown);
         }
     }
 }
@@ -2225,6 +2231,135 @@ mod tests {
         assert_eq!(
             copy_now(&ctx, &rs, &view),
             "n\tday\n1.234.567\t16/11/2026\n\t01/12/2026"
+        );
+    }
+
+    /// The formats a Belgian user picks, with `null` standing for a cell the server left empty.
+    fn european(null: NullDisplay) -> CellFormat {
+        CellFormat {
+            numbers: NumberFormat::Dot,
+            dates: DateFormat::DayMonthYear,
+            null,
+        }
+    }
+
+    // the single picked cell is the most common selection: it copies the form the grid shows, and a
+    // NULL cell copies an empty field whatever the grid draws for it — `∅` pasted into a spreadsheet
+    // is a value.
+    #[test]
+    fn a_single_cell_copies_the_chosen_format_and_null_copies_an_empty_field() {
+        let ctx = egui::Context::default();
+        let rs = typed_two();
+        for null in NullDisplay::ALL {
+            let view = GridView {
+                formats: european(null),
+                ..GridView::default()
+            };
+            let mut widths = vec![80.0, 80.0];
+            let mut copied = |row: usize, col: usize| {
+                frame_of(
+                    &ctx,
+                    &rs,
+                    &mut widths,
+                    Some(Selection { row, col }),
+                    &view,
+                    &[hover(), egui::Event::Copy],
+                )
+                .copied
+            };
+            assert_eq!(copied(0, 0), "1.234.567", "a picked `bigint` cell");
+            assert_eq!(copied(0, 1), "16/11/2026", "a picked `date` cell");
+            assert_eq!(copied(1, 0), "", "a NULL copies an empty field");
+        }
+    }
+
+    // Ctrl+Shift+C copies the whole row in the chosen formats, and the row's line is the line the
+    // TSV export writes for it.
+    #[test]
+    fn the_row_copy_uses_the_formats_and_row_tsv_follows_them() {
+        let ctx = egui::Context::default();
+        let rs = typed_two();
+        let view = GridView {
+            formats: european(NullDisplay::Symbol),
+            ..GridView::default()
+        };
+        let mut widths = vec![80.0, 80.0];
+        let copied = frame_of(
+            &ctx,
+            &rs,
+            &mut widths,
+            Some(Selection { row: 0, col: 0 }),
+            &view,
+            &[
+                hover(),
+                key(
+                    egui::Key::C,
+                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                ),
+            ],
+        )
+        .copied;
+        assert_eq!(copied, "1.234.567\t16/11/2026");
+        assert_eq!(row_tsv(&rs, 0, view.formats), copied);
+        assert_eq!(row_tsv(&rs, 1, view.formats), "\t01/12/2026");
+    }
+
+    // the choice says what stands for a NULL: `NULL` and `∅` are drawn, `empty` draws nothing at all.
+    #[test]
+    fn the_chosen_null_text_is_drawn_and_empty_draws_nothing() {
+        let ctx = egui::Context::default();
+        let rs = typed_two();
+        for (null, drawn) in [
+            (NullDisplay::Null, "NULL"),
+            (NullDisplay::Symbol, "∅"),
+            (NullDisplay::Empty, ""),
+        ] {
+            let view = GridView {
+                formats: european(null),
+                ..GridView::default()
+            };
+            let mut widths = vec![80.0, 80.0];
+            let frame = frame_of(&ctx, &rs, &mut widths, None, &view, &[hover()]);
+            let texts = frame.texts();
+            if drawn.is_empty() {
+                assert!(
+                    !texts.contains(&"NULL") && !texts.contains(&"∅"),
+                    "{null:?} draws nothing, got {texts:?}"
+                );
+            } else {
+                assert!(
+                    texts.contains(&drawn),
+                    "{null:?} draws `{drawn}`, got {texts:?}"
+                );
+            }
+        }
+    }
+
+    // a width is measured on the text the grid draws: a grouped number is wider than the text the
+    // server sent, and a column of nothing but NULL is as wide as whatever stands for NULL.
+    #[test]
+    fn a_width_measures_the_formatted_text_and_the_text_drawn_for_null() {
+        let rs = typed_two();
+        let widths = column_widths(&rs, 10, 1.0, 0.0, 1_000.0, european(NullDisplay::Null));
+        assert_eq!(
+            widths[0], 9.0,
+            "`1.234.567` is nine characters where the arena holds seven"
+        );
+        assert_eq!(
+            column_widths(&rs, 10, 1.0, 0.0, 1_000.0, CellFormat::default())[0],
+            7.0,
+            "the default format measures the arena's own text"
+        );
+        let nulls = table(&["n"], &[None, None]);
+        assert_eq!(
+            column_widths(&nulls, 10, 1.0, 0.0, 1_000.0, european(NullDisplay::Symbol))[0],
+            1.0,
+            "`∅` is one character"
+        );
+        assert_eq!(
+            column_widths(&nulls, 10, 1.0, 0.0, 1_000.0, european(NullDisplay::Empty))[0],
+            1.0,
+            "nothing at all for NULL leaves the header's width"
         );
     }
 

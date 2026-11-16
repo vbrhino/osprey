@@ -969,6 +969,45 @@ mod tests {
         }
     }
 
+    // a negative number in a numeric column is data: the plain copy puts the sign outside the
+    // grouping and leaves the apostrophe a spreadsheet needs in front of a text cell that reads as a
+    // formula where it is asked for — a number that gets one no longer reads as a number.
+    #[test]
+    fn the_plain_copy_groups_a_negative_number_and_never_guards_a_number() {
+        let columns = [("n", "int"), ("text", "nvarchar")]
+            .iter()
+            .map(|&(name, type_name)| ColumnMeta {
+                name: name.to_owned(),
+                type_name: type_name.to_owned(),
+            })
+            .collect();
+        let mut rs = ResultSet::new(columns);
+        for value in ["-1234", "-1234"] {
+            rs.push_cell(|text| {
+                text.push_str(value);
+                true
+            })
+            .unwrap();
+        }
+        let mut copied = Vec::new();
+        copy_tsv(
+            &rs,
+            None,
+            None,
+            CellFormat {
+                numbers: NumberFormat::Dot,
+                ..CellFormat::default()
+            },
+            &mut copied,
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(copied).unwrap(),
+            "n\ttext\n-1.234\t-1234\n",
+            "a number column groups, a text column keeps what the server sent"
+        );
+    }
+
     // typed INSERT: numbers, bits and 0x… binary are bare literals, text stays N'…', and a value that
     // only looks numeric in a text column, or a non-hex "binary", stays quoted instead of breaking the script.
     #[test]

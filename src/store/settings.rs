@@ -597,6 +597,28 @@ mod tests {
             },
             "the grid reads its three choices as one format"
         );
+
+        // the same for the two choices beside it: a wrong wiring of one of them reads the text a
+        // later build wrote as a format this one does not have
+        store
+            .conn()
+            .execute(
+                "UPDATE app_settings SET value = 'mm/dd' WHERE name = 'dates'",
+                [],
+            )
+            .expect("unknown date format");
+        store
+            .conn()
+            .execute(
+                "UPDATE app_settings SET value = 'nil' WHERE name = 'null'",
+                [],
+            )
+            .expect("unknown null display");
+        assert_eq!(
+            store.preferences().expect("unknown text").cell_format(),
+            CellFormat::default(),
+            "every grid choice reads its default"
+        );
     }
 
     // A choice that does not read back, or a never-made choice that reads as one, shows the welcome

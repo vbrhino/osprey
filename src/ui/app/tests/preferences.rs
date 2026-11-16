@@ -1,7 +1,7 @@
 use rusqlite::params;
 
 use super::*;
-use crate::model::format::{DateFormat, NullDisplay, NumberFormat};
+use crate::model::format::{CellFormat, DateFormat, NullDisplay, NumberFormat};
 use crate::store::settings::{Preferences, TextSize, TreeView};
 
 /// The database every test here opens its tree to.
@@ -771,6 +771,13 @@ fn the_grid_menu_draws_its_formats_on_the_rows_on_screen_and_null_as_the_menu_ch
         "NULL is drawn as ∅ in the weak colour: {painted:?}"
     );
 
+    pick(&mut app, &ctx, &[PREFERENCES, GRID, NULL, "empty"]);
+    let drawn = frame_of(|ui| app.show_results(ui), &ctx, Vec::new());
+    assert!(
+        !names(&drawn, "NULL") && !names(&drawn, "∅") && names(&drawn, "1.234.567"),
+        "`empty` leaves the NULL cell without any text and keeps the rest: {drawn:?}"
+    );
+
     assert!(
         no_run_sent(&sent),
         "switching a format draws the rows again, it never runs the query again"
@@ -781,9 +788,39 @@ fn the_grid_menu_draws_its_formats_on_the_rows_on_screen_and_null_as_the_menu_ch
         (
             NumberFormat::Dot,
             DateFormat::DayMonthYear,
-            NullDisplay::Symbol
+            NullDisplay::Empty
         ),
         "and every grid choice is kept for the next start"
+    );
+}
+
+// widths sampled for the format the grid no longer draws size the columns for text that is not on
+// screen: `1.234.567` is wider than `1234567` and gets elided in a column measured for seven.
+#[test]
+fn a_format_switch_resamples_the_widths_of_the_grid_on_screen() {
+    let (mut app, sent, events) = app_on_test_channels();
+    open_grid(&mut app, &sent, &events);
+    let ctx = ctx_as_app();
+    frame_of(|ui| app.show_results(ui), &ctx, Vec::new());
+    let before = app.widths.clone();
+    assert_eq!(
+        app.width_formats,
+        CellFormat::default(),
+        "an app that never chose a format samples the text the server sent"
+    );
+
+    pick(&mut app, &ctx, &[PREFERENCES, GRID, NUMBERS, "1.234,56"]);
+    frame_of(|ui| app.show_results(ui), &ctx, Vec::new());
+    let after = app.widths.clone();
+    assert_eq!(
+        app.width_formats.numbers,
+        NumberFormat::Dot,
+        "the app knows which format its widths were sampled for"
+    );
+    assert!(
+        after[0][0] > before[0][0],
+        "the number column is measured on `1.234.567`, nine characters where the arena holds \
+         seven: {before:?} against {after:?}"
     );
 }
 

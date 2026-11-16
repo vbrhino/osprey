@@ -443,45 +443,61 @@ impl App {
             }
         });
     }
-    /// The `Grid` submenu: how a number, a date and a NULL are drawn, each marked with the choice
-    /// the grid draws now. Every choice applies to every open result at once and is saved; the rows
-    /// on screen are drawn again, the query is never run again.
+    /// The `Grid` submenu: how a number, a date and a NULL are drawn. Every choice applies to every
+    /// open result at once and is saved; the rows on screen are drawn again, the query is never run
+    /// again.
     fn show_grid_preferences(&mut self, ui: &mut egui::Ui) {
         ui.menu_button(GRID, |ui| {
+            self.show_number_formats(ui);
+            self.show_date_formats(ui);
+            self.show_null_display(ui);
+        });
+    }
+    /// The `Numbers` submenu: the three ways a number groups its thousands and spells its decimal
+    /// point, the one the grid draws now marked.
+    fn show_number_formats(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button(NUMBERS, |ui| {
             let mut preferences = self.preferences;
-            ui.menu_button(NUMBERS, |ui| {
-                for format in NumberFormat::ALL {
-                    if ui
-                        .radio_value(&mut preferences.numbers, format, format.entry())
-                        .clicked()
-                    {
-                        self.save_preferences(preferences);
-                        ui.close();
-                    }
-                }
-            });
-            ui.menu_button(DATES, |ui| {
-                for format in DateFormat::ALL {
-                    if ui
-                        .radio_value(&mut preferences.dates, format, format.entry())
-                        .clicked()
-                    {
-                        self.save_preferences(preferences);
-                        ui.close();
-                    }
-                }
-            });
-            ui.menu_button(NULL, |ui| {
-                for shown in NullDisplay::ALL {
-                    if ui
-                        .radio_value(&mut preferences.null, shown, shown.entry())
-                        .clicked()
-                    {
-                        self.save_preferences(preferences);
-                        ui.close();
-                    }
-                }
-            });
+            if choices(
+                ui,
+                &mut preferences.numbers,
+                &NumberFormat::ALL,
+                NumberFormat::entry,
+            ) {
+                self.save_preferences(preferences);
+                ui.close();
+            }
+        });
+    }
+    /// The `Dates` submenu: the two ways a day is spelled, the one the grid draws now marked.
+    fn show_date_formats(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button(DATES, |ui| {
+            let mut preferences = self.preferences;
+            if choices(
+                ui,
+                &mut preferences.dates,
+                &DateFormat::ALL,
+                DateFormat::entry,
+            ) {
+                self.save_preferences(preferences);
+                ui.close();
+            }
+        });
+    }
+    /// The `NULL` submenu: what stands for a cell the server sent no value for, the one the grid
+    /// draws now marked.
+    fn show_null_display(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button(NULL, |ui| {
+            let mut preferences = self.preferences;
+            if choices(
+                ui,
+                &mut preferences.null,
+                &NullDisplay::ALL,
+                NullDisplay::entry,
+            ) {
+                self.save_preferences(preferences);
+                ui.close();
+            }
         });
     }
     /// Draws every object tree in the app in `view` and saves the choice: it is one setting for the
@@ -1359,6 +1375,21 @@ pub(super) fn status_text(status: &Status) -> Option<String> {
 /// How the bar names the confirm-before-write setting of the database queries run in.
 fn confirm_writes_label(on: bool) -> String {
     format!("Confirm writes: {}", if on { "on" } else { "off" })
+}
+
+/// The radio entries of one submenu, the choice drawn now marked; whether one of them was clicked.
+/// Every entry is drawn even after a click: a menu that stops halfway is not a menu.
+fn choices<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    value: &mut T,
+    all: &[T],
+    entry: impl Fn(T) -> &'static str,
+) -> bool {
+    let mut clicked = false;
+    for option in all {
+        clicked |= ui.radio_value(value, *option, entry(*option)).clicked();
+    }
+    clicked
 }
 
 /// Whether Esc was pressed this frame, taken out of the input so nothing else answers to it.
