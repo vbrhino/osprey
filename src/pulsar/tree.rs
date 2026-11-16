@@ -271,7 +271,7 @@ mod tests {
                 namespace: "ce-calendar".to_owned(),
             },
             TopicNode::Topic {
-                topic: "acerta/ce-calendar/calendar-timespend-command".to_owned(),
+                topic: "acerta/ce-calendar/orders".to_owned(),
             },
         ];
         for node in &nodes {
@@ -286,11 +286,11 @@ mod tests {
             .collect();
         assert!(verdicts.iter().all(Result::is_ok), "{verdicts:?}");
 
-        let paths: Vec<&str> = nodes
+        let paths: Vec<String> = nodes
             .iter()
             .flat_map(|node| node.requests())
-            .map(|req| req.path.as_str())
-            .chain(stats.iter().map(|req| req.path.as_str()))
+            .chain(stats)
+            .map(|req| req.path)
             .collect();
         assert!(
             !paths.iter().any(|path| path.contains('?')),
