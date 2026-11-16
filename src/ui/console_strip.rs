@@ -60,6 +60,13 @@ pub fn show_strip(ui: &mut egui::Ui, command: &str, font: &egui::FontId) -> bool
         font.clone(),
         visuals.fg_stroke.color,
     );
+    ui.painter().text(
+        egui::pos2(rect.max.x - MARGIN, center),
+        egui::Align2::RIGHT_CENTER,
+        CONSOLE,
+        font.clone(),
+        ui.visuals().weak_text_color(),
+    );
     // The command is what the strip stands for: named beside the button, so a screen reader reads
     // it and a test can look for it, without taking the click the strip answers to.
     ui.interact(
@@ -71,13 +78,6 @@ pub fn show_strip(ui: &mut egui::Ui, command: &str, font: &egui::FontId) -> bool
         egui::Sense::hover(),
     )
     .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, shown.as_ref().to_owned()));
-    ui.painter().text(
-        egui::pos2(rect.max.x - MARGIN, center),
-        egui::Align2::RIGHT_CENTER,
-        CONSOLE,
-        font.clone(),
-        ui.visuals().weak_text_color(),
-    );
 
     response.clicked()
 }
