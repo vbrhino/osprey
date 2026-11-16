@@ -1,16 +1,8 @@
----
-id: Y-22
-title: Tab bar in three rows - folder, environment, tabs - with an environment band
-type: build
-complexity: standard
-depends_on: [Y-19]
-reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
----
+# Review brief Y-22 — facet: code-guidelines
 
+You review ONE facet of card Y-22. You do not fix anything; you do not commit.
+
+## The card
 ## Story
 
 As a user with tabs open on several clients and environments, I want the tab bar grouped as folder, then environment, then tabs, and the environment I work in shown unmistakably, so that I find my tab and never mistake production for test.
@@ -36,15 +28,17 @@ As a user with tabs open on several clients and environments, I want the tab bar
 - [ ] a profile without a folder groups under `(no folder)`, the name the connection tree uses
 - [ ] closing the last tab of an environment or folder removes that pill and shows the tab `Tabs::close` picks, as now
 
-## Artifacts
 
-- brief (= plan): `.kanban/briefs/Y-22.md`
-- design: `.kanban/architecture.md` (section "Tab bar")
-- reports: `.kanban/reports/Y-22-*.md`
+## What to judge (only this facet)
 
-## Log
+Judge only this card's commits: `git diff build...HEAD`, against `## Standards` above and the brief's
+Standards section. Idiomatic Rust: borrow instead of clone, no needless `String` allocation on hot paths,
+`match` over chains of `if let`, no dead code, no `#[allow(..)]` to silence clippy.
 
-- 2026-11-16 `1-requirement` — owner 2026-11-16: "elke connectie die we openen, maakt een tab ... iets meer tree-based ... iets duidelijkers om aan te geven op welke omgeving we bezig zijn. Misschien 3 lagen? <Folder> <Omgeving> <bestaande tabs>"
-- 2026-11-16 `2-plan` — brief written by the overseer (plan = brief).
-- 2026-11-16 `3-review-plan` — accept.
-- 2026-11-16 15:11 kanban-flow: implement on local
+## How
+- The change is on this branch: `git log --oneline -5`, `git diff main...HEAD`.
+- You may run `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test -q`.
+
+## Report
+Findings as a short list: file:line — problem — why it matters. Only actionable findings; no praise.
+Then one line exactly: `VERDICT: accept` or `VERDICT: rework` (rework only for real defects in this facet, not taste).
