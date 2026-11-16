@@ -491,7 +491,7 @@ mod tests {
     use crate::es::protocol::EsCommand;
     use crate::kv::protocol::KvCommand;
     use crate::store::profiles::{Auth, Environment, Kind};
-    use crate::store::settings::TreeView;
+    use crate::store::settings::{TextSize, TreeView};
     use crate::ui::explorer::ExplorerAction;
     use crate::ui::explorer::GROUPED_KINDS;
     use crate::ui::explorer::name_of;
@@ -1963,5 +1963,25 @@ mod tests {
             "the pinned path is switched off, yet a strip is drawn: {:?}",
             drawn.strips
         );
+    }
+
+    // a text preset that changes the height of a row without the list counting the rows it makes
+    // cuts the last rows off the panel, or leaves a gap under them.
+    #[test]
+    fn a_long_list_reaches_its_last_row_under_every_text_preset() {
+        for size in [TextSize::Compact, TextSize::Normal, TextSize::Big] {
+            let (ctx, profiles, mut links, _) = long_panel(Kind::Mssql, 500, Switches::ON);
+            ctx.global_style_mut(|style| theme::apply_size(style, size));
+            let drawn = scroll_down(&ctx, &profiles, &mut links, 30, Switches::ON);
+            let last = drawn
+                .texts()
+                .iter()
+                .any(|text| name_of(text) == "item-0499");
+            assert!(
+                last,
+                "{size:?}: the last row of a 500-row list is reached by scrolling: {:?}",
+                drawn.texts()
+            );
+        }
     }
 }

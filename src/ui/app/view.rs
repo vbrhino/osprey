@@ -184,10 +184,10 @@ pub(super) const PREFERENCES: &str = "Preferences";
 pub(super) const TREE: &str = "Tree";
 
 /// The `Tree` entry that pins the path of the header the tree scrolled past.
-const STICKY_PATH: &str = "Sticky path";
+pub(super) const STICKY_PATH: &str = "Sticky path";
 
 /// The `Tree` entry that says how many rows a table holds on its row.
-const ROW_COUNTS: &str = "Row counts";
+pub(super) const ROW_COUNTS: &str = "Row counts";
 
 /// The `Tree` entry that gives the objects opened last a branch of their own.
 const RECENT: &str = "Recent";
