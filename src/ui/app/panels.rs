@@ -280,6 +280,8 @@ impl App {
         let command = view_command(key, kind);
         self.tabs.open_key(profile_id, key);
         self.tabs.active().editor.set_text(command.clone());
+        // written by the app, not typed: the tab keeps its key
+        self.editor_text.clone_from(&command);
         self.run(command);
     }
     /// Stars or un-stars `table` in `database` of the server `profile_id` is connected to, then reads
@@ -418,19 +420,16 @@ impl App {
             },
         );
     }
-    /// The console area of the tab on screen: its tab strip and bar over the one-line strip of a
-    /// generated tab or the editor of any other tab, in a panel sized to what it holds.
+    /// The console area of the tab on screen: its tab strip and bar, over the one-line strip of a
+    /// generated tab or the buffer of any other tab. A folded console takes the height of one line
+    /// and is not dragged; the buffer is resizable and keeps the height the user dragged it to.
     pub(super) fn show_console(&mut self, ui: &mut egui::Ui) -> Option<EditorAction> {
-        if self.tabs.active().folds_console() {
-            return egui::Panel::top(CONSOLE_STRIP_PANEL)
-                .resizable(false)
-                .show(ui, |ui| self.show_editor(ui))
-                .inner;
-        }
-        egui::Panel::top(EDITOR_PANEL)
-            .resizable(true)
-            .show(ui, |ui| self.show_editor(ui))
-            .inner
+        let panel = if self.tabs.active().folds_console() {
+            egui::Panel::top(CONSOLE_STRIP_PANEL).resizable(false)
+        } else {
+            egui::Panel::top(EDITOR_PANEL).resizable(true)
+        };
+        panel.show(ui, |ui| self.show_editor(ui)).inner
     }
     /// The tab strip, the editor bar and the buffer of this tab, over the objects of the database
     /// its connection runs in: what the buffer asks for comes back to the frame that drew it. The
@@ -468,11 +467,11 @@ impl App {
         self.sync_active_tab();
         self.show_editor_bar(ui);
         // A generated tab spends one line on the command it runs; the value gets the height.
-        if self.tabs.active().folds_console() {
-            let font = egui::FontId::monospace(self.preferences.editor.font_size.points());
-            let command = self.tabs.active().editor.text.clone();
-            if console_strip::show_strip(ui, &command, &font) {
-                self.tabs.active().console_folded = false;
+        let font = egui::FontId::monospace(self.preferences.editor.font_size.points());
+        let tab = self.tabs.active();
+        if tab.folds_console() {
+            if console_strip::show_strip(ui, &tab.editor.text, &font) {
+                tab.unfold_console();
             }
             return None;
         }
