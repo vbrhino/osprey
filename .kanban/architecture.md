@@ -1485,7 +1485,8 @@ credential store, audience `pulsar`), token minted in-app and refreshed before e
 
 ## Performance rules
 
-- Cell text is formatted once on the DB thread (`write_cell` into the arena). The UI never formats a cell.
+- Cell text is formatted once on the DB thread (`write_cell` into the arena). The UI never formats a
+  cell, except the display transform of visible cells when a non-default format is chosen.
 - No per-cell or per-row heap allocation on the hot path (`push_cell` appends to the arena).
 - Chunks: `max_rows` 2 000, `max_age` 50 ms (first rows reach the screen fast, big results stay cheap).
 - The grid renders only visible rows (`TableBuilder … body(|b| b.rows(h, n, …))`); column widths are computed

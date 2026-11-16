@@ -477,14 +477,15 @@ pub fn show_grid(
                                     show_match(ui, &font, &lines);
                                 }
                                 Some(text) => {
-                                    let formatted =
-                                        view.formats.display(text, column_type(&types, col));
-                                    let shown = display_text(&formatted);
-                                    let fitted = elide_middle(&shown, ui.available_width(), |t| {
-                                        text_width(ui, &font, t)
-                                    });
-                                    ui.add(egui::Label::new(fitted.as_ref()).truncate())
-                                        .on_hover_text(shown.as_ref());
+                                    // the default format draws the arena's own bytes: no cell is
+                                    // rebuilt and no `Cow` stands between the arena and the label
+                                    if view.formats.is_canonical() {
+                                        draw_cell_text(ui, &font, &display_text(text));
+                                    } else {
+                                        let formatted =
+                                            view.formats.display(text, column_type(&types, col));
+                                        draw_cell_text(ui, &font, &display_text(&formatted));
+                                    }
                                 }
                                 None => {
                                     if !view.formats.null.text().is_empty() {
@@ -608,6 +609,15 @@ pub fn show_grid(
             .data_mut(|data| data.insert_temp(state_id, selection));
     }
     (selection, asked)
+}
+
+/// Draws one cell's text: cut to the width the column has, and the whole of it on hover.
+fn draw_cell_text(ui: &mut egui::Ui, font: &egui::FontId, shown: &str) {
+    let fitted = elide_middle(shown, ui.available_width(), |text| {
+        text_width(ui, font, text)
+    });
+    ui.add(egui::Label::new(fitted.as_ref()).truncate())
+        .on_hover_text(shown);
 }
 
 /// What a cell shows: its first line, cut to [`DISPLAY_CHARS`] characters, with `…` where it was cut.
