@@ -19,6 +19,38 @@ const ROW_LIMIT_SETTING: &str = "row_limit";
 /// The `app_settings` name of the credential store choice.
 const SECRET_STORE_SETTING: &str = "secret_store";
 
+/// The `app_settings` name of how the object tree shows the kinds of a schema.
+const TREE_VIEW_SETTING: &str = "tree_view";
+
+/// How every object tree in the app shows the kinds of object a schema holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TreeView {
+    /// One row of kind chips above the schemas of a database; a schema opens into one list of the
+    /// kinds the chips light.
+    #[default]
+    Grouped,
+    /// Kind chips with counts on every schema row; the schema lists the kinds lit on its own row.
+    Filtered,
+}
+
+impl TreeView {
+    /// Every choice, in the order the `View options` menu lists them.
+    pub const ALL: [TreeView; 2] = [TreeView::Grouped, TreeView::Filtered];
+
+    /// The stored text: "grouped" | "filtered".
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Grouped => "grouped",
+            Self::Filtered => "filtered",
+        }
+    }
+
+    /// The choice stored as `label`; None for any other text.
+    pub fn parse(label: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|view| view.label() == label)
+    }
+}
+
 /// Where profile passwords are kept, as the user chose in the welcome dialog.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SecretStore {
@@ -120,6 +152,33 @@ impl Store {
             "INSERT INTO app_settings (name, value) VALUES (?, ?) \
              ON CONFLICT (name) DO UPDATE SET value = excluded.value",
             params![SECRET_STORE_SETTING, store.label()],
+        )?;
+        Ok(())
+    }
+
+    /// How the object tree shows kinds; [`TreeView::default`] when the user never chose or when the
+    /// stored text names a view this build does not know.
+    pub fn tree_view(&self) -> Result<TreeView, StoreError> {
+        let stored = self
+            .conn()
+            .query_row(
+                "SELECT value FROM app_settings WHERE name = ?",
+                [TREE_VIEW_SETTING],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(stored
+            .as_deref()
+            .and_then(TreeView::parse)
+            .unwrap_or_default())
+    }
+
+    /// Stores how the object tree shows kinds.
+    pub fn set_tree_view(&self, view: TreeView) -> Result<(), StoreError> {
+        self.conn().execute(
+            "INSERT INTO app_settings (name, value) VALUES (?, ?) \
+             ON CONFLICT (name) DO UPDATE SET value = excluded.value",
+            params![TREE_VIEW_SETTING, view.label()],
         )?;
         Ok(())
     }
@@ -255,6 +314,41 @@ mod tests {
             .expect("rows")
             .collect::<Result<Vec<String>, _>>()
             .expect("settings")
+    }
+
+    // a view that reads back as the other one draws the tree the user did not pick, and a value a
+    // newer build wrote for a view this one does not know would leave the tree with no view at all.
+    #[test]
+    fn the_tree_view_round_trips_and_a_missing_or_unknown_value_reads_grouped() {
+        let store = Store::open_in_memory().expect("in memory");
+        assert_eq!(store.tree_view().expect("never set"), TreeView::Grouped);
+
+        store.set_tree_view(TreeView::Filtered).expect("filtered");
+        assert_eq!(store.tree_view().expect("filtered"), TreeView::Filtered);
+        store.set_tree_view(TreeView::Grouped).expect("grouped");
+        assert_eq!(store.tree_view().expect("grouped"), TreeView::Grouped);
+
+        // a second choice overwrites the row instead of failing on it
+        assert_eq!(
+            store
+                .conn()
+                .query_row(
+                    "SELECT count(*) FROM app_settings WHERE name = 'tree_view'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .expect("one row"),
+            1
+        );
+
+        store
+            .conn()
+            .execute(
+                "UPDATE app_settings SET value = 'columns' WHERE name = 'tree_view'",
+                [],
+            )
+            .expect("unknown text");
+        assert_eq!(store.tree_view().expect("unknown"), TreeView::Grouped);
     }
 
     // A choice that does not read back, or a never-made choice that reads as one, shows the welcome
