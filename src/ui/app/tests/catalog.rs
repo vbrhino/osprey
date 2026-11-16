@@ -977,7 +977,7 @@ fn source_hit(database: &str, object: &str) -> SearchHit {
 fn source_row(database: &str, object: &str) -> String {
     format!(
         "{} {database}.dbo.{object}  \u{b7}  procedure  \u{b7}  source",
-        icons::PLAY
+        icons::TERMINAL
     )
 }
 

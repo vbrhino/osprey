@@ -3,7 +3,7 @@ use crate::ui::app::ai::NO_AI_FOR_REDIS;
 use crate::ui::app::run::NO_PLAN_FOR_REDIS;
 
 /// What the quick search box hints, drawn only while the search is open.
-const PALETTE_HINT: &str = "table, view, procedure…";
+const PALETTE_HINT: &str = "table, view, procedure… · Alt+Enter shows it in the tree";
 
 /// The Redis profile a test connects: `database` is its index, `read_only` as given.
 pub(super) fn redis_profile(id: i64, read_only: bool, database: &str) -> Profile {

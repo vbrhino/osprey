@@ -54,6 +54,14 @@ const HIDDEN_SCHEMAS: &str = "Hidden";
 /// Air between the parts of a tree label: its star, its kind glyph, its name.
 const MARK_GAP: f32 = 4.0;
 
+/// How long a revealed row is lit: long enough to find it in a list of a thousand, short enough to
+/// leave the tree on its own afterwards.
+const LIT_MS: i64 = 2_000;
+
+/// How often the tree is asked to draw while a row is lit: twenty steps over its light, which is
+/// what makes the light a fade instead of a flash.
+const LIT_STEP_MS: u64 = 100;
+
 /// Context menu entry that opens a fresh query tab on what the row names.
 const NEW_QUERY: &str = "New query";
 
@@ -428,6 +436,41 @@ pub struct Explorer {
     /// The header rows laid out by the frame being drawn, in the order the frame laid them out.
     /// Emptied by [`Explorer::show`] and paired into paths by [`Explorer::take_sticky_paths`].
     headers: Vec<StickyHeader>,
+    /// The object the app asked this tree to show, until its light has faded.
+    reveal: Option<Reveal>,
+}
+
+/// One object the app asked a tree to show: the branches down to it are opened, its row scrolled
+/// into view once, and it is lit while [`LIT_MS`] passes since the frame that found it.
+struct Reveal {
+    /// Database the object lives in, as the tree names it.
+    database: String,
+    /// Schema the object lives in.
+    schema: String,
+    /// The kind whose chip has to be lit for the row to be listed at all.
+    kind: ObjectKind,
+    /// The object to show.
+    name: String,
+    /// The row was found and the tree asked to scroll to it; it is not asked again, so the user can
+    /// scroll away from it.
+    scrolled: bool,
+    /// The moment of the frame that found the row, in unix milliseconds: the light fades from here.
+    lit_from: Option<i64>,
+}
+
+impl Reveal {
+    /// Is `object` the row this reveal is about, in the schema it names?
+    fn is_row(&self, database: &str, schema: &str, object: &DbObject) -> bool {
+        self.database == database
+            && self.schema == schema
+            && self.kind == object.kind
+            && self.name == object.name
+    }
+
+    /// Is this the schema the reveal sits in?
+    fn is_schema(&self, database: &str, schema: &str) -> bool {
+        self.database == database && self.schema == schema
+    }
 }
 
 /// What one frame of the tree reads from the app, and where the actions it sets off collect.
@@ -462,6 +505,7 @@ impl Explorer {
             filter: String::new(),
             schema_kinds: HashMap::new(),
             headers: Vec::new(),
+            reveal: None,
         }
     }
 
@@ -510,6 +554,22 @@ impl Explorer {
     pub fn reset(&mut self) {
         self.loaded.clear();
         self.open.clear();
+        self.reveal = None;
+    }
+
+    /// Shows `name` of `kind` in `schema` of `database` in this tree: the frames after the ask open
+    /// the branches down to it, light the kind its row needs, scroll its row into view and light it
+    /// for [`LIT_MS`]. A row the tree cannot list — a filter it misses, a database it cannot list —
+    /// leaves the branches open and the light unlit.
+    pub fn reveal(&mut self, database: &str, schema: &str, kind: ObjectKind, name: &str) {
+        self.reveal = Some(Reveal {
+            database: database.to_owned(),
+            schema: schema.to_owned(),
+            kind,
+            name: name.to_owned(),
+            scrolled: false,
+            lit_from: None,
+        });
     }
 
     /// Stores the answer of an `Explored`, a `Contents` or an `ExploreFailed` this explorer awaits;
@@ -573,6 +633,7 @@ impl Explorer {
             }
         }
         self.show_root(ui, &mut frame);
+        self.fade_reveal(ui, frame.now_ms);
 
         actions
     }
@@ -597,6 +658,112 @@ impl Explorer {
             return None;
         }
         self.request(node.clone())
+    }
+
+    /// Ends the reveal of a row whose light has faded, and asks for the frame that fades it next,
+    /// so the light dims instead of stopping at its first step. The frames it asks for are also what
+    /// lets the scroll it asked for land: egui draws a scroll target two frames after it is set.
+    fn fade_reveal(&mut self, ui: &egui::Ui, now_ms: i64) {
+        let Some(left) = self
+            .reveal
+            .as_ref()
+            .and_then(|wish| wish.lit_from)
+            .map(|lit_from| LIT_MS - (now_ms - lit_from).max(0))
+        else {
+            return;
+        };
+        if left <= 0 {
+            self.reveal = None;
+        } else {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(LIT_STEP_MS));
+        }
+    }
+
+    /// Does the reveal sit under the header of the group `schemas` holds?
+    fn reveals_group(&self, database: &str, schemas: &[&Schema]) -> bool {
+        self.reveal.as_ref().is_some_and(|wish| {
+            wish.database == database && schemas.iter().any(|schema| schema.name == wish.schema)
+        })
+    }
+
+    /// Lights the chip that lists the revealed kind under this schema, in whichever chip row the
+    /// view lights kinds: once per database in the grouped view, once per schema in the filtered.
+    fn light_revealed_kind(&mut self, database: &str, schema: &str, frame: &mut Frame<'_>) {
+        let Some(at) = self.reveal.as_ref().map(|wish| kind_index(wish.kind)) else {
+            return;
+        };
+        match frame.view {
+            TreeView::Grouped => frame.kinds[at] = true,
+            TreeView::Filtered => {
+                let key = (database.to_owned(), schema.to_owned());
+                let mut lit = self
+                    .schema_kinds
+                    .get(&key)
+                    .copied()
+                    .unwrap_or(FILTERED_KINDS);
+                lit[at] = true;
+                self.schema_kinds.insert(key, lit);
+            }
+        }
+    }
+
+    /// The reveal of one schema's list: the row asked for is scrolled into view once, from the
+    /// fixed height of the rows above it, and starts fading in the frame that found it. A list that
+    /// holds no such row spends the wish: there is nothing left for it to show.
+    fn reveal_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        database: &str,
+        schema: &str,
+        contents: &Contents,
+        rows: &Rows,
+        spans: Option<&[usize]>,
+        height: f32,
+        now_ms: i64,
+    ) {
+        let at = match self.reveal.as_ref() {
+            Some(wish) if !wish.scrolled && wish.is_schema(database, schema) => {
+                (0..rows.len()).find(|row| {
+                    wish.is_row(database, schema, &contents.objects[rows.index_of(contents, *row)])
+                })
+            }
+            _ => return,
+        };
+        let Some(at) = at else {
+            self.reveal = None;
+            return;
+        };
+        let above: f32 = (0..at)
+            .map(|row| spans.map_or(1, |spans| spans[row]) as f32)
+            .sum::<f32>()
+            * height;
+        let left = ui.cursor().min;
+        let rect = egui::Rect::from_min_size(
+            egui::pos2(left.x, left.y + above),
+            egui::vec2(ui.available_width(), height),
+        );
+        eprintln!("reveal_row rect {rect:?} clip {:?} cursor {:?}", ui.clip_rect(), ui.cursor());
+        if !ui.clip_rect().intersects(rect) {
+            // the jump is not a glide: rows hundreds of lines away are reached, not walked past.
+            ui.scroll_to_rect_animation(
+                rect,
+                Some(egui::Align::Center),
+                egui::style::ScrollAnimation::none(),
+            );
+        }
+        if let Some(wish) = self.reveal.as_mut() {
+            wish.scrolled = true;
+            wish.lit_from = Some(now_ms);
+        }
+    }
+
+    /// How lit a revealed row is in the frame drawn at `now_ms`: full in the frame that found it,
+    /// gone once [`LIT_MS`] passed. `None` while no row is being lit.
+    fn lit_of(&self, now_ms: i64) -> Option<f32> {
+        let lit_from = self.reveal.as_ref()?.lit_from?;
+        let age = (now_ms - lit_from).max(0) as f32;
+        (age < LIT_MS as f32).then(|| 1.0 - age / LIT_MS as f32)
     }
 
     /// The root of the tree: the databases of the connected server, the first level under the
@@ -705,6 +872,10 @@ impl Explorer {
         let contents = Node::Contents {
             database: database.name.clone(),
         };
+        if self.reveal.as_ref().is_some_and(|wish| wish.database == name) {
+            // the same salt in the same ui as the header below derives its id from
+            open_branch(ui, ui.make_persistent_id(("contents", name)));
+        }
         let response = egui::CollapsingHeader::new(label.clone())
             .id_salt(("contents", name))
             .show(ui, |ui| {
@@ -839,6 +1010,9 @@ impl Explorer {
                 self.show_schema(ui, database, schema, None, contents, frame);
             }
         } else if !other.is_empty() {
+            if self.reveals_group(database, &other) {
+                open_branch(ui, ui.make_persistent_id(("other", database)));
+            }
             egui::CollapsingHeader::new(format!("{OTHER_SCHEMAS} ({})", other.len()))
                 .id_salt(("other", database))
                 .default_open(false)
@@ -849,6 +1023,9 @@ impl Explorer {
                 });
         }
         if !hidden.is_empty() {
+            if self.reveals_group(database, &hidden) {
+                open_branch(ui, ui.make_persistent_id(("hidden", database)));
+            }
             egui::CollapsingHeader::new(format!("{HIDDEN_SCHEMAS} ({})", hidden.len()))
                 .id_salt(("hidden", database))
                 .default_open(false)
@@ -883,6 +1060,11 @@ impl Explorer {
         frame: &mut Frame<'_>,
     ) {
         let id = ui.make_persistent_id(("schema", database, schema.name.as_str()));
+        if self.reveal.as_ref().is_some_and(|wish| wish.is_schema(database, &schema.name)) {
+            // the same salt in the same ui as the header of this row derives its id from
+            open_branch(ui, id);
+            self.light_revealed_kind(database, &schema.name, frame);
+        }
         let label = self.schema_label(ui, schema, mark);
         let pinned = label.clone();
         let chips = frame.view == TreeView::Filtered;
@@ -1033,17 +1215,43 @@ impl Explorer {
         frame: &mut Frame<'_>,
     ) {
         let rows = self.schema_rows(schema, contents, frame);
+        let spans = self.spans(database, &schema.name, contents, &rows);
+        let height = branch_row_height(ui);
+        self.reveal_row(
+            ui,
+            database,
+            &schema.name,
+            contents,
+            &rows,
+            spans.as_deref(),
+            height,
+            frame.now_ms,
+        );
         if rows.is_empty() {
             return;
         }
-        let spans = self.spans(database, &schema.name, contents, &rows);
+        let lit = self.lit_of(frame.now_ms);
         show_rows(
             ui,
-            branch_row_height(ui),
+            height,
             rows.len(),
             spans.as_deref(),
             |ui, row| {
                 let object = &contents.objects[rows.index_of(contents, row)];
+                let top = ui.cursor().min.y;
+                if let Some(lit) = lit {
+                    if self
+                        .reveal
+                        .as_ref()
+                        .is_some_and(|wish| wish.is_row(database, &schema.name, object))
+                    {
+                        let band = egui::Rect::from_min_size(
+                            egui::pos2(ui.cursor().min.x, top),
+                            egui::vec2(ui.available_width(), height),
+                        );
+                        lit_row(ui, band, lit);
+                    }
+                }
                 self.show_object(ui, database, &schema.name, object, frame);
             },
         );
@@ -1267,6 +1475,28 @@ pub(crate) fn branch_row_height(ui: &egui::Ui) -> f32 {
 /// The row `row` of `rows`, through the indices the filter kept.
 fn row_at<'a, T>(rows: &'a [T], kept: &Option<Vec<usize>>, row: usize) -> &'a T {
     kept.as_ref().map_or(&rows[row], |kept| &rows[kept[row]])
+}
+
+/// Opens the branch `id` whatever the user left it in, so a revealed row sits under an open header.
+/// `id` is the one the branch's own header derives from the ui it is drawn in.
+fn open_branch(ui: &egui::Ui, id: egui::Id) {
+    let mut state = CollapsingState::load_with_default_open(ui.ctx(), id, false);
+    state.set_open(true);
+    state.store(ui.ctx());
+}
+
+/// The band a revealed row is lit in: the accent, from full strength down to nothing as the light
+/// fades. It is painted before the row, so the row's text stays on top of it.
+fn lit_row(ui: &egui::Ui, rect: egui::Rect, lit: f32) {
+    let accent = ui.visuals().selection.stroke.color;
+    ui.painter()
+        .rect_filled(rect, 0, accent.gamma_multiply(0.35 * lit));
+    ui.painter().rect_stroke(
+        rect,
+        0,
+        egui::Stroke::new(1.0, accent.gamma_multiply(lit)),
+        egui::StrokeKind::Inside,
+    );
 }
 
 /// Draws `rows` rows in the scroll area the tree lives in: the rows the viewport shows are laid
@@ -1594,8 +1824,9 @@ fn script_definition(database: &str, schema: &str, name: &str) -> ExplorerAction
     }
 }
 
-/// The glyph and colour a branch carries, and the objects it holds.
-fn mark_kind(kind: ObjectKind) -> (&'static str, Tone) {
+/// The glyph and colour a kind carries, everywhere the app names an object: the tree and the quick
+/// search both draw from this map.
+pub(crate) fn mark_kind(kind: ObjectKind) -> (&'static str, Tone) {
     match kind {
         ObjectKind::Table => (icons::TABLE, Tone::Ident),
         ObjectKind::View => (icons::EYE, Tone::Key),
@@ -1941,6 +2172,9 @@ mod tests {
     struct Look {
         view: TreeView,
         kinds: KindChips,
+        /// The moment the frame is drawn, in unix milliseconds: what a revealed row fades its light
+        /// from.
+        now_ms: i64,
     }
 
     impl Look {
@@ -1949,6 +2183,7 @@ mod tests {
             Self {
                 view: TreeView::Grouped,
                 kinds: GROUPED_KINDS,
+                now_ms: 0,
             }
         }
 
@@ -1957,6 +2192,7 @@ mod tests {
             Self {
                 view: TreeView::Filtered,
                 kinds: GROUPED_KINDS,
+                now_ms: 0,
             }
         }
     }
@@ -1974,6 +2210,8 @@ mod tests {
     struct Drawn {
         actions: Vec<ExplorerAction>,
         painted: Vec<Painted>,
+        /// The filled rectangles this frame painted, among them the band a revealed row is lit in.
+        rects: Vec<egui::epaint::RectShape>,
     }
 
     impl Drawn {
@@ -1993,6 +2231,14 @@ mod tests {
         /// The centre of the row named `wanted`: the point to click to hit it.
         fn center(&self, wanted: &str) -> egui::Pos2 {
             self.rect(wanted).center()
+        }
+
+        /// Whether this frame painted a band filled in `fill` over the row named `wanted`.
+        fn lit_in(&self, wanted: &str, fill: egui::Color32) -> bool {
+            let center = self.center(wanted);
+            self.rects
+                .iter()
+                .any(|rect| rect.fill == fill && rect.rect.contains(center))
         }
 
         /// The parts of the label of the row named `wanted`, in the order they are drawn, each in
@@ -2112,7 +2358,7 @@ mod tests {
                     current_db,
                     favorites,
                     recents: &BTreeMap::new(),
-                    now_ms: 0,
+                    now_ms: look.now_ms,
                     schema_marks,
                     confirm_writes: &BTreeMap::new(),
                     view: look.view,
@@ -2162,8 +2408,20 @@ mod tests {
                 _ => None,
             })
             .collect();
+        let rects = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) => Some(rect.clone()),
+                _ => None,
+            })
+            .collect();
         output.drop_without_applying_deltas();
-        Drawn { actions, painted }
+        Drawn {
+            actions,
+            painted,
+            rects,
+        }
     }
 
     /// Answers every catalog query `drawn` asked for, so the next frame has its children.
@@ -4496,4 +4754,115 @@ mod tests {
             "a procedure and a function sit as far apart as two tables: {tables} vs {leaves}"
         );
     }
+
+    // the quick search found the object, the tree has to show it: without the branches opening the
+    // row stays under a closed schema, and without the jump it stays below the fold of a long list.
+    #[test]
+    fn a_revealed_row_is_opened_scrolled_to_and_lit() {
+        let ctx = ctx_without_animation();
+        let favorites = BTreeMap::new();
+        let mut explorer = Explorer::new();
+        let tables = named(1_000, "table");
+        let drawn = tree_at_rows(
+            &ctx,
+            &mut explorer,
+            &favorites,
+            &["Sales"],
+            &tables,
+            &[],
+        );
+        assert!(
+            !drawn.texts().contains(&"table 999"),
+            "the row is under a closed schema before it is revealed"
+        );
+
+        explorer.reveal("Sales", "dbo", ObjectKind::Table, "table 999");
+        // the frame of the ask opens the branch; egui lands a scroll target two frames later.
+        frame(&mut explorer, &ctx, &favorites, Vec::new());
+        frame(&mut explorer, &ctx, &favorites, Vec::new());
+        let drawn = frame(&mut explorer, &ctx, &favorites, Vec::new());
+
+        assert!(
+            drawn.texts().contains(&"table 999"),
+            "the revealed row is on screen: {:?}",
+            drawn.texts()
+        );
+        let lit = ctx.global_style().visuals.selection.stroke.color.gamma_multiply(0.35);
+        assert!(drawn.lit_in("table 999", lit), "and lit");
+    }
+
+    // the light says `here`, not `always`: a row that stays lit keeps pointing at one object while
+    // the user moved on, and repaints the tree for nothing.
+    #[test]
+    fn the_light_of_a_revealed_row_fades() {
+        let ctx = ctx_without_animation();
+        let favorites = BTreeMap::new();
+        let mut look = Look::grouped();
+        let mut explorer = Explorer::new();
+        let tables = named(1_000, "table");
+        tree_at_rows_look(
+            &ctx,
+            &mut explorer,
+            &mut look,
+            &favorites,
+            &["Sales"],
+            &tables,
+            &[],
+        );
+
+        explorer.reveal("Sales", "dbo", ObjectKind::Table, "table 999");
+        frame_look(&mut explorer, &ctx, &mut look, &favorites, Vec::new());
+        frame_look(&mut explorer, &ctx, &mut look, &favorites, Vec::new());
+        let drawn = frame_look(&mut explorer, &ctx, &mut look, &favorites, Vec::new());
+        let lit = ctx.global_style().visuals.selection.stroke.color.gamma_multiply(0.35);
+        assert!(drawn.lit_in("table 999", lit), "the row is lit when it is found");
+
+        look.now_ms = LIT_MS;
+        let drawn = frame_look(&mut explorer, &ctx, &mut look, &favorites, Vec::new());
+        assert!(
+            !drawn.lit_in("table 999", lit),
+            "the light is gone once its two seconds passed"
+        );
+    }
+
+    // in the filtered view a schema lists only what its own chips light: revealing a view under a
+    // schema that lights tables alone scrolls to a row that is never drawn.
+    #[test]
+    fn a_revealed_row_lights_the_kind_its_schema_has_to_list() {
+        let ctx = ctx_without_animation();
+        let favorites = BTreeMap::new();
+        let mut look = Look::filtered();
+        let mut explorer = Explorer::new();
+        let drawn = tree_at_rows_look(
+            &ctx,
+            &mut explorer,
+            &mut look,
+            &favorites,
+            &["Sales", "dbo"],
+            &two_schemas(),
+            &[],
+        );
+        assert!(
+            !drawn.texts().contains(&"RecentOrders"),
+            "a filtered schema lists its tables until its chips say otherwise: {:?}",
+            drawn.texts()
+        );
+
+        explorer.reveal("Sales", "dbo", ObjectKind::View, "RecentOrders");
+        frame_look(&mut explorer, &ctx, &mut look, &favorites, Vec::new());
+        let drawn = frame_look(&mut explorer, &ctx, &mut look, &favorites, Vec::new());
+
+        assert!(
+            drawn.texts().contains(&"RecentOrders"),
+            "the revealed view is listed: {:?}",
+            drawn.texts()
+        );
+        assert!(
+            chips_of_row(&drawn, "dbo")
+                .iter()
+                .any(|(kind, _)| *kind == ObjectKind::View),
+            "the Views chip of `dbo` is lit"
+        );
+    }
 }
+

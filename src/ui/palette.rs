@@ -2,7 +2,9 @@
 
 use crate::db::catalog::{CatalogObject, MatchIn, ObjectKind, SearchHit, quote_ident};
 use crate::ui::complete::kind_name;
+use crate::ui::explorer::mark_kind;
 use crate::ui::icons;
+use crate::ui::theme;
 
 /// Objects the palette lists at most.
 const LIMIT: usize = 20;
@@ -13,8 +15,8 @@ const WINDOW: &str = "quick-object-search";
 /// Width of the palette window.
 const WIDTH: f32 = 420.0;
 
-/// What the empty search box says.
-const HINT: &str = "table, view, procedure…";
+/// What the empty search box says, and the key that shows the found object in the tree.
+const HINT: &str = "table, view, procedure… · Alt+Enter shows it in the tree";
 
 /// What a diagnostic row says before its title.
 const DIAGNOSTICS: &str = "Diagnostics: ";
@@ -98,6 +100,15 @@ pub enum PaletteAction {
     InsertName(String),
     /// Open and run the diagnostic script with this title.
     Diagnostic(String),
+    /// Show this object in the object tree: its branches open, its row scrolled into view and lit.
+    Reveal {
+        /// Schema the object lives in.
+        schema: String,
+        /// Object to show.
+        name: String,
+        /// Which kind it is: the tree only lists a kind whose chip is lit.
+        kind: ObjectKind,
+    },
 }
 
 /// One row of the palette: a catalog object or a diagnostic row, `Diagnostics: <title>`.
@@ -183,7 +194,8 @@ impl Palette {
     /// Draws the centered palette while it is open: the search box, focused, and up to [`LIMIT`]
     /// matching objects with their kind and schema. Up and Down move the selection, Enter chooses
     /// it (a table or view is read, a procedure or function shows its source), Shift+Enter asks for
-    /// the source of any object, Ctrl+Enter hands over `[schema].[name]`, Esc closes the palette.
+    /// the source of any object, Ctrl+Enter hands over `[schema].[name]`, Alt+Enter shows the object
+    /// in the object tree, Esc closes the palette.
     pub fn show(
         &mut self,
         ctx: &egui::Context,
@@ -269,7 +281,7 @@ impl Palette {
             .show(ui, |ui| {
                 for (index, hit) in search.hits.iter().enumerate() {
                     if ui
-                        .selectable_label(index == self.selected, hit_label(hit))
+                        .selectable_label(index == self.selected, hit_label(ui, hit))
                         .clicked()
                     {
                         clicked = Some(index);
@@ -327,7 +339,7 @@ impl Palette {
         let mut chosen: Option<(egui::Modifiers, Row<'_>)> = None;
         for (index, row) in results.iter().copied().enumerate() {
             if ui
-                .selectable_label(index == self.selected, row_label(row))
+                .selectable_label(index == self.selected, row_label(ui, row))
                 .clicked()
             {
                 chosen = Some((egui::Modifiers::NONE, row));
@@ -356,10 +368,11 @@ impl Palette {
         let last = choices.saturating_sub(1);
         let mut pressed = None;
         ui.input_mut(|input| {
-            // most specific first: `consume_key` ignores a Shift it was not told about.
+            // most specific first: `consume_key` ignores an Alt and a Shift it was not told about.
             for modifiers in [
                 egui::Modifiers::CTRL,
                 egui::Modifiers::SHIFT,
+                egui::Modifiers::ALT,
                 egui::Modifiers::NONE,
             ] {
                 if input.consume_key(modifiers, egui::Key::Enter) {
@@ -412,21 +425,22 @@ fn keeps_palette(action: &PaletteAction) -> bool {
     )
 }
 
-/// The text of a hit row: the icon of its kind, `database.schema.object`, then where the text
-/// occurs.
-fn hit_label(hit: &SearchHit) -> String {
+/// The text of a hit row: the glyph of its kind in the colour the tree draws it in,
+/// `database.schema.object`, then where the text occurs.
+fn hit_label(ui: &egui::Ui, hit: &SearchHit) -> egui::WidgetText {
     let place = match hit.matched {
         MatchIn::Name => "name".to_owned(),
         MatchIn::Column => format!("column {}", hit.column),
         MatchIn::Source => "source".to_owned(),
     };
     let kind = kind_name(hit.kind);
-    format!(
-        "{} {}.{}.{}  ·  {kind}  ·  {place}",
-        icon(hit.kind),
-        hit.database,
-        hit.schema,
-        hit.object
+    marked(
+        ui,
+        hit.kind,
+        format!(
+            "{}.{}.{}  ·  {kind}  ·  {place}",
+            hit.database, hit.schema, hit.object
+        ),
     )
 }
 
@@ -529,23 +543,42 @@ fn lower(text: &str) -> impl Iterator<Item = char> {
     text.chars().flat_map(char::to_lowercase)
 }
 
-/// The text of a result row: the icon of its kind, then `schema.name`; a diagnostic is
-/// `Diagnostics: <title>`.
-fn row_label(row: Row<'_>) -> String {
+/// The text of a result row: the glyph of the object's kind in the colour the tree draws it in,
+/// then `schema.name`; a diagnostic is `Diagnostics: <title>`.
+fn row_label(ui: &egui::Ui, row: Row<'_>) -> egui::WidgetText {
     match row {
-        Row::Object(object) => format!("{} {}.{}", icon(object.kind), object.schema, object.name),
-        Row::Diagnostic(label) => format!("{} {label}", icons::HARD_DRIVES),
+        Row::Object(object) => {
+            marked(ui, object.kind, format!("{}.{}", object.schema, object.name))
+        }
+        Row::Diagnostic(label) => format!("{} {label}", icons::HARD_DRIVES).into(),
     }
 }
 
-/// The glyph that names an object's kind in a result row.
-fn icon(kind: ObjectKind) -> &'static str {
-    match kind {
-        ObjectKind::Table => icons::TABLE,
-        ObjectKind::View => icons::LIST,
-        ObjectKind::Procedure => icons::PLAY,
-        ObjectKind::Function => icons::FUNCTION,
-    }
+/// A row that names an object: the glyph of its kind in the colour the tree gives that kind, then
+/// `text` in the colour of ordinary text — one job, so the row reads as one line.
+fn marked(ui: &egui::Ui, kind: ObjectKind, text: String) -> egui::WidgetText {
+    let (glyph, tone) = mark_kind(kind);
+    let body = egui::TextStyle::Body.resolve(ui.style());
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        glyph,
+        0.0,
+        egui::TextFormat {
+            font_id: body.clone(),
+            color: theme::tone_color(tone),
+            ..Default::default()
+        },
+    );
+    job.append(
+        &format!(" {text}"),
+        0.0,
+        egui::TextFormat {
+            font_id: body,
+            color: ui.visuals().text_color(),
+            ..Default::default()
+        },
+    );
+    job.into()
 }
 
 /// What choosing `object` with `modifiers` asks the app to do.
@@ -556,6 +589,13 @@ fn action(modifiers: egui::Modifiers, object: &CatalogObject) -> PaletteAction {
             quote_ident(&object.schema),
             quote_ident(&object.name)
         ));
+    }
+    if modifiers.alt {
+        return PaletteAction::Reveal {
+            schema: object.schema.clone(),
+            name: object.name.clone(),
+            kind: object.kind,
+        };
     }
     let readable = matches!(object.kind, ObjectKind::Table | ObjectKind::View);
     if modifiers.shift || !readable {
@@ -815,8 +855,75 @@ mod tests {
         );
         assert!(
             text.iter()
-                .any(|row| row == &format!("{} dbo.usp_orders", icons::PLAY)),
+                .any(|row| row == &format!("{} dbo.usp_orders", icons::TERMINAL)),
             "{text:?}"
+        );
+    }
+
+    // the tree and the search name a kind alike: a view listed with a list glyph in the palette and
+    // an eye in the tree reads as two kinds of object, and one of them is not what the user opens.
+    #[test]
+    fn a_row_draws_the_glyph_and_the_colour_the_tree_gives_its_kind() {
+        let ctx = egui::Context::default();
+        let catalog = [
+            object("dbo", "orders", ObjectKind::Table),
+            object("dbo", "vw_orders", ObjectKind::View),
+            object("dbo", "usp_orders", ObjectKind::Procedure),
+            object("dbo", "total", ObjectKind::Function),
+        ];
+        let mut palette = Palette::new();
+        palette.open();
+        let painted = painted(&shown(&ctx, &mut palette, &catalog));
+
+        for (name, kind) in [
+            ("dbo.orders", ObjectKind::Table),
+            ("dbo.vw_orders", ObjectKind::View),
+            ("dbo.usp_orders", ObjectKind::Procedure),
+            ("dbo.total", ObjectKind::Function),
+        ] {
+            let (glyph, tone) = mark_kind(kind);
+            let row = painted
+                .iter()
+                .find(|(text, _)| text == &format!("{glyph} {name}"))
+                .unwrap_or_else(|| panic!("a {name} row with the tree's glyph: {painted:?}"));
+            assert_eq!(
+                row.1,
+                theme::tone_color(tone),
+                "the {name} row carries the tree's colour for {kind:?}"
+            );
+        }
+    }
+
+    // Alt+Enter asks for the tree: without it the palette only ever reads the object, and the user
+    // never sees the schema it lives in or what sits beside it.
+    #[test]
+    fn alt_enter_asks_to_show_the_object_in_the_tree() {
+        assert_eq!(
+            choose(
+                &catalog(),
+                "vw",
+                &[key(egui::Key::Enter, egui::Modifiers::ALT)],
+            ),
+            Some(PaletteAction::Reveal {
+                schema: "dbo".to_owned(),
+                name: "vw_orders".to_owned(),
+                kind: ObjectKind::View,
+            })
+        );
+    }
+
+    // the box names the key: an Alt+Enter nobody has heard of is a key nobody tries.
+    #[test]
+    fn the_hint_line_names_alt_enter() {
+        let ctx = egui::Context::default();
+        let catalog = catalog();
+        let mut palette = Palette::new();
+        palette.open();
+        assert!(
+            drawn(&shown(&ctx, &mut palette, &catalog))
+                .iter()
+                .any(|row| row.contains("Alt+Enter")),
+            "the empty box says what Alt+Enter does"
         );
     }
 
@@ -864,7 +971,7 @@ mod tests {
             text.iter().any(|row| row
                 == &format!(
                     "{} shop.dbo.usp_total  ·  procedure  ·  source",
-                    icons::PLAY
+                    icons::TERMINAL
                 )),
             "{text:?}"
         );
@@ -1036,7 +1143,7 @@ mod tests {
         palette.open();
         let center = row_center(
             &shown(&ctx, &mut palette, &catalog),
-            &format!("{} dbo.vw_orders", icons::LIST),
+            &format!("{} dbo.vw_orders", icons::EYE),
         );
         let (answer, _) = frame(
             &ctx,
@@ -1167,6 +1274,21 @@ mod tests {
                 _ => None,
             })
             .expect("the drawn row")
+    }
+
+    /// The text one frame painted, each run with the colour its first part is painted in.
+    fn painted(output: &egui::FullOutput) -> Vec<(String, egui::Color32)> {
+        output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some((
+                    text.galley.job.text.clone(),
+                    text.galley.job.sections.first()?.format.color,
+                )),
+                _ => None,
+            })
+            .collect()
     }
 
     /// The text one frame painted, one entry per run of text.
