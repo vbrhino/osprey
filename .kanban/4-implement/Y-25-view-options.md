@@ -50,3 +50,4 @@ As a user, I want to choose app-wide how the object tree shows kinds — a group
 - 2026-11-16 `1-requirement` — owner 2026-11-16 after the tree review (3 reviewers, renders at claude.ai/artifact/4yBTFVL3HsyTzoZ9pgxFoX): "A en B beide bouwen, via personalisatie selecteerbaar: A = grouped view, B = filtered view; right click op een tabel -> 'View options -> ...', geldt voor de hele app. E1, E2 (als geen extra load op de database), E3."
 - 2026-11-16 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-16 `3-review-plan` — accept.
+- 2026-11-16 16:54 kanban-flow: implement on local
