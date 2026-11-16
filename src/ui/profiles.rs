@@ -1015,6 +1015,9 @@ mod tests {
     /// What the form names an Elasticsearch profile.
     const ELASTIC: &str = "Elasticsearch";
 
+    /// What the form names a Pulsar profile.
+    const PULSAR: &str = "Pulsar";
+
     /// A profile as the form gets it: pointing at a server nobody is on.
     fn profile(folder: &str, name: &str, environment: Environment) -> Profile {
         Profile {
@@ -1058,6 +1061,26 @@ mod tests {
                 ..saved(id, "cache").cfg
             },
             ..saved(id, "cache")
+        }
+    }
+
+    /// A saved Pulsar profile: a plain-HTTP proxy, one tenant and namespace browsed, minting at a
+    /// service account whose secret is not in the row.
+    fn broker(id: i64) -> Profile {
+        Profile {
+            kind: Kind::Pulsar,
+            cfg: ConnConfig {
+                host: "http://pulsar-proxy.example.test".into(),
+                port: 80,
+                user: "ce-pulsar-dashboard-service".into(),
+                encrypt: false,
+                auth: Auth::Password,
+                tenant: Some("acerta".into()),
+                namespace: Some("ce-calendar".into()),
+                issuer_url: Some("https://t-signin.example.test/am/oauth2".into()),
+                ..saved(id, "broker").cfg
+            },
+            ..saved(id, "broker")
         }
     }
 
@@ -1946,5 +1969,148 @@ mod tests {
         pick_kind(&mut form, &ctx, "Password", "None");
         pick_kind(&mut form, &ctx, "Redis", "SQL Server");
         assert_eq!(form.profile.cfg.auth, Auth::Password);
+    }
+
+    // A broker has no database and no login: a form that asks for those never gets the tenant, the
+    // namespace or the issuer its connection is built from.
+    #[test]
+    fn the_pulsar_form_asks_for_its_url_scope_and_service_account() {
+        let (mut form, ctx) = open(broker(1));
+        let (_, shapes) = frame(&mut form, &ctx, []);
+        let drawn = texts(&shapes);
+        for label in [
+            "Admin URL",
+            TENANT_LABEL,
+            NAMESPACE_LABEL,
+            ISSUER_LABEL,
+            "Client ID",
+            "Client secret",
+            "Audience",
+            SERVICE_ACCOUNT_AUTH,
+            PASTE_CREDENTIALS,
+        ] {
+            assert!(drawn.contains(&label), "{label} is missing");
+        }
+        assert!(!drawn.contains(&"Database"), "a broker has no database");
+        assert!(!drawn.contains(&WINDOWS_AUTH), "a broker has no NTLM");
+
+        // The broker's authentication is a choice of two; picking None puts the service account away.
+        let (mut form, ctx) = open(broker(1));
+        pick_kind(&mut form, &ctx, SERVICE_ACCOUNT_AUTH, NO_AUTH);
+        assert_eq!(form.profile.cfg.auth, Auth::None);
+        let (_, shapes) = frame(&mut form, &ctx, []);
+        let drawn = texts(&shapes);
+        assert!(
+            !drawn.contains(&ISSUER_LABEL),
+            "no service account, no issuer"
+        );
+        assert!(
+            !drawn.contains(&PASTE_CREDENTIALS),
+            "no service account, no paste"
+        );
+    }
+
+    // The kind selector has to offer a broker with the fields it is browsed by: a profile switched
+    // to Pulsar on the SQL Server port knocks on a port nothing listens on.
+    #[test]
+    fn the_pulsar_kind_is_offered_with_its_port_and_fields() {
+        let (mut form, ctx) = open(profile("", "example", Environment::Dev));
+        pick_kind(&mut form, &ctx, MSSQL, PULSAR);
+        assert_eq!(form.profile.kind, Kind::Pulsar);
+        assert_eq!(form.profile.cfg.port, 8080, "the port follows the engine");
+
+        let (_, shapes) = frame(&mut form, &ctx, []);
+        let drawn = texts(&shapes);
+        for label in ["Admin URL", TENANT_LABEL, NAMESPACE_LABEL] {
+            assert!(drawn.contains(&label), "{label} is missing");
+        }
+    }
+
+    // A plain-HTTP broker is allowed, but the bearer token crosses that wire in the clear: the form
+    // says so while a service account is set, and stops saying it the moment the connection is TLS.
+    #[test]
+    fn a_service_account_on_a_plain_url_is_warned_about_its_token() {
+        let (mut form, ctx) = open(broker(1));
+        let (_, shapes) = frame(&mut form, &ctx, []);
+        assert!(texts(&shapes).contains(&PLAIN_TOKEN_WARNING));
+
+        form.profile.cfg.host = "https://pulsar.example.test".into();
+        form.profile.cfg.encrypt = true;
+        let (_, shapes) = frame(&mut form, &ctx, []);
+        assert!(
+            !texts(&shapes).contains(&PLAIN_TOKEN_WARNING),
+            "a TLS connection carries no warning"
+        );
+
+        form.profile.cfg.host = "http://pulsar-proxy.example.test".into();
+        form.profile.cfg.encrypt = false;
+        form.profile.cfg.auth = Auth::None;
+        let (_, shapes) = frame(&mut form, &ctx, []);
+        assert!(
+            !texts(&shapes).contains(&PLAIN_TOKEN_WARNING),
+            "without a service account no token travels"
+        );
+    }
+
+    // The credentials.json a Pulsar client is handed is what an operator has in hand: pasting it has
+    // to fill the four fields, and its secret belongs to the credential store, never the row.
+    #[test]
+    fn pasting_credentials_json_fills_the_service_account_and_keeps_its_secret_out_of_the_row() {
+        let (mut form, ctx) = open(broker(1));
+        press(&mut form, &ctx, PASTE_CREDENTIALS);
+        type_in(
+            &mut form,
+            &ctx,
+            CREDENTIALS_HINT,
+            r#"{"issuer_url":"https://signin.example.test/am/oauth2","client_id":"ce-dashboard","client_secret":"hunter2","audience":"pulsar"}"#,
+        );
+        press(&mut form, &ctx, FILL_CREDENTIALS);
+
+        assert_eq!(form.issuer_url, "https://signin.example.test/am/oauth2");
+        assert_eq!(form.profile.cfg.user, "ce-dashboard");
+        assert_eq!(form.password, "hunter2");
+        assert_eq!(form.audience, "pulsar");
+        assert_eq!(form.profile.cfg.auth, Auth::Password);
+
+        let (profile, password) = form.prepared(true).expect("saved");
+        assert_eq!(
+            profile.cfg.issuer_url.as_deref(),
+            Some("https://signin.example.test/am/oauth2")
+        );
+        assert_eq!(profile.cfg.user, "ce-dashboard");
+        assert_eq!(profile.cfg.password, "", "the row holds no secret");
+        assert_eq!(password.as_deref(), Some("hunter2"), "the store is told");
+    }
+
+    // A paste that is not a credentials.json leaves the fields alone and says what was wrong.
+    #[test]
+    fn a_paste_that_is_not_credentials_json_is_refused() {
+        let (mut form, ctx) = open(broker(1));
+        press(&mut form, &ctx, PASTE_CREDENTIALS);
+        type_in(&mut form, &ctx, CREDENTIALS_HINT, "token=abc");
+        press(&mut form, &ctx, FILL_CREDENTIALS);
+
+        assert!(form.error.is_some(), "{}", form.error.is_some());
+        assert_eq!(form.issuer_url, "https://t-signin.example.test/am/oauth2");
+        assert!(form.password.is_empty());
+    }
+
+    // A service account without its issuer or client id cannot mint a token; the profile that saves
+    // without them connects unauthenticated and shows an empty broker.
+    #[test]
+    fn a_service_account_without_issuer_or_client_id_is_not_saved() {
+        let (mut form, ctx) = open(broker(1));
+        form.issuer_url.clear();
+        let error = form.prepared(true).err().expect("no issuer");
+        assert!(error.contains("issuer"), "{error}");
+
+        let (mut form, ctx) = open(broker(2));
+        form.profile.cfg.user.clear();
+        let error = form.prepared(true).err().expect("no client id");
+        assert!(error.contains("client id"), "{error}");
+
+        let (mut form, ctx) = open(broker(3));
+        form.profile.cfg.auth = Auth::None;
+        assert!(form.prepared(true).is_ok(), "no service account, no issuer");
     }
 }

@@ -447,6 +447,49 @@ mod tests {
         assert_eq!(store.profiles().expect("profiles"), expected);
     }
 
+    // A Pulsar profile's tenant, namespace, issuer and audience are columns of their own: one the
+    // INSERT or the SELECT leaves out silently loses the scope or the minting address on the next open.
+    #[test]
+    fn a_pulsar_profile_round_trips_its_scope_and_never_its_client_secret() {
+        let store = Store::open_in_memory().expect("in memory");
+        let broker = Profile {
+            id: None,
+            folder: "".into(),
+            name: "tst broker".into(),
+            environment: Environment::Test,
+            ai_local_only: false,
+            cfg: ConnConfig {
+                host: "http://pulsar-proxy.tst.example.test".into(),
+                port: 80,
+                database: None,
+                user: "ce-pulsar-dashboard-service".into(),
+                password: "hunter2".into(),
+                trust_cert: false,
+                encrypt: false,
+                read_only: true,
+                auth: Auth::Password,
+                tenant: Some("acerta".into()),
+                namespace: Some("ce-calendar".into()),
+                issuer_url: Some("https://t-signin.example.test/am/oauth2".into()),
+                audience: None,
+            },
+            kind: Kind::Pulsar,
+            color: None,
+        };
+
+        let id = store.save_profile(&broker).expect("save");
+
+        let loaded = store.profiles().expect("profiles").remove(0);
+        assert_eq!(loaded.id, Some(id));
+        assert_eq!(loaded.kind, Kind::Pulsar);
+        let mut expected = broker.cfg.clone();
+        expected.password.clear();
+        assert_eq!(loaded.cfg, expected);
+        assert!(loaded.cfg.password.is_empty(), "{:?}", loaded.cfg);
+        let stored = stored_columns(&store, id);
+        assert!(!stored.contains("hunter2"), "{stored}");
+    }
+
     // Ordered by the columns alone, the labels put acc before dev and prod before tst.
     #[test]
     fn profiles_are_ordered_by_folder_then_environment_then_name() {

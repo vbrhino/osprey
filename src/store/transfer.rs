@@ -577,6 +577,79 @@ mod tests {
         apply(store, bundle.entries, &[choice]).expect("applied")
     }
 
+    // A Pulsar profile's tenant, namespace, issuer and audience travel with it, its client secret
+    // only inside the seal, and a file written before those fields existed still imports the profile.
+    #[test]
+    fn a_pulsar_profile_travels_its_scope_and_its_sealed_client_secret() {
+        let source = Store::open_in_memory().expect("store");
+        let broker = Profile {
+            id: None,
+            folder: String::new(),
+            name: "tst broker".into(),
+            environment: Environment::Test,
+            ai_local_only: false,
+            cfg: ConnConfig {
+                host: "http://pulsar-proxy.tst.example.test".into(),
+                port: 80,
+                database: None,
+                user: "ce-pulsar-dashboard-service".into(),
+                password: String::new(),
+                trust_cert: false,
+                encrypt: false,
+                read_only: true,
+                auth: Auth::Password,
+                tenant: Some("acerta".into()),
+                namespace: Some("ce-calendar".into()),
+                issuer_url: Some("https://t-signin.example.test/am/oauth2".into()),
+                audience: Some("pulsar".into()),
+            },
+            kind: Kind::Pulsar,
+            color: None,
+        };
+        save(&source, &broker, &[]);
+
+        let file = file_of(&source, Some(EXPORT_PASSWORD));
+        assert!(
+            !String::from_utf8_lossy(&file).contains(PASSWORD),
+            "the file holds no client secret"
+        );
+
+        let target = Store::open_in_memory().expect("store");
+        let mut bundle = read(&file).expect("read");
+        bundle.unseal(EXPORT_PASSWORD).expect("opens");
+        assert_eq!(
+            bundle.entries[0].password.as_deref().map(String::as_str),
+            Some(PASSWORD),
+            "the seal holds the client secret"
+        );
+        apply(&target, bundle.entries, &[Choice::KeepBoth]).expect("applied");
+
+        assert_eq!(without_ids(&target), without_ids(&source));
+        let imported = &without_ids(&target)[0];
+        assert_eq!(imported.cfg.tenant.as_deref(), Some("acerta"));
+        assert_eq!(imported.cfg.namespace.as_deref(), Some("ce-calendar"));
+        assert_eq!(
+            imported.cfg.issuer_url.as_deref(),
+            Some("https://t-signin.example.test/am/oauth2")
+        );
+        assert_eq!(imported.cfg.audience.as_deref(), Some("pulsar"));
+
+        // A file of an older build names none of those fields; the profile still arrives, only
+        // without the scope they would have carried.
+        let older = changed(&file, |value| {
+            let cfg = value["profiles"][0]["cfg"].as_object_mut().expect("cfg");
+            for field in ["tenant", "namespace", "issuer_url", "audience"] {
+                cfg.remove(field);
+            }
+        });
+        let before = Store::open_in_memory().expect("store");
+        assert_eq!(import(&before, &older, Choice::KeepBoth).len(), 1);
+        let older = &without_ids(&before)[0];
+        assert_eq!(older.cfg.host, "http://pulsar-proxy.tst.example.test");
+        assert_eq!(older.cfg.tenant, None);
+        assert_eq!(older.cfg.issuer_url, None);
+    }
+
     // A field left out of the file, or read back into another field, arrives on the other PC as a
     // profile that points elsewhere, writes where it was read-only, or loses its confirm setting.
     #[test]
