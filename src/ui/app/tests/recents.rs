@@ -268,6 +268,7 @@ fn the_age_of_a_recent_row_counts_whole_days() {
             ("Almost two days", now - (2 * DAY - 60_000)),
             ("Two days", now - 2 * DAY),
             ("From the future", now + DAY),
+            ("Far from the future", now + 3 * DAY),
         ] {
             seeded(store, "Sales", "dbo", name, then);
         }
@@ -288,6 +289,7 @@ fn the_age_of_a_recent_row_counts_whole_days() {
         ("Almost two days", "yesterday"),
         ("Two days", "2 d"),
         ("From the future", "today"),
+        ("Far from the future", "today"),
     ] {
         assert_eq!(
             age_beside(&drawn, name),

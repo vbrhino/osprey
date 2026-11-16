@@ -1364,7 +1364,7 @@ fn show_recent_row(
 /// How long ago an object was opened: `today`, `yesterday`, or `N d` for anything older; a store
 /// clock ahead of this one reads as `today`.
 fn age_text(now_ms: i64, then_ms: i64) -> Cow<'static, str> {
-    let days = now_ms.saturating_sub(then_ms) / DAY_MS;
+    let days = now_ms.saturating_sub(then_ms).max(0) / DAY_MS;
     match days {
         0 => Cow::Borrowed("today"),
         1 => Cow::Borrowed("yesterday"),
