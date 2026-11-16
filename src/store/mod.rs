@@ -5,6 +5,7 @@ pub mod db;
 pub mod favorites;
 pub mod history;
 pub mod profiles;
+pub mod recents;
 pub mod secrets;
 pub mod settings;
 pub mod tabs;
