@@ -261,6 +261,9 @@ fn two_connections_side_by_side() {
     );
     uat.shot("prod-tab");
 
+    // the bar lists the tabs of the shown folder and environment: the pill of Test shows the tab
+    // last shown there, which is the tst tab.
+    uat.click_tab_pill("tst");
     uat.click("Query 1");
     let bar = uat.bar_texts();
     assert!(
@@ -273,6 +276,7 @@ fn two_connections_side_by_side() {
     );
     uat.shot("back-to-tst-tab");
 
+    uat.click_tab_pill("prod");
     uat.click("Query 2");
     let bar = uat.bar_texts();
     assert!(
