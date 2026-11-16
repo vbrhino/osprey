@@ -214,12 +214,12 @@ fn sticky_path(
             .max_rect(strip)
             .layout(egui::Layout::top_down(egui::Align::Min)),
         |ui| {
-            let text = ui.text_style_height(&egui::TextStyle::Body);
-            ui.add_space(((height - text).max(0.0) / 2.0).round());
+            let body = ui.text_style_height(&egui::TextStyle::Body);
+            ui.add_space(((height - body).max(0.0) / 2.0).round());
             ui.horizontal(|ui| {
                 ui.add_space(PATH_INSET);
-                for (level, part) in path.levels.iter().enumerate() {
-                    if level > 0 {
+                for (at, part) in path.levels.iter().enumerate() {
+                    if at > 0 {
                         ui.weak(icons::CARET_RIGHT);
                     }
                     let response = ui.add(
