@@ -146,6 +146,7 @@ One SQLite file `<data dir>/osprey/store.sqlite3`, WAL, `PRAGMA user_version` mi
 | `profiles.kind` (v3) | `TEXT NOT NULL DEFAULT 'mssql'` | — |
 | `profiles.color` (v3) | `TEXT` (`#rrggbb`, NULL = environment default) | — |
 | `tabs.profile_id` (v3) | `INTEGER` (NULL = no connection) | — |
+| `recent_objects` (v9) | `server_name`, `database`, `schema`, `name`, `last_used` (unix ms), `uses` | `(server_name, database, schema, name)` |
 | `schema_marks` (v8) | `server_name`, `database`, `schema`, `mark` (`favorite` \| `hidden`) | `(server_name, database, schema)` |
 
 Passwords: keychain service `osprey`, account `profile-<id>`. `ConnConfig`'s `Debug` prints `***` for a
@@ -1399,6 +1400,53 @@ pub struct TabOwner {
 impl Tabs {
     pub fn show_bar(&mut self, ui: &mut egui::Ui, owner_of: impl Fn(Option<i64>) -> Option<TabOwner>);
 }
+```
+
+## Object tree views
+
+One query per database (`Node::Contents`) loads every table, view, procedure and function with schema, kind
+and row count (`sys.partitions`, `index_id < 2`); it replaces the schemas + schemas×4 queries. Columns stay
+lazy. The filter searches that list (name and `schema.name`), cached as indices. No `Databases` header row.
+
+App setting `tree_view` (`app_settings`): `grouped` (default; kind chips once under the filter, a schema opens
+into one list of the lit kinds) or `filtered` (chips with counts per schema row). Chosen via any table, view,
+schema or database menu → `View options`. Both draw one flat virtualised list per open schema at
+`branch_row_height`. Extras: sticky path (top of the panel), `Recent` above `★ Favorites`, Ctrl+P Alt+Enter
+reveals in the tree.
+
+```rust
+// src/db/catalog.rs
+Node::Contents { database: String }            // children: every object of the database
+/// One object of a database as the tree lists it.
+pub struct DbObject { pub schema: String, pub name: String, pub kind: ObjectKind, pub rows: Option<u64> }
+// src/db/protocol.rs: the answer to Node::Contents carries Vec<DbObject> (same request id flow as children)
+// src/store/settings.rs
+pub enum TreeView { #[default] Grouped, Filtered }   // labels "grouped" | "filtered"
+impl Store { pub fn tree_view(&self) -> Result<TreeView, StoreError>; pub fn set_tree_view(&self, view: TreeView) -> Result<(), StoreError>; }
+// src/ui/explorer.rs
+ExplorerAction::SetTreeView(TreeView)
+// src/store/recents.rs
+pub struct RecentObject { pub schema: String, pub name: String, pub last_used: i64, pub uses: u32 }
+impl Store {
+    /// The recent objects of every database on `server_name`, newest first, at most `limit` per database.
+    pub fn recent_objects(&self, server_name: &str, limit: usize) -> Result<BTreeMap<String, Vec<RecentObject>>, StoreError>;
+    /// Records one use of `schema`.`name` in the database of `key`, now.
+    pub fn touch_object(&self, key: &DbKey, schema: &str, name: &str) -> Result<(), StoreError>;
+}
+```
+
+Migration 9:
+
+```sql
+CREATE TABLE recent_objects (
+    server_name TEXT NOT NULL,
+    "database"  TEXT NOT NULL,
+    "schema"    TEXT NOT NULL,
+    name        TEXT NOT NULL,
+    last_used   INTEGER NOT NULL,
+    uses        INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (server_name, "database", "schema", name)
+);
 ```
 
 ## Performance rules
