@@ -146,6 +146,7 @@ One SQLite file `<data dir>/osprey/store.sqlite3`, WAL, `PRAGMA user_version` mi
 | `profiles.kind` (v3) | `TEXT NOT NULL DEFAULT 'mssql'` | — |
 | `profiles.color` (v3) | `TEXT` (`#rrggbb`, NULL = environment default) | — |
 | `tabs.profile_id` (v3) | `INTEGER` (NULL = no connection) | — |
+| `schema_marks` (v8) | `server_name`, `database`, `schema`, `mark` (`favorite` \| `hidden`) | `(server_name, database, schema)` |
 
 Passwords: keychain service `osprey`, account `profile-<id>`. `ConnConfig`'s `Debug` prints `***` for a
 password, so no panic, log or `{:?}` leaks one.
@@ -1300,6 +1301,67 @@ text); "Paste with binds" turns a Hibernate/p6spy bind log into runnable SQL; `S
 become a per-table summary. The grid copies a selection as IN-list, INSERTs, Markdown or JSON, shows
 count/distinct/sum/avg/min/max of a selection, filters any result locally (Ctrl+F, off the UI thread, like
 local sort), and offers FK navigation in table tabs.
+
+## Tree look and schema marks
+
+Connection tree: every profile row is `colour dot · kind glyph · name · environment pill · lock · plugs`. The
+kind glyph is drawn in the normal text colour (the row's hue is the environment's), hover = `Kind::display()`.
+
+| Profile kind | Glyph |
+|---|---|
+| SQL Server | `FILE_SQL` `\u{ED4E}` |
+| Redis | `STACK` `\u{E466}` |
+| Elasticsearch | `BINOCULARS` `\u{EA64}` |
+
+SQL object tree: each node label is `[star] glyph name`, one `LayoutJob` in the body font, so row heights stay
+`tree_row_height` / `branch_row_height`. Only the glyph is coloured (`theme::tone_color`); names use the text
+colour. A branch header takes the glyph and tone of what it holds.
+
+| Node | Glyph | Tone |
+|---|---|---|
+| database | `DATABASE` | `Keyword` |
+| schema | `FOLDER_SIMPLE` `\u{E25A}` | `Variable` |
+| table, `Tables` | `TABLE` | `Ident` |
+| view, `Views` | `EYE` | `Key` |
+| procedure, `Procedures` | `TERMINAL` `\u{E47E}` | `Str` |
+| function, `Functions` | `FUNCTION` | `Number` |
+| column | none (name, type weak) | — |
+
+Schema marks: one mark per schema, keyed like `favorite_tables` (server name + database), filtered on the
+client from the loaded schema list. Database body order: `★ Favorites` (starred tables, also from hidden
+schemas), favourite schemas (star in front), the other visible schemas (under a collapsed `Other schemas (n)`
+only when a favourite schema exists), a collapsed `Hidden (n)` when n > 0 (menu: `Unhide schema`).
+
+```rust
+// src/store/favorites.rs
+/// What the user marked a schema as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SchemaMark { Favorite, Hidden }
+impl Store {
+    /// The marked schemas of every database on `server_name`: database → schema → mark.
+    pub fn schema_marks(&self, server_name: &str)
+        -> Result<BTreeMap<String, BTreeMap<String, SchemaMark>>, StoreError>;
+    /// Marks `schema` in the database of `key`; `None` removes its mark.
+    pub fn set_schema_mark(&self, key: &DbKey, schema: &str, mark: Option<SchemaMark>)
+        -> Result<(), StoreError>;
+}
+// src/ui/link.rs, Link:      pub schema_marks: BTreeMap<String, BTreeMap<String, SchemaMark>>,
+// src/ui/tree.rs, TreeCtx:   pub schema_marks: &'a BTreeMap<String, BTreeMap<String, SchemaMark>>,
+// src/ui/explorer.rs, ExplorerAction:
+//     SetSchemaMark { database: String, schema: String, mark: Option<SchemaMark> },
+```
+
+Migration 8:
+
+```sql
+CREATE TABLE schema_marks (
+    server_name TEXT NOT NULL,
+    "database"  TEXT NOT NULL,
+    "schema"    TEXT NOT NULL,
+    mark        TEXT NOT NULL CHECK (mark IN ('favorite', 'hidden')),
+    PRIMARY KEY (server_name, "database", "schema")
+);
+```
 
 ## Performance rules
 
