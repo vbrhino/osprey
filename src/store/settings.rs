@@ -46,6 +46,18 @@ const DATES_SETTING: &str = "dates";
 /// The `app_settings` name of what the grid draws for a NULL cell.
 const NULL_SETTING: &str = "null";
 
+/// The `app_settings` name of the size of the editor's text.
+const EDITOR_FONT_SIZE_SETTING: &str = "editor_font_size";
+
+/// The `app_settings` name of the editor's line numbers.
+const LINE_NUMBERS_SETTING: &str = "line_numbers";
+
+/// The `app_settings` name of the editor wrapping a line longer than itself.
+const WRAP_LINES_SETTING: &str = "wrap_lines";
+
+/// The `app_settings` name of what Tab inserts in the editor.
+const TAB_WIDTH_SETTING: &str = "tab_width";
+
 /// How every object tree in the app shows the kinds of object a schema holds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TreeView {
@@ -124,6 +136,130 @@ impl TextSize {
     }
 }
 
+/// How large the text of the SQL editor is, on a scale of its own beside [`TextSize`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EditorFontSize {
+    /// egui's own 13 px monospace text.
+    #[default]
+    Normal,
+    /// 11 px, for a buffer that has to hold a lot of lines.
+    Small,
+    /// 16 px, for a buffer read from a distance.
+    Big,
+}
+
+impl EditorFontSize {
+    /// Every choice, in the order the Preferences menu lists them.
+    pub const ALL: [EditorFontSize; 3] = [
+        EditorFontSize::Normal,
+        EditorFontSize::Small,
+        EditorFontSize::Big,
+    ];
+
+    /// The stored text: "normal" | "small" | "big".
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Small => "small",
+            Self::Big => "big",
+        }
+    }
+
+    /// The choice stored as `label`; None for any other text.
+    pub fn parse(label: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|size| size.label() == label)
+    }
+
+    /// The menu entry that picks this size.
+    pub fn entry(self) -> &'static str {
+        match self {
+            Self::Normal => "Normal",
+            Self::Small => "Small",
+            Self::Big => "Big",
+        }
+    }
+
+    /// The editor's monospace text, in points.
+    pub fn points(self) -> f32 {
+        match self {
+            Self::Normal => 13.0,
+            Self::Small => 11.0,
+            Self::Big => 16.0,
+        }
+    }
+}
+
+/// How many spaces Tab inserts in the editor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TabWidth {
+    /// Four spaces, the indent T-SQL is usually written with.
+    #[default]
+    Four,
+    /// Two spaces.
+    Two,
+    /// Eight spaces.
+    Eight,
+}
+
+impl TabWidth {
+    /// Every choice, in the order the Preferences menu lists them.
+    pub const ALL: [TabWidth; 3] = [TabWidth::Four, TabWidth::Two, TabWidth::Eight];
+
+    /// The stored text: "4" | "2" | "8".
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Four => "4",
+            Self::Two => "2",
+            Self::Eight => "8",
+        }
+    }
+
+    /// The choice stored as `label`; None for any other text.
+    pub fn parse(label: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|width| width.label() == label)
+    }
+
+    /// The menu entry that picks this width.
+    pub fn entry(self) -> &'static str {
+        self.label()
+    }
+
+    /// The spaces one Tab inserts.
+    pub fn spaces(self) -> usize {
+        match self {
+            Self::Two => 2,
+            Self::Four => 4,
+            Self::Eight => 8,
+        }
+    }
+}
+
+/// How the SQL editor draws and indents its buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EditorPrefs {
+    /// How large the editor's text is.
+    pub font_size: EditorFontSize,
+    /// Whether the editor paints the number of every line beside its buffer.
+    pub line_numbers: bool,
+    /// Whether a line longer than the editor is wrapped, instead of running on to the right.
+    pub wrap: bool,
+    /// How many spaces Tab inserts.
+    pub tab_width: TabWidth,
+}
+
+impl Default for EditorPrefs {
+    /// The editor before the user set anything: egui's own text size, numbers beside the lines,
+    /// long lines running off to the right, and Tab four spaces wide.
+    fn default() -> Self {
+        Self {
+            font_size: EditorFontSize::Normal,
+            line_numbers: true,
+            wrap: false,
+            tab_width: TabWidth::Four,
+        }
+    }
+}
+
 /// Everything the Preferences menu sets, as the app holds it and the store keeps it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Preferences {
@@ -143,6 +279,8 @@ pub struct Preferences {
     pub dates: DateFormat,
     /// What the grid draws for a NULL cell.
     pub null: NullDisplay,
+    /// How every SQL editor draws and indents its buffer.
+    pub editor: EditorPrefs,
 }
 
 impl Default for Preferences {
@@ -158,6 +296,7 @@ impl Default for Preferences {
             numbers: NumberFormat::Plain,
             dates: DateFormat::Iso,
             null: NullDisplay::Null,
+            editor: EditorPrefs::default(),
         }
     }
 }
@@ -254,6 +393,18 @@ impl Store {
                 .as_deref()
                 .and_then(NullDisplay::parse)
                 .unwrap_or_default(),
+            editor: EditorPrefs {
+                font_size: setting(self.conn(), EDITOR_FONT_SIZE_SETTING)?
+                    .as_deref()
+                    .and_then(EditorFontSize::parse)
+                    .unwrap_or_default(),
+                line_numbers: flag(self.conn(), LINE_NUMBERS_SETTING, true)?,
+                wrap: flag(self.conn(), WRAP_LINES_SETTING, false)?,
+                tab_width: setting(self.conn(), TAB_WIDTH_SETTING)?
+                    .as_deref()
+                    .and_then(TabWidth::parse)
+                    .unwrap_or_default(),
+            },
         })
     }
 
@@ -271,6 +422,22 @@ impl Store {
         put_setting(conn, NUMBERS_SETTING, preferences.numbers.label())?;
         put_setting(conn, DATES_SETTING, preferences.dates.label())?;
         put_setting(conn, NULL_SETTING, preferences.null.label())?;
+        put_setting(
+            conn,
+            EDITOR_FONT_SIZE_SETTING,
+            preferences.editor.font_size.label(),
+        )?;
+        put_setting(
+            conn,
+            LINE_NUMBERS_SETTING,
+            on_off(preferences.editor.line_numbers),
+        )?;
+        put_setting(conn, WRAP_LINES_SETTING, on_off(preferences.editor.wrap))?;
+        put_setting(
+            conn,
+            TAB_WIDTH_SETTING,
+            preferences.editor.tab_width.label(),
+        )?;
         transaction.commit()?;
         Ok(())
     }
@@ -524,6 +691,12 @@ mod tests {
                 numbers: NumberFormat::Plain,
                 dates: DateFormat::Iso,
                 null: NullDisplay::Null,
+                editor: EditorPrefs {
+                    font_size: EditorFontSize::Normal,
+                    line_numbers: true,
+                    wrap: false,
+                    tab_width: TabWidth::Four,
+                },
             }
         );
 
@@ -536,6 +709,12 @@ mod tests {
             numbers: NumberFormat::Dot,
             dates: DateFormat::DayMonthYear,
             null: NullDisplay::Symbol,
+            editor: EditorPrefs {
+                font_size: EditorFontSize::Big,
+                line_numbers: false,
+                wrap: true,
+                tab_width: TabWidth::Two,
+            },
         };
         store.set_preferences(&chosen).expect("save");
         assert_eq!(store.preferences().expect("read back"), chosen);
@@ -578,6 +757,20 @@ mod tests {
                 [],
             )
             .expect("unknown number format");
+        store
+            .conn()
+            .execute(
+                "UPDATE app_settings SET value = 'huge' WHERE name = 'editor_font_size'",
+                [],
+            )
+            .expect("unknown editor size");
+        store
+            .conn()
+            .execute(
+                "UPDATE app_settings SET value = '9' WHERE name = 'tab_width'",
+                [],
+            )
+            .expect("unknown tab width");
         assert_eq!(
             store.preferences().expect("unknown text"),
             Preferences {
@@ -585,6 +778,12 @@ mod tests {
                 text_size: TextSize::Normal,
                 recent: true,
                 numbers: NumberFormat::Plain,
+                editor: EditorPrefs {
+                    font_size: EditorFontSize::Normal,
+                    line_numbers: false,
+                    wrap: true,
+                    tab_width: TabWidth::Four,
+                },
                 ..chosen
             }
         );

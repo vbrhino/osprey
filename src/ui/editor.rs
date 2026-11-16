@@ -5,8 +5,9 @@ use std::sync::Arc;
 
 use crate::db::catalog::CatalogObject;
 use crate::engine::Kind;
-use crate::store::settings::Snippet;
+use crate::store::settings::{EditorPrefs, Snippet};
 use crate::ui::complete::{Candidate, complete, identifier_at};
+use crate::ui::text_fit::text_width;
 use crate::ui::theme::{self, Tone};
 
 /// The SQL to run: the selected text if the selection is non-empty, else the whole buffer, trimmed.
@@ -69,6 +70,12 @@ const TEXT_ID: &str = "sql-editor";
 
 /// Id of the completion popup, so egui keeps it in place across frames.
 const POPUP_ID: &str = "sql-completion";
+
+/// Id of the horizontal scroll area the editor runs in when its lines do not wrap.
+const SCROLL_ID: &str = "sql-editor-scroll";
+
+/// Air between a line number and the line it numbers.
+const GUTTER_GAP: f32 = 8.0;
 
 /// Candidates the popup lists at most.
 const LIMIT: usize = 12;
@@ -236,8 +243,8 @@ struct Keys {
     down: usize,
     /// Tab or Enter while the popup is open.
     accept: bool,
-    /// Tab with the popup closed, where a snippet expands or a tab stop waits.
-    snippet: bool,
+    /// Tab with the popup closed: a snippet expands, a tab stop waits, or the indent goes in.
+    tab: bool,
     /// Esc while the popup is open.
     dismiss: bool,
 }
@@ -266,8 +273,10 @@ pub struct Editor {
     stops: Vec<usize>,
     /// Chars in `text` when `stops` last matched it, to move the stops along with what is typed.
     stops_len: usize,
-    /// The coloured layout of `text`, kept until the text, the engine or the width changes.
+    /// The coloured layout of `text`, kept until the text, the engine, the font or the width changes.
     laid_out: Option<LaidOut>,
+    /// How the buffer is drawn and indented, read from the app's preferences every frame.
+    prefs: EditorPrefs,
 }
 
 impl Editor {
@@ -286,6 +295,7 @@ impl Editor {
             stops: Vec::new(),
             stops_len: 0,
             laid_out: None,
+            prefs: EditorPrefs::default(),
         }
     }
 
@@ -302,6 +312,12 @@ impl Editor {
     /// Lets the editor expand and offer the snippets the user wrote next to the built-in ones.
     pub(crate) fn set_snippets(&mut self, snippets: Arc<Vec<Snippet>>) {
         self.snippets = snippets;
+    }
+
+    /// Draws and indents the buffer the way the Preferences menu chose: the size of its text, the
+    /// line numbers beside it, whether a long line wraps, and what Tab inserts.
+    pub(crate) fn set_prefs(&mut self, prefs: EditorPrefs) {
+        self.prefs = prefs;
     }
 
     /// Replace the buffer and forget the selection, so the next run sends the whole new text.
@@ -352,9 +368,10 @@ impl Editor {
             .filter(|range| range.start == range.end)
             .map(|range| range.start);
         self.follow_stops();
+        let prefs = self.prefs;
         let tab_waits = self.completion.is_none()
             && ui.input(|input| input.key_pressed(egui::Key::Tab))
-            && caret.is_some_and(|caret| self.expansion(caret).is_some() || !self.stops.is_empty());
+            && caret.is_some();
         let keys = request_keys(ui, self.completion.is_some(), tab_waits);
 
         let buttons = ui.horizontal(|ui| {
@@ -366,12 +383,16 @@ impl Editor {
         });
         let (run_clicked, explain_clicked, paste_clicked) = buttons.inner;
 
-        let font = egui::TextStyle::Monospace.resolve(ui.style());
+        let font = egui::FontId::monospace(prefs.font_size.points());
         let kind = self.kind;
+        let wrap = prefs.wrap;
         let laid_out = &mut self.laid_out;
         let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, wrap_width: f32| {
             let pixels_per_point = ui.pixels_per_point();
             let text = text.as_str();
+            // a buffer that does not wrap is laid out as wide as its longest line: the scroll area
+            // around the editor scrolls to the part that does not fit instead of the line breaking.
+            let wrap_width = if wrap { wrap_width } else { f32::INFINITY };
             let held = match laid_out.take() {
                 Some(held)
                     if held.kind == kind
@@ -397,14 +418,34 @@ impl Editor {
             *laid_out = Some(held);
             galley
         };
-        let output = egui::TextEdit::multiline(&mut self.text)
-            .id(id)
-            .code_editor()
-            .desired_width(f32::INFINITY)
-            .desired_rows(12)
-            .hint_text(self.hint)
-            .layouter(&mut layouter)
-            .show(ui);
+        let gutter = prefs
+            .line_numbers
+            .then(|| gutter_width(ui, &font, self.text.split('\n').count()));
+        let (output, gutter_edge) = ui
+            .with_layout(egui::Layout::left_to_right(egui::Align::TOP), |ui| {
+                let gutter_edge =
+                    gutter.map(|width| ui.allocate_space(egui::vec2(width, 0.0)).1.right());
+                let edit = egui::TextEdit::multiline(&mut self.text)
+                    .id(id)
+                    .code_editor()
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(12)
+                    .hint_text(self.hint)
+                    .layouter(&mut layouter);
+                let output = if wrap {
+                    edit.show(ui)
+                } else {
+                    egui::ScrollArea::horizontal()
+                        .id_salt(SCROLL_ID)
+                        .show(ui, |ui| edit.show(ui))
+                        .inner
+                };
+                (output, gutter_edge)
+            })
+            .inner;
+        if let (Some(edge), Some(laid_out)) = (gutter_edge, &self.laid_out) {
+            paint_line_numbers(ui, edge, output.galley_pos, laid_out, &font);
+        }
 
         if let Some(index) = self.reveal.take() {
             let at = egui::text::CCursor::new(index);
@@ -474,7 +515,7 @@ impl Editor {
                 range.clone(),
                 &candidate.insert,
             )),
-            None if keys.snippet => caret.and_then(|caret| self.tab(caret)),
+            None if keys.tab => caret.and_then(|caret| self.tab(caret)),
             None => None,
         };
         match placed {
@@ -563,12 +604,17 @@ impl Editor {
     }
 
     /// Tab with the popup closed: expands the abbreviation at `caret`, else moves to the next tab
-    /// stop; the char index the cursor goes to.
+    /// stop, else indents by the width the Preferences menu chose; the char index the cursor goes to.
     fn tab(&mut self, caret: usize) -> Option<usize> {
         if let Some((range, template)) = self.expansion(caret) {
             return Some(self.expand(range, &template));
         }
-        (!self.stops.is_empty()).then(|| self.stops.remove(0))
+        if let Some(stop) = self.stops.first().copied() {
+            self.stops.remove(0);
+            return Some(stop);
+        }
+        let indent = " ".repeat(self.prefs.tab_width.spaces());
+        Some(apply_candidate(&mut self.text, caret..caret, &indent))
     }
 
     /// Moves the remaining tab stops by what was typed since they were last in step with the buffer.
@@ -653,7 +699,7 @@ fn request_keys(ui: &egui::Ui, popup_open: bool, tab_waits: bool) -> Keys {
                 > 0;
             keys.dismiss = count_plain_press(input, egui::Key::Escape) > 0;
         } else if tab_waits {
-            keys.snippet = count_plain_press(input, egui::Key::Tab) > 0;
+            keys.tab = count_plain_press(input, egui::Key::Tab) > 0;
         }
         keys
     })
@@ -768,6 +814,7 @@ type Span = (Range<usize>, Tone);
 struct LaidOut {
     kind: Kind,
     text: String,
+    font: egui::FontId,
     pixels_per_point: f32,
     wrap_width: f32,
     spans: Vec<Span>,
@@ -830,7 +877,9 @@ fn lay_out(
     wrap_width: f32,
     pixels_per_point: f32,
 ) -> LaidOut {
-    let held = held.filter(|held| held.kind == kind && held.pixels_per_point == pixels_per_point);
+    let held = held.filter(|held| {
+        held.kind == kind && held.font == *font && held.pixels_per_point == pixels_per_point
+    });
     let (spans, dirty, previous) = match held {
         Some(held) if held.wrap_width == wrap_width => {
             let edit = Edit::between(&held.text, text);
@@ -910,6 +959,7 @@ fn lay_out(
     LaidOut {
         kind,
         text: text.to_owned(),
+        font: font.clone(),
         pixels_per_point,
         wrap_width,
         spans,
@@ -1492,6 +1542,41 @@ fn matching_bracket(text: &str, spans: &[Span], caret: usize) -> Option<(usize, 
         })
 }
 
+/// Width of the gutter beside a buffer of `lines` lines: the largest number it has to hold, in the
+/// editor's own font, plus the air between a number and the line it numbers.
+fn gutter_width(ui: &egui::Ui, font: &egui::FontId, lines: usize) -> f32 {
+    text_width(ui, font, &lines.max(1).to_string()) + GUTTER_GAP
+}
+
+/// Paints the line numbers in the gutter: one per line of the buffer, on the first visual row of
+/// that line, so a line the editor wrapped keeps a single number.
+fn paint_line_numbers(
+    ui: &egui::Ui,
+    gutter_edge: f32,
+    galley_pos: egui::Pos2,
+    laid_out: &LaidOut,
+    font: &egui::FontId,
+) {
+    let galley = &laid_out.galley;
+    let color = ui.visuals().weak_text_color();
+    let mut line = 0usize;
+    let mut first_row = true;
+    for placed in &galley.rows {
+        if first_row {
+            line += 1;
+            let row = placed.rect();
+            ui.painter().text(
+                egui::pos2(gutter_edge, galley_pos.y + row.center().y),
+                egui::Align2::RIGHT_CENTER,
+                line.to_string(),
+                font.clone(),
+                color,
+            );
+        }
+        first_row = placed.ends_with_newline;
+    }
+}
+
 /// Washes the bracket next to the caret and the one it pairs with.
 fn paint_bracket_match(
     ui: &egui::Ui,
@@ -1849,16 +1934,29 @@ mod tests {
             .collect()
     }
 
+    /// Where a click reaches the first character of the buffer: the editor paints a gutter beside
+    /// its text, so its own left edge is not where the text starts.
+    fn text_start(editor: &mut Editor, ctx: &egui::Context) -> egui::Pos2 {
+        let shapes = settle(editor, ctx, &[]);
+        let wanted = match editor.text.is_empty() {
+            true => editor.hint.to_owned(),
+            false => editor.text.clone(),
+        };
+        let rect = rect_of(&shapes, &wanted)
+            .unwrap_or_else(|| panic!("{wanted} is drawn in the editor: {:?}", drawn(&shapes)));
+        rect.left_top() + egui::vec2(1.0, 1.0)
+    }
+
     /// Focuses the editor, types `text` into it and settles: the cursor ends behind the last
     /// character and the shapes are the ones on screen.
     fn focus_and_type(
         editor: &mut Editor,
         ctx: &egui::Context,
         catalog: &[CatalogObject],
-        top: egui::Pos2,
         text: &str,
     ) -> Vec<egui::epaint::ClippedShape> {
-        show(editor, ctx, catalog, click(top + egui::vec2(8.0, 30.0)));
+        let at = text_start(editor, ctx);
+        show(editor, ctx, catalog, click(at));
         show(editor, ctx, catalog, typed(text));
         settle(editor, ctx, catalog)
     }
@@ -1931,7 +2029,8 @@ mod tests {
         let mut editor = Editor::new();
         editor.text = "SELECT 1\nSELECT 2".to_owned();
         let top = top_left(&mut editor, &ctx);
-        show(&mut editor, &ctx, &[], click(top + egui::vec2(8.0, 30.0)));
+        let at = text_start(&mut editor, &ctx);
+        show(&mut editor, &ctx, &[], click(at));
         show(
             &mut editor,
             &ctx,
@@ -1954,8 +2053,8 @@ mod tests {
         let ctx = egui::Context::default();
         let mut editor = Editor::new();
         editor.text = "SELECT 1".to_owned();
-        let top = top_left(&mut editor, &ctx);
-        show(&mut editor, &ctx, &[], click(top + egui::vec2(8.0, 30.0)));
+        let at = text_start(&mut editor, &ctx);
+        show(&mut editor, &ctx, &[], click(at));
         show(
             &mut editor,
             &ctx,
@@ -2085,8 +2184,7 @@ mod tests {
     fn f12_asks_for_the_definition_at_the_cursor() {
         let ctx = egui::Context::default();
         let mut editor = Editor::new();
-        let top = top_left(&mut editor, &ctx);
-        focus_and_type(&mut editor, &ctx, &[], top, "SELECT * FROM dbo.orders");
+        focus_and_type(&mut editor, &ctx, &[], "SELECT * FROM dbo.orders");
         let (asked, _) = show(
             &mut editor,
             &ctx,
@@ -2132,8 +2230,7 @@ mod tests {
     fn f12_without_an_identifier_asks_for_nothing() {
         let ctx = egui::Context::default();
         let mut editor = Editor::new();
-        let top = top_left(&mut editor, &ctx);
-        focus_and_type(&mut editor, &ctx, &[], top, "SELECT ");
+        focus_and_type(&mut editor, &ctx, &[], "SELECT ");
         let (asked, _) = show(
             &mut editor,
             &ctx,
@@ -2149,8 +2246,7 @@ mod tests {
     fn typing_a_word_character_opens_the_popup_below_the_text() {
         let ctx = egui::Context::default();
         let mut editor = Editor::new();
-        let top = top_left(&mut editor, &ctx);
-        let shapes = focus_and_type(&mut editor, &ctx, &catalog(), top, "SELECT * FROM ord");
+        let shapes = focus_and_type(&mut editor, &ctx, &catalog(), "SELECT * FROM ord");
         assert_eq!(shown(&shapes, &catalog()), ["orders"]);
 
         let typed_line = rect_of(&shapes, "SELECT * FROM ord").expect("the typed SQL");
@@ -2171,13 +2267,8 @@ mod tests {
     fn ctrl_space_opens_the_popup_on_an_empty_word() {
         let ctx = egui::Context::default();
         let mut editor = Editor::new();
-        let top = top_left(&mut editor, &ctx);
-        show(
-            &mut editor,
-            &ctx,
-            &catalog(),
-            click(top + egui::vec2(8.0, 30.0)),
-        );
+        let at = text_start(&mut editor, &ctx);
+        show(&mut editor, &ctx, &catalog(), click(at));
         editor.set_text("SELECT * FROM ".to_owned());
         let shapes = settle(&mut editor, &ctx, &catalog());
         assert!(
@@ -2201,13 +2292,8 @@ mod tests {
     fn alt_space_opens_the_completion() {
         let ctx = egui::Context::default();
         let mut editor = Editor::new();
-        let top = top_left(&mut editor, &ctx);
-        show(
-            &mut editor,
-            &ctx,
-            &catalog(),
-            click(top + egui::vec2(8.0, 30.0)),
-        );
+        let at = text_start(&mut editor, &ctx);
+        show(&mut editor, &ctx, &catalog(), click(at));
         editor.set_text("SELECT * FROM ".to_owned());
         show(
             &mut editor,
@@ -2224,13 +2310,8 @@ mod tests {
     fn typing_ends_the_hold_of_ctrl_space() {
         let ctx = egui::Context::default();
         let mut editor = Editor::new();
-        let top = top_left(&mut editor, &ctx);
-        show(
-            &mut editor,
-            &ctx,
-            &catalog(),
-            click(top + egui::vec2(8.0, 30.0)),
-        );
+        let at = text_start(&mut editor, &ctx);
+        show(&mut editor, &ctx, &catalog(), click(at));
         editor.set_text("SELECT * FROM ".to_owned());
         show(
             &mut editor,
@@ -2264,8 +2345,7 @@ mod tests {
         let catalog = many_objects();
         let ctx = egui::Context::default();
         let mut editor = Editor::new();
-        let top = top_left(&mut editor, &ctx);
-        let shapes = focus_and_type(&mut editor, &ctx, &catalog, top, "SELECT * FROM obj");
+        let shapes = focus_and_type(&mut editor, &ctx, &catalog, "SELECT * FROM obj");
         assert_eq!(shown(&shapes, &catalog).len(), LIMIT);
     }
 
@@ -2275,8 +2355,7 @@ mod tests {
     fn enter_accepts_the_candidate_instead_of_a_newline() {
         let ctx = egui::Context::default();
         let mut editor = Editor::new();
-        let top = top_left(&mut editor, &ctx);
-        focus_and_type(&mut editor, &ctx, &catalog(), top, "SELECT * FROM ord");
+        focus_and_type(&mut editor, &ctx, &catalog(), "SELECT * FROM ord");
 
         let (asked, _) = show(
             &mut editor,
@@ -2295,8 +2374,7 @@ mod tests {
         let (_, candidates) = complete("SELECT * FROM obj", 17, &catalog, LIMIT);
         let ctx = egui::Context::default();
         let mut editor = Editor::new();
-        let top = top_left(&mut editor, &ctx);
-        focus_and_type(&mut editor, &ctx, &catalog, top, "SELECT * FROM obj");
+        focus_and_type(&mut editor, &ctx, &catalog, "SELECT * FROM obj");
 
         for arrow in [
             egui::Key::ArrowDown,
@@ -2331,8 +2409,7 @@ mod tests {
         let (_, candidates) = complete("SELECT * FROM obj", 17, &catalog, LIMIT);
         let ctx = egui::Context::default();
         let mut editor = Editor::new();
-        let top = top_left(&mut editor, &ctx);
-        focus_and_type(&mut editor, &ctx, &catalog, top, "SELECT * FROM obj");
+        focus_and_type(&mut editor, &ctx, &catalog, "SELECT * FROM obj");
 
         for _ in 0..20 {
             show(
@@ -2356,8 +2433,7 @@ mod tests {
     fn accepting_leaves_the_cursor_behind_the_inserted_text() {
         let ctx = egui::Context::default();
         let mut editor = Editor::new();
-        let top = top_left(&mut editor, &ctx);
-        focus_and_type(&mut editor, &ctx, &catalog(), top, "SELECT * FROM ord");
+        focus_and_type(&mut editor, &ctx, &catalog(), "SELECT * FROM ord");
         show(
             &mut editor,
             &ctx,
@@ -2375,8 +2451,7 @@ mod tests {
         let catalog = many_objects();
         let ctx = egui::Context::default();
         let mut editor = Editor::new();
-        let top = top_left(&mut editor, &ctx);
-        let shapes = focus_and_type(&mut editor, &ctx, &catalog, top, "SELECT * FROM obj");
+        let shapes = focus_and_type(&mut editor, &ctx, &catalog, "SELECT * FROM obj");
         let names = shown(&shapes, &catalog);
         assert_eq!(names.len(), LIMIT, "{names:?}");
 
@@ -2392,8 +2467,7 @@ mod tests {
     fn escape_closes_the_popup() {
         let ctx = egui::Context::default();
         let mut editor = Editor::new();
-        let top = top_left(&mut editor, &ctx);
-        focus_and_type(&mut editor, &ctx, &catalog(), top, "SELECT * FROM ord");
+        focus_and_type(&mut editor, &ctx, &catalog(), "SELECT * FROM ord");
 
         show(
             &mut editor,
@@ -2411,8 +2485,7 @@ mod tests {
     fn typing_a_space_closes_the_popup() {
         let ctx = egui::Context::default();
         let mut editor = Editor::new();
-        let top = top_left(&mut editor, &ctx);
-        focus_and_type(&mut editor, &ctx, &catalog(), top, "SELECT * FROM ord");
+        focus_and_type(&mut editor, &ctx, &catalog(), "SELECT * FROM ord");
 
         show(&mut editor, &ctx, &catalog(), typed(" "));
         let shapes = settle(&mut editor, &ctx, &catalog());
@@ -2433,8 +2506,7 @@ mod tests {
     fn shift_enter_writes_a_newline_with_the_popup_open() {
         let ctx = egui::Context::default();
         let mut editor = Editor::new();
-        let top = top_left(&mut editor, &ctx);
-        focus_and_type(&mut editor, &ctx, &catalog(), top, "SELECT * FROM ord");
+        focus_and_type(&mut editor, &ctx, &catalog(), "SELECT * FROM ord");
 
         show(
             &mut editor,
@@ -2451,12 +2523,10 @@ mod tests {
     fn a_character_that_ends_the_word_closes_the_popup() {
         let ctx = egui::Context::default();
         let mut editor = Editor::new();
-        let top = top_left(&mut editor, &ctx);
         let shapes = focus_and_type(
             &mut editor,
             &ctx,
             &catalog(),
-            top,
             "SELECT * FROM orders WHERE note = ",
         );
         assert!(!drew(&shapes, "order_id"), "{:?}", drawn(&shapes));
@@ -2477,8 +2547,7 @@ mod tests {
 
     /// A frame with the popup off after typing `text`: Esc closes it.
     fn type_and_dismiss(editor: &mut Editor, ctx: &egui::Context, text: &str) {
-        let top = top_left(editor, ctx);
-        focus_and_type(editor, ctx, &[], top, text);
+        focus_and_type(editor, ctx, &[], text);
         show(
             editor,
             ctx,
@@ -2494,8 +2563,7 @@ mod tests {
     fn sel_tab_expands_to_the_template_with_the_cursor_on_the_first_stop() {
         let ctx = egui::Context::default();
         let mut editor = Editor::new();
-        let top = top_left(&mut editor, &ctx);
-        focus_and_type(&mut editor, &ctx, &[], top, "sel");
+        focus_and_type(&mut editor, &ctx, &[], "sel");
 
         show(&mut editor, &ctx, &[], tab());
         settle(&mut editor, &ctx, &[]);
@@ -2525,12 +2593,10 @@ mod tests {
     fn tab_expands_after_a_closed_string_and_a_finished_comment() {
         let ctx = egui::Context::default();
         let mut editor = Editor::new();
-        let top = top_left(&mut editor, &ctx);
         focus_and_type(
             &mut editor,
             &ctx,
             &[],
-            top,
             "/* 'c */ SELECT 'it''s' AS a; -- note",
         );
         show(&mut editor, &ctx, &[], [enter(egui::Modifiers::SHIFT)]);
@@ -2584,8 +2650,7 @@ mod tests {
     fn snippets_head_the_popup_with_the_exact_abbreviation_first() {
         let ctx = egui::Context::default();
         let mut editor = Editor::new();
-        let top = top_left(&mut editor, &ctx);
-        let shapes = focus_and_type(&mut editor, &ctx, &catalog(), top, "sel");
+        let shapes = focus_and_type(&mut editor, &ctx, &catalog(), "sel");
 
         let y = |label: &str| rect_of(&shapes, label).map(|rect| rect.top());
         let (sel, selt) = (y("sel"), y("selt"));
@@ -2669,9 +2734,10 @@ mod tests {
             "t.sel",
         ] {
             let result = type_then_tab(Kind::Mssql, Vec::new(), text);
-            assert!(
-                result == text || result == format!("{text}\t"),
-                "{text}: {result}"
+            assert_eq!(
+                result,
+                format!("{text}    "),
+                "{text}: Tab indents, it never expands a snippet hidden by a quote, a comment or a dot"
             );
         }
     }
@@ -2756,8 +2822,8 @@ mod tests {
         let ctx = egui::Context::default();
         let mut editor = Editor::new();
         editor.set_text(text);
-        let top = top_left(&mut editor, &ctx);
-        show(&mut editor, &ctx, &[], click(top + egui::vec2(8.0, 30.0)));
+        let at = text_start(&mut editor, &ctx);
+        show(&mut editor, &ctx, &[], click(at));
         let comment = theme::tone_color(Tone::Comment);
         let number = theme::tone_color(Tone::Number);
         for key in ["/", "*"] {

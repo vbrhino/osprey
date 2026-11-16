@@ -2,7 +2,9 @@ use rusqlite::params;
 
 use super::*;
 use crate::model::format::{CellFormat, DateFormat, NullDisplay, NumberFormat};
-use crate::store::settings::{Preferences, TextSize, TreeView};
+use crate::store::settings::{
+    EditorFontSize, EditorPrefs, Preferences, TabWidth, TextSize, TreeView,
+};
 
 /// The database every test here opens its tree to.
 const DATABASE: &str = "Sales";
@@ -656,6 +658,10 @@ fn a_restart_comes_up_with_the_saved_preferences_and_their_text_size() {
         choose(&mut app, &ctx, TREE, "Filtered view");
         choose(&mut app, &ctx, TREE, ROW_COUNTS);
         choose(&mut app, &ctx, TEXT_SIZE, "Compact");
+        pick(&mut app, &ctx, &[PREFERENCES, EDITOR, "Small"]);
+        choose(&mut app, &ctx, EDITOR, LINE_NUMBERS);
+        choose(&mut app, &ctx, EDITOR, WRAP_LINES);
+        pick(&mut app, &ctx, &[PREFERENCES, EDITOR, "2"]);
         chosen = app.preferences;
         assert_eq!(store(&app).preferences().expect("saved"), chosen);
     }
@@ -674,6 +680,12 @@ fn a_restart_comes_up_with_the_saved_preferences_and_their_text_size() {
             numbers: NumberFormat::Plain,
             dates: DateFormat::Iso,
             null: NullDisplay::Null,
+            editor: EditorPrefs {
+                font_size: EditorFontSize::Small,
+                line_numbers: false,
+                wrap: true,
+                tab_width: TabWidth::Two,
+            },
         },
         "the next start reads every choice back, the switch it turned off included"
     );

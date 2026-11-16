@@ -455,9 +455,11 @@ impl App {
         };
         let kind = self.tab_kind();
         let snippets = self.settings.snippets();
+        let prefs = self.preferences.editor;
         let tab = self.tabs.active();
         tab.editor.set_engine(kind);
         tab.editor.set_snippets(snippets);
+        tab.editor.set_prefs(prefs);
         let asked = tab.editor.show(ui, objects);
         let (caret, range) = editor_caret(ui, &tab.editor.text);
         self.insert_at = caret;

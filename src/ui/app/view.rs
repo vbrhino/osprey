@@ -8,7 +8,7 @@ use crate::db::protocol::Command;
 use crate::engine::Kind;
 use crate::model::format::{DateFormat, NullDisplay, NumberFormat};
 use crate::store::profiles::{Environment, Profile};
-use crate::store::settings::{Preferences, TextSize, TreeView};
+use crate::store::settings::{EditorFontSize, Preferences, TabWidth, TextSize, TreeView};
 use crate::ui::conn_tree;
 use crate::ui::details_view::{Details, show_details};
 use crate::ui::filter_bar::{FilterBarAction, show_filter_bar};
@@ -208,6 +208,15 @@ pub(super) const DATES: &str = "Dates";
 /// The `Grid` submenu of what a NULL cell shows.
 pub(super) const NULL: &str = "NULL";
 
+/// The submenu of how the SQL editor draws its buffer.
+pub(super) const EDITOR: &str = "Editor";
+
+/// The `Editor` entry that numbers every line of the buffer.
+pub(super) const LINE_NUMBERS: &str = "Line numbers";
+
+/// The `Editor` entry that wraps a line longer than the editor.
+pub(super) const WRAP_LINES: &str = "Wrap lines";
+
 /// The menu entry that opens the Settings window.
 pub(super) const ALL_SETTINGS: &str = "All settings…";
 
@@ -386,6 +395,7 @@ impl App {
                 self.show_tree_preferences(ui);
                 self.show_text_size(ui);
                 self.show_grid_preferences(ui);
+                self.show_editor_preferences(ui);
                 ui.separator();
                 if ui.button(ALL_SETTINGS).clicked() {
                     ui.close();
@@ -494,6 +504,44 @@ impl App {
                 &mut preferences.null,
                 &NullDisplay::ALL,
                 NullDisplay::entry,
+            ) {
+                self.save_preferences(preferences);
+                ui.close();
+            }
+        });
+    }
+    /// The `Editor` submenu: the size of the editor's text, the numbers beside its lines, whether a
+    /// long line wraps and what Tab inserts. Every choice applies to every editor at once and is
+    /// saved; the buffer on screen is drawn again, the query is never run again.
+    fn show_editor_preferences(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button(EDITOR, |ui| {
+            let mut preferences = self.preferences;
+            if choices(
+                ui,
+                &mut preferences.editor.font_size,
+                &EditorFontSize::ALL,
+                EditorFontSize::entry,
+            ) {
+                self.save_preferences(preferences);
+                ui.close();
+            }
+            if ui
+                .checkbox(&mut preferences.editor.line_numbers, LINE_NUMBERS)
+                .clicked()
+            {
+                self.save_preferences(preferences);
+            }
+            if ui
+                .checkbox(&mut preferences.editor.wrap, WRAP_LINES)
+                .clicked()
+            {
+                self.save_preferences(preferences);
+            }
+            if choices(
+                ui,
+                &mut preferences.editor.tab_width,
+                &TabWidth::ALL,
+                TabWidth::entry,
             ) {
                 self.save_preferences(preferences);
                 ui.close();
