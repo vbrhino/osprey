@@ -982,7 +982,15 @@ fn hiding_a_schema_in_the_tree_marks_it_in_the_store_and_moves_it_without_asking
     frame(&mut app, &ctx, Vec::new());
     let database = text_center(&ctx, |ui| app.show_panels(ui), "Sales");
     frame(&mut app, &ctx, press_and_release(database));
-    answer_tree(&mut app, &sent, &events, vec![item("audit"), item("dbo")]);
+    answer_contents(
+        &mut app,
+        &sent,
+        &events,
+        &[
+            ("audit", "Ledger", ObjectKind::Table),
+            ("dbo", "Ledger", ObjectKind::Table),
+        ],
+    );
     let drawn = settled(&mut app, &ctx);
     assert!(
         names(&drawn, "audit") && names(&drawn, "dbo"),

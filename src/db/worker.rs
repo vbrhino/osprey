@@ -14,7 +14,7 @@ use tokio::time::timeout;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 
 use crate::conn::config::{ConnConfig, DbKey};
-use crate::db::catalog::{self, quote_ident, Node};
+use crate::db::catalog::{self, Node, quote_ident};
 use crate::db::health;
 use crate::db::protocol::{Batcher, Command, Event};
 use crate::engine::Uplink;

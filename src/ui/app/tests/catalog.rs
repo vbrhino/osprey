@@ -859,13 +859,22 @@ fn a_tree_object_menu_asks_for_the_source_of_its_row() {
     answer(&mut app, &sent, &events, vec![item("reporting")]);
 
     let ctx = egui::Context::default();
+    // a branch opens with an animation, and egui only lets a row be clicked once it is fully
+    // revealed; the test has no reason to sit out that animation
+    ctx.global_style_mut(|style| style.animation_time = 0.0);
     expand(&mut app, &ctx, "reporting");
-    answer(&mut app, &sent, &events, vec![item("dbo")]);
+    answer_contents(
+        &mut app,
+        &sent,
+        &events,
+        &[
+            ("dbo", "Orders", ObjectKind::Table),
+            ("dbo", "total", ObjectKind::Procedure),
+        ],
+    );
     expand(&mut app, &ctx, "dbo");
     expand(&mut app, &ctx, "Procedures");
-    answer(&mut app, &sent, &events, vec![item("total")]);
     expand(&mut app, &ctx, "Tables");
-    answer(&mut app, &sent, &events, vec![item("Orders")]);
 
     for row in ["total", "Orders"] {
         let object = tree_text(&mut app, &ctx, row);

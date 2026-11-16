@@ -371,7 +371,7 @@ mod tests {
 
     use super::*;
     use crate::conn::config::ConnConfig;
-    use crate::db::catalog::{Item, Node};
+    use crate::db::catalog::{DbObject, Item, Node, ObjectKind};
     use crate::db::protocol::{Command, Event};
     use crate::db::worker::WorkerHandle;
     use crate::es::protocol::EsCommand;
@@ -884,11 +884,10 @@ mod tests {
 
         let drawn = panel(&profiles, &mut links, &ctx);
 
-        assert!(drawn.texts().contains(&"Databases"), "both trees are open");
         assert_eq!(
             drawn.explorer_asks(),
             [(1, Node::Databases), (2, Node::Databases)],
-            "each tree asks under its own profile"
+            "each tree lists its own databases as its first level"
         );
     }
 
@@ -901,13 +900,14 @@ mod tests {
         let mut filter = String::new();
 
         let drawn = panel(&profiles, &mut [], &ctx);
-        assert!(!drawn.texts().contains(&"Databases"), "closed: no tree");
+        assert!(drawn.explorer_asks().is_empty(), "closed: no tree");
 
         let mut links = [link(&profiles[0])];
         let drawn = frame(&profiles, &mut links, &mut filter, &ctx, Vec::new());
-        assert!(
-            drawn.texts().contains(&"Databases"),
-            "the branch opened itself"
+        assert_eq!(
+            drawn.explorer_asks(),
+            [(1, Node::Databases)],
+            "the branch opened itself and its tree lists its databases"
         );
     }
 
@@ -929,9 +929,8 @@ mod tests {
 
         let drawn = frame(&profiles, &mut links, &mut filter, &ctx, Vec::new());
         assert!(
-            !drawn.texts().contains(&"Databases"),
-            "the collapse stays: {:?}",
-            drawn.texts()
+            drawn.explorer_asks().is_empty(),
+            "the collapse stays: no tree, no ask"
         );
     }
 
@@ -1242,7 +1241,10 @@ mod tests {
         assert_eq!(drawn.connects(), [1]);
 
         let drawn = frame(&profiles, &mut [], &mut filter, &ctx, Vec::new());
-        assert!(!drawn.texts().contains(&"Databases"), "nothing to show yet");
+        assert!(
+            drawn.explorer_asks().is_empty(),
+            "nothing to show, nothing asked for yet"
+        );
         assert!(drawn.actions.is_empty(), "an open branch asks for nothing");
     }
 
@@ -1274,15 +1276,32 @@ mod tests {
             };
             let answer = match ask {
                 TreeAsk::Objects(ExplorerAction::Send(Command::Explore { request_id, node })) => {
-                    Event::Explored {
-                        request_id: *request_id,
-                        node: node.clone(),
-                        items: match node {
-                            Node::Databases => named("Sales"),
-                            Node::Schemas { .. } => named("dbo"),
-                            Node::Objects { .. } => items.clone(),
-                            Node::Columns { .. } => Vec::new(),
+                    match node {
+                        Node::Databases => Event::Explored {
+                            request_id: *request_id,
+                            node: node.clone(),
+                            items: named("Sales"),
                         },
+                        Node::Contents { database } => Event::Contents {
+                            request_id: *request_id,
+                            database: database.clone(),
+                            objects: (0..rows)
+                                .map(|row| DbObject {
+                                    schema: "dbo".to_owned(),
+                                    name: format!("item-{row:04}"),
+                                    kind: ObjectKind::Table,
+                                    rows: None,
+                                })
+                                .collect(),
+                        },
+                        Node::Columns { .. } => Event::Explored {
+                            request_id: *request_id,
+                            node: node.clone(),
+                            items: Vec::new(),
+                        },
+                        Node::Schemas { .. } | Node::Objects { .. } => {
+                            panic!("the tree asks {node:?}, its database lists those itself")
+                        }
                     }
                 }
                 TreeAsk::Keys(KeyTreeAction::Send(KvCommand::Scan { request_id, prefix })) => {
@@ -1365,6 +1384,24 @@ mod tests {
                 bottoms.len()
             );
         }
+    }
+
+    // the profile row is the connection itself: a `Databases` header under it costs the user a
+    // level to look past before the first database, and says what the row above already says.
+    #[test]
+    fn the_object_tree_starts_with_its_databases_and_no_header_above_them() {
+        let (_ctx, _profiles, _links, drawn) = long_panel(Kind::Mssql, 200);
+        let named = |wanted: &str| drawn.texts().iter().any(|text| name_of(text) == wanted);
+        assert!(
+            named("Sales"),
+            "the database is the first level of the tree: {:?}",
+            drawn.texts()
+        );
+        assert!(
+            !named("Databases"),
+            "with nothing above it: {:?}",
+            drawn.texts()
+        );
     }
 
     // a list longer than the panel looks complete when nothing says more follows: the bar must be

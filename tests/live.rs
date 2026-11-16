@@ -11,7 +11,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use osprey::conn::config::ConnConfig;
-use osprey::db::catalog::{CatalogObject, Item, MatchIn, Node, ObjectKind, TableDetails};
+use osprey::db::catalog::{CatalogObject, DbObject, Item, MatchIn, Node, ObjectKind, TableDetails};
 use osprey::db::count::spawn as count_rows;
 use osprey::db::protocol::{Command, Event};
 use osprey::db::worker::{WorkerHandle, spawn};
@@ -170,6 +170,27 @@ fn children_of<'a>(event: &'a Event, request_id: u64, node: &Node) -> &'a [Item]
             items
         }
         other => panic!("expected Explored, got {other:?}"),
+    }
+}
+
+/// The objects a `Contents` answer carries, checked to answer the request and the database it was
+/// asked for: the UI files them under the node that asked, and an answer of another database would
+/// list one server's tables under another's.
+fn contents_of<'a>(event: &'a Event, request_id: u64, node: &Node) -> &'a [DbObject] {
+    match event {
+        Event::Contents {
+            request_id: id,
+            database,
+            objects,
+        } => {
+            assert_eq!(*id, request_id, "answered under another request id");
+            let Node::Contents { database: asked } = node else {
+                panic!("contents answered a node that did not ask for contents");
+            };
+            assert_eq!(database, asked, "answered for another database");
+            objects
+        }
+        other => panic!("expected Contents, got {other:?}"),
     }
 }
 
@@ -366,6 +387,31 @@ fn create_live_reordered_objects(worker: &WorkerHandle) {
         assert!(
             matches!(events.last(), Some(Event::QueryDone { .. })),
             "{LIVE_DATABASE}.dbo.o and its view could not be prepared: {sql}: {events:?}"
+        );
+    }
+}
+
+/// Creates the objects the contents test reads from one query: a table of exactly three rows, a
+/// view over it, a procedure, a function, and a table in a schema of its own. Every name carries
+/// `y24_` so the test can tell its own objects from whatever else the database holds.
+fn create_live_contents_objects(worker: &WorkerHandle) {
+    for sql in [
+        "IF SCHEMA_ID('y24') IS NULL BEGIN EXEC('CREATE SCHEMA y24') END",
+        "IF OBJECT_ID('dbo.y24_counted') IS NULL BEGIN \
+         CREATE TABLE dbo.y24_counted (n int not null); \
+         INSERT INTO dbo.y24_counted VALUES (1), (2), (3) END",
+        "IF OBJECT_ID('y24.y24_other') IS NULL BEGIN CREATE TABLE y24.y24_other (n int not null) END",
+        "IF OBJECT_ID('dbo.y24_view') IS NOT NULL BEGIN DROP VIEW dbo.y24_view END",
+        "EXEC('CREATE VIEW dbo.y24_view AS SELECT n FROM dbo.y24_counted')",
+        "IF OBJECT_ID('dbo.y24_proc') IS NULL BEGIN \
+         EXEC('CREATE PROCEDURE dbo.y24_proc AS SELECT 1 AS one') END",
+        "IF OBJECT_ID('dbo.y24_func') IS NULL BEGIN \
+         EXEC('CREATE FUNCTION dbo.y24_func() RETURNS TABLE AS RETURN (SELECT 1 AS one)') END",
+    ] {
+        let events = run_query(worker, sql);
+        assert!(
+            matches!(events.last(), Some(Event::QueryDone { .. })),
+            "{LIVE_DATABASE} could not be prepared for the contents test: {sql}: {events:?}"
         );
     }
 }
@@ -2129,6 +2175,65 @@ fn exploring_another_database_leaves_the_connection_where_it_was() {
         database_of(&worker),
         "tempdb",
         "the catalog query itself moved the connection"
+    );
+}
+
+// The tree asks a database for its whole object list in one query: an object of a schema the user
+// never opened missing from it, a kind mapped to the wrong branch, or a row count that is not the
+// metadata figure makes the tree wrong at a glance, and a count that counts the rows costs the
+// database a full scan for a number it already knows.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn contents_lists_every_object_of_a_database_with_its_kind_and_row_count() {
+    let worker = connected_worker();
+    create_live_database(&worker);
+    create_live_contents_objects(&worker);
+
+    let node = Node::Contents {
+        database: LIVE_DATABASE.to_owned(),
+    };
+    let event = explore(&worker, 7, &node);
+    let objects = contents_of(&event, 7, &node);
+
+    let listed = |schema: &str, name: &str| -> (ObjectKind, Option<u64>) {
+        objects
+            .iter()
+            .find(|object| object.schema == schema && object.name == name)
+            .map(|object| (object.kind, object.rows))
+            .unwrap_or_else(|| panic!("{LIVE_DATABASE}.{schema}.{name} is listed: {objects:?}"))
+    };
+
+    assert_eq!(
+        listed("dbo", "y24_counted"),
+        (ObjectKind::Table, Some(3)),
+        "a table of three rows is counted three, from the partition metadata"
+    );
+    assert_eq!(
+        listed("dbo", "y24_view"),
+        (ObjectKind::View, None),
+        "a view is listed as a view and carries no count"
+    );
+    assert_eq!(
+        listed("dbo", "y24_proc"),
+        (ObjectKind::Procedure, None),
+        "a procedure is listed, with its schema"
+    );
+    assert_eq!(
+        listed("dbo", "y24_func"),
+        (ObjectKind::Function, None),
+        "and so is a function"
+    );
+    assert_eq!(
+        listed("y24", "y24_other").0,
+        ObjectKind::Table,
+        "a table of a schema the user never opened is in the same answer"
+    );
+    assert!(
+        objects.iter().all(|object| matches!(
+            object.kind,
+            ObjectKind::Table | ObjectKind::View | ObjectKind::Procedure | ObjectKind::Function
+        )),
+        "the answer holds nothing but the kinds the tree lists: {objects:?}"
     );
 }
 

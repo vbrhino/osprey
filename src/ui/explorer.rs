@@ -285,7 +285,8 @@ impl Explorer {
     /// The `Explore` for `node` when it is neither loaded nor on its way; a node that failed is
     /// asked for again, which is how collapsing and expanding it retries.
     pub fn request(&mut self, node: Node) -> Option<Command> {
-        if let Some(Loaded::Loading(_) | Loaded::Ready(_) | Loaded::Contents(_)) = self.loaded.get(&node)
+        if let Some(Loaded::Loading(_) | Loaded::Ready(_) | Loaded::Contents(_)) =
+            self.loaded.get(&node)
         {
             return None;
         }
@@ -598,7 +599,14 @@ impl Explorer {
         }
 
         for schema in &favorite {
-            self.show_schema(ui, database, schema, Some(SchemaMark::Favorite), contents, frame);
+            self.show_schema(
+                ui,
+                database,
+                schema,
+                Some(SchemaMark::Favorite),
+                contents,
+                frame,
+            );
         }
         if favorite.is_empty() {
             for schema in &other {
@@ -665,13 +673,17 @@ impl Explorer {
         if !self.filter.is_empty() {
             let response = ui.add(egui::Label::new(label).sense(egui::Sense::click()));
             response.context_menu(|ui| schema_menu(ui, database, &schema.name, mark, frame));
-            ui.indent(id, |ui| self.show_kinds(ui, database, schema, contents, frame));
+            ui.indent(id, |ui| {
+                self.show_kinds(ui, database, schema, contents, frame)
+            });
             return;
         }
 
         let response = egui::CollapsingHeader::new(label)
             .id_salt(id)
-            .show(ui, |ui| self.show_kinds(ui, database, schema, contents, frame));
+            .show(ui, |ui| {
+                self.show_kinds(ui, database, schema, contents, frame)
+            });
         response
             .header_response
             .context_menu(|ui| schema_menu(ui, database, &schema.name, mark, frame));
@@ -691,9 +703,11 @@ impl Explorer {
         let filtering = !self.filter.is_empty();
         for (at, (kind, branch)) in KINDS.into_iter().enumerate() {
             let range = &schema.kinds[at];
-            let window = filtering
-                .then(|| hit_window(&contents.hits, range))
-                .unwrap_or(0..0);
+            let window = if filtering {
+                hit_window(&contents.hits, range)
+            } else {
+                0..0
+            };
             if range.is_empty() || (filtering && window.is_empty()) {
                 continue;
             }
@@ -704,7 +718,9 @@ impl Explorer {
                 let id = ui.make_persistent_id(("objects", database, schema.name.as_str(), kind));
                 ui.label(header);
                 ui.indent(id, |ui| {
-                    self.show_objects(ui, database, schema, kind, contents, window, range, true, frame)
+                    self.show_objects(
+                        ui, database, schema, kind, contents, window, range, true, frame,
+                    )
                 });
             } else {
                 egui::CollapsingHeader::new(header)
@@ -733,14 +749,10 @@ impl Explorer {
         filtering: bool,
         frame: &mut Frame<'_>,
     ) {
-        let rows = if filtering {
-            window.len()
-        } else {
-            range.len() as usize
-        };
+        let rows = if filtering { window.len() } else { range.len() };
         let index_of = |row: usize| -> usize {
             if filtering {
-                window.start + row
+                contents.hits[window.start + row] as usize
             } else {
                 range.start as usize + row
             }
@@ -777,8 +789,14 @@ impl Explorer {
                     CollapsingState::load_with_default_open(ui.ctx(), id, false)
                         .show_header(ui, |ui| {
                             let label = ui.add(
-                                egui::Label::new(object_label(ui, kind, name, starred, &self.filter))
-                                    .sense(egui::Sense::click()),
+                                egui::Label::new(object_label(
+                                    ui,
+                                    kind,
+                                    name,
+                                    starred,
+                                    &self.filter,
+                                ))
+                                .sense(egui::Sense::click()),
                             );
                             if let Some(rows) = object.rows {
                                 show_row_count(ui, rows);
@@ -1261,12 +1279,7 @@ fn labelled(
 }
 
 /// The star of a starred row and the glyph of its kind, in the colour of that kind.
-fn mark_job(
-    ui: &egui::Ui,
-    glyph: &str,
-    tone: Tone,
-    starred: bool,
-) -> egui::text::LayoutJob {
+fn mark_job(ui: &egui::Ui, glyph: &str, tone: Tone, starred: bool) -> egui::text::LayoutJob {
     let body = egui::TextStyle::Body.resolve(ui.style());
     let mut job = egui::text::LayoutJob::default();
     if starred {
@@ -1435,28 +1448,48 @@ mod tests {
         }
     }
 
-    /// The objects of `dbo` in `Sales`, the node a table list answers.
-    fn tables() -> Node {
-        Node::Objects {
+    /// The contents of `Sales`: what one database expand asks for.
+    fn contents() -> Node {
+        Node::Contents {
             database: "Sales".to_owned(),
-            schema: "dbo".to_owned(),
-            kind: ObjectKind::Table,
         }
     }
 
-    /// The children the explorer has for `node`.
-    fn stored(explorer: &Explorer, node: &Node) -> Option<Vec<Item>> {
+    /// The objects of `Sales` its contents answer brings back: one of every kind the tree lists.
+    fn objects() -> Vec<DbObject> {
+        vec![
+            object("dbo", "Orders", ObjectKind::Table, Some(3)),
+            object("dbo", "RecentOrders", ObjectKind::View, None),
+            object("dbo", "new_order", ObjectKind::Procedure, None),
+            object("dbo", "total", ObjectKind::Function, None),
+        ]
+    }
+
+    /// One object of a contents list.
+    fn object(schema: &str, name: &str, kind: ObjectKind, rows: Option<u64>) -> DbObject {
+        DbObject {
+            schema: schema.to_owned(),
+            name: name.to_owned(),
+            kind,
+            rows,
+        }
+    }
+
+    /// The objects the explorer has for `node`.
+    fn stored_objects(explorer: &Explorer, node: &Node) -> Option<Vec<DbObject>> {
         match explorer.loaded.get(node) {
-            Some(Loaded::Ready(items)) => Some(items.clone()),
+            Some(Loaded::Contents(contents)) => Some(contents.objects.clone()),
             _ => None,
         }
     }
 
-    /// One label the tree painted: the name of its row, where it is, and the parts it is drawn in.
+    /// One label the tree painted: the name of its row, where it is, the parts it is drawn in, and
+    /// the parts of it drawn on the background that marks a filter hit.
     struct Painted {
         name: String,
         rect: egui::Rect,
         parts: Vec<(String, egui::Color32)>,
+        highlights: Vec<String>,
     }
 
     /// What one frame of the tree did: what it asked the app to do, and what it painted where.
@@ -1488,6 +1521,11 @@ mod tests {
         /// the colour it is drawn in.
         fn parts(&self, wanted: &str) -> &[(String, egui::Color32)] {
             &self.label_of(wanted).parts
+        }
+
+        /// The parts of the label of the row named `wanted` that are drawn on a background.
+        fn highlights(&self, wanted: &str) -> &[String] {
+            &self.label_of(wanted).highlights
         }
 
         /// The label this frame painted for the row named `wanted`.
@@ -1576,10 +1614,20 @@ mod tests {
                             )
                         })
                         .collect();
+                    let highlights = job
+                        .sections
+                        .iter()
+                        .filter(|section| section.format.background == theme::bracket_fill())
+                        .map(|section| {
+                            job.text[section.byte_range.start.0..section.byte_range.end.0]
+                                .to_owned()
+                        })
+                        .collect();
                     Some(Painted {
                         name: name_of(text.galley.text()),
                         rect: clipped.shape.visual_bounding_rect(),
                         parts,
+                        highlights,
                     })
                 }
                 _ => None,
@@ -1591,26 +1639,7 @@ mod tests {
 
     /// Answers every catalog query `drawn` asked for, so the next frame has its children.
     fn answer(explorer: &mut Explorer, drawn: &Drawn) {
-        for action in &drawn.actions {
-            let ExplorerAction::Send(Command::Explore { request_id, node }) = action else {
-                continue;
-            };
-            let answer = Event::Explored {
-                request_id: *request_id,
-                node: node.clone(),
-                items: match node {
-                    Node::Databases => vec![item("Sales")],
-                    Node::Schemas { .. } => vec![item("dbo")],
-                    Node::Objects { kind, .. } => match *kind {
-                        ObjectKind::Table => vec![item("Orders")],
-                        ObjectKind::View => vec![item("RecentOrders")],
-                        _ => Vec::new(),
-                    },
-                    Node::Columns { .. } => vec![item("OrderId")],
-                },
-            };
-            explorer.apply(&answer);
-        }
+        answer_with(explorer, drawn, &objects(), &[item("OrderId")]);
     }
 
     /// A press and a release of the primary button at `pos`.
@@ -1669,37 +1698,47 @@ mod tests {
         frame(explorer, ctx, favorites, Vec::new())
     }
 
-    /// Answers every catalog query `drawn` asked for: one database, one schema, `rows` under the
-    /// branch that was opened and `columns` under every table of it.
-    fn answer_with(explorer: &mut Explorer, drawn: &Drawn, rows: &[Item], columns: &[Item]) {
+    /// Answers every catalog query `drawn` asked for: one database, `rows` as the contents of every
+    /// database opened and `columns` under every table of them. A node the tree no longer asks fails
+    /// the test that asked for it.
+    fn answer_with(explorer: &mut Explorer, drawn: &Drawn, rows: &[DbObject], columns: &[Item]) {
         for action in &drawn.actions {
             let ExplorerAction::Send(Command::Explore { request_id, node }) = action else {
                 continue;
             };
-            let items = match node {
-                Node::Databases => vec![item("Sales")],
-                Node::Schemas { .. } => vec![item("dbo")],
-                Node::Objects { .. } => rows.to_vec(),
-                Node::Columns { .. } => columns.to_vec(),
-            };
-            let answer = Event::Explored {
-                request_id: *request_id,
-                node: node.clone(),
-                items,
+            let answer = match node {
+                Node::Databases => Event::Explored {
+                    request_id: *request_id,
+                    node: node.clone(),
+                    items: vec![item("Sales")],
+                },
+                Node::Contents { database } => Event::Contents {
+                    request_id: *request_id,
+                    database: database.clone(),
+                    objects: rows.to_vec(),
+                },
+                Node::Columns { .. } => Event::Explored {
+                    request_id: *request_id,
+                    node: node.clone(),
+                    items: columns.to_vec(),
+                },
+                Node::Schemas { .. } | Node::Objects { .. } => {
+                    panic!("the tree asks {node:?}, which its database's contents already list")
+                }
             };
             explorer.apply(&answer);
         }
     }
 
-    /// The tree opened down to the `branch` of `dbo` in `Sales`, with `rows` as the objects that
-    /// branch lists and `columns` as the columns of every one of them, and the frame that draws
-    /// those rows.
+    /// The tree opened down to the `branch` of `dbo` in `Sales`, with `rows` as the objects of that
+    /// database and `columns` as the columns of every one of them, and the frame that draws those
+    /// rows.
     fn tree_at_rows(
         ctx: &egui::Context,
         explorer: &mut Explorer,
         favorites: &BTreeMap<String, Vec<TableRef>>,
         branch: &str,
-        rows: &[Item],
+        rows: &[DbObject],
         columns: &[Item],
     ) -> Drawn {
         let mut drawn = frame(explorer, ctx, favorites, Vec::new());
@@ -1725,8 +1764,15 @@ mod tests {
         vec![egui::Event::PointerMoved(over), wheel]
     }
 
-    /// `count` items named `name 0` … `name <count-1>`.
-    fn named(count: usize, name: &str) -> Vec<Item> {
+    /// `count` tables named `name 0` … `name <count-1>`.
+    fn named(count: usize, name: &str) -> Vec<DbObject> {
+        (0..count)
+            .map(|n| object("dbo", &format!("{name} {n}"), ObjectKind::Table, None))
+            .collect()
+    }
+
+    /// `count` children named `name 0` … `name <count-1>`, of whatever node the test is about.
+    fn named_items(count: usize, name: &str) -> Vec<Item> {
         (0..count).map(|n| item(&format!("{name} {n}"))).collect()
     }
 
@@ -1776,6 +1822,20 @@ mod tests {
             .collect()
     }
 
+    /// The row counts a frame painted, in the order it painted them.
+    fn counts_of(drawn: &Drawn) -> Vec<&str> {
+        drawn
+            .texts()
+            .into_iter()
+            .filter(|text| {
+                !text.is_empty()
+                    && text
+                        .chars()
+                        .all(|c| c.is_ascii_digit() || "kMB.".contains(c))
+            })
+            .collect()
+    }
+
     /// Answers every catalog query `drawn` asked for with `message`.
     fn fail(explorer: &mut Explorer, drawn: &Drawn, message: &str) {
         for action in &drawn.actions {
@@ -1795,7 +1855,7 @@ mod tests {
     #[test]
     fn a_node_is_asked_for_once_until_it_is_loaded() {
         let mut explorer = Explorer::new();
-        let node = tables();
+        let node = contents();
 
         let (request_id, asked) = explore(explorer.request(node.clone()));
         assert_eq!(asked, node);
@@ -1804,16 +1864,19 @@ mod tests {
             "loading: nothing to ask for again"
         );
 
-        let answer = Event::Explored {
+        let answer = Event::Contents {
             request_id,
-            node: node.clone(),
-            items: vec![item("Orders"), item("Invoices")],
+            database: "Sales".to_owned(),
+            objects: vec![
+                object("dbo", "Orders", ObjectKind::Table, Some(3)),
+                object("dbo", "Invoices", ObjectKind::Table, Some(1)),
+            ],
         };
         assert!(explorer.apply(&answer), "the answer awaited for that node");
         assert_eq!(
-            stored(&explorer, &node),
-            Some(vec![item("Orders"), item("Invoices")]),
-            "the answer's own items are stored"
+            stored_objects(&explorer, &node).map(|objects| objects.len()),
+            Some(2),
+            "the answer's own objects are stored"
         );
         assert!(
             explorer.request(node).is_none(),
@@ -1821,45 +1884,48 @@ mod tests {
         );
     }
 
-    // two nodes answered under one id land their items in the wrong branch: the schemas of one
-    // database show up as the tables of another.
+    // two nodes answered under one id land their items in the wrong branch: the contents of one
+    // database show up as the databases of another.
     #[test]
     fn every_request_carries_its_own_id() {
         let mut explorer = Explorer::new();
 
         let (first, _) = explore(explorer.request(Node::Databases));
-        let (second, _) = explore(explorer.request(Node::Schemas {
-            database: "Sales".to_owned(),
-        }));
+        let (second, _) = explore(explorer.request(contents()));
         assert_ne!(first, second);
     }
 
     // an answer whose id is not the one pending for its node comes from a request that was
     // dropped, or is meant for another node: storing it shows a server that was left behind, or
-    // items under the wrong branch.
+    // objects under the wrong branch.
     #[test]
     fn an_answer_counts_only_for_the_request_pending_for_that_node() {
         let mut explorer = Explorer::new();
-        let node = tables();
+        let node = contents();
         let (request_id, _) = explore(explorer.request(node.clone()));
 
-        let unknown_id = Event::Explored {
+        let unknown_id = Event::Contents {
             request_id: request_id + 1,
-            node: node.clone(),
-            items: vec![item("Orders")],
+            database: "Sales".to_owned(),
+            objects: vec![object("dbo", "Orders", ObjectKind::Table, None)],
         };
         assert!(!explorer.apply(&unknown_id));
 
-        let schemas = Node::Schemas {
-            database: "Sales".to_owned(),
-        };
-        let other_node = Event::Explored {
+        let other_node = Event::Contents {
             request_id,
-            node: schemas.clone(),
-            items: vec![item("dbo")],
+            database: "Northwind".to_owned(),
+            objects: vec![object("dbo", "Orders", ObjectKind::Table, None)],
         };
         assert!(!explorer.apply(&other_node));
-        assert_eq!(stored(&explorer, &schemas), None);
+        assert_eq!(
+            stored_objects(
+                &explorer,
+                &Node::Contents {
+                    database: "Northwind".to_owned()
+                }
+            ),
+            None
+        );
 
         assert!(
             !explorer.apply(&Event::Disconnected),
@@ -1878,13 +1944,16 @@ mod tests {
             "a rejected answer changed nothing"
         );
 
-        let answer = Event::Explored {
+        let answer = Event::Contents {
             request_id,
-            node: node.clone(),
-            items: vec![item("Orders")],
+            database: "Sales".to_owned(),
+            objects: vec![object("dbo", "Orders", ObjectKind::Table, None)],
         };
         assert!(explorer.apply(&answer));
-        assert_eq!(stored(&explorer, &node), Some(vec![item("Orders")]));
+        assert_eq!(
+            stored_objects(&explorer, &node).map(|objects| objects.len()),
+            Some(1)
+        );
     }
 
     // one failed catalog query must not leave that branch empty forever: collapsing and
@@ -1892,9 +1961,7 @@ mod tests {
     #[test]
     fn a_failed_node_is_asked_for_again() {
         let mut explorer = Explorer::new();
-        let node = Node::Schemas {
-            database: "Sales".to_owned(),
-        };
+        let node = contents();
         let (failed, _) = explore(explorer.request(node.clone()));
 
         let failure = Event::ExploreFailed {
@@ -1913,13 +1980,16 @@ mod tests {
         assert_ne!(retry, failed);
         assert_eq!(asked, node);
 
-        let answer = Event::Explored {
+        let answer = Event::Contents {
             request_id: retry,
-            node: node.clone(),
-            items: vec![item("dbo")],
+            database: "Sales".to_owned(),
+            objects: vec![object("dbo", "Orders", ObjectKind::Table, None)],
         };
         assert!(explorer.apply(&answer));
-        assert_eq!(stored(&explorer, &node), Some(vec![item("dbo")]));
+        assert_eq!(
+            stored_objects(&explorer, &node).map(|objects| objects.len()),
+            Some(1)
+        );
     }
 
     // a failed branch whose header stays open is drawn every frame: asking again from there turns
@@ -1960,7 +2030,7 @@ mod tests {
     fn reset_forgets_loaded_nodes_and_pending_requests() {
         let mut explorer = Explorer::new();
         let loaded_node = Node::Databases;
-        let pending_node = tables();
+        let pending_node = contents();
 
         let (loaded_id, _) = explore(explorer.request(loaded_node.clone()));
         let answer = Event::Explored {
@@ -2066,6 +2136,155 @@ mod tests {
         );
     }
 
+    // the load condition of the card: one database answers with one query. A tree that still asks
+    // per schema, or per kind, pays the server for every branch the user opens.
+    #[test]
+    fn opening_a_database_asks_once_and_its_branches_cost_nothing() {
+        let ctx = ctx_without_animation();
+        let favorites = BTreeMap::new();
+        let mut explorer = Explorer::new();
+
+        let mut nodes = Vec::new();
+        let mut drawn = frame(&mut explorer, &ctx, &favorites, Vec::new());
+        nodes.extend(asked(&drawn));
+        answer(&mut explorer, &drawn);
+        for header in ["Sales", "dbo", "Tables"] {
+            drawn = frame(&mut explorer, &ctx, &favorites, Vec::new());
+            nodes.extend(asked(&drawn));
+            drawn = frame(
+                &mut explorer,
+                &ctx,
+                &favorites,
+                click_at(drawn.center(header)),
+            );
+            nodes.extend(asked(&drawn));
+            answer(&mut explorer, &drawn);
+        }
+        drawn = frame(&mut explorer, &ctx, &favorites, Vec::new());
+        nodes.extend(asked(&drawn));
+
+        assert_eq!(
+            nodes,
+            [Node::Databases, contents()],
+            "the database answers with its whole list; the branches under it are drawn from it"
+        );
+    }
+
+    // the filter has to reach the schemas the user never opened: one that only narrows what is
+    // already drawn leaves `pay.PayRun` unfindable in a database where `dbo` was opened first.
+    #[test]
+    fn the_filter_finds_a_table_in_a_schema_the_user_never_opened() {
+        let ctx = ctx_without_animation();
+        let favorites = BTreeMap::new();
+        let mut explorer = Explorer::new();
+        let rows = [
+            object("dbo", "EmployeePayslip", ObjectKind::Table, Some(12)),
+            object("hr", "Absence", ObjectKind::Table, Some(4)),
+            object("pay", "PayRun", ObjectKind::Table, Some(7)),
+        ];
+
+        let drawn = tree_at_rows(&ctx, &mut explorer, &favorites, "Tables", &rows, &[]);
+        assert!(
+            drawn.texts().contains(&"hr"),
+            "without a filter every schema of the database is drawn: {:?}",
+            drawn.texts()
+        );
+
+        explorer.filter = "pay".to_owned();
+        let drawn = frame(&mut explorer, &ctx, &favorites, Vec::new());
+        assert_eq!(
+            drawn.texts(),
+            [
+                "pay",
+                "Sales",
+                "dbo (1)",
+                "Tables",
+                "EmployeePayslip",
+                "12",
+                "pay (1)",
+                "Tables",
+                "PayRun",
+                "7",
+            ],
+            "the schemas with a hit show their count, the one without a hit is not drawn"
+        );
+        assert_eq!(
+            drawn.highlights("EmployeePayslip"),
+            ["Pay"],
+            "the match inside the name is highlighted"
+        );
+        assert_eq!(
+            drawn.highlights("PayRun"),
+            ["Pay"],
+            "and so is the match that starts it"
+        );
+
+        explorer.filter = String::new();
+        let drawn = frame(&mut explorer, &ctx, &favorites, Vec::new());
+        assert!(
+            drawn.texts().contains(&"hr"),
+            "clearing the filter brings the tree back: {:?}",
+            drawn.texts()
+        );
+        assert!(
+            drawn.highlights("EmployeePayslip").is_empty(),
+            "and the highlight with it"
+        );
+    }
+
+    // the count is a metadata figure the user scans down the column of rows: a table drawn without
+    // it, a view drawn with an empty one, or a count that spells out 1 300 000 breaks that scan.
+    #[test]
+    fn a_table_row_carries_its_row_count_weak_at_the_right_of_the_row() {
+        let ctx = ctx_without_animation();
+        let favorites = BTreeMap::new();
+        let mut explorer = Explorer::new();
+        let rows = [
+            object("dbo", "Millions", ObjectKind::Table, Some(1_300_000)),
+            object("dbo", "Thousands", ObjectKind::Table, Some(48_200)),
+            object("dbo", "Empty", ObjectKind::Table, Some(0)),
+            object("dbo", "RecentOrders", ObjectKind::View, None),
+        ];
+
+        let drawn = tree_at_rows(&ctx, &mut explorer, &favorites, "Tables", &rows, &[]);
+        let weak = egui::Style::default().visuals.weak_text_color();
+        for (name, count) in [("Millions", "1.3M"), ("Thousands", "48.2k"), ("Empty", "0")] {
+            assert_eq!(
+                drawn.parts(count),
+                [(count.to_owned(), weak)],
+                "{name} carries its count as weak text"
+            );
+            assert!(
+                drawn.rect(count).right() > drawn.rect(name).right(),
+                "{count} sits right of the name of its row: {:?}",
+                drawn.texts()
+            );
+        }
+        assert_eq!(
+            counts_of(&drawn),
+            ["0", "1.3M", "48.2k"],
+            "three tables, three counts in the short form, no count spelled out"
+        );
+
+        frame(
+            &mut explorer,
+            &ctx,
+            &favorites,
+            click_at(drawn.center("Views")),
+        );
+        let drawn = frame(&mut explorer, &ctx, &favorites, Vec::new());
+        assert!(
+            drawn.texts().contains(&"RecentOrders"),
+            "the view of the branch is drawn: {:?}",
+            drawn.texts()
+        );
+        assert_eq!(
+            counts_of(&drawn),
+            ["0", "1.3M", "48.2k"],
+            "and a view adds no count of its own"
+        );
+    }
+
     // a table's columns are drawn while the rows of their branch are out of the cache: a branch that
     // is not put back loses its other tables the moment one of them is expanded.
     #[test]
@@ -2073,7 +2292,11 @@ mod tests {
         let ctx = ctx_without_animation();
         let favorites = BTreeMap::new();
         let mut explorer = Explorer::new();
-        let tables = vec![item("Orders"), item("Invoices"), item("Shipments")];
+        let tables = vec![
+            object("dbo", "Orders", ObjectKind::Table, None),
+            object("dbo", "Invoices", ObjectKind::Table, None),
+            object("dbo", "Shipments", ObjectKind::Table, None),
+        ];
         let columns = vec![item("OrderId"), item("Customer"), item("Total")];
         let drawn = tree_at_rows(&ctx, &mut explorer, &favorites, "Tables", &tables, &columns);
 
@@ -2101,8 +2324,11 @@ mod tests {
         let ctx = ctx_without_animation();
         let favorites = BTreeMap::new();
         let mut explorer = Explorer::new();
-        let tables = vec![item("Orders"), item("Invoices")];
-        let columns = named(1_000, "column");
+        let tables = vec![
+            object("dbo", "Orders", ObjectKind::Table, None),
+            object("dbo", "Invoices", ObjectKind::Table, None),
+        ];
+        let columns = named_items(1_000, "column");
         let drawn = tree_at_rows(&ctx, &mut explorer, &favorites, "Tables", &tables, &columns);
 
         let arrow = arrow_of(&ctx, &drawn.rect("Orders"));
@@ -2188,7 +2414,10 @@ mod tests {
         let favorites = BTreeMap::new();
         let mut explorer = Explorer::new();
         let tables = named(40, "table");
-        let columns = named(40, "column");
+        let columns = named_items(40, "column");
+        // the tree lists the objects in the order it sorts them, not the order the test made them
+        let mut order: Vec<String> = tables.iter().map(|t| t.name.clone()).collect();
+        order.sort();
         let drawn = tree_at_rows(&ctx, &mut explorer, &favorites, "Tables", &tables, &columns);
 
         let line = drawn.rect("table 1").top() - drawn.rect("table 0").top();
@@ -2219,11 +2448,10 @@ mod tests {
         let first_table = drawn
             .texts()
             .iter()
-            .filter_map(|text| text.strip_prefix("table "))
-            .filter_map(|n| n.parse::<usize>().ok())
+            .filter_map(|text| order.iter().position(|name| name == text))
             .min();
         assert!(
-            first_table.is_some_and(|n| (5..=12).contains(&n)),
+            first_table.is_some_and(|at| (5..=12).contains(&at)),
             "a few tables below the 41 lines of the open table: {:?}",
             drawn.texts()
         );
@@ -2480,7 +2708,13 @@ mod tests {
             let ctx = ctx_without_animation();
             let text = ctx.style_of(egui::Theme::Dark).visuals.text_color();
             let mut explorer = Explorer::new();
-            let rows = [item("Orders")];
+            let kind = match branch {
+                "Tables" => ObjectKind::Table,
+                "Views" => ObjectKind::View,
+                "Procedures" => ObjectKind::Procedure,
+                _ => ObjectKind::Function,
+            };
+            let rows = [object("dbo", "Orders", kind, None)];
             let drawn = tree_at_rows(&ctx, &mut explorer, &favorites, branch, &rows, &[]);
 
             for (name, glyph, tone) in [
@@ -2552,35 +2786,24 @@ mod tests {
 
     /// Answers every catalog query `drawn` asked for: one database `Sales`, `schemas` as its
     /// schemas, and nothing under any branch of a schema.
-    fn answer_schemas(explorer: &mut Explorer, drawn: &Drawn, schemas: &[Item]) {
-        for action in &drawn.actions {
-            let ExplorerAction::Send(Command::Explore { request_id, node }) = action else {
-                continue;
-            };
-            let items = match node {
-                Node::Databases => vec![item("Sales")],
-                Node::Schemas { .. } => schemas.to_vec(),
-                Node::Objects { .. } | Node::Columns { .. } => Vec::new(),
-            };
-            let answer = Event::Explored {
-                request_id: *request_id,
-                node: node.clone(),
-                items,
-            };
-            explorer.apply(&answer);
-        }
+    /// One table per schema name, so the contents list holds that schema.
+    fn one_table_each(names: &[&str]) -> Vec<DbObject> {
+        names
+            .iter()
+            .map(|name| object(name, "Ledger", ObjectKind::Table, None))
+            .collect()
     }
 
-    /// The database `Sales` opened, with `schemas` as its schemas and `marks` as what the user
-    /// marked of them, and the frame that draws them.
+    /// The database `Sales` opened, with `schemas` as its contents and `marks` as what the user
+    /// marked of its schemas, and the frame that draws them.
     fn tree_with_schemas(
         ctx: &egui::Context,
         explorer: &mut Explorer,
         marks: &BTreeMap<String, BTreeMap<String, SchemaMark>>,
-        schemas: &[Item],
+        schemas: &[DbObject],
     ) -> Drawn {
         let mut drawn = frame_marked(explorer, ctx, None, &BTreeMap::new(), marks, Vec::new());
-        answer_schemas(explorer, &drawn, schemas);
+        answer_with(explorer, &drawn, schemas, &[]);
         drawn = frame_marked(explorer, ctx, None, &BTreeMap::new(), marks, Vec::new());
         let database = drawn.center("Sales");
         drawn = frame_marked(
@@ -2591,25 +2814,25 @@ mod tests {
             marks,
             click_at(database),
         );
-        answer_schemas(explorer, &drawn, schemas);
+        answer_with(explorer, &drawn, schemas, &[]);
         frame_marked(explorer, ctx, None, &BTreeMap::new(), marks, Vec::new())
     }
 
-    /// The tree of `Sales` opened down to its `FAVORITES` branch, with `stars` starred and `marks`
-    /// marked, and the frame that draws the starred rows.
+    /// The tree of `Sales` opened down to its `FAVORITES` branch, with `stars` starred, `marks`
+    /// marked and `schemas` as its contents, and the frame that draws the starred rows.
     fn tree_at_starred(
         ctx: &egui::Context,
         explorer: &mut Explorer,
         stars: &BTreeMap<String, Vec<TableRef>>,
         marks: &BTreeMap<String, BTreeMap<String, SchemaMark>>,
-        schemas: &[Item],
+        schemas: &[DbObject],
     ) -> Drawn {
         let mut drawn = frame_marked(explorer, ctx, None, stars, marks, Vec::new());
-        answer_schemas(explorer, &drawn, schemas);
+        answer_with(explorer, &drawn, schemas, &[]);
         drawn = frame_marked(explorer, ctx, None, stars, marks, Vec::new());
         let database = drawn.center("Sales");
         drawn = frame_marked(explorer, ctx, None, stars, marks, click_at(database));
-        answer_schemas(explorer, &drawn, schemas);
+        answer_with(explorer, &drawn, schemas, &[]);
         drawn = frame_marked(explorer, ctx, None, stars, marks, Vec::new());
         let starred = drawn.center(&format!("{} {FAVORITES}", icons::STAR));
         frame_marked(explorer, ctx, None, stars, marks, click_at(starred))
@@ -2662,7 +2885,12 @@ mod tests {
             BTreeMap::from([("audit".to_owned(), SchemaMark::Hidden)]),
         )]);
         let mut explorer = Explorer::new();
-        let drawn = tree_with_schemas(&ctx, &mut explorer, &marks, &[item("audit"), item("dbo")]);
+        let drawn = tree_with_schemas(
+            &ctx,
+            &mut explorer,
+            &marks,
+            &one_table_each(&["audit", "dbo"]),
+        );
 
         assert!(
             drawn.texts().contains(&"dbo"),
@@ -2718,7 +2946,7 @@ mod tests {
             BTreeMap::from([("sales".to_owned(), SchemaMark::Favorite)]),
         )]);
         let mut explorer = Explorer::new();
-        let schemas = [item("dbo"), item("sales"), item("staging")];
+        let schemas = one_table_each(&["dbo", "sales", "staging"]);
         let drawn = tree_with_schemas(&ctx, &mut explorer, &marks, &schemas);
 
         let style = ctx.style_of(egui::Theme::Dark);
@@ -2783,7 +3011,7 @@ mod tests {
             ),
         ]);
         let mut explorer = Explorer::new();
-        let schemas = [item("audit"), item("sales"), item("staging")];
+        let schemas = one_table_each(&["audit", "sales", "staging"]);
         let drawn = tree_with_schemas(&ctx, &mut explorer, &marks, &schemas);
 
         let favorite = format!("{}sales", icons::STAR);
@@ -2828,7 +3056,12 @@ mod tests {
             ]),
         )]);
         let mut explorer = Explorer::new();
-        let drawn = tree_with_schemas(&ctx, &mut explorer, &marks, &[item("audit"), item("sales")]);
+        let drawn = tree_with_schemas(
+            &ctx,
+            &mut explorer,
+            &marks,
+            &one_table_each(&["audit", "sales"]),
+        );
 
         assert!(
             !drawn
@@ -2850,7 +3083,7 @@ mod tests {
     #[test]
     fn the_schema_menu_marks_a_schema_favourite_and_removes_it() {
         let ctx = ctx_without_animation();
-        let schemas = [item("audit"), item("dbo")];
+        let schemas = one_table_each(&["audit", "dbo"]);
         let favorite_entry = format!("{} {FAVORITE_SCHEMA}", icons::STAR);
         let mut explorer = Explorer::new();
         let drawn = tree_with_schemas(&ctx, &mut explorer, &BTreeMap::new(), &schemas);
@@ -2938,7 +3171,7 @@ mod tests {
     #[test]
     fn the_schema_menu_marks_a_schema_hidden_and_back() {
         let ctx = ctx_without_animation();
-        let schemas = [item("audit"), item("dbo")];
+        let schemas = one_table_each(&["audit", "dbo"]);
         let mut explorer = Explorer::new();
         let drawn = tree_with_schemas(&ctx, &mut explorer, &BTreeMap::new(), &schemas);
 
@@ -3048,7 +3281,13 @@ mod tests {
         )]);
         let stars = BTreeMap::from([("Sales".to_owned(), vec![table_ref("audit", "Ledger")])]);
         let mut explorer = Explorer::new();
-        let drawn = tree_at_starred(&ctx, &mut explorer, &stars, &marks, &[item("audit")]);
+        let drawn = tree_at_starred(
+            &ctx,
+            &mut explorer,
+            &stars,
+            &marks,
+            &one_table_each(&["audit"]),
+        );
 
         assert!(
             drawn
@@ -3080,7 +3319,12 @@ mod tests {
             BTreeMap::from([("audit".to_owned(), SchemaMark::Hidden)]),
         )]);
         let mut explorer = Explorer::new();
-        tree_with_schemas(&ctx, &mut explorer, &marks, &[item("audit"), item("dbo")]);
+        tree_with_schemas(
+            &ctx,
+            &mut explorer,
+            &marks,
+            &one_table_each(&["audit", "dbo"]),
+        );
 
         explorer.filter = "audit".to_owned();
         let drawn = frame_marked(
@@ -3098,6 +3342,13 @@ mod tests {
             drawn.texts()
         );
 
+        let rows = row_rects(&drawn, "audit (1)");
+        assert!(
+            rows.is_empty(),
+            "a hidden schema stays in its branch while that branch is closed: {:?}",
+            drawn.texts()
+        );
+
         let hidden = drawn.center(&branch(HIDDEN_SCHEMAS, 1));
         let drawn = frame_marked(
             &mut explorer,
@@ -3107,10 +3358,15 @@ mod tests {
             &marks,
             click_at(hidden),
         );
-        let rows = row_rects(&drawn, "audit");
-        assert_eq!(rows.len(), 2, "the box and one row: {:?}", drawn.texts());
+        let rows = row_rects(&drawn, "audit (1)");
+        assert_eq!(
+            rows.len(),
+            1,
+            "opened, its one hit is drawn beside its count: {:?}",
+            drawn.texts()
+        );
         assert!(
-            rows[1].top() > drawn.rect(&branch(HIDDEN_SCHEMAS, 1)).top(),
+            rows[0].top() > drawn.rect(&branch(HIDDEN_SCHEMAS, 1)).top(),
             "and the row comes back under its own branch: {:?}",
             drawn.texts()
         );

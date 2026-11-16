@@ -24,7 +24,7 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use osprey::ai::runner::AiHandle;
 use osprey::conn::config::ConnConfig;
-use osprey::db::catalog::{Item, Node, ObjectKind};
+use osprey::db::catalog::{DbObject, Item, Node, ObjectKind};
 use osprey::db::protocol::{Command, Event};
 use osprey::db::worker::WorkerHandle;
 use osprey::es::worker::EsHandle;
@@ -477,7 +477,7 @@ fn explorer(tables: usize, frames: usize) -> Result<Vec<Duration>, Box<dyn Error
                 actions: Vec::new(),
             },
         );
-    let table_items = names("table", tables);
+    let table_items = objects("table", tables);
     settle(&mut harness, &table_items)?;
     for header in [DATABASE, SCHEMA, BRANCH] {
         click(&mut harness, header)?;
@@ -954,10 +954,11 @@ fn click(harness: &mut Harness<'_, ExplorerState>, wanted: &str) -> Result<(), B
     Ok(())
 }
 
-/// Draws frames and answers what the tree asks for until a frame asks for nothing.
+/// Draws frames and answers what the tree asks for until a frame asks for nothing. A database
+/// answers with `tables` as its whole contents; a node the tree no longer asks fails the scenario.
 fn settle(
     harness: &mut Harness<'_, ExplorerState>,
-    table_items: &[Item],
+    tables: &[DbObject],
 ) -> Result<(), Box<dyn Error>> {
     for _ in 0..10 {
         harness.step();
@@ -967,19 +968,23 @@ fn settle(
             let ExplorerAction::Send(Command::Explore { request_id, node }) = action else {
                 continue;
             };
-            let items = match &node {
-                Node::Databases => items_named(&[DATABASE]),
-                Node::Schemas { .. } => items_named(&[SCHEMA]),
-                Node::Objects {
-                    kind: ObjectKind::Table,
-                    ..
-                } => table_items.to_vec(),
-                Node::Objects { .. } | Node::Columns { .. } => Vec::new(),
-            };
-            let event = Event::Explored {
-                request_id,
-                node,
-                items,
+            let event = match &node {
+                Node::Databases => Event::Explored {
+                    request_id,
+                    node,
+                    items: items_named(&[DATABASE]),
+                },
+                Node::Contents { database } => Event::Contents {
+                    request_id,
+                    database: database.clone(),
+                    objects: tables.to_vec(),
+                },
+                Node::Columns { .. } => Event::Explored {
+                    request_id,
+                    node,
+                    items: Vec::new(),
+                },
+                other => return Err(format!("the tree asks {other:?}").into()),
             };
             answered |= harness.state_mut().explorer.apply(&event);
         }
@@ -1025,6 +1030,18 @@ fn names(stem: &str, count: usize) -> Vec<Item> {
         .map(|index| Item {
             name: name(stem, index),
             detail: "string".to_owned(),
+        })
+        .collect()
+}
+
+/// `count` tables of one schema named by `name(stem, index)`.
+fn objects(stem: &str, count: usize) -> Vec<DbObject> {
+    (0..count)
+        .map(|index| DbObject {
+            schema: SCHEMA.to_owned(),
+            name: name(stem, index),
+            kind: ObjectKind::Table,
+            rows: Some(index as u64),
         })
         .collect()
 }
