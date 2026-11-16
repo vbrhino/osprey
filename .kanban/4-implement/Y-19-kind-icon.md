@@ -44,3 +44,4 @@ As a user with SQL Server, Redis and Elasticsearch profiles side by side, I want
 - 2026-11-16 `1-requirement` — owner request 2026-11-16: kind icons before the profile name; readable colour codes in the SQL tree; hide uninteresting schemas, favourite schemas, non-favourites out of the way.
 - 2026-11-16 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-16 `3-review-plan` — accept: interface fixed in architecture.md, glyph map decided once for Y-19..Y-21.
+- 2026-11-16 14:34 kanban-flow: implement on local
