@@ -31,6 +31,9 @@ const HIDDEN_SCHEMAS: &str = "Hidden";
 /// Air between the parts of a tree label: its star, its kind glyph, its name.
 const MARK_GAP: f32 = 4.0;
 
+/// Context menu entry that opens a fresh query tab on what the row names.
+const NEW_QUERY: &str = "New query";
+
 /// Context menu entry that stars a table.
 const FAVORITE: &str = "Favorite";
 
@@ -70,6 +73,15 @@ pub enum ExplorerAction {
     Send(Command),
     /// Put this SQL in the editor.
     InsertSql(String),
+    /// Open a fresh query tab on this connection, in `database`, prefilled for `table`.
+    NewQuery {
+        /// Database the tab should run in, as the tree names it.
+        database: String,
+        /// Schema the row names, None for a database row.
+        schema: Option<String>,
+        /// Table to prefill the tab for, None for a database or schema row.
+        table: Option<String>,
+    },
     /// Show the rows of a table or view.
     OpenTable {
         /// Database the table lives in, as the tree names it.
@@ -361,7 +373,7 @@ impl Explorer {
     }
 
     /// One database: its starred tables above its schemas, bold when queries run in it, and a
-    /// context menu to switch the connection to it.
+    /// context menu that starts a query in it or switches the connection to it.
     fn show_database(&mut self, ui: &mut egui::Ui, database: &Item, frame: &mut Frame<'_>) {
         let name = database.name.as_str();
         let current = Some(name) == frame.current_db;
@@ -392,6 +404,10 @@ impl Explorer {
             });
 
         response.header_response.context_menu(|ui| {
+            if ui.button(NEW_QUERY).clicked() {
+                frame.actions.push(new_query(name, None, None));
+                ui.close();
+            }
             if ui.button("Use database").clicked() {
                 let use_database = Command::UseDatabase(database.name.clone());
                 frame.actions.push(ExplorerAction::Send(use_database));
@@ -735,8 +751,8 @@ fn show_row(
     response.context_menu(|ui| object_menu(ui, database, schema, name, starred, frame));
 }
 
-/// What a table or view offers in its context menu: its `SELECT TOP (1000)`, its name on the
-/// clipboard, its star, and its source.
+/// What a table or view offers in its context menu: a fresh query tab on it, its `SELECT TOP
+/// (1000)`, its name on the clipboard, its star, and its source.
 fn object_menu(
     ui: &mut egui::Ui,
     database: &str,
@@ -745,6 +761,12 @@ fn object_menu(
     starred: bool,
     frame: &mut Frame<'_>,
 ) {
+    if ui.button(NEW_QUERY).clicked() {
+        frame
+            .actions
+            .push(new_query(database, Some(schema), Some(name)));
+        ui.close();
+    }
     if ui.button("Select top 1000").clicked() {
         let sql = select_top_sql(database, &table_ref(schema, name));
         frame.actions.push(ExplorerAction::InsertSql(sql));
@@ -775,9 +797,9 @@ fn object_menu(
     script_as_menu(ui, database, schema, name, &TABLE_SCRIPTS, frame);
 }
 
-/// What a schema offers in its context menu: a mark that makes it a favourite, and one that hides
-/// it. A schema carries one mark, so each entry replaces whatever mark it has with its own, or
-/// removes it.
+/// What a schema offers in its context menu: a fresh query tab in it, a mark that makes it a
+/// favourite, and one that hides it. A schema carries one mark, so each entry replaces whatever mark
+/// it has with its own, or removes it.
 fn schema_menu(
     ui: &mut egui::Ui,
     database: &str,
@@ -785,6 +807,10 @@ fn schema_menu(
     mark: Option<SchemaMark>,
     frame: &mut Frame<'_>,
 ) {
+    if ui.button(NEW_QUERY).clicked() {
+        frame.actions.push(new_query(database, Some(schema), None));
+        ui.close();
+    }
     // One entry: it asks for `wanted` where the schema does not carry it yet, and for no mark where
     // it already does.
     let mut entry = |entry: Cow<str>, wanted: SchemaMark| {
@@ -838,6 +864,16 @@ fn script_as_menu(
             }
         }
     });
+}
+
+/// What the tree asks for the `New query` entry of a row: the database it belongs to, plus its
+/// schema and table where the row names them.
+fn new_query(database: &str, schema: Option<&str>, table: Option<&str>) -> ExplorerAction {
+    ExplorerAction::NewQuery {
+        database: database.to_owned(),
+        schema: schema.map(str::to_owned),
+        table: table.map(str::to_owned),
+    }
 }
 
 /// What the tree asks for a click on the name of `schema`.`name` in `database`.
@@ -994,6 +1030,15 @@ fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
             }
         }
     })
+}
+
+/// The query a `New query` on `schema`.`name` starts with: its first thousand rows, the source on a
+/// line of its own so the user continues under it.
+pub fn new_query_sql(schema: &str, table: &str) -> String {
+    format!(
+        "SELECT TOP (1000) *\nFROM {};\n",
+        qualified_name(schema, table)
+    )
 }
 
 /// The SQL that reads the first thousand rows of `table` in `database`.
@@ -2252,6 +2297,22 @@ mod tests {
             .collect()
     }
 
+    /// The `NewQuery`s of a frame, by the parts they carry.
+    fn queries_asked(drawn: &Drawn) -> Vec<(&str, Option<&str>, Option<&str>)> {
+        drawn
+            .actions
+            .iter()
+            .filter_map(|action| match action {
+                ExplorerAction::NewQuery {
+                    database,
+                    schema,
+                    table,
+                } => Some((database.as_str(), schema.as_deref(), table.as_deref())),
+                _ => None,
+            })
+            .collect()
+    }
+
     // a schema the user hid has to be out of the way and still reachable: drawn among the others it
     // costs the same hunt as before, and a branch that will not open loses it for good.
     #[test]
@@ -2714,5 +2775,55 @@ mod tests {
             "and the row comes back under its own branch: {:?}",
             drawn.texts()
         );
+    }
+
+    // a query of one's own starts where the user is looking: an entry missing from one kind of row,
+    // or one that names the wrong database or schema, opens a tab that runs somewhere else.
+    #[test]
+    fn new_query_asks_for_the_database_schema_or_table_of_its_row() {
+        let favorites = BTreeMap::new();
+        for (row, next, asked) in [
+            ("Sales", "Use database", ("Sales", None, None)),
+            (
+                "dbo",
+                &format!("{} {FAVORITE_SCHEMA}", icons::STAR)[..],
+                ("Sales", Some("dbo"), None),
+            ),
+            (
+                "Orders",
+                "Select top 1000",
+                ("Sales", Some("dbo"), Some("Orders")),
+            ),
+        ] {
+            let ctx = ctx_without_animation();
+            let mut explorer = Explorer::new();
+            let drawn = tree_at(&ctx, &mut explorer, &favorites, "Tables");
+
+            frame(
+                &mut explorer,
+                &ctx,
+                &favorites,
+                right_click_at(drawn.center(row)),
+            );
+            let drawn = frame(&mut explorer, &ctx, &favorites, Vec::new());
+            assert!(
+                drawn.texts().contains(&NEW_QUERY),
+                "{row} offers {NEW_QUERY}: {:?}",
+                drawn.texts()
+            );
+            assert!(
+                drawn.rect(NEW_QUERY).top() < drawn.rect(next).top(),
+                "{NEW_QUERY} is the first entry of the {row} menu: {:?}",
+                drawn.texts()
+            );
+
+            let drawn = frame(
+                &mut explorer,
+                &ctx,
+                &favorites,
+                click_at(drawn.center(NEW_QUERY)),
+            );
+            assert_eq!(queries_asked(&drawn), [asked], "the {row} row");
+        }
     }
 }
