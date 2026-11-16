@@ -1586,7 +1586,9 @@ mod tests {
     // account; picking Windows has to save it and say what the user field wants.
     #[test]
     fn a_sql_server_form_offers_windows_and_saves_it() {
-        let (mut form, ctx) = open(saved(1, "example"));
+        let mut domain = saved(1, "example");
+        domain.cfg.user = String::new();
+        let (mut form, ctx) = open(domain);
 
         let (_, shapes) = frame(&mut form, &ctx, []);
         assert!(
@@ -1606,10 +1608,12 @@ mod tests {
             drawn.contains(&"Password"),
             "Windows keeps the password field"
         );
+        type_in(&mut form, &ctx, r"DOMAIN\user", r"ACME\ada");
         let Some(FormAction::Save { profile, .. }) = press(&mut form, &ctx, "Save") else {
             panic!("a Windows profile saves");
         };
         assert_eq!(profile.cfg.auth, Auth::Windows);
+        assert_eq!(profile.cfg.user, r"ACME\ada");
     }
 
     // NTLM is a SQL Server login: offered for Redis or Elasticsearch it saves a profile whose

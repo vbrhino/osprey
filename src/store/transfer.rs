@@ -611,6 +611,25 @@ mod tests {
         );
     }
 
+    // A Windows profile whose file spells its authentication as anything else comes back as a SQL
+    // login, which on the other machine locks the domain account.
+    #[test]
+    fn a_windows_profile_keeps_its_authentication_through_a_file() {
+        let source = Store::open_in_memory().expect("store");
+        let mut windows = profile("domain", "example.test", true);
+        windows.cfg.user = r"ACME\ada".into();
+        windows.cfg.auth = Auth::Windows;
+        save(&source, &windows, &[]);
+
+        let target = Store::open_in_memory().expect("store");
+        import(&target, &file_of(&source, None), Choice::KeepBoth);
+
+        let imported = without_ids(&target);
+        assert_eq!(imported.len(), 1);
+        assert_eq!(imported[0].cfg.auth, Auth::Windows);
+        assert_eq!(imported[0].cfg.user, r"ACME\ada");
+    }
+
     // A password in the plain file, or a seal any password opens, hands every server to whoever
     // finds the file.
     #[test]

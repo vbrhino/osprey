@@ -617,4 +617,21 @@ mod tests {
         let profiles = store.profiles().expect("profiles");
         assert_eq!(profiles[0].cfg.auth, Auth::Password);
     }
+
+    // A Windows profile whose column reads back as a password knocks on the domain account with a
+    // SQL login, and a few of those lock the account.
+    #[test]
+    fn a_windows_profile_reads_back_as_windows() {
+        let store = Store::open_in_memory().expect("in memory");
+        let mut windows = profile(None, "", "domain", Environment::Dev);
+        windows.cfg.user = r"ACME\ada".into();
+        windows.cfg.auth = Auth::Windows;
+        let id = store.save_profile(&windows).expect("save");
+
+        let profiles = store.profiles().expect("profiles");
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].id, Some(id));
+        assert_eq!(profiles[0].cfg.auth, Auth::Windows);
+        assert_eq!(profiles[0].cfg.user, r"ACME\ada");
+    }
 }
