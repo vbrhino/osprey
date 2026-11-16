@@ -430,6 +430,7 @@ fn new_link(handle: WorkerHandle, profile: Profile) -> Link {
         session: Session::default(),
         tree: Tree::new(Kind::Mssql),
         favorites: BTreeMap::new(),
+        schema_marks: BTreeMap::new(),
         confirm_writes: BTreeMap::new(),
         catalog: HashMap::new(),
         catalog_pending: None,

@@ -231,6 +231,7 @@ fn show_profile(
         let Link {
             tree,
             favorites,
+            schema_marks,
             confirm_writes,
             ..
         } = link;
@@ -238,6 +239,7 @@ fn show_profile(
         let ctx = TreeCtx {
             current_db: current.as_deref(),
             favorites,
+            schema_marks,
             confirm_writes,
         };
         actions.extend(tree.show(ui, &ctx).into_iter().map(|ask| TreeAction::Tree {
@@ -430,6 +432,7 @@ mod tests {
             session: Session::default(),
             tree: Tree::new(Kind::Mssql),
             favorites: BTreeMap::new(),
+            schema_marks: BTreeMap::new(),
             confirm_writes: BTreeMap::new(),
             catalog: HashMap::new(),
             catalog_pending: None,

@@ -463,9 +463,13 @@ fn explorer(tables: usize, frames: usize) -> Result<Vec<Duration>, Box<dyn Error
         })
         .build_ui_state(
             |ui, state: &mut ExplorerState| {
-                let shown = state
-                    .explorer
-                    .show(ui, None, &BTreeMap::new(), &BTreeMap::new());
+                let shown = state.explorer.show(
+                    ui,
+                    None,
+                    &BTreeMap::new(),
+                    &BTreeMap::new(),
+                    &BTreeMap::new(),
+                );
                 state.actions.extend(shown);
             },
             ExplorerState {

@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use crate::db::catalog::{Item, Node, ObjectKind, quote_ident};
 use crate::db::protocol::{Command, Event};
 use crate::sql::script_as::ScriptAs;
-use crate::store::favorites::TableRef;
+use crate::store::favorites::{SchemaMark, TableRef};
 use crate::ui::icons;
 use crate::ui::theme::{self, Tone};
 use egui::collapsing_header::CollapsingState;
@@ -22,11 +22,26 @@ const KINDS: [(ObjectKind, &str); 4] = [
 /// Header of the branch holding the starred tables of a database.
 const FAVORITES: &str = "Favorites";
 
+/// Header of the branch holding the schemas of a database the user left unmarked.
+const OTHER_SCHEMAS: &str = "Other schemas";
+
+/// Header of the branch holding the hidden schemas of a database.
+const HIDDEN_SCHEMAS: &str = "Hidden";
+
 /// Air between the parts of a tree label: its star, its kind glyph, its name.
 const MARK_GAP: f32 = 4.0;
 
 /// Context menu entry that stars a table.
 const FAVORITE: &str = "Favorite";
+
+/// Context menu entry that marks a schema favourite.
+const FAVORITE_SCHEMA: &str = "Favorite schema";
+
+/// Context menu entry that marks a schema hidden.
+const HIDE_SCHEMA: &str = "Hide schema";
+
+/// Context menu entry that puts a hidden schema back where it was.
+const UNHIDE_SCHEMA: &str = "Unhide schema";
 
 /// Context menu entry that un-stars a table.
 const UNSTAR: &str = "Remove favorite";
@@ -70,6 +85,15 @@ pub enum ExplorerAction {
         database: String,
         /// The table whose star changes.
         table: TableRef,
+    },
+    /// Mark `schema` in `database` favourite or hidden, or remove its mark.
+    SetSchemaMark {
+        /// Database the schema lives in, as the tree names it.
+        database: String,
+        /// The schema whose mark changes.
+        schema: String,
+        /// The mark to put on it; None removes it.
+        mark: Option<SchemaMark>,
     },
     /// Ask for the source of an object, to put in the editor.
     ScriptDefinition {
@@ -128,6 +152,8 @@ struct Frame<'a> {
     current_db: Option<&'a str>,
     /// Starred tables by database, cached by the app.
     favorites: &'a BTreeMap<String, Vec<TableRef>>,
+    /// Marked schemas by database, cached by the app; an unmarked schema is drawn among the rest.
+    schema_marks: &'a BTreeMap<String, BTreeMap<String, SchemaMark>>,
     /// Confirm-before-write by database, cached by the app; an absent database is off.
     confirm_writes: &'a BTreeMap<String, bool>,
     /// What the app should do, filled in while the tree is drawn.
@@ -197,12 +223,14 @@ impl Explorer {
         ui: &mut egui::Ui,
         current_db: Option<&str>,
         favorites: &BTreeMap<String, Vec<TableRef>>,
+        schema_marks: &BTreeMap<String, BTreeMap<String, SchemaMark>>,
         confirm_writes: &BTreeMap<String, bool>,
     ) -> Vec<ExplorerAction> {
         let mut actions = Vec::new();
         let mut frame = Frame {
             current_db,
             favorites,
+            schema_marks,
             confirm_writes,
             actions: &mut actions,
         };
@@ -300,9 +328,7 @@ impl Explorer {
                 }
             }
             Node::Schemas { database } => {
-                for schema in items {
-                    self.show_schema(ui, database, &schema.name, frame);
-                }
+                self.show_schemas(ui, database, items, frame);
             }
             Node::Objects {
                 database,
@@ -343,7 +369,14 @@ impl Explorer {
             "" | "ONLINE" => Cow::Borrowed(name),
             state => Cow::Owned(format!("{name} ({state})")),
         };
-        let label = labelled(ui, icons::DATABASE, Tone::Keyword, &display, false, current);
+        let label = labelled(
+            ui,
+            icons::DATABASE,
+            Tone::Keyword,
+            &display,
+            false,
+            if current { Name::Strong } else { Name::Plain },
+        );
 
         let starred = frame.favorites.get(name);
         let schemas = Node::Schemas {
@@ -397,22 +430,77 @@ impl Explorer {
     }
 
     /// One schema: a branch for every kind of object it holds.
+    /// The schemas of a database, in the order the user works in them: favourites first with their
+    /// star, the unmarked ones plain when there is no favourite and under a collapsed
+    /// `Other schemas (n)` when there is one, and the hidden ones under a collapsed `Hidden (n)`.
+    /// The server lists schemas by name, so every group keeps that order.
+    fn show_schemas(
+        &mut self,
+        ui: &mut egui::Ui,
+        database: &str,
+        items: &[Item],
+        frame: &mut Frame<'_>,
+    ) {
+        let mut favorite: Vec<&str> = Vec::new();
+        let mut other: Vec<&str> = Vec::new();
+        let mut hidden: Vec<&str> = Vec::new();
+        for schema in items {
+            match schema_mark(frame.schema_marks, database, &schema.name) {
+                Some(SchemaMark::Favorite) => favorite.push(&schema.name),
+                Some(SchemaMark::Hidden) => hidden.push(&schema.name),
+                None => other.push(&schema.name),
+            }
+        }
+
+        for schema in &favorite {
+            self.show_schema(ui, database, schema, Some(SchemaMark::Favorite), frame);
+        }
+        if favorite.is_empty() {
+            for schema in &other {
+                self.show_schema(ui, database, schema, None, frame);
+            }
+        } else if !other.is_empty() {
+            egui::CollapsingHeader::new(format!("{OTHER_SCHEMAS} ({})", other.len()))
+                .id_salt(("other", database))
+                .default_open(false)
+                .show(ui, |ui| {
+                    for schema in &other {
+                        self.show_schema(ui, database, schema, None, frame);
+                    }
+                });
+        }
+        if !hidden.is_empty() {
+            egui::CollapsingHeader::new(format!("{HIDDEN_SCHEMAS} ({})", hidden.len()))
+                .id_salt(("hidden", database))
+                .default_open(false)
+                .show(ui, |ui| {
+                    for schema in &hidden {
+                        self.show_schema(ui, database, schema, Some(SchemaMark::Hidden), frame);
+                    }
+                });
+        }
+    }
+
+    /// One schema: a branch for every kind of object it holds, its mark in its label, and a menu
+    /// that marks it favourite or hidden.
     fn show_schema(
         &mut self,
         ui: &mut egui::Ui,
         database: &str,
         schema: &str,
+        mark: Option<SchemaMark>,
         frame: &mut Frame<'_>,
     ) {
+        let hidden = mark == Some(SchemaMark::Hidden);
         let label = labelled(
             ui,
             icons::FOLDER_SIMPLE,
             Tone::Variable,
             schema,
-            false,
-            false,
+            mark == Some(SchemaMark::Favorite),
+            if hidden { Name::Weak } else { Name::Plain },
         );
-        egui::CollapsingHeader::new(label)
+        let response = egui::CollapsingHeader::new(label)
             .id_salt(("schema", database, schema))
             .show(ui, |ui| {
                 for (kind, branch) in KINDS {
@@ -421,14 +509,17 @@ impl Explorer {
                         schema: schema.to_owned(),
                         kind,
                     };
-                    let (glyph, tone) = mark(kind);
-                    let header = labelled(ui, glyph, tone, branch, false, false);
+                    let (glyph, tone) = mark_kind(kind);
+                    let header = labelled(ui, glyph, tone, branch, false, Name::Plain);
                     let response = egui::CollapsingHeader::new(header)
                         .id_salt(("objects", database, schema, kind))
                         .show(ui, |ui| self.show_children(ui, &objects, frame));
                     self.retry_toggled(response.header_response.changed(), &objects, frame);
                 }
             });
+        response
+            .header_response
+            .context_menu(|ui| schema_menu(ui, database, schema, mark, frame));
     }
 
     /// One object: a table or view has an arrow into its columns and a name that opens its rows; a
@@ -474,8 +565,8 @@ impl Explorer {
                 self.retry_toggled(arrow.clicked(), &columns, frame);
             }
             ObjectKind::Procedure | ObjectKind::Function => {
-                let (glyph, tone) = mark(kind);
-                let label = labelled(ui, glyph, tone, name, false, false);
+                let (glyph, tone) = mark_kind(kind);
+                let label = labelled(ui, glyph, tone, name, false, Name::Plain);
                 let response = ui.add(egui::Label::new(label).sense(egui::Sense::click()));
                 response.context_menu(|ui| {
                     if ui.button(SCRIPT_DEFINITION).clicked() {
@@ -685,6 +776,46 @@ fn object_menu(
     script_as_menu(ui, database, schema, name, &TABLE_SCRIPTS, frame);
 }
 
+/// What a schema offers in its context menu: a mark that makes it a favourite, and one that hides
+/// it. A schema carries one mark, so each entry replaces whatever mark it has with its own, or
+/// removes it.
+fn schema_menu(
+    ui: &mut egui::Ui,
+    database: &str,
+    schema: &str,
+    mark: Option<SchemaMark>,
+    frame: &mut Frame<'_>,
+) {
+    let favorite_entry = if mark == Some(SchemaMark::Favorite) {
+        UNSTAR.to_owned()
+    } else {
+        format!("{} {FAVORITE_SCHEMA}", icons::STAR)
+    };
+    if ui.button(favorite_entry).clicked() {
+        let asked = (mark != Some(SchemaMark::Favorite)).then_some(SchemaMark::Favorite);
+        frame.actions.push(ExplorerAction::SetSchemaMark {
+            database: database.to_owned(),
+            schema: schema.to_owned(),
+            mark: asked,
+        });
+        ui.close();
+    }
+    let hide_entry = if mark == Some(SchemaMark::Hidden) {
+        UNHIDE_SCHEMA
+    } else {
+        HIDE_SCHEMA
+    };
+    if ui.button(hide_entry).clicked() {
+        let asked = (mark != Some(SchemaMark::Hidden)).then_some(SchemaMark::Hidden);
+        frame.actions.push(ExplorerAction::SetSchemaMark {
+            database: database.to_owned(),
+            schema: schema.to_owned(),
+            mark: asked,
+        });
+        ui.close();
+    }
+}
+
 /// The `Script as` submenu of `schema`.`name`, one entry per script in `kinds`.
 fn script_as_menu(
     ui: &mut egui::Ui,
@@ -737,7 +868,7 @@ fn script_definition(database: &str, schema: &str, name: &str) -> ExplorerAction
 }
 
 /// The glyph and colour a branch carries, and the objects it holds.
-fn mark(kind: ObjectKind) -> (&'static str, Tone) {
+fn mark_kind(kind: ObjectKind) -> (&'static str, Tone) {
     match kind {
         ObjectKind::Table => (icons::TABLE, Tone::Ident),
         ObjectKind::View => (icons::EYE, Tone::Key),
@@ -748,21 +879,32 @@ fn mark(kind: ObjectKind) -> (&'static str, Tone) {
 
 /// The row label of a table or view: its kind glyph, the star when it is starred, then its name.
 fn object_label(ui: &egui::Ui, kind: ObjectKind, name: &str, starred: bool) -> egui::WidgetText {
-    let (glyph, tone) = mark(kind);
-    labelled(ui, glyph, tone, name, starred, false)
+    let (glyph, tone) = mark_kind(kind);
+    labelled(ui, glyph, tone, name, starred, Name::Plain)
+}
+
+/// How the name of a tree label is drawn.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Name {
+    /// The colour of ordinary text.
+    Plain,
+    /// The colour of the database queries run in.
+    Strong,
+    /// The colour of what the user moved out of the way.
+    Weak,
 }
 
 /// The label of a tree node: the star of a starred table, its kind glyph in the colour of its kind,
 /// then its name, in one job of one font so the row stays one line tall. Only the glyph carries a
-/// colour of its own: the name is in the text colour, or the strong one of the database queries run
-/// in.
+/// colour of its own: the name is in the text colour, strong for the database queries run in, weak
+/// for a schema the user hid.
 fn labelled(
     ui: &egui::Ui,
     glyph: &str,
     tone: Tone,
     name: &str,
     starred: bool,
-    strong: bool,
+    name_in: Name,
 ) -> egui::WidgetText {
     let body = egui::TextStyle::Body.resolve(ui.style());
     let mut job = egui::text::LayoutJob::default();
@@ -786,10 +928,10 @@ fn labelled(
             ..Default::default()
         },
     );
-    let color = if strong {
-        ui.visuals().strong_text_color()
-    } else {
-        ui.visuals().text_color()
+    let color = match name_in {
+        Name::Plain => ui.visuals().text_color(),
+        Name::Strong => ui.visuals().strong_text_color(),
+        Name::Weak => ui.visuals().weak_text_color(),
     };
     job.append(
         name,
@@ -814,6 +956,15 @@ fn table_ref(schema: &str, name: &str) -> TableRef {
         schema: schema.to_owned(),
         name: name.to_owned(),
     }
+}
+
+/// The mark the user put on `schema` in `database`; None leaves it among the ordinary schemas.
+fn schema_mark(
+    marks: &BTreeMap<String, BTreeMap<String, SchemaMark>>,
+    database: &str,
+    schema: &str,
+) -> Option<SchemaMark> {
+    marks.get(database)?.get(schema).copied()
 }
 
 /// Is `schema`.`name` starred in `database`?
@@ -983,6 +1134,25 @@ mod tests {
         favorites: &BTreeMap<String, Vec<TableRef>>,
         events: Vec<egui::Event>,
     ) -> Drawn {
+        frame_marked(
+            explorer,
+            ctx,
+            current_db,
+            favorites,
+            &BTreeMap::new(),
+            events,
+        )
+    }
+
+    /// One frame of the tree with `schema_marks` as the app's cache of what the user marked.
+    fn frame_marked(
+        explorer: &mut Explorer,
+        ctx: &egui::Context,
+        current_db: Option<&str>,
+        favorites: &BTreeMap<String, Vec<TableRef>>,
+        schema_marks: &BTreeMap<String, BTreeMap<String, SchemaMark>>,
+        events: Vec<egui::Event>,
+    ) -> Drawn {
         let mut actions = Vec::new();
         let output = ctx.run_ui(
             egui::RawInput {
@@ -996,7 +1166,7 @@ mod tests {
             },
             |ui| {
                 actions = in_panel_scroll(ui, |ui| {
-                    explorer.show(ui, current_db, favorites, &BTreeMap::new())
+                    explorer.show(ui, current_db, favorites, schema_marks, &BTreeMap::new())
                 })
             },
         );
@@ -1992,6 +2162,386 @@ mod tests {
                 ("Sales".to_owned(), style.visuals.strong_text_color()),
             ],
             "the database queries run in: {:?}",
+            drawn.texts()
+        );
+    }
+
+    /// Answers every catalog query `drawn` asked for: one database `Sales`, `schemas` as its
+    /// schemas, and nothing under any branch of a schema.
+    fn answer_schemas(explorer: &mut Explorer, drawn: &Drawn, schemas: &[Item]) {
+        for action in &drawn.actions {
+            let ExplorerAction::Send(Command::Explore { request_id, node }) = action else {
+                continue;
+            };
+            let items = match node {
+                Node::Databases => vec![item("Sales")],
+                Node::Schemas { .. } => schemas.to_vec(),
+                Node::Objects { .. } | Node::Columns { .. } => Vec::new(),
+            };
+            let answer = Event::Explored {
+                request_id: *request_id,
+                node: node.clone(),
+                items,
+            };
+            explorer.apply(&answer);
+        }
+    }
+
+    /// The database `Sales` opened, with `schemas` as its schemas and `marks` as what the user
+    /// marked of them, and the frame that draws them.
+    fn tree_with_schemas(
+        ctx: &egui::Context,
+        explorer: &mut Explorer,
+        marks: &BTreeMap<String, BTreeMap<String, SchemaMark>>,
+        schemas: &[Item],
+    ) -> Drawn {
+        let mut drawn = frame_marked(explorer, ctx, None, &BTreeMap::new(), marks, Vec::new());
+        answer_schemas(explorer, &drawn, schemas);
+        drawn = frame_marked(explorer, ctx, None, &BTreeMap::new(), marks, Vec::new());
+        let database = drawn.center("Sales");
+        drawn = frame_marked(
+            explorer,
+            ctx,
+            None,
+            &BTreeMap::new(),
+            marks,
+            click_at(database),
+        );
+        answer_schemas(explorer, &drawn, schemas);
+        frame_marked(explorer, ctx, None, &BTreeMap::new(), marks, Vec::new())
+    }
+
+    /// The tree of `Sales` opened down to its `FAVORITES` branch, with `stars` starred and `marks`
+    /// marked, and the frame that draws the starred rows.
+    fn tree_at_starred(
+        ctx: &egui::Context,
+        explorer: &mut Explorer,
+        stars: &BTreeMap<String, Vec<TableRef>>,
+        marks: &BTreeMap<String, BTreeMap<String, SchemaMark>>,
+        schemas: &[Item],
+    ) -> Drawn {
+        let mut drawn = frame_marked(explorer, ctx, None, stars, marks, Vec::new());
+        answer_schemas(explorer, &drawn, schemas);
+        drawn = frame_marked(explorer, ctx, None, stars, marks, Vec::new());
+        let database = drawn.center("Sales");
+        drawn = frame_marked(explorer, ctx, None, stars, marks, click_at(database));
+        answer_schemas(explorer, &drawn, schemas);
+        drawn = frame_marked(explorer, ctx, None, stars, marks, Vec::new());
+        let starred = drawn.center(&format!("{} {FAVORITES}", icons::STAR));
+        frame_marked(explorer, ctx, None, stars, marks, click_at(starred))
+    }
+
+    /// The header of the branch of marked schemas, `n` of them.
+    fn branch(header: &str, n: usize) -> String {
+        format!("{header} ({n})")
+    }
+
+    /// The `SetSchemaMark`s of a frame, by the parts they carry.
+    fn marks_asked(drawn: &Drawn) -> Vec<(&str, &str, Option<SchemaMark>)> {
+        drawn
+            .actions
+            .iter()
+            .filter_map(|action| match action {
+                ExplorerAction::SetSchemaMark {
+                    database,
+                    schema,
+                    mark,
+                } => Some((database.as_str(), schema.as_str(), *mark)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    // a schema the user hid has to be out of the way and still reachable: drawn among the others it
+    // costs the same hunt as before, and a branch that will not open loses it for good.
+    #[test]
+    fn a_hidden_schema_waits_under_a_collapsed_hidden_branch() {
+        let ctx = ctx_without_animation();
+        let marks = BTreeMap::from([(
+            "Sales".to_owned(),
+            BTreeMap::from([("audit".to_owned(), SchemaMark::Hidden)]),
+        )]);
+        let mut explorer = Explorer::new();
+        let drawn = tree_with_schemas(&ctx, &mut explorer, &marks, &[item("audit"), item("dbo")]);
+
+        assert!(
+            drawn.texts().contains(&"dbo"),
+            "the schema nobody hid stays in the list: {:?}",
+            drawn.texts()
+        );
+        assert!(
+            !drawn.texts().contains(&"audit"),
+            "the hidden one is not drawn among them: {:?}",
+            drawn.texts()
+        );
+        assert!(
+            !drawn
+                .texts()
+                .iter()
+                .any(|text| text.starts_with(OTHER_SCHEMAS)),
+            "without a favourite schema the rest stay plain: {:?}",
+            drawn.texts()
+        );
+
+        let hidden = drawn.center(&branch(HIDDEN_SCHEMAS, 1));
+        let drawn = frame_marked(
+            &mut explorer,
+            &ctx,
+            None,
+            &BTreeMap::new(),
+            &marks,
+            click_at(hidden),
+        );
+
+        let style = ctx.style_of(egui::Theme::Dark);
+        assert_eq!(
+            drawn.parts("audit"),
+            [
+                (
+                    icons::FOLDER_SIMPLE.to_owned(),
+                    theme::tone_color(Tone::Variable),
+                ),
+                ("audit".to_owned(), style.visuals.weak_text_color()),
+            ],
+            "opened, its row keeps the glyph and tone of a schema and is drawn weak: {:?}",
+            drawn.texts()
+        );
+    }
+
+    // one starred schema may not cost the others their place in the tree: the rest have to move out
+    // of its way without disappearing, and without a favourite no branch is in their way at all.
+    #[test]
+    fn a_favourite_schema_is_first_with_its_star_and_the_rest_move_under_a_branch() {
+        let ctx = ctx_without_animation();
+        let marks = BTreeMap::from([(
+            "Sales".to_owned(),
+            BTreeMap::from([("sales".to_owned(), SchemaMark::Favorite)]),
+        )]);
+        let mut explorer = Explorer::new();
+        let schemas = [item("dbo"), item("sales"), item("staging")];
+        let drawn = tree_with_schemas(&ctx, &mut explorer, &marks, &schemas);
+
+        let style = ctx.style_of(egui::Theme::Dark);
+        let favorite = format!("{}sales", icons::STAR);
+        assert_eq!(
+            drawn.parts(&favorite),
+            [
+                (icons::STAR.to_owned(), style.visuals.selection.stroke.color),
+                (
+                    icons::FOLDER_SIMPLE.to_owned(),
+                    theme::tone_color(Tone::Variable),
+                ),
+                ("sales".to_owned(), style.visuals.text_color()),
+            ],
+            "the favourite carries its star before its glyph: {:?}",
+            drawn.texts()
+        );
+        assert!(
+            !drawn.texts().contains(&"dbo") && !drawn.texts().contains(&"staging"),
+            "the others wait under a collapsed branch: {:?}",
+            drawn.texts()
+        );
+
+        let other = drawn.center(&branch(OTHER_SCHEMAS, 2));
+        assert!(
+            other.y > drawn.center(&favorite).y,
+            "the favourite comes first: {:?}",
+            drawn.texts()
+        );
+        let drawn = frame_marked(
+            &mut explorer,
+            &ctx,
+            None,
+            &BTreeMap::new(),
+            &marks,
+            click_at(other),
+        );
+        assert!(
+            drawn.texts().contains(&"dbo") && drawn.texts().contains(&"staging"),
+            "opening the branch shows every one of them: {:?}",
+            drawn.texts()
+        );
+    }
+
+    // the mark is set from the schema's own menu: an entry that asks for the wrong mark, or a menu
+    // that never opens on a schema row, leaves a hidden schema hidden for good.
+    #[test]
+    fn the_schema_menu_marks_a_schema_hidden_and_back() {
+        let ctx = ctx_without_animation();
+        let schemas = [item("audit"), item("dbo")];
+        let mut explorer = Explorer::new();
+        let drawn = tree_with_schemas(&ctx, &mut explorer, &BTreeMap::new(), &schemas);
+
+        frame_marked(
+            &mut explorer,
+            &ctx,
+            None,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            right_click_at(drawn.center("audit")),
+        );
+        let drawn = frame_marked(
+            &mut explorer,
+            &ctx,
+            None,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            Vec::new(),
+        );
+        for entry in [&format!("{} {FAVORITE_SCHEMA}", icons::STAR), HIDE_SCHEMA] {
+            assert!(
+                drawn.texts().contains(&entry),
+                "{entry}: {:?}",
+                drawn.texts()
+            );
+        }
+
+        let hide = drawn.center(HIDE_SCHEMA);
+        let drawn = frame_marked(
+            &mut explorer,
+            &ctx,
+            None,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            click_at(hide),
+        );
+        assert_eq!(
+            marks_asked(&drawn),
+            [("Sales", "audit", Some(SchemaMark::Hidden))],
+            "Hide schema asks for the hidden mark"
+        );
+
+        // A context of its own: the menu the first half opened is still on the screen of the old one.
+        let ctx = ctx_without_animation();
+        let marks = BTreeMap::from([(
+            "Sales".to_owned(),
+            BTreeMap::from([("audit".to_owned(), SchemaMark::Hidden)]),
+        )]);
+        let mut explorer = Explorer::new();
+        let drawn = tree_with_schemas(&ctx, &mut explorer, &marks, &schemas);
+        let hidden = drawn.center(&branch(HIDDEN_SCHEMAS, 1));
+        let drawn = frame_marked(
+            &mut explorer,
+            &ctx,
+            None,
+            &BTreeMap::new(),
+            &marks,
+            click_at(hidden),
+        );
+
+        frame_marked(
+            &mut explorer,
+            &ctx,
+            None,
+            &BTreeMap::new(),
+            &marks,
+            right_click_at(drawn.center("audit")),
+        );
+        let drawn = frame_marked(
+            &mut explorer,
+            &ctx,
+            None,
+            &BTreeMap::new(),
+            &marks,
+            Vec::new(),
+        );
+        assert!(
+            !drawn.texts().iter().any(|text| *text == HIDE_SCHEMA),
+            "a hidden schema is not hidden a second time: {:?}",
+            drawn.texts()
+        );
+
+        let unhide = drawn.center(UNHIDE_SCHEMA);
+        let drawn = frame_marked(
+            &mut explorer,
+            &ctx,
+            None,
+            &BTreeMap::new(),
+            &marks,
+            click_at(unhide),
+        );
+        assert_eq!(
+            marks_asked(&drawn),
+            [("Sales", "audit", None)],
+            "Unhide schema asks to remove the mark"
+        );
+    }
+
+    // hiding a schema moves its own row, not the tables starred in it: a Favorites branch drawn from
+    // the visible schemas drops the tables the user starred.
+    #[test]
+    fn a_starred_table_of_a_hidden_schema_still_shows_under_favorites() {
+        let ctx = ctx_without_animation();
+        let marks = BTreeMap::from([(
+            "Sales".to_owned(),
+            BTreeMap::from([("audit".to_owned(), SchemaMark::Hidden)]),
+        )]);
+        let stars = BTreeMap::from([("Sales".to_owned(), vec![table_ref("audit", "Ledger")])]);
+        let mut explorer = Explorer::new();
+        let drawn = tree_at_starred(&ctx, &mut explorer, &stars, &marks, &[item("audit")]);
+
+        assert!(
+            drawn
+                .texts()
+                .contains(&format!("{}Ledger", icons::STAR).as_str()),
+            "the starred table of a hidden schema stays under {FAVORITES}: {:?}",
+            drawn.texts()
+        );
+    }
+
+    /// The rows this frame painted named `wanted`, in the order it painted them: the filter box
+    /// paints the text typed into it, which is no row.
+    fn row_rects(drawn: &Drawn, wanted: &str) -> Vec<egui::Rect> {
+        drawn
+            .painted
+            .iter()
+            .filter(|painted| painted.name == wanted)
+            .map(|painted| painted.rect)
+            .collect()
+    }
+
+    // the filter box narrows what is drawn, not where a schema sits: a hidden schema that matches
+    // the filter while its branch is closed would surface among the visible ones.
+    #[test]
+    fn the_filter_box_leaves_a_schema_in_its_branch() {
+        let ctx = ctx_without_animation();
+        let marks = BTreeMap::from([(
+            "Sales".to_owned(),
+            BTreeMap::from([("audit".to_owned(), SchemaMark::Hidden)]),
+        )]);
+        let mut explorer = Explorer::new();
+        tree_with_schemas(&ctx, &mut explorer, &marks, &[item("audit"), item("dbo")]);
+
+        explorer.filter = "audit".to_owned();
+        let drawn = frame_marked(
+            &mut explorer,
+            &ctx,
+            None,
+            &BTreeMap::new(),
+            &marks,
+            Vec::new(),
+        );
+        assert_eq!(
+            row_rects(&drawn, "audit").len(),
+            1,
+            "only the filter box itself says audit: {:?}",
+            drawn.texts()
+        );
+
+        let hidden = drawn.center(&branch(HIDDEN_SCHEMAS, 1));
+        let drawn = frame_marked(
+            &mut explorer,
+            &ctx,
+            None,
+            &BTreeMap::new(),
+            &marks,
+            click_at(hidden),
+        );
+        let rows = row_rects(&drawn, "audit");
+        assert_eq!(rows.len(), 2, "the box and one row: {:?}", drawn.texts());
+        assert!(
+            rows[1].top() > drawn.rect(&branch(HIDDEN_SCHEMAS, 1)).top(),
+            "and the row comes back under its own branch: {:?}",
             drawn.texts()
         );
     }

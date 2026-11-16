@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use crate::db::protocol::Event;
 use crate::engine::{Kind, TreeKind};
-use crate::store::favorites::TableRef;
+use crate::store::favorites::{SchemaMark, TableRef};
 use crate::ui::explorer::{Explorer, ExplorerAction};
 use crate::ui::index_tree::{IndexTree, IndexTreeAction};
 use crate::ui::key_tree::{KeyTree, KeyTreeAction};
@@ -15,6 +15,8 @@ pub struct TreeCtx<'a> {
     pub current_db: Option<&'a str>,
     /// The starred tables per database.
     pub favorites: &'a BTreeMap<String, Vec<TableRef>>,
+    /// The marked schemas per database.
+    pub schema_marks: &'a BTreeMap<String, BTreeMap<String, SchemaMark>>,
     /// Per database, whether writes need a confirmation.
     pub confirm_writes: &'a BTreeMap<String, bool>,
 }
@@ -79,7 +81,13 @@ impl Tree {
     pub fn show(&mut self, ui: &mut egui::Ui, ctx: &TreeCtx) -> Vec<TreeAsk> {
         match self {
             Tree::Objects(tree) => tree
-                .show(ui, ctx.current_db, ctx.favorites, ctx.confirm_writes)
+                .show(
+                    ui,
+                    ctx.current_db,
+                    ctx.favorites,
+                    ctx.schema_marks,
+                    ctx.confirm_writes,
+                )
                 .into_iter()
                 .map(TreeAsk::Objects)
                 .collect(),
