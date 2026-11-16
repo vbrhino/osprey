@@ -10,8 +10,8 @@ use tokio_util::compat::Compat;
 
 pub use crate::engine::event::Item;
 
-/// The kind of object a branch of the object tree lists.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// The kind of object a branch of the object tree lists, in the order the tree lists its branches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ObjectKind {
     /// Tables the user created.
     Table,
@@ -28,6 +28,11 @@ pub enum ObjectKind {
 pub enum Node {
     /// The root: the databases this login can open.
     Databases,
+    /// Every object of one database, in one answer: [`DbObject`], not [`Item`].
+    Contents {
+        /// Database whose objects are listed.
+        database: String,
+    },
     /// The schemas of one database that hold objects.
     Schemas {
         /// Database as the server names it.
@@ -51,6 +56,20 @@ pub enum Node {
         /// Object whose columns are listed.
         object: String,
     },
+}
+
+/// One object of a database as the tree lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DbObject {
+    /// Schema the object belongs to.
+    pub schema: String,
+    /// Name of the object as the server names it.
+    pub name: String,
+    /// Which kind of object this is.
+    pub kind: ObjectKind,
+    /// Rows of a table as the server's partition metadata counts them; `None` for an object that
+    /// holds no rows of its own, and for a count the server withholds.
+    pub rows: Option<u64>,
 }
 
 /// One object of a database with its columns: what completion, quick search and go-to-definition read.
@@ -123,7 +142,9 @@ fn qualified(schema: &str, object: &str) -> String {
     format!("{}.{}", quote_ident(schema), quote_ident(object))
 }
 
-/// The query listing the children of `node`, and its parameters (`@P1`, `@P2`, … in order).
+/// The query listing the children of `node`, and its parameters (`@P1`, `@P2`, … in order). The
+/// children of a [`Node::Contents`] are [`DbObject`]s rather than [`Item`]s, read from the
+/// statement [`contents_query`] builds for it.
 pub fn children_query(node: &Node) -> (String, Vec<String>) {
     match node {
         Node::Databases => (
@@ -134,6 +155,7 @@ pub fn children_query(node: &Node) -> (String, Vec<String>) {
                 .to_owned(),
             Vec::new(),
         ),
+        Node::Contents { database } => (contents_query(database), Vec::new()),
         Node::Schemas { database } => {
             let db = quote_ident(database);
             let codes = type_codes_in(&KINDS);
@@ -185,6 +207,26 @@ pub fn children_query(node: &Node) -> (String, Vec<String>) {
             )
         }
     }
+}
+
+/// The one statement listing every object of `database` the tree shows, with its schema, its
+/// `sys.objects` type code and its row count. The count comes from `sys.partitions` metadata in the
+/// same statement — a `LEFT JOIN`, so an object without partitions of its own (a view, a procedure)
+/// has no count — and never from the partition statistics, which ask for more than the right to see
+/// the object.
+fn contents_query(database: &str) -> String {
+    let db = quote_ident(database);
+    let codes = type_codes_in(&KINDS);
+    format!(
+        "SELECT s.name, o.name, o.type, pc.counted \
+         FROM {db}.sys.objects o \
+         JOIN {db}.sys.schemas s ON s.schema_id = o.schema_id \
+         LEFT JOIN (SELECT object_id, SUM(rows) AS counted \
+                    FROM {db}.sys.partitions WHERE index_id < 2 GROUP BY object_id) pc \
+              ON pc.object_id = o.object_id \
+         WHERE o.type IN ({codes}) \
+         ORDER BY s.name, o.name"
+    )
 }
 
 /// The source of one object: the text the server kept in `sys.sql_modules` of the named database for
@@ -364,6 +406,39 @@ pub async fn children(
         });
     }
     Ok(items)
+}
+
+/// Every object of `database` on `client` with its kind and row count, in the order the server
+/// listed them.
+pub async fn contents(
+    client: &mut Client<Compat<TcpStream>>,
+    database: &str,
+) -> Result<Vec<DbObject>, String> {
+    let rows = first_result(client, &contents_query(database), &[]).await?;
+
+    rows.iter()
+        .map(|row| {
+            let code = required(row, 2)?.trim();
+            Ok(DbObject {
+                schema: required(row, 0)?.to_owned(),
+                name: required(row, 1)?.to_owned(),
+                kind: kind_for_code(code).ok_or_else(|| format!("unknown object type: {code}"))?,
+                rows: row_count(row, 3)?,
+            })
+        })
+        .collect()
+}
+
+/// Column `column` of `row` as a row count: SQL NULL as `None`, a value that is not a whole number
+/// of rows as a message instead of a guessed count.
+fn row_count(row: &Row, column: usize) -> Result<Option<u64>, String> {
+    let counted = row
+        .try_get::<i64, _>(column)
+        .map_err(|error| error.to_string())?;
+    counted
+        .map(u64::try_from)
+        .transpose()
+        .map_err(|error| error.to_string())
 }
 
 /// The source of one object on `client`; `not found` when the server has no such object, `no
@@ -1196,6 +1271,33 @@ mod tests {
         assert!(sql.contains("ORDER BY s.name"));
     }
 
+    // One database expand may cost one statement over metadata views only: a second statement, a
+    // `dm_` view (needs VIEW DATABASE STATE), a COUNT(*) over the user's rows, or an inner join on
+    // the partitions (which leaves a view, and a procedure, out of the list entirely).
+    #[test]
+    fn contents_query_lists_every_object_of_a_database_with_its_row_count_in_one_statement() {
+        let (sql, params) = children_query(&Node::Contents {
+            database: "Sales".to_owned(),
+        });
+
+        assert!(
+            params.is_empty(),
+            "the database is bracketed into the statement, not a parameter"
+        );
+        assert!(!sql.contains(';'), "one statement per database");
+        assert_eq!(sql.matches("[Sales].sys").count(), 3);
+        assert!(sql.contains("JOIN [Sales].sys.schemas s ON s.schema_id = o.schema_id"));
+        assert!(sql.contains(
+            "LEFT JOIN (SELECT object_id, SUM(rows) AS counted FROM [Sales].sys.partitions WHERE index_id < 2 GROUP BY object_id) pc"
+        ));
+        assert!(sql.contains("ON pc.object_id = o.object_id"));
+        assert!(sql.contains("o.type IN ('U', 'V', 'P', 'PC', 'FN', 'IF', 'TF', 'FS', 'FT')"));
+        assert!(sql.contains("ORDER BY s.name, o.name"));
+        assert!(!sql.contains("dm_"));
+        assert!(!sql.contains("COUNT("));
+        assert!(!sql.contains("VIEW DATABASE STATE"));
+    }
+
     // A kind carrying another kind's codes puts procedures under Tables.
     #[test]
     fn each_kind_lists_exactly_its_own_type_codes() {
@@ -1455,6 +1557,13 @@ mod tests {
             database: ODD.to_owned(),
         });
         assert_eq!(sql.matches(db_qualified.as_str()).count(), 2);
+        assert!(!sql.contains(ODD));
+        assert!(params.is_empty());
+
+        let (sql, params) = children_query(&Node::Contents {
+            database: ODD.to_owned(),
+        });
+        assert_eq!(sql.matches(db_qualified.as_str()).count(), 3);
         assert!(!sql.contains(ODD));
         assert!(params.is_empty());
 

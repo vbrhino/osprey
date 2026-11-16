@@ -14,7 +14,7 @@ use tokio::time::timeout;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 
 use crate::conn::config::{ConnConfig, DbKey};
-use crate::db::catalog::{self, quote_ident};
+use crate::db::catalog::{self, quote_ident, Node};
 use crate::db::health;
 use crate::db::protocol::{Batcher, Command, Event};
 use crate::engine::Uplink;
@@ -525,22 +525,47 @@ async fn handle(
                 message: "not connected".to_owned(),
             }),
             Some(connection) => {
-                let listed = read(connection, uplink.cancel, async |client| {
-                    catalog::children(client, &node).await
-                })
-                .await;
-                forget_failed_reader(connection, &listed);
-                let answer = match listed {
-                    Ok(items) => Event::Explored {
-                        request_id,
-                        node,
-                        items,
-                    },
-                    Err(message) => Event::ExploreFailed {
-                        request_id,
-                        node,
-                        message: checked(slot, message, uplink.cancel).await,
-                    },
+                let answer = match node {
+                    // One database, one list of its objects: the same request id answers it, and the
+                    // same failure reports it.
+                    Node::Contents { database } => {
+                        let listed = read(connection, uplink.cancel, async |client| {
+                            catalog::contents(client, &database).await
+                        })
+                        .await;
+                        forget_failed_reader(connection, &listed);
+                        match listed {
+                            Ok(objects) => Event::Contents {
+                                request_id,
+                                database,
+                                objects,
+                            },
+                            Err(message) => Event::ExploreFailed {
+                                request_id,
+                                node: Node::Contents { database },
+                                message: checked(slot, message, uplink.cancel).await,
+                            },
+                        }
+                    }
+                    node => {
+                        let listed = read(connection, uplink.cancel, async |client| {
+                            catalog::children(client, &node).await
+                        })
+                        .await;
+                        forget_failed_reader(connection, &listed);
+                        match listed {
+                            Ok(items) => Event::Explored {
+                                request_id,
+                                node,
+                                items,
+                            },
+                            Err(message) => Event::ExploreFailed {
+                                request_id,
+                                node,
+                                message: checked(slot, message, uplink.cancel).await,
+                            },
+                        }
+                    }
                 };
                 uplink.send(answer)
             }

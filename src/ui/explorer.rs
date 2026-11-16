@@ -2,8 +2,9 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
 
-use crate::db::catalog::{Item, Node, ObjectKind, quote_ident};
+use crate::db::catalog::{DbObject, Item, Node, ObjectKind, quote_ident};
 use crate::db::protocol::{Command, Event};
 use crate::sql::script_as::ScriptAs;
 use crate::store::favorites::{SchemaMark, TableRef};
@@ -18,6 +19,12 @@ const KINDS: [(ObjectKind, &str); 4] = [
     (ObjectKind::Procedure, "Procedures"),
     (ObjectKind::Function, "Functions"),
 ];
+
+/// How many kinds the tree lists: the width of the per-kind ranges of a schema.
+const KIND_COUNT: usize = KINDS.len();
+
+/// Shown where an answer is on its way.
+const LOADING: &str = "loading…";
 
 /// Header of the branch holding the starred tables of a database.
 const FAVORITES: &str = "Favorites";
@@ -143,11 +150,103 @@ enum Loaded {
     Loading(u64),
     /// Its children, as the server listed them.
     Ready(Vec<Item>),
-    /// Listing them failed, and the node is open showing that; toggling its header asks again.
+    /// Every object of one database, from the one query that lists them, with what the tree derives
+    /// from it.
+    Contents(Box<Contents>),
+    /// Listing them failed, and the node is open showing that; toggling its header or clicking the
+    /// message asks again.
     Failed(String),
 }
 
-/// The object tree, every node's children loaded on first expand and kept until [`Explorer::reset`].
+/// Everything one database's contents answer gives the tree: its objects, the schemas and kinds
+/// derived from them, and the objects the filter keeps. All of it is computed once, when the answer
+/// arrives or the filter changes, never per frame.
+#[derive(Debug, PartialEq)]
+struct Contents {
+    /// Every object of the database, sorted by schema, then kind, then name.
+    objects: Vec<DbObject>,
+    /// Its schemas, in that order, with where their objects sit in `objects`.
+    schemas: Vec<Schema>,
+    /// The filter text `hits` was made for; empty keeps every object and caches no index.
+    filter: String,
+    /// The indices in `objects` that `filter` keeps, in ascending order.
+    hits: Vec<u32>,
+}
+
+/// One schema of a database, as the contents list holds it.
+#[derive(Debug, PartialEq)]
+struct Schema {
+    /// Schema as the server names it.
+    name: String,
+    /// Where its objects sit in the contents list.
+    range: Range<u32>,
+    /// Where the objects of each kind sit in the contents list, at the position of [`kind_index`].
+    kinds: [Range<u32>; KIND_COUNT],
+    /// How many of its objects the filter keeps.
+    hits: u32,
+}
+
+impl Contents {
+    /// The list of one contents answer as the tree keeps it: sorted by schema, kind and name, with
+    /// its schemas and their kinds derived in that same pass.
+    fn new(mut objects: Vec<DbObject>) -> Self {
+        objects.sort_by(|one, other| {
+            (&one.schema, one.kind, &one.name).cmp(&(&other.schema, other.kind, &other.name))
+        });
+
+        let mut schemas: Vec<Schema> = Vec::new();
+        for (index, object) in objects.iter().enumerate() {
+            let index = index as u32;
+            if schemas.last().is_none_or(|last| last.name != object.schema) {
+                schemas.push(Schema {
+                    name: object.schema.clone(),
+                    range: index..index,
+                    kinds: std::array::from_fn(|_| index..index),
+                    hits: 0,
+                });
+            }
+            if let Some(schema) = schemas.last_mut() {
+                let kind = kind_index(object.kind);
+                if schema.kinds[kind].is_empty() {
+                    schema.kinds[kind].start = index;
+                }
+                schema.kinds[kind].end = index + 1;
+                schema.range.end = index + 1;
+            }
+        }
+
+        Self {
+            objects,
+            schemas,
+            filter: String::new(),
+            hits: Vec::new(),
+        }
+    }
+
+    /// Caches the indices of the objects `filter` keeps, and the hits per schema, only when the
+    /// filter text changed: a frame that only scrolls or clicks reuses what is there.
+    fn keep(&mut self, filter: &str) {
+        if self.filter == filter {
+            return;
+        }
+        self.filter = filter.to_owned();
+        self.hits.clear();
+        if !filter.is_empty() {
+            for (index, object) in self.objects.iter().enumerate() {
+                if kept(object, filter) {
+                    self.hits.push(index as u32);
+                }
+            }
+        }
+        for at in 0..self.schemas.len() {
+            let window = hit_window(&self.hits, &self.schemas[at].range);
+            self.schemas[at].hits = window.len() as u32;
+        }
+    }
+}
+
+/// The object tree: the objects of a database from one query per database, its columns and the
+/// rest loaded on first expand, all kept until [`Explorer::reset`].
 pub struct Explorer {
     loaded: HashMap<Node, Loaded>,
     /// The tables and views whose columns are open. Only their arrow opens and closes them, so the
@@ -186,7 +285,8 @@ impl Explorer {
     /// The `Explore` for `node` when it is neither loaded nor on its way; a node that failed is
     /// asked for again, which is how collapsing and expanding it retries.
     pub fn request(&mut self, node: Node) -> Option<Command> {
-        if let Some(Loaded::Loading(_) | Loaded::Ready(_)) = self.loaded.get(&node) {
+        if let Some(Loaded::Loading(_) | Loaded::Ready(_) | Loaded::Contents(_)) = self.loaded.get(&node)
+        {
             return None;
         }
         let request_id = self.next_id;
@@ -210,8 +310,8 @@ impl Explorer {
         self.open.clear();
     }
 
-    /// Stores the answer of an `Explored` or `ExploreFailed` this explorer awaits; false, and
-    /// nothing stored, when its request id is not the one pending for that node.
+    /// Stores the answer of an `Explored`, a `Contents` or an `ExploreFailed` this explorer awaits;
+    /// false, and nothing stored, when its request id is not the one pending for that node.
     pub fn apply(&mut self, ev: &Event) -> bool {
         match ev {
             Event::Explored {
@@ -219,6 +319,18 @@ impl Explorer {
                 node,
                 items,
             } => self.store(*request_id, node, || Loaded::Ready(items.clone())),
+            Event::Contents {
+                request_id,
+                database,
+                objects,
+            } => {
+                let node = Node::Contents {
+                    database: database.clone(),
+                };
+                self.store(*request_id, &node, || {
+                    Loaded::Contents(Box::new(Contents::new(objects.clone())))
+                })
+            }
             Event::ExploreFailed {
                 request_id,
                 node,
@@ -279,48 +391,54 @@ impl Explorer {
         self.request(node.clone())
     }
 
-    /// The root of the tree: the databases of the connected server, open from the first frame.
+    /// The root of the tree: the databases of the connected server, the first level under the
+    /// profile, open from the first frame.
     fn show_root(&mut self, ui: &mut egui::Ui, frame: &mut Frame<'_>) {
-        let response = egui::CollapsingHeader::new("Databases")
-            .id_salt(Node::Databases)
-            .default_open(true)
-            .show(ui, |ui| self.show_children(ui, &Node::Databases, frame));
-        self.retry_toggled(response.header_response.changed(), &Node::Databases, frame);
+        self.show_children(ui, &Node::Databases, frame);
     }
 
     /// Asks for `node` when this frame opened it, then draws its children.
     ///
     /// A node that failed is not asked from here: that would query again every frame its header
-    /// stays open. [`Explorer::retry_toggled`] handles the retry, on the toggle.
+    /// stays open. [`Explorer::retry_toggled`] handles the retry on the toggle, and clicking the
+    /// message handles it for a node without a header of its own, such as the databases.
     ///
-    /// The items leave their entry while they are drawn, so a row can open a node of its own; the
-    /// entry itself stays in the map, and the items are put back before this returns.
+    /// The entry leaves the map while its children are drawn, so a row can open a node of its own;
+    /// it goes back before this returns.
     fn show_children(&mut self, ui: &mut egui::Ui, node: &Node, frame: &mut Frame<'_>) {
         if !self.loaded.contains_key(node)
             && let Some(command) = self.request(node.clone())
         {
             frame.actions.push(ExplorerAction::Send(command));
         }
+        if let Some(Loaded::Contents(contents)) = self.loaded.get_mut(node) {
+            contents.keep(&self.filter);
+        }
 
-        let ready = match self.loaded.get_mut(node) {
-            Some(Loaded::Ready(items)) => Some(std::mem::take(items)),
+        let entry = self.loaded.remove(node);
+        let mut clicked = false;
+        match &entry {
             Some(Loaded::Loading(_)) => {
-                ui.weak("loading…");
-                None
+                ui.weak(LOADING);
             }
             Some(Loaded::Failed(message)) => {
                 let color = ui.visuals().error_fg_color;
-                ui.colored_label(color, message);
-                None
+                clicked = ui
+                    .add(
+                        egui::Label::new(egui::WidgetText::from(message).color(color))
+                            .sense(egui::Sense::click()),
+                    )
+                    .clicked();
             }
-            None => None,
-        };
-
-        if let Some(items) = ready {
-            self.show_children_rows(ui, node, &items, frame);
-            if let Some(Loaded::Ready(kept)) = self.loaded.get_mut(node) {
-                *kept = items;
-            }
+            Some(Loaded::Ready(items)) => self.show_children_rows(ui, node, items, frame),
+            Some(Loaded::Contents(contents)) => self.show_contents(ui, node, contents, frame),
+            None => {}
+        }
+        if let Some(entry) = entry {
+            self.loaded.insert(node.clone(), entry);
+        }
+        if clicked && let Some(command) = self.retry(node) {
+            frame.actions.push(ExplorerAction::Send(command));
         }
     }
 
@@ -339,25 +457,6 @@ impl Explorer {
                     self.show_database(ui, database, frame);
                 }
             }
-            Node::Schemas { database } => {
-                self.show_schemas(ui, database, items, frame);
-            }
-            Node::Objects {
-                database,
-                schema,
-                kind,
-            } => {
-                let (rows, kept) = self.picked(items, |item| item.name.as_str());
-                let spans = self.spans(node, items, &kept, rows);
-                let row_height = match kind {
-                    ObjectKind::Table | ObjectKind::View => branch_row_height(ui),
-                    ObjectKind::Procedure | ObjectKind::Function => tree_row_height(ui),
-                };
-                show_rows(ui, row_height, rows, spans.as_deref(), |ui, row| {
-                    let object = row_at(items, &kept, row);
-                    self.show_object(ui, database, schema, *kind, &object.name, frame);
-                });
-            }
             Node::Columns { .. } => {
                 show_rows(ui, branch_row_height(ui), items.len(), None, |ui, row| {
                     let column = &items[row];
@@ -369,7 +468,25 @@ impl Explorer {
                     });
                 });
             }
+            // The tree no longer asks these: the schemas, the kinds and the objects of a database
+            // come from its one contents answer, drawn by [`Explorer::show_contents`].
+            Node::Schemas { .. } | Node::Objects { .. } | Node::Contents { .. } => {}
         }
+    }
+
+    /// The one list of a database: its schemas, and under each the kinds it holds, filled from that
+    /// list without asking the server again.
+    fn show_contents(
+        &mut self,
+        ui: &mut egui::Ui,
+        node: &Node,
+        contents: &Contents,
+        frame: &mut Frame<'_>,
+    ) {
+        let Node::Contents { database } = node else {
+            return;
+        };
+        self.show_schemas(ui, database, contents, frame);
     }
 
     /// One database: its starred tables above its schemas, bold when queries run in it, and a
@@ -391,16 +508,16 @@ impl Explorer {
         );
 
         let starred = frame.favorites.get(name);
-        let schemas = Node::Schemas {
+        let contents = Node::Contents {
             database: database.name.clone(),
         };
         let response = egui::CollapsingHeader::new(label)
-            .id_salt(("schemas", name))
+            .id_salt(("contents", name))
             .show(ui, |ui| {
                 if let Some(starred) = starred {
                     self.show_starred(ui, name, starred, frame);
                 }
-                self.show_children(ui, &schemas, frame);
+                self.show_children(ui, &contents, frame);
             });
 
         response.header_response.context_menu(|ui| {
@@ -423,7 +540,7 @@ impl Explorer {
                 ui.close();
             }
         });
-        self.retry_toggled(response.header_response.changed(), &schemas, frame);
+        self.retry_toggled(response.header_response.changed(), &contents, frame);
     }
 
     /// The starred tables of a database, above its schemas.
@@ -440,7 +557,15 @@ impl Explorer {
                 let (rows, kept) = self.picked(starred, |table| table.name.as_str());
                 show_rows(ui, tree_row_height(ui), rows, None, |ui, row| {
                     let table = row_at(starred, &kept, row);
-                    show_row(ui, database, &table.schema, &table.name, true, frame);
+                    show_row(
+                        ui,
+                        database,
+                        &table.schema,
+                        &table.name,
+                        true,
+                        &self.filter,
+                        frame,
+                    );
                 });
             });
     }
@@ -448,31 +573,36 @@ impl Explorer {
     /// The schemas of a database, in the order the user works in them: favourites first with their
     /// star, the unmarked ones plain when there is no favourite and under a collapsed
     /// `Other schemas (n)` when there is one, and the hidden ones under a collapsed `Hidden (n)`.
-    /// The server lists schemas by name, so every group keeps that order.
+    /// The contents list is sorted by schema name, so every group keeps that order. While the
+    /// filter is on, a schema without a hit is not drawn at all.
     fn show_schemas(
         &mut self,
         ui: &mut egui::Ui,
         database: &str,
-        items: &[Item],
+        contents: &Contents,
         frame: &mut Frame<'_>,
     ) {
-        let mut favorite: Vec<&str> = Vec::new();
-        let mut other: Vec<&str> = Vec::new();
-        let mut hidden: Vec<&str> = Vec::new();
-        for schema in items {
+        let filtering = !self.filter.is_empty();
+        let mut favorite: Vec<&Schema> = Vec::new();
+        let mut other: Vec<&Schema> = Vec::new();
+        let mut hidden: Vec<&Schema> = Vec::new();
+        for schema in &contents.schemas {
+            if filtering && schema.hits == 0 {
+                continue;
+            }
             match schema_mark(frame.schema_marks, database, &schema.name) {
-                Some(SchemaMark::Favorite) => favorite.push(&schema.name),
-                Some(SchemaMark::Hidden) => hidden.push(&schema.name),
-                None => other.push(&schema.name),
+                Some(SchemaMark::Favorite) => favorite.push(schema),
+                Some(SchemaMark::Hidden) => hidden.push(schema),
+                None => other.push(schema),
             }
         }
 
         for schema in &favorite {
-            self.show_schema(ui, database, schema, Some(SchemaMark::Favorite), frame);
+            self.show_schema(ui, database, schema, Some(SchemaMark::Favorite), contents, frame);
         }
         if favorite.is_empty() {
             for schema in &other {
-                self.show_schema(ui, database, schema, None, frame);
+                self.show_schema(ui, database, schema, None, contents, frame);
             }
         } else if !other.is_empty() {
             egui::CollapsingHeader::new(format!("{OTHER_SCHEMAS} ({})", other.len()))
@@ -480,7 +610,7 @@ impl Explorer {
                 .default_open(false)
                 .show(ui, |ui| {
                     for schema in &other {
-                        self.show_schema(ui, database, schema, None, frame);
+                        self.show_schema(ui, database, schema, None, contents, frame);
                     }
                 });
         }
@@ -490,64 +620,154 @@ impl Explorer {
                 .default_open(false)
                 .show(ui, |ui| {
                     for schema in &hidden {
-                        self.show_schema(ui, database, schema, Some(SchemaMark::Hidden), frame);
+                        self.show_schema(
+                            ui,
+                            database,
+                            schema,
+                            Some(SchemaMark::Hidden),
+                            contents,
+                            frame,
+                        );
                     }
                 });
         }
     }
 
     /// One schema: a branch for every kind of object it holds, its mark in its label, and a menu
-    /// that marks it favourite or hidden.
+    /// that marks it favourite or hidden. While the filter is on it is drawn open, with the number
+    /// of objects the filter keeps beside its name, and without touching the open state the user
+    /// left it in: clearing the filter brings the tree back as it was.
     fn show_schema(
         &mut self,
         ui: &mut egui::Ui,
         database: &str,
-        schema: &str,
+        schema: &Schema,
         mark: Option<SchemaMark>,
+        contents: &Contents,
         frame: &mut Frame<'_>,
     ) {
         let hidden = mark == Some(SchemaMark::Hidden);
+        let name = if self.filter.is_empty() {
+            Cow::Borrowed(schema.name.as_str())
+        } else {
+            Cow::Owned(format!("{} ({})", schema.name, schema.hits))
+        };
         let label = labelled(
             ui,
             icons::FOLDER_SIMPLE,
             Tone::Variable,
-            schema,
+            &name,
             mark == Some(SchemaMark::Favorite),
             if hidden { Name::Weak } else { Name::Plain },
         );
+        let id = ui.make_persistent_id(("schema", database, schema.name.as_str()));
+
+        if !self.filter.is_empty() {
+            let response = ui.add(egui::Label::new(label).sense(egui::Sense::click()));
+            response.context_menu(|ui| schema_menu(ui, database, &schema.name, mark, frame));
+            ui.indent(id, |ui| self.show_kinds(ui, database, schema, contents, frame));
+            return;
+        }
+
         let response = egui::CollapsingHeader::new(label)
-            .id_salt(("schema", database, schema))
-            .show(ui, |ui| {
-                for (kind, branch) in KINDS {
-                    let objects = Node::Objects {
-                        database: database.to_owned(),
-                        schema: schema.to_owned(),
-                        kind,
-                    };
-                    let (glyph, tone) = mark_kind(kind);
-                    let header = labelled(ui, glyph, tone, branch, false, Name::Plain);
-                    let response = egui::CollapsingHeader::new(header)
-                        .id_salt(("objects", database, schema, kind))
-                        .show(ui, |ui| self.show_children(ui, &objects, frame));
-                    self.retry_toggled(response.header_response.changed(), &objects, frame);
-                }
-            });
+            .id_salt(id)
+            .show(ui, |ui| self.show_kinds(ui, database, schema, contents, frame));
         response
             .header_response
-            .context_menu(|ui| schema_menu(ui, database, schema, mark, frame));
+            .context_menu(|ui| schema_menu(ui, database, &schema.name, mark, frame));
     }
 
-    /// One object: a table or view has an arrow into its columns and a name that opens its rows; a
-    /// procedure or function is a leaf.
+    /// The kinds of one schema, filled from the database's one list: a branch for every kind it
+    /// holds, and no query for any of them. While the filter is on, the kinds without a hit are
+    /// left out and the rest are drawn open.
+    fn show_kinds(
+        &mut self,
+        ui: &mut egui::Ui,
+        database: &str,
+        schema: &Schema,
+        contents: &Contents,
+        frame: &mut Frame<'_>,
+    ) {
+        let filtering = !self.filter.is_empty();
+        for (at, (kind, branch)) in KINDS.into_iter().enumerate() {
+            let range = &schema.kinds[at];
+            let window = filtering
+                .then(|| hit_window(&contents.hits, range))
+                .unwrap_or(0..0);
+            if range.is_empty() || (filtering && window.is_empty()) {
+                continue;
+            }
+
+            let (glyph, tone) = mark_kind(kind);
+            let header = labelled(ui, glyph, tone, branch, false, Name::Plain);
+            if filtering {
+                let id = ui.make_persistent_id(("objects", database, schema.name.as_str(), kind));
+                ui.label(header);
+                ui.indent(id, |ui| {
+                    self.show_objects(ui, database, schema, kind, contents, window, range, true, frame)
+                });
+            } else {
+                egui::CollapsingHeader::new(header)
+                    .id_salt(("objects", database, schema.name.as_str(), kind))
+                    .show(ui, |ui| {
+                        self.show_objects(
+                            ui, database, schema, kind, contents, window, range, false, frame,
+                        )
+                    });
+            }
+        }
+    }
+
+    /// The objects of one kind of one schema: `range` of the contents list, or the hits the filter
+    /// keeps in it, laid out a viewport at a time.
+    #[allow(clippy::too_many_arguments)]
+    fn show_objects(
+        &mut self,
+        ui: &mut egui::Ui,
+        database: &str,
+        schema: &Schema,
+        kind: ObjectKind,
+        contents: &Contents,
+        window: Range<usize>,
+        range: &Range<u32>,
+        filtering: bool,
+        frame: &mut Frame<'_>,
+    ) {
+        let rows = if filtering {
+            window.len()
+        } else {
+            range.len() as usize
+        };
+        let index_of = |row: usize| -> usize {
+            if filtering {
+                window.start + row
+            } else {
+                range.start as usize + row
+            }
+        };
+        let spans = self.spans(database, &schema.name, contents, index_of, rows);
+        let row_height = match kind {
+            ObjectKind::Table | ObjectKind::View => branch_row_height(ui),
+            ObjectKind::Procedure | ObjectKind::Function => tree_row_height(ui),
+        };
+        show_rows(ui, row_height, rows, spans.as_deref(), |ui, row| {
+            let object = &contents.objects[index_of(row)];
+            self.show_object(ui, database, &schema.name, object, frame);
+        });
+    }
+
+    /// One object: a table or view has an arrow into its columns and a name that opens its rows, and
+    /// carries its row count at the right of the row; a procedure or function is a leaf.
     fn show_object(
         &mut self,
         ui: &mut egui::Ui,
         database: &str,
         schema: &str,
-        kind: ObjectKind,
-        name: &str,
+        object: &DbObject,
         frame: &mut Frame<'_>,
     ) {
+        let kind = object.kind;
+        let name = object.name.as_str();
         match kind {
             ObjectKind::Table | ObjectKind::View => {
                 let starred = is_favorite(frame.favorites, database, schema, name);
@@ -556,10 +776,14 @@ impl Explorer {
                 let (arrow, header, body) =
                     CollapsingState::load_with_default_open(ui.ctx(), id, false)
                         .show_header(ui, |ui| {
-                            ui.add(
-                                egui::Label::new(object_label(ui, kind, name, starred))
+                            let label = ui.add(
+                                egui::Label::new(object_label(ui, kind, name, starred, &self.filter))
                                     .sense(egui::Sense::click()),
-                            )
+                            );
+                            if let Some(rows) = object.rows {
+                                show_row_count(ui, rows);
+                            }
+                            label
                         })
                         .body(|ui| {
                             self.show_children(ui, &columns, frame);
@@ -610,33 +834,29 @@ impl Explorer {
         }
     }
 
-    /// How many lines each row of the objects branch `objects` takes: one, plus the columns of a
-    /// table whose columns are open. While no table anywhere is open — every frame of a tree that is
-    /// only being scrolled through — this costs no pass over its rows and no allocation.
+    /// How many lines each drawn row of a kind branch takes: one, plus the columns of a table whose
+    /// columns are open. `index_of` says which object of the contents list a drawn row shows. While
+    /// no table anywhere is open — every frame of a tree that is only being scrolled through — this
+    /// costs no pass over its rows and no allocation.
     fn spans(
         &self,
-        objects: &Node,
-        items: &[Item],
-        kept: &Option<Vec<usize>>,
+        database: &str,
+        schema: &str,
+        contents: &Contents,
+        index_of: impl Fn(usize) -> usize,
         rows: usize,
     ) -> Option<Vec<usize>> {
-        let Node::Objects {
-            database, schema, ..
-        } = objects
-        else {
-            return None;
-        };
         if self.open.is_empty() {
             return None;
         }
         let open = |name: &str| self.open.contains(&columns_node(database, schema, name));
-        if !(0..rows).any(|row| open(row_at(items, kept, row).name.as_str())) {
+        if !(0..rows).any(|row| open(contents.objects[index_of(row)].name.as_str())) {
             return None;
         }
         Some(
             (0..rows)
                 .map(|row| {
-                    let name = row_at(items, kept, row).name.as_str();
+                    let name = contents.objects[index_of(row)].name.as_str();
                     if !open(name) {
                         return 1;
                     }
@@ -739,10 +959,11 @@ fn show_row(
     schema: &str,
     name: &str,
     starred: bool,
+    filter: &str,
     frame: &mut Frame<'_>,
 ) {
     let response = ui.add(
-        egui::Label::new(object_label(ui, ObjectKind::Table, name, starred))
+        egui::Label::new(object_label(ui, ObjectKind::Table, name, starred, filter))
             .sense(egui::Sense::click()),
     );
     if response.clicked() {
@@ -913,10 +1134,97 @@ fn mark_kind(kind: ObjectKind) -> (&'static str, Tone) {
     }
 }
 
-/// The row label of a table or view: its kind glyph, the star when it is starred, then its name.
-fn object_label(ui: &egui::Ui, kind: ObjectKind, name: &str, starred: bool) -> egui::WidgetText {
+/// The row label of an object: its marks, then its name with the part the filter matches carried on
+/// a background.
+fn object_label(
+    ui: &egui::Ui,
+    kind: ObjectKind,
+    name: &str,
+    starred: bool,
+    filter: &str,
+) -> egui::WidgetText {
     let (glyph, tone) = mark_kind(kind);
-    labelled(ui, glyph, tone, name, starred, Name::Plain)
+    let mut job = mark_job(ui, glyph, tone, starred);
+    append_name(
+        ui,
+        &mut job,
+        name,
+        ui.visuals().text_color(),
+        find_ignore_case(name, filter),
+    );
+    job.into()
+}
+
+/// How many rows of a table the tree shows: `0`–`999` as they are, and bigger counts as `48.2k`,
+/// `1.3M`, `2.1B` — the count is a metadata figure, so it is allowed to be rounded.
+fn row_count_text(rows: u64) -> String {
+    const UNITS: [(u64, char); 3] = [(1_000_000_000, 'B'), (1_000_000, 'M'), (1_000, 'k')];
+
+    for &(scale, unit) in &UNITS {
+        if rows >= scale {
+            let tenths = (rows % scale) * 10 / scale;
+            return format!("{}.{tenths}{unit}", rows / scale);
+        }
+    }
+    rows.to_string()
+}
+
+/// The row count of a table, drawn weak at the right edge of the row, so the counts of the rows
+/// above and below it line up.
+fn show_row_count(ui: &mut egui::Ui, rows: u64) {
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.weak(row_count_text(rows));
+    });
+}
+
+/// The position of `kind` among the kinds the tree lists, which is the width of a schema's per-kind
+/// ranges; a kind the tree does not list here does not compile.
+fn kind_index(kind: ObjectKind) -> usize {
+    match kind {
+        ObjectKind::Table => 0,
+        ObjectKind::View => 1,
+        ObjectKind::Procedure => 2,
+        ObjectKind::Function => 3,
+    }
+}
+
+/// Does `filter` keep this object: does it occur in its name, or in `schema`.`name`? Without a dot
+/// the second is the two halves of the first; only a filter with a dot can straddle the dot, and
+/// only then is the joined name built.
+fn kept(object: &DbObject, filter: &str) -> bool {
+    find_ignore_case(&object.name, filter).is_some()
+        || find_ignore_case(&object.schema, filter).is_some()
+        || (filter.contains('.')
+            && find_ignore_case(&format!("{}.{}", object.schema, object.name), filter).is_some())
+}
+
+/// The window of `hits` that falls in `range`; the hits are in list order, so this is a search.
+fn hit_window(hits: &[u32], range: &Range<u32>) -> Range<usize> {
+    let from = hits.partition_point(|hit| *hit < range.start);
+    let to = hits.partition_point(|hit| *hit < range.end);
+    from..to
+}
+
+/// Where `needle` occurs in `haystack` ignoring case, as byte offsets; `None` where it does not, or
+/// where the needle is empty.
+fn find_ignore_case(haystack: &str, needle: &str) -> Option<Range<usize>> {
+    if needle.is_empty() {
+        return None;
+    }
+    haystack.char_indices().find_map(|(start, _)| {
+        let mut wanted = needle.chars();
+        let mut end = start;
+        for (offset, letter) in haystack[start..].char_indices() {
+            match wanted.next() {
+                Some(need) if letter.to_lowercase().eq(need.to_lowercase()) => {
+                    end = start + offset + letter.len_utf8();
+                }
+                Some(_) => return None,
+                None => break,
+            }
+        }
+        (wanted.next().is_none()).then_some(start..end)
+    })
 }
 
 /// How the name of a tree label is drawn.
@@ -942,6 +1250,23 @@ fn labelled(
     starred: bool,
     name_in: Name,
 ) -> egui::WidgetText {
+    let color = match name_in {
+        Name::Plain => ui.visuals().text_color(),
+        Name::Strong => ui.visuals().strong_text_color(),
+        Name::Weak => ui.visuals().weak_text_color(),
+    };
+    let mut job = mark_job(ui, glyph, tone, starred);
+    append_name(ui, &mut job, name, color, None);
+    job.into()
+}
+
+/// The star of a starred row and the glyph of its kind, in the colour of that kind.
+fn mark_job(
+    ui: &egui::Ui,
+    glyph: &str,
+    tone: Tone,
+    starred: bool,
+) -> egui::text::LayoutJob {
     let body = egui::TextStyle::Body.resolve(ui.style());
     let mut job = egui::text::LayoutJob::default();
     if starred {
@@ -959,26 +1284,40 @@ fn labelled(
         glyph,
         MARK_GAP,
         egui::TextFormat {
-            font_id: body.clone(),
+            font_id: body,
             color: theme::tone_color(tone),
             ..Default::default()
         },
     );
-    let color = match name_in {
-        Name::Plain => ui.visuals().text_color(),
-        Name::Strong => ui.visuals().strong_text_color(),
-        Name::Weak => ui.visuals().weak_text_color(),
+    job
+}
+
+/// `name` after the marks of a label, in `color`, with the part of it in `match_in` drawn on the
+/// background that marks a filter hit.
+fn append_name(
+    ui: &egui::Ui,
+    job: &mut egui::text::LayoutJob,
+    name: &str,
+    color: egui::Color32,
+    match_in: Option<Range<usize>>,
+) {
+    let body = egui::TextStyle::Body.resolve(ui.style());
+    let format = |background| egui::TextFormat {
+        font_id: body.clone(),
+        color,
+        background,
+        ..Default::default()
     };
-    job.append(
-        name,
-        MARK_GAP,
-        egui::TextFormat {
-            font_id: body,
-            color,
-            ..Default::default()
-        },
-    );
-    job.into()
+    let Range { start, end } = match_in.unwrap_or(0..0);
+    if start == end {
+        job.append(name, MARK_GAP, format(egui::Color32::PLACEHOLDER));
+        return;
+    }
+    job.append(&name[..start], MARK_GAP, format(egui::Color32::PLACEHOLDER));
+    job.append(&name[start..end], 0.0, format(theme::bracket_fill()));
+    if end < name.len() {
+        job.append(&name[end..], 0.0, format(egui::Color32::PLACEHOLDER));
+    }
 }
 
 /// `schema`.`name` as the tree names it, every part bracketed.
