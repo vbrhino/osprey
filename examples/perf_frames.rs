@@ -469,6 +469,8 @@ fn explorer(tables: usize, frames: usize) -> Result<Vec<Duration>, Box<dyn Error
                 let mut tree = TreeCtx {
                     current_db: None,
                     favorites: &BTreeMap::new(),
+                    recents: &BTreeMap::new(),
+                    now_ms: 0,
                     schema_marks: &BTreeMap::new(),
                     confirm_writes: &BTreeMap::new(),
                     view: TreeView::Grouped,

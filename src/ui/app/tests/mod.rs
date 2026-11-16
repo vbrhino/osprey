@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use super::ai::{AI_THREAD_STOPPED, LOCAL_ONLY, PROVIDER_GONE};
 use super::connection::{PASSWORD_NOT_TOUCHED, THREAD_STOPPED};
-use super::panels::HISTORY_LIMIT;
+use super::panels::{HISTORY_LIMIT, RECENT_LIMIT};
 use super::view::{
     AI_TAB, CANCEL, CANCELLING, CONNECTIONS_PANEL, CONNECTIONS_WIDTH, HIDE_CONNECTIONS, HIDE_SIDE,
     HISTORY_TAB, OVERRIDE, PLAN_TAB, READ_ONLY, SETTINGS, SHOW_CONNECTIONS, SHOW_SIDE, SIDE_PANEL,
@@ -430,6 +430,7 @@ fn new_link(handle: WorkerHandle, profile: Profile) -> Link {
         session: Session::default(),
         tree: Tree::new(Kind::Mssql),
         favorites: BTreeMap::new(),
+        recents: BTreeMap::new(),
         schema_marks: BTreeMap::new(),
         confirm_writes: BTreeMap::new(),
         catalog: HashMap::new(),
@@ -990,6 +991,7 @@ mod passwords;
 mod paused;
 mod plan;
 mod profile_tls;
+mod recents;
 mod redis;
 mod refresh;
 mod run;

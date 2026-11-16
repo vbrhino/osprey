@@ -8,7 +8,9 @@ use crate::db::catalog::{DbObject, Item, Node, ObjectKind, quote_ident};
 use crate::db::protocol::{Command, Event};
 use crate::sql::script_as::ScriptAs;
 use crate::store::favorites::{SchemaMark, TableRef};
+use crate::store::recents::RecentObject;
 use crate::store::settings::TreeView;
+use crate::ui::history::DAY_MS;
 use crate::ui::icons;
 use crate::ui::theme::{self, Tone};
 use crate::ui::tree::TreeCtx;
@@ -39,6 +41,9 @@ const LOADING: &str = "loading…";
 
 /// Header of the branch holding the starred tables of a database.
 const FAVORITES: &str = "Favorites";
+
+/// Header of the branch holding the tables and views the user opened last in a database.
+const RECENT: &str = "Recent";
 
 /// Header of the branch holding the schemas of a database the user left unmarked.
 const OTHER_SCHEMAS: &str = "Other schemas";
@@ -431,6 +436,10 @@ struct Frame<'a> {
     current_db: Option<&'a str>,
     /// Starred tables by database, cached by the app.
     favorites: &'a BTreeMap<String, Vec<TableRef>>,
+    /// Tables and views opened last by database, newest first, cached by the app.
+    recents: &'a BTreeMap<String, Vec<RecentObject>>,
+    /// The moment this frame is drawn, in unix milliseconds: what a recent row counts its age from.
+    now_ms: i64,
     /// Marked schemas by database, cached by the app; an unmarked schema is drawn among the rest.
     schema_marks: &'a BTreeMap<String, BTreeMap<String, SchemaMark>>,
     /// Confirm-before-write by database, cached by the app; an absent database is off.
@@ -542,6 +551,8 @@ impl Explorer {
         let mut frame = Frame {
             current_db: ctx.current_db,
             favorites: ctx.favorites,
+            recents: ctx.recents,
+            now_ms: ctx.now_ms,
             schema_marks: ctx.schema_marks,
             confirm_writes: ctx.confirm_writes,
             view: ctx.view,
@@ -670,9 +681,9 @@ impl Explorer {
         }
     }
 
-    /// One database: in the grouped view its kind chips above everything else, its starred tables
-    /// above its schemas, bold when queries run in it, and a context menu that starts a query in it,
-    /// switches the connection to it or picks the view.
+    /// One database: in the grouped view its kind chips above everything else, the tables it opened
+    /// last and its starred tables above its schemas, bold when queries run in it, and a context menu
+    /// that starts a query in it, switches the connection to it or picks the view.
     fn show_database(&mut self, ui: &mut egui::Ui, database: &Item, frame: &mut Frame<'_>) {
         let name = database.name.as_str();
         let current = Some(name) == frame.current_db;
@@ -690,6 +701,7 @@ impl Explorer {
         );
 
         let starred = frame.favorites.get(name);
+        let recent = frame.recents.get(name);
         let contents = Node::Contents {
             database: database.name.clone(),
         };
@@ -699,6 +711,9 @@ impl Explorer {
                 if frame.view == TreeView::Grouped {
                     let counts = self.kind_counts(name);
                     kind_chips(ui, counts, frame);
+                }
+                if let Some(recent) = recent {
+                    self.show_recent(ui, name, recent, frame);
                 }
                 if let Some(starred) = starred {
                     self.show_starred(ui, name, starred, frame);
@@ -758,6 +773,26 @@ impl Explorer {
                         &self.filter,
                         frame,
                     );
+                });
+            });
+    }
+
+    /// The tables and views of a database the user opened last, above its starred tables: newest
+    /// first, each with how long ago it was opened at the right of its row.
+    fn show_recent(
+        &self,
+        ui: &mut egui::Ui,
+        database: &str,
+        recent: &[RecentObject],
+        frame: &mut Frame<'_>,
+    ) {
+        egui::CollapsingHeader::new(format!("{} {RECENT}", icons::CLOCK_COUNTER_CLOCKWISE))
+            .id_salt(("recent", database))
+            .show(ui, |ui| {
+                let (rows, kept) = self.picked(recent, |object| object.name.as_str());
+                show_rows(ui, tree_row_height(ui), rows, None, |ui, row| {
+                    let object = row_at(recent, &kept, row);
+                    show_recent_row(ui, database, object, &self.filter, frame);
                 });
             });
     }
@@ -1287,6 +1322,54 @@ fn show_row(
         frame.actions.push(open_table(database, schema, name));
     }
     response.context_menu(|ui| object_menu(ui, database, schema, name, starred, frame));
+}
+
+/// One of the tables opened last: its name, which opens its rows like the same table in the schema
+/// list, and how long ago it was opened at the right of the row.
+fn show_recent_row(
+    ui: &mut egui::Ui,
+    database: &str,
+    object: &RecentObject,
+    filter: &str,
+    frame: &mut Frame<'_>,
+) {
+    let starred = is_favorite(frame.favorites, database, &object.schema, &object.name);
+    let label = object_label(ui, ObjectKind::Table, &object.name, starred, filter);
+    let response = ui
+        .horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.weak(age_text(frame.now_ms, object.last_used));
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(
+                        egui::Label::new(label)
+                            .truncate()
+                            .sense(egui::Sense::click()),
+                    )
+                })
+                .inner
+            })
+            .inner
+        })
+        .inner;
+    if response.clicked() {
+        frame
+            .actions
+            .push(open_table(database, &object.schema, &object.name));
+    }
+    response.context_menu(|ui| {
+        object_menu(ui, database, &object.schema, &object.name, starred, frame);
+    });
+}
+
+/// How long ago an object was opened: `today`, `yesterday`, or `N d` for anything older; a store
+/// clock ahead of this one reads as `today`.
+fn age_text(now_ms: i64, then_ms: i64) -> Cow<'static, str> {
+    let days = now_ms.saturating_sub(then_ms).max(0) / DAY_MS;
+    match days {
+        0 => Cow::Borrowed("today"),
+        1 => Cow::Borrowed("yesterday"),
+        days => Cow::Owned(format!("{days} d")),
+    }
 }
 
 /// What a table or view offers in its context menu: a fresh query tab on it, its `SELECT TOP
@@ -2028,6 +2111,8 @@ mod tests {
                 let mut tree = TreeCtx {
                     current_db,
                     favorites,
+                    recents: &BTreeMap::new(),
+                    now_ms: 0,
                     schema_marks,
                     confirm_writes: &BTreeMap::new(),
                     view: look.view,

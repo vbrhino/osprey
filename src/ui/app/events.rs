@@ -251,6 +251,7 @@ impl App {
                     self.set_history(loaded);
                 }
                 self.reload_favorites(profile_id, &key.server_name);
+                self.reload_recents(profile_id, &key.server_name);
                 self.request_catalog(profile_id, key);
             }
             Event::UseFailed {

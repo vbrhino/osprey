@@ -27,7 +27,8 @@ const HOVER_WIDTH: f32 = 400.0;
 // A minute, an hour, a day and a week in milliseconds.
 const MINUTE_MS: i64 = 60_000;
 const HOUR_MS: i64 = 60 * MINUTE_MS;
-const DAY_MS: i64 = 24 * HOUR_MS;
+/// A day in milliseconds: what the age of a row counts in.
+pub(crate) const DAY_MS: i64 = 24 * HOUR_MS;
 const WEEK_MS: i64 = 7 * DAY_MS;
 
 /// What the app should do because of what the user did in the panel.

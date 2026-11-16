@@ -5,19 +5,22 @@ use std::collections::BTreeMap;
 use crate::db::protocol::Event;
 use crate::engine::{Kind, TreeKind};
 use crate::store::favorites::{SchemaMark, TableRef};
+use crate::store::recents::RecentObject;
 use crate::store::settings::TreeView;
 use crate::ui::explorer::{Explorer, ExplorerAction, KindChips};
 use crate::ui::index_tree::{IndexTree, IndexTreeAction};
 use crate::ui::key_tree::{KeyTree, KeyTreeAction};
 
-/// What the app decides about every object tree it draws: which of the two views it draws, and
-/// which kinds the grouped view's chip row lights. The chip state is one for the app and lives as
-/// long as it runs.
+/// What the app decides about every object tree it draws: which of the two views it draws, which
+/// kinds the grouped view's chip row lights, and the moment the frame is drawn, which is what a
+/// recent row counts its age from.
 pub struct TreeLook<'a> {
     /// Which view every object tree draws.
     pub view: TreeView,
     /// Which kinds the grouped view's chip row lights.
     pub kinds: &'a mut KindChips,
+    /// The moment the frame is drawn, in unix milliseconds.
+    pub now_ms: i64,
 }
 
 /// What a frame of a tree reads from the app.
@@ -26,6 +29,10 @@ pub struct TreeCtx<'a> {
     pub current_db: Option<&'a str>,
     /// The starred tables per database.
     pub favorites: &'a BTreeMap<String, Vec<TableRef>>,
+    /// The tables and views opened last per database, newest first.
+    pub recents: &'a BTreeMap<String, Vec<RecentObject>>,
+    /// The moment the frame is drawn, in unix milliseconds: what the age of a recent row counts from.
+    pub now_ms: i64,
     /// The marked schemas per database.
     pub schema_marks: &'a BTreeMap<String, BTreeMap<String, SchemaMark>>,
     /// Per database, whether writes need a confirmation.
