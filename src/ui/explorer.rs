@@ -1,5 +1,6 @@
 //! The object tree: databases, schemas, objects and columns, loaded on first expand.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::db::catalog::{Item, Node, ObjectKind, quote_ident};
@@ -339,8 +340,8 @@ impl Explorer {
         let name = database.name.as_str();
         let current = Some(name) == frame.current_db;
         let display = match database.detail.as_str() {
-            "" | "ONLINE" => std::borrow::Cow::Borrowed(name),
-            state => std::borrow::Cow::Owned(format!("{name} ({state})")),
+            "" | "ONLINE" => Cow::Borrowed(name),
+            state => Cow::Owned(format!("{name} ({state})")),
         };
         let label = labelled(ui, icons::DATABASE, Tone::Keyword, &display, false, current);
 
@@ -752,8 +753,9 @@ fn object_label(ui: &egui::Ui, kind: ObjectKind, name: &str, starred: bool) -> e
 }
 
 /// The label of a tree node: the star of a starred table, its kind glyph in the colour of its kind,
-/// then its name, in one job of one font so the row stays one line tall. Only the glyph is
-/// coloured; a name is strong only where the tree draws it strong.
+/// then its name, in one job of one font so the row stays one line tall. Only the glyph carries a
+/// colour of its own: the name is in the text colour, or the strong one of the database queries run
+/// in.
 fn labelled(
     ui: &egui::Ui,
     glyph: &str,
