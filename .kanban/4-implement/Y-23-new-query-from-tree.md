@@ -43,3 +43,4 @@ As a user browsing a SQL Server, I want "New query" on the context menu of a dat
 - 2026-11-16 `1-requirement` — owner 2026-11-16: "ik wil ten alle tijden een 'eigen query' kunnen uitvoeren -> right click op een schema of tabel moet een query window openen, specifiek voor die connectie/schema/tabel."
 - 2026-11-16 `2-plan` — brief written by the overseer (plan = brief). Database context is per connection (one connection per profile), so the tab switches the connection with `UseDatabase`, as the existing `Use database` menu does.
 - 2026-11-16 `3-review-plan` — accept.
+- 2026-11-16 15:48 kanban-flow: implement on local
