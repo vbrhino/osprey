@@ -398,7 +398,9 @@ impl TopicTree {
         let mut parts: Vec<String> = Vec::new();
         match self.nodes.get(key) {
             Some(Loaded::Ready(TopicAnswer::Topic(held))) => {
-                if held.partitions > 0 {
+                if held.partitions == 1 {
+                    parts.push("1 part".to_owned());
+                } else if held.partitions > 1 {
                     parts.push(format!("{} parts", held.partitions));
                 }
                 if !held.subscriptions.is_empty() {
@@ -1068,6 +1070,24 @@ mod tests {
             drawn.texts().contains(&last.as_str()),
             "{:?}",
             drawn.texts()
+        );
+
+        frame(&mut tree, &ctx, wheel(egui::vec2(0.0, 1_000_000.0)));
+        for _ in 0..8 {
+            drawn = frame(&mut tree, &ctx, Vec::new());
+        }
+        frame(&mut tree, &ctx, click_at(drawn.center(FILTER)));
+        frame(&mut tree, &ctx, typed("1999"));
+        let filtered = frame(&mut tree, &ctx, Vec::new());
+        assert!(
+            filtered.texts().contains(&last.as_str()),
+            "the filter keeps the topic that matches: {:?}",
+            filtered.texts()
+        );
+        assert!(
+            filtered.texts().len() < 10,
+            "the filter narrows two thousand topics to the matching ones: {:?}",
+            filtered.texts()
         );
     }
 
