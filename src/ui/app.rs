@@ -156,6 +156,8 @@ pub struct App {
     history_error: Option<String>,
     /// Why the starred tables could not be read or changed.
     favorites_error: Option<String>,
+    /// Why the tables and views opened last could not be read or changed.
+    recents_error: Option<String>,
     /// The editor bar toggle that adds `"profile": true` to the searches of the next Elasticsearch runs.
     profile_search: bool,
     /// Why the last switch of a connection to another database failed.
@@ -500,6 +502,7 @@ impl App {
             connect_error: HashMap::new(),
             history: HistoryPanel::new(),
             favorites_error: None,
+            recents_error: None,
             profile_search: false,
             use_error: None,
             settings_error: None,
@@ -663,6 +666,9 @@ impl App {
                     return;
                 };
                 let table = TableRef { schema, name };
+                if let Some(profile_id) = self.sync_active_tab() {
+                    self.touch_recent(profile_id, &database, &table.schema, &table.name);
+                }
                 let sql = select_top_sql(&database, &table);
                 self.tabs.active().editor.set_text(sql.clone());
                 self.run(sql);

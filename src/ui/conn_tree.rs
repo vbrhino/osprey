@@ -89,7 +89,7 @@ pub enum TreeAction {
 /// `filter` is the panel's filter box, kept by the app so it survives the frames the panel is
 /// closed; `current_db` names the database queries of a profile run in, drawn bold in its tree;
 /// `failed` says why the connection of a profile could not be opened, shown under its row;
-/// `look` is how the app wants every object tree drawn, view and lit kinds alike.
+/// `look` is how the app wants every object tree drawn: view, lit kinds and the moment of the frame.
 pub fn show_tree(
     ui: &mut egui::Ui,
     profiles: &[Profile],
@@ -337,6 +337,7 @@ fn show_profile(
         let Link {
             tree,
             favorites,
+            recents,
             schema_marks,
             confirm_writes,
             ..
@@ -345,6 +346,8 @@ fn show_profile(
         let mut ctx = TreeCtx {
             current_db: current.as_deref(),
             favorites,
+            recents,
+            now_ms: look.now_ms,
             schema_marks,
             confirm_writes,
             view: look.view,
@@ -535,6 +538,7 @@ mod tests {
             session: Session::default(),
             tree: Tree::new(Kind::Mssql),
             favorites: BTreeMap::new(),
+            recents: BTreeMap::new(),
             schema_marks: BTreeMap::new(),
             confirm_writes: BTreeMap::new(),
             catalog: HashMap::new(),
@@ -760,6 +764,7 @@ mod tests {
                 let mut look = TreeLook {
                     view: TreeView::Grouped,
                     kinds: &mut kinds,
+                    now_ms: 0,
                 };
                 actions = show_tree(
                     ui,

@@ -24,6 +24,9 @@ use super::{byte_at, cached_objects, editor_caret, named};
 /// Queries the history panel asks the store for; the list is scrolled, never searched.
 pub(super) const HISTORY_LIMIT: usize = 500;
 
+/// How many tables and views the `Recent` branch of a database lists.
+pub(super) const RECENT_LIMIT: usize = 10;
+
 /// Takes the key presses out of this frame's input while a modal is open, so the panels behind it
 /// read none; [`release_keys`] hands them back to the modal. A modal is known one frame after it
 /// opens, so the key that opened it is not held.
@@ -107,6 +110,61 @@ impl App {
             _ => {}
         }
     }
+    /// Reads the tables and views opened last on `server_name` back into the cache of `profile_id`,
+    /// the tree of which draws them under its database; a read that fails is only said of the
+    /// connection on screen.
+    pub(super) fn reload_recents(&mut self, profile_id: i64, server_name: &str) {
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        match store.recent_objects(server_name, RECENT_LIMIT) {
+            Ok(recents) => {
+                if let Some(link) = self.link_mut(profile_id) {
+                    link.recents = recents;
+                }
+                if self.is_active(profile_id) {
+                    self.recents_error = None;
+                }
+            }
+            Err(error) if self.is_active(profile_id) => {
+                self.recents_error = Some(format!("recent tables are not shown: {error}"));
+            }
+            Err(_) => {}
+        }
+    }
+    /// Records that the user opened `schema`.`name` in `database` of the connection `profile_id`
+    /// holds, then reads the recent list back so the tree shows it; a store that refuses the write
+    /// is said in the status line and the table the user opened is opened anyway.
+    pub(super) fn touch_recent(
+        &mut self,
+        profile_id: i64,
+        database: &str,
+        schema: &str,
+        name: &str,
+    ) {
+        let Some(server_name) = self
+            .link(profile_id)
+            .and_then(|link| link.session.context.as_ref())
+            .map(|context| context.server_name.clone())
+        else {
+            return;
+        };
+        let key = DbKey {
+            server_name: server_name.clone(),
+            database: database.to_owned(),
+        };
+        match self
+            .store
+            .as_ref()
+            .map(|store| store.touch_object(&key, schema, name))
+        {
+            Some(Ok(())) => self.reload_recents(profile_id, &server_name),
+            Some(Err(error)) if self.is_active(profile_id) => {
+                self.recents_error = Some(format!("recent tables are not saved: {error}"));
+            }
+            Some(Err(_)) | None => {}
+        }
+    }
     /// Carries out what the object tree of `profile_id` asked for: its catalog queries, its SELECTs,
     /// and its stars. They go to that connection, whichever tab is on screen, and the SQL it offers
     /// is typed into a tab that runs there.
@@ -169,6 +227,7 @@ impl App {
     /// hangs under, and the query that tab generates goes through the same gate as SQL the user
     /// typed. Clicking the table again focuses the tab it already has, filters and all.
     fn open_table_tab(&mut self, profile_id: i64, database: &str, schema: &str, name: &str) {
+        self.touch_recent(profile_id, database, schema, name);
         self.tabs
             .open_table(profile_id, TableQuery::new(database, schema, name));
         self.run_table_query();
@@ -192,7 +251,10 @@ impl App {
             self.send_to(profile_id, Command::UseDatabase(database.to_owned()));
         }
         let (title, text) = match (schema, table) {
-            (Some(schema), Some(table)) => (table.to_owned(), new_query_sql(schema, table)),
+            (Some(schema), Some(table)) => {
+                self.touch_recent(profile_id, database, schema, table);
+                (table.to_owned(), new_query_sql(schema, table))
+            }
             (Some(schema), None) => (format!("{database}.{schema}"), String::new()),
             (None, _) => (database.to_owned(), String::new()),
         };

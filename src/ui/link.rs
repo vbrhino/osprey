@@ -19,6 +19,7 @@ use crate::kv::worker::KvHandle;
 use crate::sql::lex::{TokenKind, tokenize};
 use crate::store::favorites::{SchemaMark, TableRef};
 use crate::store::profiles::Profile;
+use crate::store::recents::RecentObject;
 use crate::ui::session::Session;
 use crate::ui::tree::Tree;
 
@@ -190,6 +191,9 @@ pub struct Link {
     pub tree: Tree,
     /// Starred tables by database, as the store holds them for this server.
     pub favorites: BTreeMap<String, Vec<TableRef>>,
+    /// The tables and views opened last by database, newest first, as the store holds them for this
+    /// server.
+    pub recents: BTreeMap<String, Vec<RecentObject>>,
     /// Marked schemas by database, as the store holds them for this server.
     pub schema_marks: BTreeMap<String, BTreeMap<String, SchemaMark>>,
     /// Confirm-before-write per database of the connected server; unset means off.

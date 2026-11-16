@@ -615,6 +615,7 @@ impl App {
                     let mut look = TreeLook {
                         view: *tree_view,
                         kinds: tree_kinds,
+                        now_ms: now_ms(),
                     };
                     let actions = conn_tree::show_tree(
                         ui,
@@ -1070,6 +1071,7 @@ impl App {
             .chain(self.profile_error.iter())
             .chain(self.history_error.iter())
             .chain(self.favorites_error.iter())
+            .chain(self.recents_error.iter())
             .chain(self.use_error.iter())
             .chain(self.settings_error.iter())
             .chain(self.tabs_error.iter())
