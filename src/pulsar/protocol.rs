@@ -121,10 +121,16 @@ impl PulsarConfig {
             base_url,
             tenant: text(&cfg.tenant),
             namespace: text(&cfg.namespace),
-            issuer_url: account.then(|| text(&cfg.issuer_url)).unwrap_or_default(),
-            client_id: account
-                .then(|| cfg.user.trim().to_owned())
-                .unwrap_or_default(),
+            issuer_url: if account {
+                text(&cfg.issuer_url)
+            } else {
+                String::new()
+            },
+            client_id: if account {
+                cfg.user.trim().to_owned()
+            } else {
+                String::new()
+            },
             client_secret: if account {
                 cfg.password.clone()
             } else {
