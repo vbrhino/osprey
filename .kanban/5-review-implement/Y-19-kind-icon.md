@@ -45,3 +45,4 @@ As a user with SQL Server, Redis and Elasticsearch profiles side by side, I want
 - 2026-11-16 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-16 `3-review-plan` — accept: interface fixed in architecture.md, glyph map decided once for Y-19..Y-21.
 - 2026-11-16 14:34 kanban-flow: implement on local
+- 2026-11-16 14:40 kanban-flow: facets accept after 1 round(s) on local; merged; functional review: overseer
