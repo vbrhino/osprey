@@ -1363,6 +1363,21 @@ CREATE TABLE schema_marks (
 );
 ```
 
+## Windows authentication
+
+SQL Server profiles log in with a SQL login or with NTLM (`DOMAIN\user` + domain password): tiberius features
+`sspi-rs` (Unix, pure-Rust NTLM) and `winauth` (Windows). No Kerberos, no single sign-on. A failed login is
+never retried without a user click (domain accounts lock out).
+
+```rust
+// src/store/profiles.rs
+pub enum Auth { None, #[default] Password, /// NTLM as DOMAIN\user, SQL Server only. Windows }
+// Auth::Windows.label() == "windows"
+// src/conn/config.rs, ConnConfig:
+    /// How the login authenticates: `Password` = SQL login, `Windows` = NTLM.
+    pub auth: Auth,
+```
+
 ## Performance rules
 
 - Cell text is formatted once on the DB thread (`write_cell` into the arena). The UI never formats a cell.
