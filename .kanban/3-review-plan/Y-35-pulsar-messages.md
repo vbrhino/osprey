@@ -1,9 +1,9 @@
 ---
 id: Y-35
-title: Pulsar message browser tab
+title: Pulsar topic page: messages tab
 type: build
 complexity: standard
-depends_on: [Y-34]
+depends_on: [Y-36]
 reviews:
   architecture: pending
   code-guidelines: pending
@@ -13,34 +13,35 @@ reviews:
 
 ## Story
 
-As a CE developer, I want to read the last N messages of a topic, or the messages from a time on, and grep their payload, so that I see what passed through a topic for an agreement.
+As a CE developer, I want to read the last N messages of a topic, or from a time on, and grep their payload, with the payload readable beside the list, so that I see what passed through a topic for an agreement.
 
 ## Scope
 
-- tab per topic: `Latest N` / `From <time>` / `Earliest N`, N default 100, max 1 000; `Grep` on the payload; Stop
-- grid columns: publish time, message id, key, properties, payload (JSON pretty-printed in the cell viewer)
+- Messages sub-tab: `Latest N` / `From <time>` / `Earliest N` (N default 50, max 1 000), `Grep` on the payload, Stop
+- list `publish time | key | size` (+ message id weak); the selected message's payload in the value pane (Y-40) with its properties (`X-Pulsar-*` headers as `k=v`) under it
+- walks on the worker thread, streamed into the list, cancel flag between calls
 
 ## Out of scope
 
 - producing, acking, skipping, subscriptions
-- decoding Avro/Protobuf schemas (raw bytes as text/hex)
+- schema-aware decoding (Y-47): raw payload as text/JSON/hex via `value_view`
 
 ## Acceptance criteria
 
-- [ ] live: after the test publishes 5 JSON messages to a local topic (test-side ureq), `Latest 3` shows the last three, newest first, with publish time, id and payload; `Grep agreement-42` keeps only the matching one
+- [ ] live: after the test publishes 5 JSON messages (test-side ureq), `Latest 3` shows the last three newest first; selecting one shows its JSON as a tree; `Grep agreement-42` keeps only the matching one
 - [ ] live: `From <time>` resolves the start via `messageid/{ts}` and walks forward
 - [ ] test: one `examinemessage` (or ledger entry) GET per message, stop honoured between calls, never the peek endpoint
-- [ ] a payload over 1 MB is cut with a `…` marker; binary payload shows as hex
+- [ ] a payload over 1 MiB is cut with a note; binary shows as hex (from `value_view`)
 
 ## Artifacts
 
 - brief (= plan): `.kanban/briefs/Y-35.md`
-- design: `.kanban/architecture.md` (section "Object tree views")
-- renders: https://claude.ai/artifact/4yBTFVL3HsyTzoZ9pgxFoX
+- design: `.kanban/architecture.md` (section "Middle panel")
+- renders: https://claude.ai/artifact/KuFBX2pwuprEaj9xB4C8rR
 - reports: `.kanban/reports/Y-35-*.md`
 
 ## Log
 
-- 2026-11-16 `1-requirement` — owner 2026-11-16: "service account route dan maar voor pulsar" after Z-02 (`~/Agent/ce/mssql-ui/pulsar-analysis.md`: admin REST v2 over ureq, OAuth2 client_credentials, allow list).
+- 2026-11-16 `1-requirement` — owner 2026-11-16 after the middle-panel options page (renders at claude.ai/artifact/KuFBX2pwuprEaj9xB4C8rR): "R:A S:B P:A + RX1 RX2 RX3 SX3 PX2".
 - 2026-11-16 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-16 `3-review-plan` — accept.
