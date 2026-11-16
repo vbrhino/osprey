@@ -33,12 +33,14 @@ pub enum Node {
         /// Database whose objects are listed.
         database: String,
     },
-    /// The schemas of one database that hold objects.
+    /// The schemas of one database that hold objects. A client that reads one level at a time; the
+    /// tree lists a whole database with [`Node::Contents`].
     Schemas {
         /// Database as the server names it.
         database: String,
     },
-    /// The objects of one kind in one schema.
+    /// The objects of one kind in one schema. A client that reads one level at a time; the tree
+    /// lists a whole database with [`Node::Contents`].
     Objects {
         /// Database the schema lives in.
         database: String,
@@ -390,7 +392,8 @@ pub async fn search(
 }
 
 /// Runs the query of `node` on `client` and collects one [`Item`] per row (columns: name, detail);
-/// a failure of the driver or the server becomes its message.
+/// a failure of the driver or the server becomes its message. [`Node::Contents`] is the exception:
+/// its four columns are read by [`contents`], which keeps schema, kind and row count.
 pub async fn children(
     client: &mut Client<Compat<TcpStream>>,
     node: &Node,

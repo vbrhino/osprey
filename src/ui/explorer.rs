@@ -163,6 +163,8 @@ enum Loaded {
 /// arrives or the filter changes, never per frame.
 #[derive(Debug, PartialEq)]
 struct Contents {
+    /// The database this is the list of, as the server names it.
+    database: String,
     /// Every object of the database, sorted by schema, then kind, then name.
     objects: Vec<DbObject>,
     /// Its schemas, in that order, with where their objects sit in `objects`.
@@ -189,7 +191,7 @@ struct Schema {
 impl Contents {
     /// The list of one contents answer as the tree keeps it: sorted by schema, kind and name, with
     /// its schemas and their kinds derived in that same pass.
-    fn new(mut objects: Vec<DbObject>) -> Self {
+    fn new(database: &str, mut objects: Vec<DbObject>) -> Self {
         objects.sort_by(|one, other| {
             (&one.schema, one.kind, &one.name).cmp(&(&other.schema, other.kind, &other.name))
         });
@@ -216,6 +218,7 @@ impl Contents {
         }
 
         Self {
+            database: database.to_owned(),
             objects,
             schemas,
             filter: String::new(),
@@ -238,9 +241,41 @@ impl Contents {
                 }
             }
         }
-        for at in 0..self.schemas.len() {
-            let window = hit_window(&self.hits, &self.schemas[at].range);
-            self.schemas[at].hits = window.len() as u32;
+        let hits = &self.hits;
+        for schema in self.schemas.iter_mut() {
+            schema.hits = hit_window(hits, &schema.range).len() as u32;
+        }
+    }
+}
+
+/// Which objects of one kind of one schema a frame draws: all of them, or the ones the filter
+/// keeps. One value, so drawing a list never re-decides which of the two it is.
+enum Rows {
+    /// Every object of the kind, at `range` in the contents list.
+    All(Range<u32>),
+    /// The objects the filter keeps, a window into [`Contents::hits`].
+    Hits(Range<usize>),
+}
+
+impl Rows {
+    /// How many objects this draws.
+    fn len(&self) -> usize {
+        match self {
+            Rows::All(range) => range.len(),
+            Rows::Hits(window) => window.len(),
+        }
+    }
+
+    /// A kind the schema holds nothing of, or nothing the filter keeps.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Where the `row`-th object of this list sits in the contents list.
+    fn index_of(&self, contents: &Contents, row: usize) -> usize {
+        match self {
+            Rows::All(range) => range.start as usize + row,
+            Rows::Hits(window) => contents.hits[window.start + row] as usize,
         }
     }
 }
@@ -329,7 +364,7 @@ impl Explorer {
                     database: database.clone(),
                 };
                 self.store(*request_id, &node, || {
-                    Loaded::Contents(Box::new(Contents::new(objects.clone())))
+                    Loaded::Contents(Box::new(Contents::new(database, objects.clone())))
                 })
             }
             Event::ExploreFailed {
@@ -432,7 +467,9 @@ impl Explorer {
                     .clicked();
             }
             Some(Loaded::Ready(items)) => self.show_children_rows(ui, node, items, frame),
-            Some(Loaded::Contents(contents)) => self.show_contents(ui, node, contents, frame),
+            Some(Loaded::Contents(contents)) => {
+                self.show_schemas(ui, &contents.database, contents, frame)
+            }
             None => {}
         }
         if let Some(entry) = entry {
@@ -473,21 +510,6 @@ impl Explorer {
             // come from its one contents answer, drawn by [`Explorer::show_contents`].
             Node::Schemas { .. } | Node::Objects { .. } | Node::Contents { .. } => {}
         }
-    }
-
-    /// The one list of a database: its schemas, and under each the kinds it holds, filled from that
-    /// list without asking the server again.
-    fn show_contents(
-        &mut self,
-        ui: &mut egui::Ui,
-        node: &Node,
-        contents: &Contents,
-        frame: &mut Frame<'_>,
-    ) {
-        let Node::Contents { database } = node else {
-            return;
-        };
-        self.show_schemas(ui, database, contents, frame);
     }
 
     /// One database: its starred tables above its schemas, bold when queries run in it, and a
@@ -702,13 +724,12 @@ impl Explorer {
     ) {
         let filtering = !self.filter.is_empty();
         for (at, (kind, branch)) in KINDS.into_iter().enumerate() {
-            let range = &schema.kinds[at];
-            let window = if filtering {
-                hit_window(&contents.hits, range)
+            let rows = if filtering {
+                Rows::Hits(hit_window(&contents.hits, &schema.kinds[at]))
             } else {
-                0..0
+                Rows::All(schema.kinds[at].clone())
             };
-            if range.is_empty() || (filtering && window.is_empty()) {
+            if rows.is_empty() {
                 continue;
             }
 
@@ -718,52 +739,37 @@ impl Explorer {
                 let id = ui.make_persistent_id(("objects", database, schema.name.as_str(), kind));
                 ui.label(header);
                 ui.indent(id, |ui| {
-                    self.show_objects(
-                        ui, database, schema, kind, contents, window, range, true, frame,
-                    )
+                    self.show_objects(ui, schema, kind, contents, &rows, frame)
                 });
             } else {
                 egui::CollapsingHeader::new(header)
                     .id_salt(("objects", database, schema.name.as_str(), kind))
                     .show(ui, |ui| {
-                        self.show_objects(
-                            ui, database, schema, kind, contents, window, range, false, frame,
-                        )
+                        self.show_objects(ui, schema, kind, contents, &rows, frame)
                     });
             }
         }
     }
 
-    /// The objects of one kind of one schema: `range` of the contents list, or the hits the filter
-    /// keeps in it, laid out a viewport at a time.
-    #[allow(clippy::too_many_arguments)]
+    /// The objects of one kind of one schema, `rows` of the contents list, laid out a viewport at a
+    /// time.
     fn show_objects(
         &mut self,
         ui: &mut egui::Ui,
-        database: &str,
         schema: &Schema,
         kind: ObjectKind,
         contents: &Contents,
-        window: Range<usize>,
-        range: &Range<u32>,
-        filtering: bool,
+        rows: &Rows,
         frame: &mut Frame<'_>,
     ) {
-        let rows = if filtering { window.len() } else { range.len() };
-        let index_of = |row: usize| -> usize {
-            if filtering {
-                contents.hits[window.start + row] as usize
-            } else {
-                range.start as usize + row
-            }
-        };
-        let spans = self.spans(database, &schema.name, contents, index_of, rows);
+        let database = contents.database.as_str();
+        let spans = self.spans(database, &schema.name, contents, rows);
         let row_height = match kind {
             ObjectKind::Table | ObjectKind::View => branch_row_height(ui),
             ObjectKind::Procedure | ObjectKind::Function => tree_row_height(ui),
         };
-        show_rows(ui, row_height, rows, spans.as_deref(), |ui, row| {
-            let object = &contents.objects[index_of(row)];
+        show_rows(ui, row_height, rows.len(), spans.as_deref(), |ui, row| {
+            let object = &contents.objects[rows.index_of(contents, row)];
             self.show_object(ui, database, &schema.name, object, frame);
         });
     }
@@ -798,7 +804,11 @@ impl Explorer {
                                 ))
                                 .sense(egui::Sense::click()),
                             );
-                            if let Some(rows) = object.rows {
+                            // the count is the rows of the table itself; a view has no rows of its
+                            // own to count, whatever the metadata brought back for it.
+                            if kind == ObjectKind::Table
+                                && let Some(rows) = object.rows
+                            {
                                 show_row_count(ui, rows);
                             }
                             label
@@ -861,20 +871,20 @@ impl Explorer {
         database: &str,
         schema: &str,
         contents: &Contents,
-        index_of: impl Fn(usize) -> usize,
-        rows: usize,
+        rows: &Rows,
     ) -> Option<Vec<usize>> {
         if self.open.is_empty() {
             return None;
         }
         let open = |name: &str| self.open.contains(&columns_node(database, schema, name));
-        if !(0..rows).any(|row| open(contents.objects[index_of(row)].name.as_str())) {
+        let name_of = |row: usize| contents.objects[rows.index_of(contents, row)].name.as_str();
+        if !(0..rows.len()).any(|row| open(name_of(row))) {
             return None;
         }
         Some(
-            (0..rows)
+            (0..rows.len())
                 .map(|row| {
-                    let name = contents.objects[index_of(row)].name.as_str();
+                    let name = name_of(row);
                     if !open(name) {
                         return 1;
                     }
@@ -2184,10 +2194,10 @@ mod tests {
         ];
 
         let drawn = tree_at_rows(&ctx, &mut explorer, &favorites, "Tables", &rows, &[]);
+        let before: Vec<String> = drawn.texts().iter().map(|text| text.to_string()).collect();
         assert!(
-            drawn.texts().contains(&"hr"),
-            "without a filter every schema of the database is drawn: {:?}",
-            drawn.texts()
+            before.iter().any(|text| text == "hr"),
+            "without a filter every schema of the database is drawn: {before:?}"
         );
 
         explorer.filter = "pay".to_owned();
@@ -2221,10 +2231,10 @@ mod tests {
 
         explorer.filter = String::new();
         let drawn = frame(&mut explorer, &ctx, &favorites, Vec::new());
-        assert!(
-            drawn.texts().contains(&"hr"),
-            "clearing the filter brings the tree back: {:?}",
-            drawn.texts()
+        let after: Vec<String> = drawn.texts().iter().map(|text| text.to_string()).collect();
+        assert_eq!(
+            after, before,
+            "clearing the filter restores the tree as it was"
         );
         assert!(
             drawn.highlights("EmployeePayslip").is_empty(),
@@ -2233,17 +2243,23 @@ mod tests {
     }
 
     // the count is a metadata figure the user scans down the column of rows: a table drawn without
-    // it, a view drawn with an empty one, or a count that spells out 1 300 000 breaks that scan.
+    // it, a row drawn with a count the kind does not carry, or a count that spells out 1 300 000
+    // breaks that scan, and so does a unit that turns at the wrong number of zeros.
     #[test]
     fn a_table_row_carries_its_row_count_weak_at_the_right_of_the_row() {
         let ctx = ctx_without_animation();
         let favorites = BTreeMap::new();
         let mut explorer = Explorer::new();
         let rows = [
-            object("dbo", "Millions", ObjectKind::Table, Some(1_300_000)),
-            object("dbo", "Thousands", ObjectKind::Table, Some(48_200)),
+            object("dbo", "Billions", ObjectKind::Table, Some(2_100_000_000)),
             object("dbo", "Empty", ObjectKind::Table, Some(0)),
-            object("dbo", "RecentOrders", ObjectKind::View, None),
+            object("dbo", "Just", ObjectKind::Table, Some(1_000)),
+            object("dbo", "Millions", ObjectKind::Table, Some(1_300_000)),
+            object("dbo", "Nearly", ObjectKind::Table, Some(999)),
+            object("dbo", "Rounding", ObjectKind::Table, Some(1_999)),
+            object("dbo", "Thousands", ObjectKind::Table, Some(48_200)),
+            object("dbo", "Uncounted", ObjectKind::Table, None),
+            object("dbo", "RecentOrders", ObjectKind::View, Some(5)),
         ];
 
         let drawn = tree_at_rows(&ctx, &mut explorer, &favorites, "Tables", &rows, &[]);
@@ -2262,8 +2278,9 @@ mod tests {
         }
         assert_eq!(
             counts_of(&drawn),
-            ["0", "1.3M", "48.2k"],
-            "three tables, three counts in the short form, no count spelled out"
+            ["2.1B", "0", "1.0k", "1.3M", "999", "1.9k", "48.2k"],
+            "every table of the branch carries its count, in the short form from 1 000 up, and \
+             `Uncounted` has none to draw"
         );
 
         frame(
@@ -2280,8 +2297,8 @@ mod tests {
         );
         assert_eq!(
             counts_of(&drawn),
-            ["0", "1.3M", "48.2k"],
-            "and a view adds no count of its own"
+            ["2.1B", "0", "1.0k", "1.3M", "999", "1.9k", "48.2k"],
+            "and a view draws no count, even one the server did count"
         );
     }
 

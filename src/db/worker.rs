@@ -358,6 +358,22 @@ async fn read<T>(
         .unwrap_or_else(|| Err(CANCELLED.to_owned()))
 }
 
+/// The answer to a catalog read that failed: the message as the user reads it, checked against the
+/// connection the worker still has, under the node that was asked.
+async fn explore_failed(
+    slot: &mut Slot,
+    request_id: u64,
+    node: Node,
+    message: String,
+    cancel: &AtomicBool,
+) -> Event {
+    Event::ExploreFailed {
+        request_id,
+        node,
+        message: checked(slot, message, cancel).await,
+    }
+}
+
 /// The connection of the fixed reads, opened on first use and moved into the database the main
 /// connection is in.
 async fn reader<'a>(
@@ -526,8 +542,8 @@ async fn handle(
             }),
             Some(connection) => {
                 let answer = match node {
-                    // One database, one list of its objects: the same request id answers it, and the
-                    // same failure reports it.
+                    // One database, one list of its objects; every other node lists `Item`s. The
+                    // read differs, the failure of either is reported the same way.
                     Node::Contents { database } => {
                         let listed = read(connection, uplink.cancel, async |client| {
                             catalog::contents(client, &database).await
@@ -540,11 +556,16 @@ async fn handle(
                                 database,
                                 objects,
                             },
-                            Err(message) => Event::ExploreFailed {
-                                request_id,
-                                node: Node::Contents { database },
-                                message: checked(slot, message, uplink.cancel).await,
-                            },
+                            Err(message) => {
+                                explore_failed(
+                                    slot,
+                                    request_id,
+                                    Node::Contents { database },
+                                    message,
+                                    uplink.cancel,
+                                )
+                                .await
+                            }
                         }
                     }
                     node => {
@@ -559,11 +580,9 @@ async fn handle(
                                 node,
                                 items,
                             },
-                            Err(message) => Event::ExploreFailed {
-                                request_id,
-                                node,
-                                message: checked(slot, message, uplink.cancel).await,
-                            },
+                            Err(message) => {
+                                explore_failed(slot, request_id, node, message, uplink.cancel).await
+                            }
                         }
                     }
                 };
