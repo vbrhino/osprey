@@ -44,3 +44,4 @@ Answer, with evidence, in one document `~/Agent/ce/mssql-ui/pulsar-analysis.md` 
 
 - 2026-11-16 `1-requirement` — owner 2026-11-16: "Pulsar ... https://pulsar-dashboard-systst.tst.ce.acerta.io/topics .. via die manier ga jij er niet aan kunnen. Dit loopt via Service Accounts - analyze taakje op het bord." Evidence card.
 - 2026-11-16 overseer: owner adds "het Pulsar Dashboard loopt via end user accounts, dus onze eigen logins"; live look at the dashboard later from home. `2-plan`: brief `.kanban/briefs/Z-02.md`, desk research on the local tier.
+- 2026-11-16 local worker (863 s): `~/Agent/ce/mssql-ui/pulsar-analysis.md`. Overseer spot-checked the hub sources (service-accounts.md, machine-client-decisions.md, pulsar-oauth-credentials.md: match). `3-review-plan` — desk part accepted; waits for the owner's live look at the dashboard (section "Open for the owner") before the P-cards are written.
