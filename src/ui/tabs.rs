@@ -80,6 +80,8 @@ pub struct Tab {
     pub details: Option<Details>,
     /// What the server said while the query of this tab ran, in the order it said it.
     pub messages: Vec<TabMessage>,
+    /// Whether the user has not unfolded this tab's console yet; only a generated tab folds.
+    pub console_folded: bool,
 }
 
 /// One thing the server said besides rows.
@@ -145,6 +147,12 @@ impl Tab {
             TabSource::Index(query) => Some(query),
             _ => None,
         }
+    }
+
+    /// Whether this tab draws its console as one line rather than the editor: a generated tab the
+    /// user has not unfolded. A free or table tab never folds, whatever this tab's flag says.
+    pub fn folds_console(&self) -> bool {
+        self.console_folded && matches!(self.source, TabSource::Key(_) | TabSource::Index(_))
     }
 
     /// Turns the tab into a free query tab when its editor no longer holds exactly the SQL of the
@@ -372,6 +380,7 @@ impl Tabs {
             source: TabSource::Free,
             order: None,
             details: None,
+            console_folded: false,
         }
     }
 
@@ -416,6 +425,7 @@ impl Tabs {
         let index = self.tabs.len();
         let mut tab = self.fresh_tab(key.to_owned(), String::new(), Some(profile_id));
         tab.source = TabSource::Key(key.to_owned());
+        tab.console_folded = true;
         self.tabs.push(tab);
         self.active = index;
         index
@@ -438,6 +448,7 @@ impl Tabs {
         let script = query.console(&BTreeMap::new()).unwrap_or_default();
         let mut tab = self.fresh_tab(index.to_owned(), script, Some(profile_id));
         tab.source = TabSource::Index(query);
+        tab.console_folded = true;
         self.tabs.push(tab);
         self.active = position;
         position

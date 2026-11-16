@@ -6,6 +6,7 @@ pub mod cell_view;
 pub mod complete;
 pub mod conn_tree;
 pub mod connect;
+pub mod console_strip;
 pub mod details_view;
 pub mod editor;
 pub mod explorer;

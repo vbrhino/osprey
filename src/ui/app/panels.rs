@@ -12,6 +12,7 @@ use crate::store::db::StoreError;
 use crate::store::favorites::{SchemaMark, TableRef};
 use crate::store::history::HistoryEntry;
 use crate::store::profiles::Profile;
+use crate::ui::console_strip;
 use crate::ui::editor::EditorAction;
 use crate::ui::explorer::{ExplorerAction, new_query_sql};
 use crate::ui::history::HistoryAction;
@@ -22,6 +23,13 @@ use super::{byte_at, cached_objects, editor_caret, named};
 
 /// Queries the history panel asks the store for; the list is scrolled, never searched.
 pub(super) const HISTORY_LIMIT: usize = 500;
+
+/// The panel the editor of a tab whose console is unfolded is drawn in.
+const EDITOR_PANEL: &str = "editor";
+
+/// The panel the one-line console strip of a generated tab is drawn in; its own salt, so the editor
+/// keeps the height the user dragged it to while the strip is on screen.
+const CONSOLE_STRIP_PANEL: &str = "console strip";
 
 /// How many tables and views the `Recent` branch of a database lists.
 pub(super) const RECENT_LIMIT: usize = 10;
@@ -410,6 +418,20 @@ impl App {
             },
         );
     }
+    /// The console area of the tab on screen: its tab strip and bar over the one-line strip of a
+    /// generated tab or the editor of any other tab, in a panel sized to what it holds.
+    pub(super) fn show_console(&mut self, ui: &mut egui::Ui) -> Option<EditorAction> {
+        if self.tabs.active().folds_console() {
+            return egui::Panel::top(CONSOLE_STRIP_PANEL)
+                .resizable(false)
+                .show(ui, |ui| self.show_editor(ui))
+                .inner;
+        }
+        egui::Panel::top(EDITOR_PANEL)
+            .resizable(true)
+            .show(ui, |ui| self.show_editor(ui))
+            .inner
+    }
     /// The tab strip, the editor bar and the buffer of this tab, over the objects of the database
     /// its connection runs in: what the buffer asks for comes back to the frame that drew it. The
     /// cursor egui keeps for the buffer is remembered with it, because that is where a name from the
@@ -445,6 +467,15 @@ impl App {
         });
         self.sync_active_tab();
         self.show_editor_bar(ui);
+        // A generated tab spends one line on the command it runs; the value gets the height.
+        if self.tabs.active().folds_console() {
+            let font = egui::FontId::monospace(self.preferences.editor.font_size.points());
+            let command = self.tabs.active().editor.text.clone();
+            if console_strip::show_strip(ui, &command, &font) {
+                self.tabs.active().console_folded = false;
+            }
+            return None;
+        }
         // A tab whose engine does not complete from objects gets none: its buffer holds commands
         // that engine runs, and the objects of a SQL database would only offer names that cannot
         // run there.
