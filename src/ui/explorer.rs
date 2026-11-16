@@ -7,6 +7,7 @@ use crate::db::protocol::{Command, Event};
 use crate::sql::script_as::ScriptAs;
 use crate::store::favorites::TableRef;
 use crate::ui::icons;
+use crate::ui::theme::{self, Tone};
 use egui::collapsing_header::CollapsingState;
 
 /// The branches of a schema, in the order the tree shows them.
@@ -20,8 +21,8 @@ const KINDS: [(ObjectKind, &str); 4] = [
 /// Header of the branch holding the starred tables of a database.
 const FAVORITES: &str = "Favorites";
 
-/// Air between the star of a starred object and its name.
-const STAR_GAP: f32 = 4.0;
+/// Air between the parts of a tree label: its star, its kind glyph, its name.
+const MARK_GAP: f32 = 4.0;
 
 /// Context menu entry that stars a table.
 const FAVORITE: &str = "Favorite";
@@ -337,10 +338,11 @@ impl Explorer {
     fn show_database(&mut self, ui: &mut egui::Ui, database: &Item, frame: &mut Frame<'_>) {
         let name = database.name.as_str();
         let current = Some(name) == frame.current_db;
-        let label = match database.detail.as_str() {
-            "" | "ONLINE" => database_label(name, current),
-            state => database_label(&format!("{name} ({state})"), current),
+        let display = match database.detail.as_str() {
+            "" | "ONLINE" => std::borrow::Cow::Borrowed(name),
+            state => std::borrow::Cow::Owned(format!("{name} ({state})")),
         };
+        let label = labelled(ui, icons::DATABASE, Tone::Keyword, &display, false, current);
 
         let starred = frame.favorites.get(name);
         let schemas = Node::Schemas {
@@ -401,7 +403,15 @@ impl Explorer {
         schema: &str,
         frame: &mut Frame<'_>,
     ) {
-        egui::CollapsingHeader::new(schema)
+        let label = labelled(
+            ui,
+            icons::FOLDER_SIMPLE,
+            Tone::Variable,
+            schema,
+            false,
+            false,
+        );
+        egui::CollapsingHeader::new(label)
             .id_salt(("schema", database, schema))
             .show(ui, |ui| {
                 for (kind, branch) in KINDS {
@@ -410,7 +420,9 @@ impl Explorer {
                         schema: schema.to_owned(),
                         kind,
                     };
-                    let response = egui::CollapsingHeader::new(branch)
+                    let (glyph, tone) = mark(kind);
+                    let header = labelled(ui, glyph, tone, branch, false, false);
+                    let response = egui::CollapsingHeader::new(header)
                         .id_salt(("objects", database, schema, kind))
                         .show(ui, |ui| self.show_children(ui, &objects, frame));
                     self.retry_toggled(response.header_response.changed(), &objects, frame);
@@ -438,7 +450,7 @@ impl Explorer {
                     CollapsingState::load_with_default_open(ui.ctx(), id, false)
                         .show_header(ui, |ui| {
                             ui.add(
-                                egui::Label::new(object_label(ui, name, starred))
+                                egui::Label::new(object_label(ui, kind, name, starred))
                                     .sense(egui::Sense::click()),
                             )
                         })
@@ -461,7 +473,9 @@ impl Explorer {
                 self.retry_toggled(arrow.clicked(), &columns, frame);
             }
             ObjectKind::Procedure | ObjectKind::Function => {
-                let response = ui.add(egui::Label::new(name).sense(egui::Sense::click()));
+                let (glyph, tone) = mark(kind);
+                let label = labelled(ui, glyph, tone, name, false, false);
+                let response = ui.add(egui::Label::new(label).sense(egui::Sense::click()));
                 response.context_menu(|ui| {
                     if ui.button(SCRIPT_DEFINITION).clicked() {
                         frame
@@ -558,12 +572,6 @@ impl Default for Explorer {
     }
 }
 
-/// The header label of a database, bold when queries run in it.
-fn database_label(name: &str, current: bool) -> egui::RichText {
-    let label = egui::RichText::new(name);
-    if current { label.strong() } else { label }
-}
-
 /// The height of one tree row: a line of body text and the space between the rows.
 fn tree_row_height(ui: &egui::Ui) -> f32 {
     ui.text_style_height(&egui::TextStyle::Body) + ui.spacing().item_spacing.y
@@ -626,8 +634,10 @@ fn show_row(
     starred: bool,
     frame: &mut Frame<'_>,
 ) {
-    let response =
-        ui.add(egui::Label::new(object_label(ui, name, starred)).sense(egui::Sense::click()));
+    let response = ui.add(
+        egui::Label::new(object_label(ui, ObjectKind::Table, name, starred))
+            .sense(egui::Sense::click()),
+    );
     if response.clicked() {
         frame.actions.push(open_table(database, schema, name));
     }
@@ -725,28 +735,66 @@ fn script_definition(database: &str, schema: &str, name: &str) -> ExplorerAction
     }
 }
 
-/// The row label of an object: a starred one carries the star in the accent colour.
-fn object_label(ui: &egui::Ui, name: &str, starred: bool) -> egui::WidgetText {
-    if !starred {
-        return egui::WidgetText::from(name);
+/// The glyph and colour a branch carries, and the objects it holds.
+fn mark(kind: ObjectKind) -> (&'static str, Tone) {
+    match kind {
+        ObjectKind::Table => (icons::TABLE, Tone::Ident),
+        ObjectKind::View => (icons::EYE, Tone::Key),
+        ObjectKind::Procedure => (icons::TERMINAL, Tone::Str),
+        ObjectKind::Function => (icons::FUNCTION, Tone::Number),
     }
-    let font_id = egui::TextStyle::Body.resolve(ui.style());
+}
+
+/// The row label of a table or view: its kind glyph, the star when it is starred, then its name.
+fn object_label(ui: &egui::Ui, kind: ObjectKind, name: &str, starred: bool) -> egui::WidgetText {
+    let (glyph, tone) = mark(kind);
+    labelled(ui, glyph, tone, name, starred, false)
+}
+
+/// The label of a tree node: the star of a starred table, its kind glyph in the colour of its kind,
+/// then its name, in one job of one font so the row stays one line tall. Only the glyph is
+/// coloured; a name is strong only where the tree draws it strong.
+fn labelled(
+    ui: &egui::Ui,
+    glyph: &str,
+    tone: Tone,
+    name: &str,
+    starred: bool,
+    strong: bool,
+) -> egui::WidgetText {
+    let body = egui::TextStyle::Body.resolve(ui.style());
     let mut job = egui::text::LayoutJob::default();
+    if starred {
+        job.append(
+            icons::STAR,
+            0.0,
+            egui::TextFormat {
+                font_id: body.clone(),
+                color: ui.visuals().selection.stroke.color,
+                ..Default::default()
+            },
+        );
+    }
     job.append(
-        icons::STAR,
-        0.0,
+        glyph,
+        MARK_GAP,
         egui::TextFormat {
-            font_id: font_id.clone(),
-            color: ui.visuals().selection.stroke.color,
+            font_id: body.clone(),
+            color: theme::tone_color(tone),
             ..Default::default()
         },
     );
+    let color = if strong {
+        ui.visuals().strong_text_color()
+    } else {
+        ui.visuals().text_color()
+    };
     job.append(
         name,
-        STAR_GAP,
+        MARK_GAP,
         egui::TextFormat {
-            font_id,
-            color: ui.visuals().text_color(),
+            font_id: body,
+            color,
             ..Default::default()
         },
     );
@@ -849,30 +897,68 @@ mod tests {
         }
     }
 
+    /// One label the tree painted: the name of its row, where it is, and the parts it is drawn in.
+    struct Painted {
+        name: String,
+        rect: egui::Rect,
+        parts: Vec<(String, egui::Color32)>,
+    }
+
+    /// The glyphs the tree draws in front of a name; a test names a row by its name, so the name of
+    /// a painted label is what is left of it once these are gone.
+    const MARKS: [&str; 6] = [
+        icons::DATABASE,
+        icons::FOLDER_SIMPLE,
+        icons::TABLE,
+        icons::EYE,
+        icons::TERMINAL,
+        icons::FUNCTION,
+    ];
+
+    /// What a painted label says, without the kind glyphs in front of its name.
+    fn name_of(text: &str) -> String {
+        MARKS
+            .iter()
+            .fold(text.to_owned(), |name, mark| name.replace(mark, ""))
+    }
+
     /// What one frame of the tree did: what it asked the app to do, and what it painted where.
     struct Drawn {
         actions: Vec<ExplorerAction>,
-        painted: Vec<(String, egui::Rect)>,
+        painted: Vec<Painted>,
     }
 
     impl Drawn {
-        /// The text the tree painted this frame, in the order it painted it.
+        /// The names of the rows the tree painted this frame, in the order it painted them.
         fn texts(&self) -> Vec<&str> {
-            self.painted.iter().map(|(text, _)| text.as_str()).collect()
-        }
-
-        /// Where this frame drew `wanted`.
-        fn rect(&self, wanted: &str) -> egui::Rect {
             self.painted
                 .iter()
-                .find(|(text, _)| text == wanted)
-                .map(|(_, rect)| *rect)
-                .unwrap_or_else(|| panic!("{wanted} is drawn: {:?}", self.texts()))
+                .map(|painted| painted.name.as_str())
+                .collect()
         }
 
-        /// The centre of the `wanted` text: the point to click to hit it.
+        /// Where this frame drew the row named `wanted`.
+        fn rect(&self, wanted: &str) -> egui::Rect {
+            self.label_of(wanted).rect
+        }
+
+        /// The centre of the row named `wanted`: the point to click to hit it.
         fn center(&self, wanted: &str) -> egui::Pos2 {
             self.rect(wanted).center()
+        }
+
+        /// The parts of the label of the row named `wanted`, in the order they are drawn, each in
+        /// the colour it is drawn in.
+        fn parts(&self, wanted: &str) -> &[(String, egui::Color32)] {
+            &self.label_of(wanted).parts
+        }
+
+        /// The label this frame painted for the row named `wanted`.
+        fn label_of(&self, wanted: &str) -> &Painted {
+            self.painted
+                .iter()
+                .find(|painted| painted.name == wanted)
+                .unwrap_or_else(|| panic!("{wanted} is drawn: {:?}", self.texts()))
         }
     }
 
@@ -880,6 +966,18 @@ mod tests {
     fn frame(
         explorer: &mut Explorer,
         ctx: &egui::Context,
+        favorites: &BTreeMap<String, Vec<TableRef>>,
+        events: Vec<egui::Event>,
+    ) -> Drawn {
+        frame_with(explorer, ctx, None, favorites, events)
+    }
+
+    /// One frame of the tree in `ctx` with queries running in `current_db`, and `events` as its
+    /// only input.
+    fn frame_with(
+        explorer: &mut Explorer,
+        ctx: &egui::Context,
+        current_db: Option<&str>,
         favorites: &BTreeMap<String, Vec<TableRef>>,
         events: Vec<egui::Event>,
     ) -> Drawn {
@@ -896,7 +994,7 @@ mod tests {
             },
             |ui| {
                 actions = in_panel_scroll(ui, |ui| {
-                    explorer.show(ui, None, favorites, &BTreeMap::new())
+                    explorer.show(ui, current_db, favorites, &BTreeMap::new())
                 })
             },
         );
@@ -904,10 +1002,30 @@ mod tests {
             .shapes
             .iter()
             .filter_map(|clipped| match &clipped.shape {
-                egui::Shape::Text(text) => Some((
-                    text.galley.text().to_owned(),
-                    clipped.shape.visual_bounding_rect(),
-                )),
+                egui::Shape::Text(text) => {
+                    let job = &text.galley.job;
+                    let parts = job
+                        .sections
+                        .iter()
+                        .map(|section| {
+                            let color = if section.format.color == egui::Color32::PLACEHOLDER {
+                                text.fallback_color
+                            } else {
+                                section.format.color
+                            };
+                            (
+                                job.text[section.byte_range.start.0..section.byte_range.end.0]
+                                    .to_owned(),
+                                color,
+                            )
+                        })
+                        .collect();
+                    Some(Painted {
+                        name: name_of(text.galley.text()),
+                        rect: clipped.shape.visual_bounding_rect(),
+                        parts,
+                    })
+                }
                 _ => None,
             })
             .collect();
@@ -1789,5 +1907,90 @@ mod tests {
                 drawn.texts()
             );
         }
+    }
+
+    // a tree in which every kind of node looks alike says nothing at a glance: whether a row is a
+    // table, a view or a procedure, and whether a name is a database or a schema, is told by the
+    // glyph in front of it and the colour that glyph is drawn in.
+    #[test]
+    fn every_node_kind_carries_its_glyph_in_its_colour() {
+        let favorites = BTreeMap::new();
+        for (branch, branch_glyph, branch_tone) in [
+            ("Tables", icons::TABLE, Tone::Ident),
+            ("Views", icons::EYE, Tone::Key),
+            ("Procedures", icons::TERMINAL, Tone::Str),
+            ("Functions", icons::FUNCTION, Tone::Number),
+        ] {
+            let ctx = ctx_without_animation();
+            let text = ctx.style_of(egui::Theme::Dark).visuals.text_color();
+            let mut explorer = Explorer::new();
+            let rows = [item("Orders")];
+            let drawn = tree_at_rows(&ctx, &mut explorer, &favorites, branch, &rows, &[]);
+
+            for (name, glyph, tone) in [
+                ("Sales", icons::DATABASE, Tone::Keyword),
+                ("dbo", icons::FOLDER_SIMPLE, Tone::Variable),
+                (branch, branch_glyph, branch_tone),
+                ("Orders", branch_glyph, branch_tone),
+            ] {
+                assert_eq!(
+                    drawn.parts(name),
+                    [
+                        (glyph.to_owned(), theme::tone_color(tone)),
+                        (name.to_owned(), text),
+                    ],
+                    "the {name} row of the {branch} branch: {:?}",
+                    drawn.texts()
+                );
+            }
+        }
+    }
+
+    // the star of a starred table has to come before its kind glyph, and only the glyph may carry
+    // the colour of the kind: a star behind the glyph, or a name drawn in that colour, no longer
+    // reads as `this table is starred`.
+    #[test]
+    fn a_starred_table_row_reads_its_star_then_its_glyph_then_its_name() {
+        let mut favorites: BTreeMap<String, Vec<TableRef>> = BTreeMap::new();
+        favorites.insert("Sales".to_owned(), vec![table_ref("dbo", "Orders")]);
+        let ctx = ctx_without_animation();
+        let style = ctx.style_of(egui::Theme::Dark);
+        let mut explorer = Explorer::new();
+        let drawn = tree_at_a_starred_table(&ctx, &mut explorer, &favorites);
+
+        assert_eq!(
+            drawn.parts(&format!("{}Orders", icons::STAR)),
+            [
+                (icons::STAR.to_owned(), style.visuals.selection.stroke.color),
+                (icons::TABLE.to_owned(), theme::tone_color(Tone::Ident)),
+                ("Orders".to_owned(), style.visuals.text_color()),
+            ],
+            "the starred row under {FAVORITES}: {:?}",
+            drawn.texts()
+        );
+    }
+
+    // the database queries run in has to stand out among the databases of the server while its
+    // glyph keeps the colour of its kind: one colour over the whole label, or a name that is never
+    // strong, leaves the user guessing which database a statement runs against.
+    #[test]
+    fn the_current_database_is_drawn_strong_and_keeps_the_colour_of_its_glyph() {
+        let ctx = ctx_without_animation();
+        let favorites = BTreeMap::new();
+        let mut explorer = Explorer::new();
+        let drawn = frame(&mut explorer, &ctx, &favorites, Vec::new());
+        answer(&mut explorer, &drawn);
+        let drawn = frame_with(&mut explorer, &ctx, Some("Sales"), &favorites, Vec::new());
+        let style = ctx.style_of(egui::Theme::Dark);
+
+        assert_eq!(
+            drawn.parts("Sales"),
+            [
+                (icons::DATABASE.to_owned(), theme::tone_color(Tone::Keyword)),
+                ("Sales".to_owned(), style.visuals.strong_text_color()),
+            ],
+            "the database queries run in: {:?}",
+            drawn.texts()
+        );
     }
 }
