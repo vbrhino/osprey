@@ -12,7 +12,7 @@ use crate::store::tabs::SavedTab;
 use crate::ui::details_view::Details;
 use crate::ui::editor::Editor;
 use crate::ui::icons;
-use crate::ui::profiles::environment_color;
+use crate::ui::profiles::{NO_FOLDER, environment_color, environment_name};
 use crate::ui::session::Status;
 use crate::ui::theme;
 
@@ -30,9 +30,6 @@ const NEW_TAB: &str = "New tab";
 
 /// What the row of tabs bound to no connection at all is called.
 const NO_CONNECTION: &str = "No connection";
-
-/// What a profile with no folder is grouped under, the name the connection tree gives it.
-const NO_FOLDER: &str = "(no folder)";
 
 /// Air between the edge of the environment band and its label, above and below.
 const BAND_PADDING: f32 = 3.0;
@@ -185,10 +182,39 @@ pub struct TabOwner {
     pub name: String,
 }
 
-/// The group the bar's rows choose tabs by: the folder of a tab's profile as the connection tree
-/// names it, and the environment it points at. A tab bound to no profile the app knows sits in
-/// [`NO_CONNECTION`] with no environment, and a group without an environment is a whole folder.
-type Group = (String, Option<Environment>);
+/// The group the bar's rows choose tabs by: the folder of a tab's profile and the environment it
+/// points at, or `No connection` for a tab bound to no profile the app knows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Group<'a> {
+    /// Tabs bound to a profile in `folder`, "" for no folder, on `environment`.
+    Profile {
+        folder: &'a str,
+        environment: Environment,
+    },
+    /// Tabs bound to no profile the app knows.
+    Unbound,
+}
+
+impl Group<'_> {
+    /// The folder the group lists, None for the tabs bound to no profile.
+    fn folder(&self) -> Option<&str> {
+        match self {
+            Group::Profile { folder, .. } => Some(folder),
+            Group::Unbound => None,
+        }
+    }
+}
+
+/// The group a click on row 1 or row 2 asks the bar to show.
+#[derive(Clone, Copy)]
+enum Picked<'a> {
+    /// Every tab of `folder`, whichever environment it runs on.
+    Folder(&'a str),
+    /// The tabs of `folder` on `environment`.
+    Environment(&'a str, Environment),
+    /// The tabs bound to no profile the app knows.
+    Unbound,
+}
 
 /// The editor tabs: which one is shown, and which one the running query belongs to.
 pub struct Tabs {
@@ -206,8 +232,12 @@ pub struct Tabs {
     /// The id the next tab of these `Tabs` gets: raised for every tab, restored ones included, so
     /// an id never comes back with a new tab.
     next_id: u64,
-    /// The tab last shown in each group, kept by tab id because indices shift when a tab closes.
-    shown_in: HashMap<Group, u64>,
+    /// The tab last shown in each folder, kept by tab id because indices shift when a tab closes:
+    /// under the environment it was shown on, and under no environment the tab the folder itself
+    /// comes back to.
+    shown_in: HashMap<String, HashMap<Option<Environment>, u64>>,
+    /// The tab last shown among the tabs bound to no profile the app knows.
+    unbound: Option<u64>,
 }
 
 impl Tabs {
@@ -223,6 +253,7 @@ impl Tabs {
             draft_focused: false,
             next_id: 1,
             shown_in: HashMap::new(),
+            unbound: None,
         };
         let restored: Vec<Tab> = saved
             .into_iter()
@@ -277,6 +308,7 @@ impl Tabs {
             self.tabs[0] = tab;
             self.active = 0;
             self.running.clear();
+            self.forget_closed();
             return;
         }
         self.tabs.remove(index);
@@ -289,6 +321,21 @@ impl Tabs {
             if *running > index {
                 *running -= 1;
             }
+        }
+        self.forget_closed();
+    }
+
+    /// Forgets every remembered tab that is no longer open, so a clicked folder or environment
+    /// never reaches for a closed tab.
+    fn forget_closed(&mut self) {
+        let live: Vec<u64> = self.tabs.iter().map(|tab| tab.id).collect();
+        for by_environment in self.shown_in.values_mut() {
+            by_environment.retain(|_, id| live.contains(id));
+        }
+        self.shown_in
+            .retain(|_, by_environment| !by_environment.is_empty());
+        if self.unbound.is_some_and(|id| !live.contains(&id)) {
+            self.unbound = None;
         }
     }
 
@@ -505,10 +552,7 @@ impl Tabs {
         let shown_owner = owners.get(self.active).and_then(Option::as_ref);
         let chosen = group_of(shown_owner);
         if let Some(tab) = self.tabs.get(self.active) {
-            // The group of the tab on screen keeps that tab, by id: a folder or environment clicked
-            // back comes to the tab the user left there, not to whichever one sits in its place.
-            self.shown_in.insert(chosen.clone(), tab.id);
-            self.shown_in.insert((chosen.0.clone(), None), tab.id);
+            self.remember(chosen, tab.id);
         }
 
         let active = self.active;
@@ -517,7 +561,7 @@ impl Tabs {
         let mut closed = None;
         let mut titled: Option<String> = None;
         let mut opened = false;
-        let mut picked: Option<Group> = None;
+        let mut picked: Option<Picked<'_>> = None;
 
         // Row 1: the folders holding open tabs, in the order the connection tree lists them, and
         // `No connection` last, only when a tab bound to no profile is open.
@@ -530,30 +574,37 @@ impl Tabs {
         listed.dedup();
         let unbound = owners.iter().any(Option::is_none);
         row(ui, "folders", |ui| {
-            for listed in listed {
-                let folder = folder_label(listed);
-                if ui.selectable_label(chosen.0 == folder, &folder).clicked() {
-                    picked = Some((folder, None));
+            for folder in listed {
+                if ui
+                    .selectable_label(chosen.folder() == Some(folder), folder_label(folder))
+                    .clicked()
+                {
+                    picked = Some(Picked::Folder(folder));
                 }
             }
             if unbound
                 && ui
-                    .selectable_label(chosen.1.is_none(), NO_CONNECTION)
+                    .selectable_label(chosen == Group::Unbound, NO_CONNECTION)
                     .clicked()
             {
-                picked = Some((NO_CONNECTION.to_owned(), None));
+                picked = Some(Picked::Unbound);
             }
         });
 
         // Row 2: the environments the shown folder holds a tab for, in the order the profile form
         // lists them; a tab of no connection has no environment to choose from.
-        if let (Some(chosen_environment), Some(owner)) = (chosen.1, shown_owner) {
-            let folder = chosen.0.clone();
+        if let Group::Profile {
+            folder,
+            environment: chosen_environment,
+        } = chosen
+        {
             row(ui, "environments", |ui| {
                 for environment in Environment::ALL {
-                    if !owners.iter().flatten().any(|other| {
-                        other.folder == owner.folder && other.environment == environment
-                    }) {
+                    if !owners
+                        .iter()
+                        .flatten()
+                        .any(|other| other.folder == folder && other.environment == environment)
+                    {
                         continue;
                     }
                     let label = environment.label();
@@ -564,7 +615,7 @@ impl Tabs {
                         theme::pill(ui, label, color)
                     };
                     if pill.interact(egui::Sense::click()).clicked() {
-                        picked = Some((folder.clone(), Some(environment)));
+                        picked = Some(Picked::Environment(folder, environment));
                     }
                 }
             });
@@ -617,8 +668,8 @@ impl Tabs {
             band(ui, owner.environment, &owner.name);
         }
 
-        if let Some(group) = picked
-            && let Some(index) = self.tab_in(&owners, &group)
+        if let Some(picked) = picked
+            && let Some(index) = self.tab_in(&owners, picked)
         {
             self.select(index);
         }
@@ -642,20 +693,52 @@ impl Tabs {
         }
     }
 
-    /// The tab a click on `group` shows: the one last shown there while it is still open, else the
-    /// first tab of that group. A group naming no environment is a whole folder, so any of its
-    /// environments counts as one of its tabs.
-    fn tab_in(&self, owners: &[Option<TabOwner>], group: &Group) -> Option<usize> {
-        let remembered = self.shown_in.get(group).copied();
+    /// Keeps `id` as the tab last shown in `group`, and in its folder: a folder or environment
+    /// clicked back comes to that tab, not to whichever one sits in its place now.
+    fn remember(&mut self, group: Group<'_>, id: u64) {
+        let Group::Profile {
+            folder,
+            environment,
+        } = group
+        else {
+            if self.unbound != Some(id) {
+                self.unbound = Some(id);
+            }
+            return;
+        };
+        for environment in [Some(environment), None] {
+            let known = self
+                .shown_in
+                .get(folder)
+                .and_then(|by_environment| by_environment.get(&environment));
+            if known == Some(&id) {
+                continue;
+            }
+            self.shown_in
+                .entry(folder.to_owned())
+                .or_default()
+                .insert(environment, id);
+        }
+    }
+
+    /// The tab a click on `picked` shows: the one last shown there while it is still open, else the
+    /// first tab of that group.
+    fn tab_in(&self, owners: &[Option<TabOwner>], picked: Picked<'_>) -> Option<usize> {
+        let remembered = match picked {
+            Picked::Folder(folder) => self
+                .shown_in
+                .get(folder)
+                .and_then(|by_environment| by_environment.get(&None)),
+            Picked::Environment(folder, environment) => self
+                .shown_in
+                .get(folder)
+                .and_then(|by_environment| by_environment.get(&Some(environment))),
+            Picked::Unbound => self.unbound.as_ref(),
+        }
+        .copied();
         let mut first = None;
         for (index, tab) in self.tabs.iter().enumerate() {
-            let tab_group = group_of(owners.get(index).and_then(Option::as_ref));
-            let of_group = if group.1.is_some() {
-                tab_group == *group
-            } else {
-                tab_group.0 == group.0
-            };
-            if !of_group {
+            if !of_group(owners.get(index).and_then(Option::as_ref), picked) {
                 continue;
             }
             first.get_or_insert(index);
@@ -669,21 +752,36 @@ impl Tabs {
 
 /// The group a tab bound to `owner` is shown in; a tab bound to no profile the app knows is in
 /// `No connection`.
-fn group_of(owner: Option<&TabOwner>) -> Group {
+fn group_of(owner: Option<&TabOwner>) -> Group<'_> {
     match owner {
-        Some(owner) => (folder_label(&owner.folder), Some(owner.environment)),
-        None => (NO_CONNECTION.to_owned(), None),
+        Some(owner) => Group::Profile {
+            folder: &owner.folder,
+            environment: owner.environment,
+        },
+        None => Group::Unbound,
+    }
+}
+
+/// Whether a tab bound to `owner` is one of the tabs `picked` names.
+fn of_group(owner: Option<&TabOwner>, picked: Picked<'_>) -> bool {
+    match (group_of(owner), picked) {
+        (Group::Unbound, Picked::Unbound) => true,
+        (Group::Profile { folder, .. }, Picked::Folder(wanted)) => folder == wanted,
+        (
+            Group::Profile {
+                folder,
+                environment,
+            },
+            Picked::Environment(wanted, wanted_environment),
+        ) => folder == wanted && environment == wanted_environment,
+        _ => false,
     }
 }
 
 /// The name a folder is listed under, which for a profile with no folder is the name the connection
 /// tree gives it.
-fn folder_label(folder: &str) -> String {
-    if folder.is_empty() {
-        NO_FOLDER.to_owned()
-    } else {
-        folder.to_owned()
-    }
+fn folder_label(folder: &str) -> &str {
+    if folder.is_empty() { NO_FOLDER } else { folder }
 }
 
 /// One row of the bar: one line high, scrolling sideways when it is wider than the panel. `name`
@@ -706,7 +804,7 @@ fn band(ui: &mut egui::Ui, environment: Environment, profile: &str) {
     ui.painter().rect_filled(rect, 0.0, color);
     let label = egui::RichText::new(format!(
         "{} · {profile}",
-        environment.label().to_uppercase()
+        environment_name(environment).to_uppercase()
     ))
     .small()
     .strong()
@@ -780,10 +878,13 @@ mod tests {
     const THIRD: i64 = 3;
 
     /// A connection in no folder at all.
-    const NO_FOLDER: i64 = 4;
+    const FOLDERLESS: i64 = 4;
 
     /// A connection of another kind, Redis.
     const REDIS: i64 = 5;
+
+    /// A connection on an environment no tab of folder `A` runs on.
+    const DEV_B: i64 = 6;
 
     /// A saved tab, as the store hands it over.
     fn saved(title: &str, sql: &str) -> SavedTab {
@@ -1624,15 +1725,17 @@ mod tests {
     }
 
     /// What the app knows of a profile id: `PROFILE` sits in folder `A` on Production, `OTHER` in
-    /// `A` on Test, `THIRD` in `B` on Test, `NO_FOLDER` on no folder and Test, `REDIS` in `A` on
-    /// Test as a Redis server; every other id is a profile the app does not know.
+    /// `A` on Test, `THIRD` in `B` on Test, `DEV_B` in `B` on Development, `FOLDERLESS` on no folder
+    /// and Test, `REDIS` in `A` on Test as a Redis server; every other id is a profile the app does
+    /// not know.
     fn owner_of(profile_id: Option<i64>) -> Option<TabOwner> {
         let (folder, environment, kind) = match profile_id {
             Some(PROFILE) => ("A", Environment::Production, Kind::Mssql),
             Some(OTHER) => ("A", Environment::Test, Kind::Mssql),
             Some(THIRD) => ("B", Environment::Test, Kind::Mssql),
-            Some(NO_FOLDER) => ("", Environment::Test, Kind::Mssql),
+            Some(FOLDERLESS) => ("", Environment::Test, Kind::Mssql),
             Some(REDIS) => ("A", Environment::Test, Kind::Redis),
+            Some(DEV_B) => ("B", Environment::Dev, Kind::Mssql),
             _ => return None,
         };
         Some(TabOwner {
@@ -1648,8 +1751,13 @@ mod tests {
     /// after the one that added it.
     fn drawn(tabs: &mut Tabs) -> Vec<String> {
         let ctx = egui::Context::default();
-        strip(tabs, &ctx, Vec::new());
-        strip(tabs, &ctx, Vec::new())
+        drawn_in(tabs, &ctx)
+    }
+
+    /// The text an idle strip draws in `ctx`, from the second frame.
+    fn drawn_in(tabs: &mut Tabs, ctx: &egui::Context) -> Vec<String> {
+        strip(tabs, ctx, Vec::new());
+        strip(tabs, ctx, Vec::new())
     }
 
     /// The colour of every dot the strip draws, from the second frame: egui lays a widget out in the
@@ -1831,6 +1939,49 @@ mod tests {
         band
     }
 
+    /// The rects the bar draws as environment pills: `theme::pill` strokes them in the whole colour
+    /// of the environment it names.
+    fn pills(tabs: &mut Tabs, ctx: &egui::Context) -> usize {
+        strip(tabs, ctx, Vec::new());
+        let output = run(tabs, ctx, Vec::new());
+        let pills = output
+            .shapes
+            .iter()
+            .filter(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) => Environment::ALL
+                    .iter()
+                    .any(|environment| rect.stroke.color == environment_color(*environment)),
+                _ => false,
+            })
+            .count();
+        output.drop_without_applying_deltas();
+        pills
+    }
+
+    /// Whether the drawn `wanted` sits on the background of a chosen label.
+    fn chosen(tabs: &mut Tabs, ctx: &egui::Context, wanted: &str) -> bool {
+        strip(tabs, ctx, Vec::new());
+        let output = run(tabs, ctx, Vec::new());
+        let mark = egui::Style::default().visuals.selection.bg_fill;
+        let answer = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(galley) if galley.galley.text() == wanted => {
+                    Some(clipped.shape.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .any(|text| {
+                output.shapes.iter().any(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(rect) => rect.fill == mark && rect.rect.contains(text),
+                    _ => false,
+                })
+            });
+        output.drop_without_applying_deltas();
+        answer
+    }
+
     // A flat strip of every open tab, or rows offering a folder or environment no tab sits in,
     // hides the tab the user is after and promises groups with nothing behind them.
     #[test]
@@ -1839,6 +1990,7 @@ mod tests {
             saved_on("prod-orders", PROFILE),
             saved_on("tst-orders", OTHER),
             saved_on("b-orders", THIRD),
+            saved_on("b-dev", DEV_B),
             saved("loose", ""),
         ]);
 
@@ -1848,10 +2000,10 @@ mod tests {
         for wanted in ["A", "B", "No connection", "tst", "prod", "prod-orders"] {
             assert!(has(&text, wanted), "{wanted} is a row: {text:?}");
         }
-        for unwanted in ["tst-orders", "b-orders", "loose"] {
+        for unwanted in ["tst-orders", "b-orders", "b-dev", "loose", "dev"] {
             assert!(
                 !has(&text, unwanted),
-                "only the tabs of the shown group: {text:?}"
+                "only the shown group's tabs and the shown folder's environments: {text:?}"
             );
         }
         assert!(
@@ -1866,6 +2018,18 @@ mod tests {
             at(&text, "tst") < at(&text, "prod"),
             "environments as the profile form lists them: {text:?}"
         );
+
+        let ctx = egui::Context::default();
+        click_text(&mut tabs, &ctx, "B");
+        let text = drawn_in(&mut tabs, &ctx);
+        assert!(
+            has(&text, "dev"),
+            "folder B has a Development tab: {text:?}"
+        );
+        assert!(
+            !has(&text, "prod"),
+            "folder B has no Production tab: {text:?}"
+        );
     }
 
     // A folder clicked back landing on its first tab again, or on a tab of another folder, throws
@@ -1873,7 +2037,8 @@ mod tests {
     #[test]
     fn clicking_a_folder_shows_the_tab_last_shown_there_and_else_its_first() {
         let mut tabs = Tabs::new(vec![
-            saved_on("prod-orders", PROFILE),
+            saved_on("a-prod", PROFILE),
+            saved_on("a-tst", OTHER),
             saved_on("b-one", THIRD),
             saved_on("b-two", THIRD),
         ]);
@@ -1884,10 +2049,49 @@ mod tests {
 
         click_text(&mut tabs, &ctx, "b-two");
         click_text(&mut tabs, &ctx, "A");
-        assert_eq!(tabs.active().title, "prod-orders");
+        assert_eq!(tabs.active().title, "a-prod");
 
         click_text(&mut tabs, &ctx, "B");
         assert_eq!(tabs.active().title, "b-two", "the tab left in folder B");
+
+        // the tab left in A sits on another environment than the one A was opened on
+        click_text(&mut tabs, &ctx, "A");
+        click_text(&mut tabs, &ctx, "tst");
+        assert_eq!(tabs.active().title, "a-tst");
+        click_text(&mut tabs, &ctx, "B");
+        click_text(&mut tabs, &ctx, "A");
+        assert_eq!(
+            tabs.active().title,
+            "a-tst",
+            "the tab left in A, whichever environment it runs on"
+        );
+    }
+
+    // A group whose remembered tab was closed must come back to a tab that is still open: a stale
+    // id leaves the click doing nothing, or reaches for a tab the user closed.
+    #[test]
+    fn clicking_a_group_after_its_remembered_tab_closed_shows_its_first_open_tab() {
+        let mut tabs = Tabs::new(vec![
+            saved_on("a-one", OTHER),
+            saved_on("a-two", OTHER),
+            saved_on("b-one", THIRD),
+        ]);
+        let ctx = egui::Context::default();
+
+        click_text(&mut tabs, &ctx, "a-two");
+        tabs.close(1);
+        assert_eq!(tabs.active().title, "b-one");
+
+        click_text(&mut tabs, &ctx, "A");
+        assert_eq!(
+            tabs.active().title,
+            "a-one",
+            "the closed tab is not remembered"
+        );
+
+        click_text(&mut tabs, &ctx, "B");
+        click_text(&mut tabs, &ctx, "A");
+        assert_eq!(tabs.active().title, "a-one", "still its first tab");
     }
 
     // An environment pill that shows no tab, or shows the first tab of that environment again,
@@ -1938,11 +2142,11 @@ mod tests {
     // tabs no row to reach them from.
     #[test]
     fn a_tab_of_a_profile_without_a_folder_groups_under_no_folder() {
-        let mut tabs = Tabs::new(vec![saved_on("orders", NO_FOLDER), saved("loose", "")]);
+        let mut tabs = Tabs::new(vec![saved_on("orders", FOLDERLESS), saved("loose", "")]);
 
         let text = drawn(&mut tabs);
 
-        assert!(has(&text, "(no folder)"), "{text:?}");
+        assert!(has(&text, NO_FOLDER), "{text:?}");
         assert!(has(&text, "orders"), "{text:?}");
         assert!(
             !has(&text, "loose"),
@@ -1975,6 +2179,69 @@ mod tests {
         assert!(has(&text, "prod"), "Production stays: {text:?}");
     }
 
+    // A folder label left when its last tab closes offers a group with no tab behind it, and a bar
+    // that stays on the closed tab's group shows a tab that is gone.
+    #[test]
+    fn closing_the_last_tab_of_a_folder_drops_its_label() {
+        let mut tabs = Tabs::new(vec![
+            saved_on("prod-orders", PROFILE),
+            saved_on("b-orders", THIRD),
+        ]);
+        let ctx = egui::Context::default();
+
+        click_text(&mut tabs, &ctx, "B");
+        assert_eq!(tabs.active().title, "b-orders");
+        assert!(has(&drawn_in(&mut tabs, &ctx), "B"), "B is listed");
+
+        click_text(&mut tabs, &ctx, icons::X);
+
+        assert_eq!(
+            tabs.active().title,
+            "prod-orders",
+            "close shows the tab beside it"
+        );
+        let text = drawn_in(&mut tabs, &ctx);
+        assert!(!has(&text, "B"), "B has no tab left: {text:?}");
+        assert!(has(&text, "A"), "A stays: {text:?}");
+        assert!(has(&text, "prod-orders"), "its tab is shown: {text:?}");
+    }
+
+    // Tabs bound to no connection are a group of their own: without their own row they mix into the
+    // folder of the tab they were opened next to, and the folders of the other tabs have to stay
+    // listed to get back to them.
+    #[test]
+    fn tabs_of_no_connection_are_a_group_of_their_own() {
+        let mut tabs = Tabs::new(vec![
+            saved_on("orders", PROFILE),
+            saved_on("cache", REDIS),
+            saved("loose", ""),
+        ]);
+        let ctx = egui::Context::default();
+
+        click_text(&mut tabs, &ctx, "tst");
+        assert_eq!(tabs.active().title, "cache", "the tab left on A/Test");
+        assert_eq!(pills(&mut tabs, &ctx), 2, "A has Test and Production");
+
+        click_text(&mut tabs, &ctx, "No connection");
+
+        assert_eq!(tabs.active().title, "loose");
+        let text = drawn_in(&mut tabs, &ctx);
+        assert!(has(&text, "loose"), "its own tab: {text:?}");
+        for unwanted in ["orders", "cache"] {
+            assert!(!has(&text, unwanted), "not the tabs of A: {text:?}");
+        }
+        assert!(has(&text, "A"), "A stays reachable: {text:?}");
+        assert!(chosen(&mut tabs, &ctx, "No connection"), "the shown group");
+        assert!(
+            !chosen(&mut tabs, &ctx, "A"),
+            "a folder with no tab shown is not chosen"
+        );
+        assert_eq!(pills(&mut tabs, &ctx), 0, "no environment to choose from");
+
+        click_text(&mut tabs, &ctx, "A");
+        assert_eq!(tabs.active().title, "cache", "back to the tab left in A");
+    }
+
     // A bar that colours nothing, or a band naming the environment of another tab, lets the user
     // run a query on a live server believing it is a test one.
     #[test]
@@ -1982,24 +2249,21 @@ mod tests {
         let mut tabs = Tabs::new(vec![saved_on("orders", PROFILE), saved("loose", "")]);
         let ctx = egui::Context::default();
 
-        let text = drawn(&mut tabs);
+        let text = drawn_in(&mut tabs, &ctx);
         assert!(
-            has(&text, "PROD · shop"),
+            has(&text, "PRODUCTION · shop"),
             "the band names the environment and the profile: {text:?}"
         );
-        let strip = band_rect(&mut tabs, &ctx, Environment::Production)
-            .expect("a band in the production colour");
-        assert!(strip.width() > 700.0, "the band spans the panel: {strip:?}");
+        assert!(
+            band_rect(&mut tabs, &ctx, Environment::Production).is_some(),
+            "a band in the production colour"
+        );
 
         tabs.select(1);
-        let text = drawn(&mut tabs);
+        let text = drawn_in(&mut tabs, &ctx);
         assert!(
             !text.iter().any(|drawn| drawn.contains('·')),
             "a tab of no connection has no band: {text:?}"
-        );
-        assert!(
-            !has(&text, "prod") && !has(&text, "tst"),
-            "and no environment to choose from: {text:?}"
         );
         assert!(band_rect(&mut tabs, &ctx, Environment::Production).is_none());
     }

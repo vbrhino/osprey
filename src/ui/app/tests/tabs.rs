@@ -1418,7 +1418,7 @@ fn the_bar_names_the_environment_of_the_profile_its_tab_runs_on() {
     let drawn = texts(|ui| {
         app.show_editor(ui);
     });
-    assert!(names(&drawn, "PROD · seed"), "{drawn:?}");
+    assert!(names(&drawn, "PRODUCTION · seed"), "{drawn:?}");
     assert!(names(&drawn, "prod"), "{drawn:?}");
 
     let bands = rects(|ui| {

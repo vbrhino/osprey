@@ -13,7 +13,7 @@ use crate::ui::theme;
 const FIELD_WIDTH: f32 = 240.0;
 
 /// The group of profiles saved without a folder; it sorts before every folder name.
-const NO_FOLDER: &str = "(no folder)";
+pub(crate) const NO_FOLDER: &str = "(no folder)";
 
 /// The form of a profile that is not in the store yet.
 const NEW_CONNECTION: &str = "New connection";
@@ -606,6 +606,18 @@ pub fn grouped(profiles: &[Profile]) -> Vec<(&str, Vec<&Profile>)> {
 pub fn environment_color(env: Environment) -> egui::Color32 {
     let [red, green, blue] = environment_rgb(env);
     egui::Color32::from_rgb(red, green, blue)
+}
+
+/// The word an environment is named by where the bar spells it out, longer than the label it is
+/// stored and pill-labelled under.
+pub fn environment_name(env: Environment) -> &'static str {
+    match env {
+        Environment::Local => "Local",
+        Environment::Dev => "Development",
+        Environment::Test => "Test",
+        Environment::Acceptance => "Acceptance",
+        Environment::Production => "Production",
+    }
 }
 
 /// The colour of a profile's pill: the one it carries, else the one its environment warns with.
