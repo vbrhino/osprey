@@ -7,7 +7,7 @@ use crate::ui::icons;
 use crate::ui::link::Link;
 use crate::ui::profiles::{grouped, profile_color};
 use crate::ui::theme;
-use crate::ui::tree::{TreeAsk, TreeCtx};
+use crate::ui::tree::{TreeAsk, TreeCtx, TreeLook};
 use egui::collapsing_header::CollapsingState;
 
 /// Hint of the box that narrows the panel down to the profiles it names.
@@ -80,13 +80,15 @@ pub enum TreeAction {
 ///
 /// `filter` is the panel's filter box, kept by the app so it survives the frames the panel is
 /// closed; `current_db` names the database queries of a profile run in, drawn bold in its tree;
-/// `failed` says why the connection of a profile could not be opened, shown under its row.
+/// `failed` says why the connection of a profile could not be opened, shown under its row;
+/// `look` is how the app wants every object tree drawn, view and lit kinds alike.
 pub fn show_tree(
     ui: &mut egui::Ui,
     profiles: &[Profile],
     links: &mut [Link],
     filter: &mut String,
     failed: &HashMap<i64, String>,
+    look: &mut TreeLook<'_>,
     current_db: impl Fn(i64) -> Option<String>,
 ) -> Vec<TreeAction> {
     let mut actions = Vec::new();
@@ -117,7 +119,13 @@ pub fn show_tree(
                     .default_open(true)
                     .show(ui, |ui| {
                         for &(id, profile) in &members {
-                            show_profile(ui, id, profile, links, failed, &current_db, &mut actions);
+                            show_profile(ui, id, profile, links, look, &current_db, &mut actions);
+                            // Why a connection the user asked for did not open, under the row that
+                            // asked for it.
+                            if let Some(message) = failed.get(&id) {
+                                let color = ui.visuals().error_fg_color;
+                                ui.colored_label(color, message);
+                            }
                         }
                     });
                 response.header_response.context_menu(|ui| {
@@ -195,7 +203,7 @@ fn show_profile(
     id: i64,
     profile: &Profile,
     links: &mut [Link],
-    failed: &HashMap<i64, String>,
+    look: &mut TreeLook<'_>,
     current_db: &impl Fn(i64) -> Option<String>,
     actions: &mut Vec<TreeAction>,
 ) {
@@ -236,23 +244,23 @@ fn show_profile(
             ..
         } = link;
         let current = current_db(id);
-        let ctx = TreeCtx {
+        let mut ctx = TreeCtx {
             current_db: current.as_deref(),
             favorites,
             schema_marks,
             confirm_writes,
+            view: look.view,
+            kinds: &mut *look.kinds,
         };
-        actions.extend(tree.show(ui, &ctx).into_iter().map(|ask| TreeAction::Tree {
-            profile_id: id,
-            ask,
-        }));
+        actions.extend(
+            tree.show(ui, &mut ctx)
+                .into_iter()
+                .map(|ask| TreeAction::Tree {
+                    profile_id: id,
+                    ask,
+                }),
+        );
     });
-
-    // Why a connection the user asked for did not open, under the row that asked for it.
-    if let Some(message) = failed.get(&id) {
-        let color = ui.visuals().error_fg_color;
-        ui.colored_label(color, message);
-    }
 
     if header.inner.double_clicked() {
         actions.push(TreeAction::NewQuery(id));
@@ -377,7 +385,9 @@ mod tests {
     use crate::es::protocol::EsCommand;
     use crate::kv::protocol::KvCommand;
     use crate::store::profiles::{Auth, Environment, Kind};
+    use crate::store::settings::TreeView;
     use crate::ui::explorer::ExplorerAction;
+    use crate::ui::explorer::GROUPED_KINDS;
     use crate::ui::explorer::name_of;
     use crate::ui::index_tree::IndexTreeAction;
     use crate::ui::key_tree::KeyTreeAction;
@@ -603,7 +613,22 @@ mod tests {
                 events,
                 ..Default::default()
             },
-            |ui| actions = show_tree(ui, profiles, links, filter, &HashMap::new(), |_| None),
+            |ui| {
+                let mut kinds = GROUPED_KINDS;
+                let mut look = TreeLook {
+                    view: TreeView::Grouped,
+                    kinds: &mut kinds,
+                };
+                actions = show_tree(
+                    ui,
+                    profiles,
+                    links,
+                    filter,
+                    &HashMap::new(),
+                    &mut look,
+                    |_| None,
+                )
+            },
         );
         let painted = output
             .shapes
@@ -1326,7 +1351,7 @@ mod tests {
     }
 
     /// The panel of one open connection of `kind` in an 800 px window, listing `rows` rows; for
-    /// SQL, opened down to the tables of `dbo`.
+    /// SQL, opened down to the objects of `dbo`.
     fn long_panel(kind: Kind, rows: usize) -> (egui::Context, [Profile; 1], [Link; 1], Drawn) {
         let ctx = ctx_without_animation();
         let mut one = profile(1, "clients", "alpha", Environment::Test);
@@ -1341,7 +1366,7 @@ mod tests {
         let mut drawn = frame_in(size, &profiles, &mut links, &mut filter, &ctx, Vec::new());
         answer_asks(&mut links, &drawn, rows);
         if kind == Kind::Mssql {
-            for header in ["Sales", "dbo", "Tables"] {
+            for header in ["Sales", "dbo"] {
                 drawn = frame_in(size, &profiles, &mut links, &mut filter, &ctx, Vec::new());
                 let at = drawn.center(header);
                 drawn = frame_in(size, &profiles, &mut links, &mut filter, &ctx, click_at(at));

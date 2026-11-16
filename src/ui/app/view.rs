@@ -19,6 +19,7 @@ use crate::ui::run_gate::ConfirmKind;
 use crate::ui::session::Status;
 use crate::ui::tabs::{Tab, TabSource};
 use crate::ui::theme;
+use crate::ui::tree::TreeLook;
 
 use super::kill::grid_links;
 use super::messages::show_messages;
@@ -607,14 +608,21 @@ impl App {
                         profiles,
                         tree_filter,
                         connect_error,
+                        tree_view,
+                        tree_kinds,
                         ..
                     } = self;
+                    let mut look = TreeLook {
+                        view: *tree_view,
+                        kinds: tree_kinds,
+                    };
                     let actions = conn_tree::show_tree(
                         ui,
                         profiles,
                         links,
                         tree_filter,
                         connect_error,
+                        &mut look,
                         |profile_id| current.get(&profile_id).cloned(),
                     );
                     (fold, actions)
