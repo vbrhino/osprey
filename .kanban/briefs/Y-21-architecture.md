@@ -1,16 +1,8 @@
----
-id: Y-21
-title: Hide schemas, favourite schemas, the rest out of the way
-type: build
-complexity: standard
-depends_on: [Y-20]
-reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
----
+# Review brief Y-21 — facet: architecture
 
+You review ONE facet of card Y-21. You do not fix anything; you do not commit.
+
+## The card
 ## Story
 
 As a user of databases with many schemas I do not care about, I want to hide schemas and star the ones I use, so that the tree shows what I work in first and the rest only on demand.
@@ -39,15 +31,19 @@ As a user of databases with many schemas I do not care about, I want to hide sch
 - [ ] kittest: a starred table in a hidden schema still shows under ★ Favorites
 - [ ] a store write that fails leaves the tree as it was and shows the error where favourites show theirs
 
-## Artifacts
 
-- brief (= plan): `.kanban/briefs/Y-21.md`
-- design: `.kanban/architecture.md` (section "Tree look and schema marks")
-- reports: `.kanban/reports/Y-21-*.md`
+## What to judge (only this facet)
 
-## Log
+Judge only this card's commits: `git diff build...HEAD`. The card fills the file(s) `architecture.md`
+assigns to it and implements the exact public signatures listed there; nothing else changes (no other
+module, no `Cargo.toml`, no `lib.rs`/`mod.rs` beyond what the card names). Threading rules hold: the UI
+never blocks, the DB thread owns the client, channels are `std::sync::mpsc`. Over-engineering (extra
+abstractions, traits, generics nobody needs) is a finding as much as a gap.
 
-- 2026-11-16 `1-requirement` — owner request 2026-11-16: kind icons before the profile name; readable colour codes in the SQL tree; hide uninteresting schemas, favourite schemas, non-favourites out of the way.
-- 2026-11-16 `2-plan` — brief written by the overseer (plan = brief).
-- 2026-11-16 `3-review-plan` — accept: interface fixed in architecture.md, glyph map decided once for Y-19..Y-21.
-- 2026-11-16 14:54 kanban-flow: implement on local
+## How
+- The change is on this branch: `git log --oneline -5`, `git diff main...HEAD`.
+- You may run `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test -q`.
+
+## Report
+Findings as a short list: file:line — problem — why it matters. Only actionable findings; no praise.
+Then one line exactly: `VERDICT: accept` or `VERDICT: rework` (rework only for real defects in this facet, not taste).
