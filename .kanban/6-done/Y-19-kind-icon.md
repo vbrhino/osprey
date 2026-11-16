@@ -5,10 +5,10 @@ type: build
 complexity: mechanical
 depends_on: []
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -28,10 +28,10 @@ As a user with SQL Server, Redis and Elasticsearch profiles side by side, I want
 
 ## Acceptance criteria
 
-- [ ] kittest: a SQL Server, a Redis and an Elasticsearch profile each draw their own glyph (FILE_SQL, STACK, BINOCULARS) left of the name, right of the colour dot
-- [ ] hovering the glyph shows `SQL Server` / `Redis` / `Elasticsearch` (`Kind::display`)
-- [ ] the row height and the name label are unchanged: existing conn_tree tests stay green without edits to their row lookups
-- [ ] `icons::ALL` holds the three new glyphs and the font test passes
+- [x] kittest: a SQL Server, a Redis and an Elasticsearch profile each draw their own glyph (FILE_SQL, STACK, BINOCULARS) left of the name, right of the colour dot
+- [x] hovering the glyph shows `SQL Server` / `Redis` / `Elasticsearch` (`Kind::display`)
+- [x] the row height and the name label are unchanged: existing conn_tree tests stay green without edits to their row lookups
+- [x] `icons::ALL` holds the three new glyphs and the font test passes
 
 ## Artifacts
 
@@ -46,3 +46,4 @@ As a user with SQL Server, Redis and Elasticsearch profiles side by side, I want
 - 2026-11-16 `3-review-plan` — accept: interface fixed in architecture.md, glyph map decided once for Y-19..Y-21.
 - 2026-11-16 14:34 kanban-flow: implement on local
 - 2026-11-16 14:40 kanban-flow: facets accept after 1 round(s) on local; merged; functional review: overseer
+- 2026-11-16 14:42 overseer: functional accept — functional accept: FILE_SQL/STACK/BINOCULARS glyph between colour dot and name via theme::icon_label (hover = Kind::display), normal text colour; row test extended over three kinds; icons ALL 41. → 6-done
