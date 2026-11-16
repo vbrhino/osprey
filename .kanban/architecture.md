@@ -1449,6 +1449,31 @@ CREATE TABLE recent_objects (
 );
 ```
 
+## Preferences
+
+Menu `Preferences` right of `File`; every choice applies at once and is saved in `app_settings`. `All settings…`
+opens the Settings window (AI, history, row limit, snippets, password storage).
+
+| Group | Entries (default first) |
+|---|---|
+| Tree | `Grouped view` / `Filtered view`; `Sticky path` on; `Row counts` on; `Recent` on |
+| Text size | `Normal` / `Compact` / `Big` |
+| Grid | Numbers `1234.56` / `1,234.56` / `1.234,56`; Dates `2026-11-16` / `16/11/2026`; NULL `NULL` / `∅` / empty |
+| Editor | Font size `Normal` / `Small` / `Big`; `Line numbers` on; `Wrap lines` off; Tab width `4` / `2` / `8` |
+| Start | `Reconnect at start` on |
+
+```rust
+// src/store/settings.rs
+/// Everything the Preferences menu sets.
+pub struct Preferences { pub tree_view: TreeView, pub sticky_path: bool, pub row_counts: bool, pub recent: bool,
+    pub text_size: TextSize, pub numbers: NumberFormat, pub dates: DateFormat, pub null: NullDisplay,
+    pub editor: EditorPrefs, pub reconnect_at_start: bool }
+impl Store { pub fn preferences(&self) -> Result<Preferences, StoreError>; pub fn set_preferences(&self, p: &Preferences) -> Result<(), StoreError>; }
+```
+
+Cards add their fields as they land (Y-29 tree + text size, Y-30 grid, Y-31 editor, Y-32 start); `tree_view`
+keeps the key Y-25 wrote.
+
 ## Performance rules
 
 - Cell text is formatted once on the DB thread (`write_cell` into the arena). The UI never formats a cell.
