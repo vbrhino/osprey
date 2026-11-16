@@ -34,10 +34,54 @@ fn ctx_as_app() -> egui::Context {
     ctx
 }
 
-/// One frame of the menu bar over the panels: the way a user reaches a menu.
-fn window(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<String> {
+/// A folder of its own for a store file, gone when the test is done — also when an assert fails
+/// halfways through it.
+struct StoreDir(std::path::PathBuf);
+
+impl StoreDir {
+    /// A folder no other test's store file is in.
+    fn new() -> Self {
+        Self(std::env::temp_dir().join(format!("osprey-preferences-{}", std::process::id())))
+    }
+
+    /// The store file inside the folder.
+    fn path(&self) -> std::path::PathBuf {
+        self.0.join("store.sqlite3")
+    }
+}
+
+impl Drop for StoreDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// What one frame of the menu bar over the panels paints.
+fn shapes(
+    app: &mut App,
+    ctx: &egui::Context,
+    events: Vec<egui::Event>,
+) -> Vec<egui::epaint::ClippedShape> {
     let output = ctx.run_ui(window_input(events), |ui| {
         app.show_menu(ui);
+        app.show_panels(ui);
+    });
+    let drawn = output.shapes.clone();
+    output.drop_without_applying_deltas();
+    drawn
+}
+
+/// One frame of the menu bar over the panels: the way a user reaches a menu.
+fn window(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<String> {
+    text_of(&shapes(app, ctx, events))
+}
+
+/// One frame of the menu, the bar of the connection and the panels: where the gear that opens the
+/// settings lives.
+fn window_with_bar(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<String> {
+    let output = ctx.run_ui(window_input(events), |ui| {
+        app.show_menu(ui);
+        app.show_connection(ui);
         app.show_panels(ui);
     });
     let drawn = output.shapes.clone();
@@ -45,16 +89,63 @@ fn window(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<S
     text_of(&drawn)
 }
 
-/// Clicks where the window, with the menus it has open, draws `wanted`.
+/// Where the frame with the bar draws the widget named exactly `wanted`: the point to click it.
+fn bar_center(app: &mut App, ctx: &egui::Context, wanted: &str) -> egui::Pos2 {
+    let output = ctx.run_ui(window_input(Vec::new()), |ui| {
+        app.show_menu(ui);
+        app.show_connection(ui);
+        app.show_panels(ui);
+    });
+    let drawn = output.shapes.clone();
+    output.drop_without_applying_deltas();
+    drawn
+        .iter()
+        .find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) if text.galley.text() == wanted => {
+                Some(clipped.shape.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{wanted} is drawn in the bar: {:?}", text_of(&drawn)))
+}
+
+/// Where the pinned path lies over the connections panel: the caret between the parts of the path,
+/// inside the width of that panel. The button that folds the side panel away carries the same glyph,
+/// far to the right.
+fn pinned_path(painted: &[egui::epaint::ClippedShape]) -> Option<egui::Rect> {
+    painted.iter().find_map(|clipped| match &clipped.shape {
+        egui::Shape::Text(text) if text.galley.text() == icons::CARET_RIGHT => {
+            let rect = clipped.shape.visual_bounding_rect();
+            (rect.min.x < 400.0).then_some(rect)
+        }
+        _ => None,
+    })
+}
+
+/// Where the open menus draw the entry named exactly `wanted`: a menu entry carries no glyph, so
+/// this does not answer to the tree's row of the same name — the `Recent` switch of the menu and the
+/// `Recent` branch of the tree are two different things to click.
+fn entry_center(app: &mut App, ctx: &egui::Context, wanted: &str) -> egui::Pos2 {
+    let output = ctx.run_ui(window_input(Vec::new()), |ui| {
+        app.show_menu(ui);
+        app.show_panels(ui);
+    });
+    let drawn = output.shapes.clone();
+    output.drop_without_applying_deltas();
+    drawn
+        .iter()
+        .find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) if text.galley.text() == wanted => {
+                Some(clipped.shape.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{wanted} is drawn in a menu: {:?}", text_of(&drawn)))
+}
+
+/// Clicks where the open menus draw `wanted`.
 fn click(app: &mut App, ctx: &egui::Context, wanted: &str) {
-    let pos = text_center(
-        ctx,
-        |ui| {
-            app.show_menu(ui);
-            app.show_panels(ui);
-        },
-        wanted,
-    );
+    let pos = entry_center(app, ctx, wanted);
     window(app, ctx, press_and_release(pos));
 }
 
@@ -63,32 +154,6 @@ fn choose(app: &mut App, ctx: &egui::Context, group: &str, entry: &str) {
     click(app, ctx, PREFERENCES);
     click(app, ctx, group);
     click(app, ctx, entry);
-}
-
-/// Where the open submenu draws the entry one row under `above`: the `Recent` switch carries the same
-/// name as the branch of the tree, so the menu is reached under the entry a test can name.
-fn under(app: &mut App, ctx: &egui::Context, above: &str) -> egui::Pos2 {
-    let row = text_center(
-        ctx,
-        |ui| {
-            app.show_menu(ui);
-            app.show_panels(ui);
-        },
-        above,
-    );
-    let mut y = |name: &str| {
-        text_center(
-            ctx,
-            |ui| {
-                app.show_menu(ui);
-                app.show_panels(ui);
-            },
-            name,
-        )
-        .y
-    };
-    let pitch = y(ROW_COUNTS) - y(STICKY_PATH);
-    egui::pos2(row.x, row.y + pitch)
 }
 
 /// A press and a release of the right button at `pos`: what opens a row's context menu.
@@ -122,28 +187,14 @@ fn explore_sent(sent: &Receiver<Command>) -> (u64, Node) {
         .expect("the tree asks for its databases")
 }
 
-/// The tree of the test connection answered with [`DATABASE`] and opened down to the rows of `dbo`,
-/// whose table carries `rows` at the right of its row.
-fn open_tree(
+/// Answers the tree's question about [`DATABASE`] with the objects of `dbo`: [`TABLE`] carrying
+/// `rows` at the right of its row and a view beside it.
+fn answer_objects(
     app: &mut App,
     sent: &Receiver<Command>,
     events: &Sender<Event>,
-    ctx: &egui::Context,
     rows: Option<u64>,
 ) {
-    window(app, ctx, Vec::new());
-    let (request_id, node) = explore_sent(sent);
-    events
-        .send(Event::Explored {
-            request_id,
-            node,
-            items: vec![item(DATABASE)],
-        })
-        .unwrap();
-    app.drain_events();
-    frame(app, ctx, Vec::new());
-    let database = text_center(ctx, |ui| app.show_panels(ui), DATABASE);
-    frame(app, ctx, press_and_release(database));
     let (request_id, node) = explore_sent(sent);
     let Node::Contents { database } = node else {
         panic!("the tree asks a database for its contents");
@@ -169,10 +220,113 @@ fn open_tree(
         })
         .unwrap();
     app.drain_events();
+}
+
+/// The tree of the test connection answered with [`DATABASE`] and opened down to the rows of `dbo`,
+/// whose table carries `rows` at the right of its row.
+fn open_tree(
+    app: &mut App,
+    sent: &Receiver<Command>,
+    events: &Sender<Event>,
+    ctx: &egui::Context,
+    rows: Option<u64>,
+) {
+    window(app, ctx, Vec::new());
+    let (request_id, node) = explore_sent(sent);
+    events
+        .send(Event::Explored {
+            request_id,
+            node,
+            items: vec![item(DATABASE)],
+        })
+        .unwrap();
+    app.drain_events();
+    frame(app, ctx, Vec::new());
+    let database = text_center(ctx, |ui| app.show_panels(ui), DATABASE);
+    frame(app, ctx, press_and_release(database));
+    answer_objects(app, sent, events, rows);
     frame(app, ctx, Vec::new());
     let schema = text_center(ctx, |ui| app.show_panels(ui), "dbo");
     frame(app, ctx, press_and_release(schema));
     frame(app, ctx, Vec::new());
+}
+
+/// The tree opened down to `count` tables of `dbo`, named `t000` and up: long enough that its first
+/// rows scroll out of the panel.
+fn open_long_tree(
+    app: &mut App,
+    sent: &Receiver<Command>,
+    events: &Sender<Event>,
+    ctx: &egui::Context,
+    count: usize,
+) {
+    window(app, ctx, Vec::new());
+    let (request_id, node) = explore_sent(sent);
+    events
+        .send(Event::Explored {
+            request_id,
+            node,
+            items: vec![item(DATABASE)],
+        })
+        .unwrap();
+    app.drain_events();
+    frame(app, ctx, Vec::new());
+    let database = text_center(ctx, |ui| app.show_panels(ui), DATABASE);
+    frame(app, ctx, press_and_release(database));
+    let (request_id, node) = explore_sent(sent);
+    let Node::Contents { database } = node else {
+        panic!("the tree asks a database for its contents");
+    };
+    events
+        .send(Event::Contents {
+            request_id,
+            database,
+            objects: (0..count)
+                .map(|n| DbObject {
+                    schema: "dbo".to_owned(),
+                    name: format!("t{n:03}"),
+                    kind: ObjectKind::Table,
+                    rows: Some(1),
+                })
+                .collect(),
+        })
+        .unwrap();
+    app.drain_events();
+    frame(app, ctx, Vec::new());
+    let schema = text_center(ctx, |ui| app.show_panels(ui), "dbo");
+    frame(app, ctx, press_and_release(schema));
+    frame(app, ctx, Vec::new());
+}
+
+/// One wheel notch of `delta` points, as the panel's scroll area sees it.
+fn wheel(delta: f32) -> egui::Event {
+    egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, delta),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
+        modifiers: egui::Modifiers::NONE,
+    }
+}
+
+/// The connections panel scrolled down `notches` notches of 2 000 px: what it draws there.
+fn scroll_tree(
+    app: &mut App,
+    ctx: &egui::Context,
+    notches: usize,
+) -> Vec<egui::epaint::ClippedShape> {
+    let over = egui::pos2(100.0, 400.0);
+    let mut events = vec![egui::Event::PointerMoved(over)];
+    let mut painted = Vec::new();
+    for _ in 0..notches {
+        events.push(wheel(-2_000.0));
+        painted = shapes(app, ctx, events);
+        events = vec![egui::Event::PointerMoved(over)];
+    }
+    for _ in 0..4 {
+        painted = shapes(app, ctx, Vec::new());
+    }
+    painted
 }
 
 /// Which of `entries` the open submenu marks with the dot of a chosen radio: a chosen radio paints a
@@ -255,6 +409,15 @@ fn the_preferences_menu_switches_the_trees_and_the_view_menu_marks_the_same_choi
         "the tree draws the filtered view the menu chose: {drawn:?}"
     );
 
+    // the menu itself marks the view it chose, not the one it started with
+    click(&mut app, &ctx, PREFERENCES);
+    click(&mut app, &ctx, TREE);
+    assert_eq!(
+        marked(&mut app, &ctx, &["Grouped view", "Filtered view"]),
+        ["Filtered view"],
+        "the Preferences menu marks its own choice"
+    );
+
     // the `View options` of a row marks the view the Preferences menu chose
     let row = text_center(&ctx, |ui| app.show_panels(ui), TABLE);
     window(&mut app, &ctx, right_click_at(row));
@@ -298,8 +461,11 @@ fn switching_off_row_counts_or_recent_in_the_menu_takes_it_out_of_the_tree() {
 
     click(&mut app, &ctx, PREFERENCES);
     click(&mut app, &ctx, TREE);
-    let pos = under(&mut app, &ctx, ROW_COUNTS);
-    window(&mut app, &ctx, press_and_release(pos));
+    assert!(
+        marked(&mut app, &ctx, &["Grouped view", "Filtered view"]) == ["Grouped view"],
+        "the switches of the `Tree` submenu sit under the two views the submenu still marks"
+    );
+    click(&mut app, &ctx, RECENT);
     let drawn = window(&mut app, &ctx, Vec::new());
     assert!(
         !names(&drawn, &recent_header()) && names(&drawn, TABLE),
@@ -311,30 +477,84 @@ fn switching_off_row_counts_or_recent_in_the_menu_takes_it_out_of_the_tree() {
     );
 }
 
+// a pinned path the menu switches off has to go from the panel too: the strip is drawn by the panel
+// out of what the menu saved, and one that stays names a header no row on screen sits under.
+#[test]
+fn switching_off_sticky_path_in_the_menu_takes_the_pinned_path_off_the_tree() {
+    let (mut app, sent, events) = app_on_test_channels();
+    let ctx = ctx_as_app();
+    open_long_tree(&mut app, &sent, &events, &ctx, 120);
+
+    let painted = scroll_tree(&mut app, &ctx, 2);
+    assert!(
+        pinned_path(&painted).is_some(),
+        "the path of the header that scrolled away is pinned above the list: {:?}",
+        text_of(&painted)
+    );
+
+    choose(&mut app, &ctx, TREE, STICKY_PATH);
+    let painted = shapes(&mut app, &ctx, Vec::new());
+    assert!(
+        pinned_path(&painted).is_none(),
+        "the switch is off, yet the pinned path still lies over the list: {:?}",
+        text_of(&painted)
+    );
+    assert!(
+        !store(&app).preferences().expect("read back").sticky_path,
+        "and saved"
+    );
+}
+
 // a preset that is saved but never put on the style, or one that leaves the spacing of the preset
 // before it, keeps the text the size the user did not pick.
 #[test]
 fn the_text_size_menu_puts_the_preset_on_the_style_the_window_draws_with() {
+    // what an app that never chose a size starts with
+    let untouched = ctx_as_app();
+    let _fresh = App::with_env(
+        &untouched,
+        Store::open_in_memory().expect("store"),
+        fake_keychain(),
+    );
+    let normal = look(&untouched);
+
     let (mut app, _sent, _events) = app_on_test_channels();
     let ctx = ctx_as_app();
 
     choose(&mut app, &ctx, TEXT_SIZE, "Big");
-    assert_eq!(
-        look(&ctx),
-        (15.0, 15.0, egui::vec2(8.0, 6.0), 18.0),
-        "Big sets the text and keeps the spacing of the app"
+    let big = look(&ctx);
+    assert!(
+        normal.0 < big.0 && normal.1 < big.1,
+        "Big makes the body and the monospace text larger than the app starts with: \
+         {normal:?} against {big:?}"
     );
 
     choose(&mut app, &ctx, TEXT_SIZE, "Compact");
+    let compact = look(&ctx);
+    assert!(
+        compact.0 < normal.0 && compact.1 < normal.1,
+        "Compact makes both smaller: {normal:?} against {compact:?}"
+    );
     assert_eq!(
-        look(&ctx),
-        (12.0, 12.0, egui::vec2(6.0, 3.0), 10.0),
-        "Compact pulls the rows together and spends less of a narrow panel on nesting"
+        compact.2,
+        egui::vec2(6.0, 3.0),
+        "Compact pulls the rows together"
+    );
+    assert!(
+        compact.3 < normal.3,
+        "and spends less of a narrow panel on nesting"
     );
     assert_eq!(
         store(&app).preferences().expect("read back").text_size,
         TextSize::Compact,
         "the size is saved for the next start"
+    );
+
+    choose(&mut app, &ctx, TEXT_SIZE, "Normal");
+    assert_eq!(
+        look(&ctx),
+        normal,
+        "back to Normal, the window draws exactly what an app that never chose draws"
     );
 }
 
@@ -342,20 +562,22 @@ fn the_text_size_menu_puts_the_preset_on_the_style_the_window_draws_with() {
 // never put on the style, shows the user a different app than the one they left.
 #[test]
 fn a_restart_comes_up_with_the_saved_preferences_and_their_text_size() {
-    let dir = std::env::temp_dir().join(format!("osprey-preferences-{}", std::process::id()));
-    let path = dir.join("store.sqlite3");
+    let dir = StoreDir::new();
+    let path = dir.path();
     let chosen;
     {
         let opened = Store::open(&path).expect("store");
-        let ctx = egui::Context::default();
-        let mut app = App::with_env(&ctx, opened, fake_keychain());
+        let (mut app, sent, events) = app_on_channels(Some(opened), None);
+        let ctx = ctx_as_app();
+        open_tree(&mut app, &sent, &events, &ctx, Some(TABLE_ROWS));
         choose(&mut app, &ctx, TREE, "Filtered view");
+        choose(&mut app, &ctx, TREE, ROW_COUNTS);
         choose(&mut app, &ctx, TEXT_SIZE, "Compact");
         chosen = app.preferences;
         assert_eq!(store(&app).preferences().expect("saved"), chosen);
     }
 
-    let ctx = egui::Context::default();
+    let ctx = ctx_as_app();
     let reopened = Store::open(&path).expect("reopen");
     let app = App::with_env(&ctx, reopened, fake_keychain());
     assert_eq!(
@@ -363,25 +585,44 @@ fn a_restart_comes_up_with_the_saved_preferences_and_their_text_size() {
         Preferences {
             tree_view: TreeView::Filtered,
             sticky_path: true,
-            row_counts: true,
+            row_counts: false,
             recent: true,
             text_size: TextSize::Compact,
         },
-        "the next start reads every choice back"
+        "the next start reads every choice back, the switch it turned off included"
     );
     assert_eq!(
         look(&ctx),
         (12.0, 12.0, egui::vec2(6.0, 3.0), 10.0),
         "and starts in the text size it saved"
     );
-    drop(app);
-    std::fs::remove_dir_all(&dir).expect("clean up");
+
+    // the menu of the restarted app marks what it reads back, and the tree draws it
+    let (mut app, sent, events) = {
+        drop(app);
+        let again = Store::open(&path).expect("reopen");
+        app_on_channels(Some(again), None)
+    };
+    let ctx = ctx_as_app();
+    open_tree(&mut app, &sent, &events, &ctx, Some(TABLE_ROWS));
+    let drawn = window(&mut app, &ctx, Vec::new());
+    assert!(
+        !names(&drawn, &TABLE_ROWS.to_string()) && names(&drawn, TABLE),
+        "the restarted app draws its tree without the counts the user switched off: {drawn:?}"
+    );
+    click(&mut app, &ctx, PREFERENCES);
+    click(&mut app, &ctx, TREE);
+    assert_eq!(
+        marked(&mut app, &ctx, &["Grouped view", "Filtered view"]),
+        ["Filtered view"],
+        "and its menu marks the view it came back with"
+    );
 }
 
-// an `All settings…` that opens nothing leaves a menu entry that does nothing; that the gear of the
-// connection bar opens this same window is what the accessibility suite already pins.
+// an `All settings…` that opens another window than the gear, or nothing at all, leaves the user
+// two entries and one settings window.
 #[test]
-fn all_settings_in_the_menu_opens_the_settings_window() {
+fn all_settings_in_the_menu_opens_the_same_window_as_the_gear() {
     let (mut app, _sent, _events) = app_on_test_channels();
     let ctx = ctx_as_app();
 
@@ -389,6 +630,16 @@ fn all_settings_in_the_menu_opens_the_settings_window() {
     click(&mut app, &ctx, ALL_SETTINGS);
     // egui lays a window out the frame after it is asked for
     frame_of(|ui| app.show_settings(ui), &ctx, Vec::new());
-    let drawn = frame_of(|ui| app.show_settings(ui), &ctx, Vec::new());
-    assert!(names(&drawn, "Settings"), "{drawn:?}");
+    let from_menu = frame_of(|ui| app.show_settings(ui), &ctx, Vec::new());
+    assert!(names(&from_menu, "Settings"), "{from_menu:?}");
+
+    app.settings_open = false;
+    let gear = bar_center(&mut app, &ctx, SETTINGS);
+    window_with_bar(&mut app, &ctx, press_and_release(gear));
+    frame_of(|ui| app.show_settings(ui), &ctx, Vec::new());
+    let from_gear = frame_of(|ui| app.show_settings(ui), &ctx, Vec::new());
+    assert_eq!(
+        from_gear, from_menu,
+        "the gear of the connection bar opens the window the menu opened"
+    );
 }

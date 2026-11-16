@@ -204,34 +204,35 @@ impl Store {
     /// not know, reads its default.
     pub fn preferences(&self) -> Result<Preferences, StoreError> {
         Ok(Preferences {
-            tree_view: setting(self, TREE_VIEW_SETTING)?
-                .as_deref()
-                .and_then(TreeView::parse)
-                .unwrap_or_default(),
-            sticky_path: flag(self, STICKY_PATH_SETTING, true)?,
-            row_counts: flag(self, ROW_COUNTS_SETTING, true)?,
-            recent: flag(self, RECENT_SETTING, true)?,
-            text_size: setting(self, TEXT_SIZE_SETTING)?
+            tree_view: self.tree_view()?,
+            sticky_path: flag(self.conn(), STICKY_PATH_SETTING, true)?,
+            row_counts: flag(self.conn(), ROW_COUNTS_SETTING, true)?,
+            recent: flag(self.conn(), RECENT_SETTING, true)?,
+            text_size: setting(self.conn(), TEXT_SIZE_SETTING)?
                 .as_deref()
                 .and_then(TextSize::parse)
                 .unwrap_or_default(),
         })
     }
 
-    /// Stores every preference under the names the app reads them back from, so the next start
-    /// draws the same app.
+    /// Stores every preference under the names the app reads them back from, in one transaction, so
+    /// the next start either sees the whole choice or none of it.
     pub fn set_preferences(&self, preferences: &Preferences) -> Result<(), StoreError> {
-        put_setting(self, TREE_VIEW_SETTING, preferences.tree_view.label())?;
-        put_setting(self, STICKY_PATH_SETTING, on_off(preferences.sticky_path))?;
-        put_setting(self, ROW_COUNTS_SETTING, on_off(preferences.row_counts))?;
-        put_setting(self, RECENT_SETTING, on_off(preferences.recent))?;
-        put_setting(self, TEXT_SIZE_SETTING, preferences.text_size.label())?;
+        let transaction = self.conn().unchecked_transaction()?;
+        // the transaction as the plain connection the setting helpers work on
+        let conn: &rusqlite::Connection = &transaction;
+        put_setting(conn, TREE_VIEW_SETTING, preferences.tree_view.label())?;
+        put_setting(conn, STICKY_PATH_SETTING, on_off(preferences.sticky_path))?;
+        put_setting(conn, ROW_COUNTS_SETTING, on_off(preferences.row_counts))?;
+        put_setting(conn, RECENT_SETTING, on_off(preferences.recent))?;
+        put_setting(conn, TEXT_SIZE_SETTING, preferences.text_size.label())?;
+        transaction.commit()?;
         Ok(())
     }
 
     /// Rows a run reads before it pauses; 0 = no limit, [`DEFAULT_ROW_LIMIT`] when never set.
     pub fn row_limit(&self) -> Result<u64, StoreError> {
-        let stored = setting(self, ROW_LIMIT_SETTING)?;
+        let stored = setting(self.conn(), ROW_LIMIT_SETTING)?;
         Ok(stored
             .and_then(|text| text.parse().ok())
             .unwrap_or(DEFAULT_ROW_LIMIT))
@@ -239,39 +240,40 @@ impl Store {
 
     /// Stores how many rows a run reads before it pauses; 0 = no limit.
     pub fn set_row_limit(&self, rows: u64) -> Result<(), StoreError> {
-        put_setting(self, ROW_LIMIT_SETTING, &rows.to_string())
+        put_setting(self.conn(), ROW_LIMIT_SETTING, &rows.to_string())
     }
 
     /// Where passwords are kept; None until the user chose, or when the stored text is unknown.
     pub fn secret_store(&self) -> Result<Option<SecretStore>, StoreError> {
-        Ok(setting(self, SECRET_STORE_SETTING)?
+        Ok(setting(self.conn(), SECRET_STORE_SETTING)?
             .as_deref()
             .and_then(SecretStore::parse))
     }
 
     /// Stores where passwords are kept.
     pub fn set_secret_store(&self, store: SecretStore) -> Result<(), StoreError> {
-        put_setting(self, SECRET_STORE_SETTING, store.label())
+        put_setting(self.conn(), SECRET_STORE_SETTING, store.label())
     }
 
     /// How the object tree shows kinds; [`TreeView::default`] when the user never chose or when the
     /// stored text names a view this build does not know.
     pub fn tree_view(&self) -> Result<TreeView, StoreError> {
-        Ok(setting(self, TREE_VIEW_SETTING)?
+        Ok(setting(self.conn(), TREE_VIEW_SETTING)?
             .as_deref()
             .and_then(TreeView::parse)
             .unwrap_or_default())
     }
 
-    /// Stores how the object tree shows kinds.
+    /// Stores how the object tree shows kinds: the one key the `View options` of a tree row and the
+    /// `Tree` submenu of the Preferences menu share.
     pub fn set_tree_view(&self, view: TreeView) -> Result<(), StoreError> {
-        put_setting(self, TREE_VIEW_SETTING, view.label())
+        put_setting(self.conn(), TREE_VIEW_SETTING, view.label())
     }
 
     /// The snippets the user wrote, in the order they were saved; none if none were saved or the
     /// stored text is unreadable.
     pub fn snippets(&self) -> Result<Vec<Snippet>, StoreError> {
-        let stored = setting(self, SNIPPETS_SETTING)?;
+        let stored = setting(self.conn(), SNIPPETS_SETTING)?;
         let Some(serde_json::Value::Array(items)) =
             stored.and_then(|text| serde_json::from_str(&text).ok())
         else {
@@ -307,7 +309,7 @@ impl Store {
             })
             .collect();
         put_setting(
-            self,
+            self.conn(),
             SNIPPETS_SETTING,
             &serde_json::Value::Array(items).to_string(),
         )
@@ -371,9 +373,8 @@ impl Store {
 }
 
 /// The `app_settings` value of `name`; None when it was never written.
-fn setting(store: &Store, name: &str) -> Result<Option<String>, StoreError> {
-    Ok(store
-        .conn()
+fn setting(conn: &rusqlite::Connection, name: &str) -> Result<Option<String>, StoreError> {
+    Ok(conn
         .query_row(
             "SELECT value FROM app_settings WHERE name = ?",
             [name],
@@ -383,8 +384,8 @@ fn setting(store: &Store, name: &str) -> Result<Option<String>, StoreError> {
 }
 
 /// Writes `value` as the `app_settings` value of `name`, overwriting whatever was there.
-fn put_setting(store: &Store, name: &str, value: &str) -> Result<(), StoreError> {
-    store.conn().execute(
+fn put_setting(conn: &rusqlite::Connection, name: &str, value: &str) -> Result<(), StoreError> {
+    conn.execute(
         "INSERT INTO app_settings (name, value) VALUES (?, ?) \
          ON CONFLICT (name) DO UPDATE SET value = excluded.value",
         params![name, value],
@@ -399,8 +400,8 @@ fn on_off(on: bool) -> &'static str {
 
 /// The stored switch of `name`: "on" and "off" read as the switch they say, anything else, and a
 /// switch never written, reads `default`.
-fn flag(store: &Store, name: &str, default: bool) -> Result<bool, StoreError> {
-    Ok(match setting(store, name)?.as_deref() {
+fn flag(conn: &rusqlite::Connection, name: &str, default: bool) -> Result<bool, StoreError> {
+    Ok(match setting(conn, name)?.as_deref() {
         Some("on") => true,
         Some("off") => false,
         _ => default,

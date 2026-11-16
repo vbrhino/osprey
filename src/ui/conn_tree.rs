@@ -1968,18 +1968,24 @@ mod tests {
     // a text preset that changes the height of a row without the list counting the rows it makes
     // cuts the last rows off the panel, or leaves a gap under them.
     #[test]
-    fn a_long_list_reaches_its_last_row_under_every_text_preset() {
+    fn the_last_row_of_a_long_list_ends_where_the_list_does_under_every_text_preset() {
         for size in [TextSize::Compact, TextSize::Normal, TextSize::Big] {
             let (ctx, profiles, mut links, _) = long_panel(Kind::Mssql, 500, Switches::ON);
             ctx.global_style_mut(|style| theme::apply_size(style, size));
-            let drawn = scroll_down(&ctx, &profiles, &mut links, 30, Switches::ON);
-            let last = drawn
-                .texts()
+            let drawn = scroll_down(&ctx, &profiles, &mut links, 60, Switches::ON);
+            let last = drawn.rect("item-0499");
+            let pitch = last.center().y - drawn.rect("item-0498").center().y;
+            // the scroll bar spans the list: where it ends is where the list ends
+            let area = drawn
+                .bars
                 .iter()
-                .any(|text| name_of(text) == "item-0499");
+                .fold(0.0f32, |low, bar| low.max(bar.max.y));
+            assert!(area > 0.0, "the long list draws its scroll bar");
             assert!(
-                last,
-                "{size:?}: the last row of a 500-row list is reached by scrolling: {:?}",
+                last.max.y <= area + 1.0 && area - last.max.y < pitch,
+                "{size:?}: scrolled to the end, the last row is the last thing the list draws, no \
+                 more than one row ({pitch:.1} px) above its bottom edge: {last:?} against the \
+                 list ending at {area}: {:?}",
                 drawn.texts()
             );
         }

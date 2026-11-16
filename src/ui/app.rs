@@ -419,9 +419,7 @@ impl App {
             keychain,
         );
         // the text size the store saved, before the first frame is laid out
-        ctx.style_mut_of(egui::Theme::Dark, |style| {
-            theme::apply_size(style, app.preferences.text_size)
-        });
+        app.apply_text_size(ctx);
         app.diagnostics_dir = crate::diag::user_dir();
         app.welcome_if_unchosen();
         app

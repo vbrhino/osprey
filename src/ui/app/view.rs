@@ -190,7 +190,7 @@ pub(super) const STICKY_PATH: &str = "Sticky path";
 pub(super) const ROW_COUNTS: &str = "Row counts";
 
 /// The `Tree` entry that gives the objects opened last a branch of their own.
-const RECENT: &str = "Recent";
+pub(super) const RECENT: &str = "Recent";
 
 /// The submenu of the size of the app's text.
 pub(super) const TEXT_SIZE: &str = "Text size";
@@ -384,7 +384,7 @@ impl App {
                     .radio_value(&mut preferences.tree_view, view, view.entry())
                     .clicked()
                 {
-                    self.save_preferences(preferences);
+                    self.set_tree_view(view);
                     ui.close();
                 }
             }
@@ -406,8 +406,7 @@ impl App {
             }
         });
     }
-    /// The `Text size` submenu: the three presets, the one drawn now marked. The choice lands on the
-    /// style the same frame, so the next frame draws the rows the preset makes.
+    /// The `Text size` submenu: the three presets, the one drawn now marked.
     fn show_text_size(&mut self, ui: &mut egui::Ui) {
         ui.menu_button(TEXT_SIZE, |ui| {
             let mut preferences = self.preferences;
@@ -417,16 +416,41 @@ impl App {
                     .clicked()
                 {
                     self.save_preferences(preferences);
-                    ui.ctx()
-                        .style_mut_of(egui::Theme::Dark, |style| theme::apply_size(style, size));
+                    self.apply_text_size(ui.ctx());
                     ui.close();
                 }
             }
         });
     }
+    /// Draws every object tree in the app in `view` and saves the choice: it is one setting for the
+    /// app, shared by the `View options` of a tree row and the `Tree` submenu of the Preferences
+    /// menu, so the trees of every connection switch with it. A store that refuses the write is said
+    /// in the status line; the trees switch anyway. A view already drawn saves nothing.
+    pub(super) fn set_tree_view(&mut self, view: TreeView) {
+        if self.preferences.tree_view == view {
+            return;
+        }
+        self.preferences.tree_view = view;
+        if let Some(store) = self.store.as_ref()
+            && let Err(error) = store.set_tree_view(view)
+        {
+            self.settings_error = Some(format!("the preference is not saved: {error}"));
+        }
+    }
+    /// Puts the size in `preferences` on the style of the dark theme, so the frames after it draw
+    /// with it. Every change of `text_size` calls this: the menu, and the start that reads the size
+    /// back from the store.
+    pub(super) fn apply_text_size(&mut self, ctx: &egui::Context) {
+        let size = self.preferences.text_size;
+        ctx.style_mut_of(egui::Theme::Dark, |style| theme::apply_size(style, size));
+    }
     /// Draws the app as `preferences` from now on and keeps it for the next start; a store that
-    /// refuses the write says so in the status line, the choice still stands this session.
+    /// refuses the write says so in the status line, the choice still stands this session. A choice
+    /// that is already the one drawn saves nothing.
     pub(super) fn save_preferences(&mut self, preferences: Preferences) {
+        if preferences == self.preferences {
+            return;
+        }
         self.preferences = preferences;
         if let Some(store) = self.store.as_ref()
             && let Err(error) = store.set_preferences(&preferences)

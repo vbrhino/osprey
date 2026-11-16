@@ -12,7 +12,6 @@ use crate::store::db::StoreError;
 use crate::store::favorites::{SchemaMark, TableRef};
 use crate::store::history::HistoryEntry;
 use crate::store::profiles::Profile;
-use crate::store::settings::TreeView;
 use crate::ui::editor::EditorAction;
 use crate::ui::explorer::{ExplorerAction, new_query_sql};
 use crate::ui::history::HistoryAction;
@@ -211,15 +210,6 @@ impl App {
             }
             ExplorerAction::SetTreeView(view) => self.set_tree_view(view),
         }
-    }
-    /// Draws every object tree in the app in `view` and saves the choice: it is one setting for the
-    /// app, shared with the `Tree` submenu of the Preferences menu, so the trees of every connection
-    /// switch with it. A store that refuses the write is said in the status line; the trees switch
-    /// anyway.
-    fn set_tree_view(&mut self, view: TreeView) {
-        let mut preferences = self.preferences;
-        preferences.tree_view = view;
-        self.save_preferences(preferences);
     }
     /// A click on a table name: its rows get a tab of their own, bound to the connection the tree
     /// hangs under, and the query that tab generates goes through the same gate as SQL the user
