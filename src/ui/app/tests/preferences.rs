@@ -1,6 +1,7 @@
 use rusqlite::params;
 
 use super::*;
+use crate::model::format::{DateFormat, NullDisplay, NumberFormat};
 use crate::store::settings::{Preferences, TextSize, TreeView};
 
 /// The database every test here opens its tree to.
@@ -588,6 +589,9 @@ fn a_restart_comes_up_with_the_saved_preferences_and_their_text_size() {
             row_counts: false,
             recent: true,
             text_size: TextSize::Compact,
+            numbers: NumberFormat::Plain,
+            dates: DateFormat::Iso,
+            null: NullDisplay::Null,
         },
         "the next start reads every choice back, the switch it turned off included"
     );
