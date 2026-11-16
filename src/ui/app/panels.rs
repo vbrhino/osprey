@@ -13,7 +13,7 @@ use crate::store::favorites::{SchemaMark, TableRef};
 use crate::store::history::HistoryEntry;
 use crate::store::profiles::Profile;
 use crate::ui::editor::EditorAction;
-use crate::ui::explorer::ExplorerAction;
+use crate::ui::explorer::{ExplorerAction, new_query_sql};
 use crate::ui::history::HistoryAction;
 use crate::ui::profiles::profile_color;
 use crate::ui::tabs::TabOwner;
@@ -121,6 +121,13 @@ impl App {
                 schema,
                 name,
             } => self.open_table_tab(profile_id, &database, &schema, &name),
+            ExplorerAction::NewQuery {
+                database,
+                schema,
+                table,
+            } => {
+                self.open_new_query_tab(profile_id, &database, schema.as_deref(), table.as_deref())
+            }
             ExplorerAction::ToggleFavorite { database, table } => {
                 self.toggle_favorite(profile_id, &database, &table);
             }
@@ -152,6 +159,36 @@ impl App {
         self.tabs
             .open_table(profile_id, TableQuery::new(database, schema, name));
         self.run_table_query();
+    }
+    /// `New query` in the menu of a database, schema or table: a tab of their own bound to the
+    /// connection the tree hangs under, running in the database the row names and prefilled when the
+    /// row is a table. The tab the user was on keeps what it holds; the connection only moves when it
+    /// runs in another database than the row names.
+    fn open_new_query_tab(
+        &mut self,
+        profile_id: i64,
+        database: &str,
+        schema: Option<&str>,
+        table: Option<&str>,
+    ) {
+        let running_in = self
+            .link(profile_id)
+            .and_then(|link| link.session.context.as_ref())
+            .map(|context| context.database.clone());
+        if running_in.as_deref() != Some(database) {
+            self.send_to(profile_id, Command::UseDatabase(database.to_owned()));
+        }
+        let (title, text) = match (schema, table) {
+            (Some(schema), Some(table)) => (table.to_owned(), new_query_sql(schema, table)),
+            (Some(schema), None) => (format!("{database}.{schema}"), String::new()),
+            (None, _) => (database.to_owned(), String::new()),
+        };
+        self.tabs.add_for(Some(profile_id));
+        let tab = self.tabs.active();
+        tab.title = title;
+        let end = text.chars().count();
+        tab.editor.set_text(text);
+        tab.editor.reveal(end);
     }
     /// A click on an index: its first documents get a tab of their own, bound to the connection the
     /// tree hangs under, and the search runs through the same gate as a request the user typed.
