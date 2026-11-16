@@ -467,9 +467,9 @@ impl App {
         self.sync_active_tab();
         self.show_editor_bar(ui);
         // A generated tab spends one line on the command it runs; the value gets the height.
-        let font = egui::FontId::monospace(self.preferences.editor.font_size.points());
-        let tab = self.tabs.active();
-        if tab.folds_console() {
+        if self.tabs.active().folds_console() {
+            let font = egui::FontId::monospace(self.preferences.editor.font_size.points());
+            let tab = self.tabs.active();
             if console_strip::show_strip(ui, &tab.editor.text, &font) {
                 tab.unfold_console();
             }
