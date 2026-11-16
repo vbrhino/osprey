@@ -217,6 +217,12 @@ pub(super) const LINE_NUMBERS: &str = "Line numbers";
 /// The `Editor` entry that wraps a line longer than the editor.
 pub(super) const WRAP_LINES: &str = "Wrap lines";
 
+/// The submenu of what the app does when it starts.
+pub(super) const START: &str = "Start";
+
+/// The `Start` entry that opens the connections the app had when it last closed.
+pub(super) const RECONNECT_AT_START: &str = "Reconnect at start";
+
 /// The menu entry that opens the Settings window.
 pub(super) const ALL_SETTINGS: &str = "All settings…";
 
@@ -396,6 +402,7 @@ impl App {
                 self.show_text_size(ui);
                 self.show_grid_preferences(ui);
                 self.show_editor_preferences(ui);
+                self.show_start_preferences(ui);
                 ui.separator();
                 if ui.button(ALL_SETTINGS).clicked() {
                     ui.close();
@@ -545,6 +552,19 @@ impl App {
             ) {
                 self.save_preferences(preferences);
                 ui.close();
+            }
+        });
+    }
+    /// The `Start` submenu: whether the app opens the connections it had open when it last closed.
+    /// The choice is saved for the next start; the connections of this run are left as they are.
+    fn show_start_preferences(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button(START, |ui| {
+            let mut preferences = self.preferences;
+            if ui
+                .checkbox(&mut preferences.reconnect_at_start, RECONNECT_AT_START)
+                .clicked()
+            {
+                self.save_preferences(preferences);
             }
         });
     }

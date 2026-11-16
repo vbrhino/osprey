@@ -430,8 +430,8 @@ impl App {
     }
 
     /// The app around the `ai` thread, on `store` and the reason it is not the file, spawning every
-    /// connection it opens on a thread of its own for its profile's engine. Its tabs and providers are the ones the store saved; none of its connections
-    /// is open yet.
+    /// connection it opens on a thread of its own for its profile's engine. Its tabs and providers
+    /// are the ones the store saved, and so are the connections it starts out with.
     fn with_worker(
         spawn_worker: Box<dyn FnMut() -> WorkerHandle>,
         spawn_kv: Box<dyn FnMut() -> KvHandle>,
@@ -592,6 +592,7 @@ impl App {
             transfer: transfer::Transfer::default(),
         };
         app.reload_profiles();
+        app.reconnect_at_start();
         app
     }
 
@@ -930,6 +931,7 @@ impl eframe::App for App {
     /// Ends every open connection's DB thread, so a window that closes leaves no thread behind.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_tabs();
+        self.save_open_profiles();
         let _ = self.ai.commands.send(AiCommand::Shutdown);
         for link in &self.links {
             link.backend.shutdown();

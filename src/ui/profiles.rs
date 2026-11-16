@@ -244,6 +244,7 @@ impl ProfileForm {
                 ui.end_row();
 
                 ui.label("Environment");
+                let environment_before = self.profile.environment;
                 egui::ComboBox::from_id_salt("profile-environment")
                     .selected_text(
                         egui::RichText::new(self.profile.environment.label())
@@ -259,6 +260,15 @@ impl ProfileForm {
                             );
                         }
                     });
+                // a profile the store does not have yet and that points at a live server writes
+                // like any other until the user says otherwise, so the safe choice is the one it
+                // starts on; a saved profile keeps the choice it was saved with
+                if self.profile.id.is_none()
+                    && self.profile.environment == Environment::Production
+                    && self.profile.environment != environment_before
+                {
+                    self.profile.cfg.read_only = true;
+                }
                 ui.end_row();
 
                 ui.label(labels.host);

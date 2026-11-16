@@ -715,6 +715,7 @@ fn a_restart_comes_up_with_the_saved_preferences_and_their_text_size() {
                 wrap: true,
                 tab_width: TabWidth::Two,
             },
+            reconnect_at_start: true,
         },
         "the next start reads every choice back, the switch it turned off included"
     );

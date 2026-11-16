@@ -329,6 +329,49 @@ impl App {
         }
     }
 
+    /// Opens the connections the app had when it last closed, one attempt each, in the order it
+    /// held them. A profile whose password the store cannot give without asking is left closed, so
+    /// a start never opens a password prompt, and a connection that fails is left failed under its
+    /// row until the user asks again. The tabs the store saved already name the connection they run
+    /// on, so a reconnect opens its connection without touching them.
+    pub(super) fn reconnect_at_start(&mut self) {
+        if !self.preferences.reconnect_at_start {
+            return;
+        }
+        let ids = match self.store.as_ref().map(|store| store.open_profiles()) {
+            Some(Ok(ids)) => ids,
+            // a store that is not there, or cannot read the list, reconnects nothing
+            _ => return,
+        };
+        for id in ids {
+            let Some(profile) = self.saved_profile(id).cloned() else {
+                continue;
+            };
+            let needs_password = profile.cfg.auth != Auth::None;
+            if needs_password && !matches!(self.read_password(id), Lookup::Found(_)) {
+                continue;
+            }
+            self.open_connection(profile);
+        }
+    }
+
+    /// Writes the profiles whose connections the app has open, so the next start can bring them
+    /// back; a store that refuses says so in the status line. A connection made from a profile the
+    /// store has no row for has no id to bring back.
+    pub(super) fn save_open_profiles(&mut self) {
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        let ids: Vec<i64> = self
+            .links
+            .iter()
+            .filter_map(|link| link.profile.id)
+            .collect();
+        if let Err(error) = store.set_open_profiles(&ids) {
+            self.profile_error = Some(format!("the open connections are not saved: {error}"));
+        }
+    }
+
     /// Sends `command` to the DB thread of `profile_id`; a closed channel means that thread stopped,
     /// which ends the query it was running in its session and in the tab that ran it. A connection
     /// on another engine fails the tab instead.
