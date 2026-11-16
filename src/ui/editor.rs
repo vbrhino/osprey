@@ -444,8 +444,8 @@ impl Editor {
                 (output, gutter_edge)
             })
             .inner;
-        if let (Some(edge), Some(laid_out)) = (gutter_edge, &self.laid_out) {
-            paint_line_numbers(ui, edge, output.galley_pos, laid_out, &font);
+        if let Some(edge) = gutter_edge {
+            paint_line_numbers(ui, edge, &output, &font);
         }
 
         if let Some(index) = self.reveal.take() {
@@ -1550,29 +1550,37 @@ fn gutter_width(ui: &egui::Ui, font: &egui::FontId, lines: usize) -> f32 {
 }
 
 /// Paints the line numbers in the gutter: one per line of the buffer, on the first visual row of
-/// that line, so a line the editor wrapped keeps a single number.
+/// that line, so a line the editor wrapped keeps a single number. Only the lines the editor shows
+/// are painted: a buffer taller than the editor is clipped, and a number per line of it would be a
+/// shape per line the user cannot see.
 fn paint_line_numbers(
     ui: &egui::Ui,
     gutter_edge: f32,
-    galley_pos: egui::Pos2,
-    laid_out: &LaidOut,
+    output: &egui::text_edit::TextEditOutput,
     font: &egui::FontId,
 ) {
-    let galley = &laid_out.galley;
     let color = ui.visuals().weak_text_color();
+    // the editor's panel is a fixed height and the buffer grows past it: what falls outside the
+    // panel is never seen, so its number is never painted either.
+    let visible = ui.clip_rect();
     let mut line = 0usize;
     let mut first_row = true;
-    for placed in &galley.rows {
+    for placed in &output.galley.rows {
         if first_row {
             line += 1;
-            let row = placed.rect();
-            ui.painter().text(
-                egui::pos2(gutter_edge, galley_pos.y + row.center().y),
-                egui::Align2::RIGHT_CENTER,
-                line.to_string(),
-                font.clone(),
-                color,
-            );
+            let row = placed
+                .rect()
+                .translate(output.galley_pos.to_vec2())
+                .expand(0.5);
+            if row.intersects(visible) {
+                ui.painter().text(
+                    egui::pos2(gutter_edge, row.center().y),
+                    egui::Align2::RIGHT_CENTER,
+                    line.to_string(),
+                    font.clone(),
+                    color,
+                );
+            }
         }
         first_row = placed.ends_with_newline;
     }
@@ -2782,12 +2790,19 @@ mod tests {
         ctx: egui::Context,
         editor: Editor,
         width: f32,
+        height: f32,
         shapes: Vec<egui::epaint::ClippedShape>,
     }
 
     impl Shown {
         /// An editor with `prefs` and `text`, drawn once.
         fn new(prefs: EditorPrefs, text: &str) -> Self {
+            Self::in_window(prefs, text, 800.0)
+        }
+
+        /// An editor with `prefs` and `text` in a window 1200 × `height` points: a buffer taller
+        /// than the window is cut off by the editor.
+        fn in_window(prefs: EditorPrefs, text: &str, height: f32) -> Self {
             let mut editor = Editor::new();
             editor.set_prefs(prefs);
             editor.set_text(text.to_owned());
@@ -2795,6 +2810,7 @@ mod tests {
                 ctx: egui::Context::default(),
                 editor,
                 width: 0.0,
+                height,
                 shapes: Vec::new(),
             }
         }
@@ -2807,7 +2823,7 @@ mod tests {
                     events,
                     screen_rect: Some(egui::Rect::from_min_max(
                         egui::pos2(0.0, 0.0),
-                        egui::pos2(1200.0, 800.0),
+                        egui::pos2(1200.0, self.height),
                     )),
                     ..Default::default()
                 },
@@ -2955,6 +2971,35 @@ mod tests {
             "the buffer moves left into the space the gutter had: {:.1} against {:.1}",
             left(&off),
             left(&on)
+        );
+    }
+
+    // a gutter that numbers every line of a buffer taller than the editor pays a shape per line the
+    // user cannot see; one that stops at the visible ones cuts off the number of a half-visible line.
+    #[test]
+    fn a_buffer_taller_than_the_editor_is_numbered_only_where_it_is_shown() {
+        let buffer = (1..=40)
+            .map(|line| format!("SELECT {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut shown = Shown::in_window(EditorPrefs::default(), &buffer, 260.0);
+        shown.frame(Vec::new());
+        let rows = shown.rows(&buffer);
+        assert_eq!(rows.len(), 40, "the buffer is 40 rows: {rows:?}");
+
+        let numbered = numbers(&shown.shapes);
+        assert!(
+            numbered.len() < rows.len(),
+            "the rows below the editor are not numbered: {numbered:?}"
+        );
+        assert_eq!(
+            numbered,
+            (1..=numbered.len()).collect::<Vec<_>>(),
+            "the numbers that are drawn run from the first line without a gap: {numbered:?}"
+        );
+        assert!(
+            numbered.len() >= 12,
+            "the editor shows at least its 12 desired rows and numbers every one of them: {numbered:?}"
         );
     }
 
