@@ -1379,6 +1379,28 @@ pub enum Auth { None, #[default] Password, /// NTLM as DOMAIN\user, SQL Server o
     pub auth: Auth,
 ```
 
+## Tab bar
+
+Three rows over one flat `Vec<Tab>`: folders with open tabs (`No connection` last), the environments of the
+shown tab's folder (pills, `Environment::ALL` order), the tabs of that folder + environment (kind glyph, colour
+dot, title). Under it a band in `environment_color` of the shown tab: `PRODUCTION · <profile>`. Clicking a
+folder or environment shows its last shown tab (session memory by tab id), else its first.
+
+```rust
+// src/ui/tabs.rs
+/// What the tab bar needs to know of the profile a tab is bound to.
+pub struct TabOwner {
+    pub folder: String,          // "" = no folder, shown as "(no folder)"
+    pub environment: Environment,
+    pub color: egui::Color32,    // profile_color: the tab's dot
+    pub kind: Kind,
+    pub name: String,
+}
+impl Tabs {
+    pub fn show_bar(&mut self, ui: &mut egui::Ui, owner_of: impl Fn(Option<i64>) -> Option<TabOwner>);
+}
+```
+
 ## Performance rules
 
 - Cell text is formatted once on the DB thread (`write_cell` into the arena). The UI never formats a cell.
