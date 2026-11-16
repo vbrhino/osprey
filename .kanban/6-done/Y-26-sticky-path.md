@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [Y-25]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -27,9 +27,9 @@ As a user scrolling through a long list of tables, I want the database and schem
 
 ## Acceptance criteria
 
-- [ ] kittest: a schema with 500 tables scrolled to row 200 shows `payroll › dbo` pinned at the top, in the Y-20 glyph colours; at the top of the list (headers visible) no bar is drawn
-- [ ] kittest: clicking `dbo` in the bar scrolls so the `dbo` row is the first row on screen
-- [ ] the bar is painted over the scroll area (no layout change): the Y-16 virtualisation and edge-hint tests pass unedited
+- [x] kittest: a schema with 500 tables scrolled to row 200 shows `payroll › dbo` pinned at the top, in the Y-20 glyph colours; at the top of the list (headers visible) no bar is drawn
+- [x] kittest: clicking `dbo` in the bar scrolls so the `dbo` row is the first row on screen
+- [x] the bar is painted over the scroll area (no layout change): the Y-16 virtualisation and edge-hint tests pass unedited
 
 ## Artifacts
 
@@ -45,3 +45,4 @@ As a user scrolling through a long list of tables, I want the database and schem
 - 2026-11-16 `3-review-plan` — accept.
 - 2026-11-16 18:08 kanban-flow: implement on local
 - 2026-11-16 18:33 kanban-flow: facets accept after 1 round(s) on local; merged; functional review: overseer
+- 2026-11-16 19:51 overseer: functional accept — functional accept: sticky path painted over the scroll area for the rows on screen, glyph colours of Y-20, click scrolls to the header; Y-16 virtualisation tests unchanged. → 6-done
