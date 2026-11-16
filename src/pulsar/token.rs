@@ -8,7 +8,7 @@ use serde_json::Value;
 use ureq::Agent;
 use ureq::http::{self, Response};
 
-use crate::engine::http::base64;
+use crate::engine::http::{base64, excerpt};
 use crate::pulsar::protocol::PulsarConfig;
 
 /// How long before its expiry a token is minted again.
@@ -17,8 +17,6 @@ const RENEW_BEFORE: Duration = Duration::from_secs(60);
 const UNKNOWN_LIFETIME: Duration = Duration::from_secs(300);
 /// The longest lifetime honoured: an issuer naming a larger one would run the thread out of `Instant`.
 const LONGEST_LIFETIME: Duration = Duration::from_secs(86_400);
-/// Bytes of an issuer's error body the message quotes.
-const ERROR_EXCERPT: usize = 300;
 
 /// An access token and the moment it is minted again. Its value is never formatted.
 pub struct Token {
@@ -72,13 +70,9 @@ pub fn mint(agent: &Agent, config: &PulsarConfig) -> Result<Token, String> {
         .read_to_string()
         .map_err(|error| format!("the issuer {issuer} sent no answer: {error}"))?;
     if !(200..300).contains(&status) {
-        let mut end = text.len().min(ERROR_EXCERPT);
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
         return Err(format!(
             "the issuer refused the token: {status}: {}",
-            &text[..end]
+            excerpt(&text)
         ));
     }
     let answer: Value = serde_json::from_str(&text)
@@ -265,5 +259,42 @@ mod tests {
         let long = mint(&agent(), &config).expect("token");
         assert!(long.usable(Instant::now() + Duration::from_secs(3_539)));
         assert!(!long.usable(Instant::now() + Duration::from_secs(3_541)));
+    }
+
+    // An issuer that names no lifetime, one that says zero, and one past a day are three different
+    // answers: the first two decide whether the next request mints again, the last one whether the
+    // renewal moment runs past the clock.
+    #[test]
+    fn a_lifetime_is_defaulted_respected_and_clamped() {
+        // No `expires_in`: the 300 s default, minted again a minute before it ends.
+        let (config, _seen) = fake_issuer(200, r#"{"access_token":"tok"}"#);
+        let token = mint(&agent(), &config).expect("token");
+        assert!(token.usable(Instant::now() + Duration::from_secs(239)));
+        assert!(!token.usable(Instant::now() + Duration::from_secs(241)));
+
+        // A lifetime past a day is clamped to a day, so the renewal stays a moment the clock holds.
+        let (config, _seen) =
+            fake_issuer(200, r#"{"access_token":"tok","expires_in":99999999999}"#);
+        let token = mint(&agent(), &config).expect("token");
+        assert!(token.usable(Instant::now() + Duration::from_secs(86_339)));
+        assert!(!token.usable(Instant::now() + Duration::from_secs(86_341)));
+
+        // `expires_in: 0` is a token that is already past: the next request mints a new one.
+        let (config, _seen) = fake_issuer(200, r#"{"access_token":"tok","expires_in":0}"#);
+        let token = mint(&agent(), &config).expect("token");
+        assert!(!token.usable(Instant::now()));
+    }
+
+    // The bearer itself never reaches a log line, a panic or an assert_eq! failure: the worker keeps
+    // it in the state it holds between two requests, and that state is formatted when a command fails.
+    #[test]
+    fn a_token_prints_stars_and_never_its_value() {
+        let (config, _seen) =
+            fake_issuer(200, r#"{"access_token":"tok-abc123","expires_in":3600}"#);
+        let token = mint(&agent(), &config).expect("token");
+
+        let debug = format!("{token:?}");
+        assert!(!debug.contains("tok-abc123"), "{debug}");
+        assert!(debug.contains("***"), "{debug}");
     }
 }

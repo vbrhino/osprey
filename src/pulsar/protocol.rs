@@ -1,6 +1,7 @@
 //! Commands sent to the Pulsar thread and the settings one Pulsar profile carries.
 
 use crate::conn::config::ConnConfig;
+use crate::store::profiles::Auth;
 
 /// The audience a Pulsar token is minted for when the profile names none.
 const DEFAULT_AUDIENCE: &str = "pulsar";
@@ -113,13 +114,22 @@ impl PulsarConfig {
         };
         let text = |value: &Option<String>| value.as_deref().unwrap_or_default().trim().to_owned();
         let audience = text(&cfg.audience);
+        // Authentication None is a broker that wants no token: an issuer left in the row from an
+        // earlier choice would have the thread mint one and send it anyway.
+        let account = cfg.auth != Auth::None;
         Self {
             base_url,
             tenant: text(&cfg.tenant),
             namespace: text(&cfg.namespace),
-            issuer_url: text(&cfg.issuer_url),
-            client_id: cfg.user.trim().to_owned(),
-            client_secret: cfg.password.clone(),
+            issuer_url: account.then(|| text(&cfg.issuer_url)).unwrap_or_default(),
+            client_id: account
+                .then(|| cfg.user.trim().to_owned())
+                .unwrap_or_default(),
+            client_secret: if account {
+                cfg.password.clone()
+            } else {
+                String::new()
+            },
             audience: if audience.is_empty() {
                 DEFAULT_AUDIENCE.to_owned()
             } else {
@@ -284,6 +294,26 @@ mod tests {
         assert!(config.service_account());
         assert_eq!(config.client_id, "ce-pulsar-dashboard-service");
         assert_eq!(config.client_secret, "secret");
+    }
+
+    // A profile switched to no authentication keeps its issuer and its client id in the row: taken as
+    // a service account, the thread mints a token and hands it to a broker that asked for none.
+    #[test]
+    fn no_authentication_sends_no_issuer_and_no_credentials() {
+        let none = ConnConfig {
+            auth: Auth::None,
+            issuer_url: Some("https://signin.example.test/am/oauth2".to_owned()),
+            user: "ce-pulsar-dashboard-service".to_owned(),
+            password: "secret".to_owned(),
+            audience: Some("pulsar-tst".to_owned()),
+            ..conn("a.test")
+        };
+        let config = PulsarConfig::from_conn(&none);
+
+        assert!(!config.service_account(), "nothing is minted");
+        assert!(config.issuer_url.is_empty(), "{config:?}");
+        assert!(config.client_id.is_empty(), "{config:?}");
+        assert!(config.client_secret.is_empty(), "{config:?}");
     }
 
     // The credentials must never reach a log line or a panic message.

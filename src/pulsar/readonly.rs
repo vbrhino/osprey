@@ -113,6 +113,16 @@ pub fn check(req: &PulsarRequest) -> Result<(), Refused> {
         ));
     };
     let segments: Vec<&str> = decoded.split('/').filter(|s| !s.is_empty()).collect();
+    if raw_path.split('/').count() != decoded.split('/').count() {
+        return Err(refused(
+            req.method,
+            &decoded,
+            "has an escaped path separator the list cannot place",
+        ));
+    }
+    if decoded.contains("//") {
+        return Err(refused(req.method, &decoded, "has an empty path segment"));
+    }
     if segments
         .iter()
         .any(|segment| *segment == ".." || *segment == ".")
@@ -278,5 +288,71 @@ mod tests {
             error.to_string(),
             "read-only connection: GET /admin/v2/persistent/a/b/c/stats with getPreciseBacklog makes the broker act on the topic"
         );
+    }
+
+    // Every key of the query is judged, not the first one: a forbidden key behind an allowed one, a
+    // key with no value, and a key the entry does not name are each a parameter the broker acts on.
+    #[test]
+    fn every_query_key_of_a_request_is_judged() {
+        for query in [
+            "?initialPosition=latest&authoritative=true",
+            "?authoritative",
+            "?Authoritative=true",
+            "?%49nitialPosition=latest",
+        ] {
+            let path = format!("/admin/v2/persistent/a/b/c/examinemessage{query}");
+            let error = verdict(Method::Get, &path).expect_err("a key off the entry's list");
+            assert!(
+                error.to_string().contains("makes the broker act"),
+                "{path}: {error}"
+            );
+        }
+
+        // A key one entry allows is still refused on an entry that allows none.
+        let error = verdict(
+            Method::Get,
+            "/admin/v2/persistent/a/b/c/stats?initialPosition=latest",
+        )
+        .expect_err("stats takes no key");
+        assert!(error.to_string().contains("initialPosition"), "{error}");
+    }
+
+    // A `..` is one segment, so the list's `*` would match it: `/admin/v2/namespaces/..` is the shape
+    // that walks out of the base URL, written raw, escaped, or as a single dot.
+    #[test]
+    fn a_dot_segment_is_refused_where_a_star_would_match_it() {
+        for path in [
+            "/admin/v2/namespaces/..",
+            "/admin/v2/namespaces/%2e%2e",
+            "/admin/v2/namespaces/%2E%2E/permissions",
+            "/admin/v2/namespaces/.",
+            "/admin/v2/namespaces/public/%2e/permissions",
+            "/admin/v2/tenants/%2e%2e/%2e%2e/admin/v3/x",
+        ] {
+            let error = verdict(Method::Get, path).expect_err("a dot segment");
+            assert!(
+                error.to_string().contains("leaves the base URL"),
+                "{path}: {error}"
+            );
+        }
+    }
+
+    // A doubled slash and an escaped one are paths the broker routes differently from the collapsed
+    // text the list judged; the gate refuses the difference instead of guessing which one it sent.
+    #[test]
+    fn a_path_whose_escapes_change_its_shape_is_refused() {
+        for path in [
+            "/admin/v2//tenants",
+            "/admin/v2/persistent/public//c/stats",
+            "/admin/v2/namespaces/public%2Fdefault/permissions",
+            "/admin/v2/persistent/public/a%2fb/c/stats",
+        ] {
+            let error = verdict(Method::Get, path).expect_err("a path of a different shape");
+            assert!(
+                error.to_string().contains("empty path segment")
+                    || error.to_string().contains("escaped path separator"),
+                "{path}: {error}"
+            );
+        }
     }
 }

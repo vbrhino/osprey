@@ -98,10 +98,7 @@ fn a_pulsar_profile_opens_on_a_pulsar_thread_with_its_scope_and_secret() {
     let Ok(PulsarCommand::Connect(cfg)) = sent.try_recv() else {
         panic!("a Pulsar connection starts with Connect");
     };
-    assert_eq!(
-        cfg.base_url, "http://pulsar-proxy.example.test",
-        "the URL as pasted"
-    );
+    assert_eq!(cfg.base_url, "http://pulsar-proxy.example.test");
     assert_eq!(cfg.tenant, "acerta", "the tenant the profile browses");
     assert_eq!(cfg.namespace, "ce-calendar", "and its namespace");
     assert_eq!(
@@ -114,4 +111,93 @@ fn a_pulsar_profile_opens_on_a_pulsar_thread_with_its_scope_and_secret() {
         "the secret comes from the credential store"
     );
     assert_eq!(cfg.audience, "pulsar", "the audience left empty asks for");
+}
+
+// A broker browsed without a service account must connect on a machine whose keychain cannot be read,
+// and must not carry the secret of an earlier profile: an issuer left over makes the thread mint a
+// token for a broker that wants none.
+#[test]
+fn a_pulsar_profile_without_a_service_account_mints_nothing() {
+    let (mut app, workers) = app_on_pulsar_workers();
+    BROKEN
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(4207);
+    seed_password(4207, "stale");
+    let mut profile = pulsar_profile(4207);
+    profile.cfg.auth = Auth::None;
+    save_profile(&mut app, &profile);
+    app.session_passwords.insert(4207, "typed".to_owned());
+    app.connect(profile);
+
+    assert!(app.password_prompt.is_none(), "nothing is asked");
+    assert!(app.profile_error.is_none(), "no keychain error is shown");
+    let (sent, _events, _cancel) = workers.last().expect("the profile connects");
+    let Ok(PulsarCommand::Connect(cfg)) = sent.try_recv() else {
+        panic!("a Pulsar connection starts with Connect");
+    };
+    assert!(cfg.issuer_url.is_empty(), "no issuer, no minting");
+    assert!(cfg.client_secret.is_empty(), "no secret reaches the thread");
+}
+
+// An audience the profile typed has to reach the minting: a broker refuses a token minted for the
+// audience of another realm.
+#[test]
+fn a_pulsar_profile_audience_reaches_the_thread() {
+    let (mut app, workers) = app_on_pulsar_workers();
+    seed_password(43, "client-secret");
+    let mut profile = pulsar_profile(43);
+    profile.cfg.audience = Some("pulsar-tst".to_owned());
+    save_profile(&mut app, &profile);
+    app.connect(profile);
+
+    let (sent, _events, _cancel) = workers.last().expect("the profile connects");
+    let Ok(PulsarCommand::Connect(cfg)) = sent.try_recv() else {
+        panic!("a Pulsar connection starts with Connect");
+    };
+    assert_eq!(cfg.audience, "pulsar-tst");
+}
+
+// Disconnect and cancel routed to another engine's handle are dropped: the broker stays connected and
+// its query keeps running while the window says both stopped.
+#[test]
+fn disconnect_and_cancel_reach_the_pulsar_thread() {
+    let (mut app, workers) = app_on_pulsar_workers();
+    seed_password(44, "client-secret");
+    let profile = pulsar_profile(44);
+    save_profile(&mut app, &profile);
+    app.connect(profile);
+    let (sent, events, cancel) = workers.last().expect("the Pulsar thread of the connection");
+    events
+        .send(Event::Connected {
+            server: "Pulsar 4.0.4".to_owned(),
+        })
+        .expect("the connected answer");
+    events
+        .send(Event::ContextChanged(DbKey {
+            server_name: "http://pulsar-proxy.example.test".to_owned(),
+            database: "acerta/ce-calendar".to_owned(),
+        }))
+        .expect("the scope answer");
+    app.drain_events();
+
+    app.run("GET /admin/v2/tenants".to_owned());
+    assert!(
+        sent.try_iter()
+            .any(|command| matches!(command, PulsarCommand::Execute { .. })),
+        "the query goes to the Pulsar thread"
+    );
+    app.request_cancel();
+    assert!(
+        cancel.load(Ordering::Relaxed),
+        "the request is asked to stop"
+    );
+
+    app.disconnect_link(44);
+    assert!(
+        sent.try_iter()
+            .any(|command| matches!(command, PulsarCommand::Disconnect)),
+        "the Pulsar thread is asked to hang up"
+    );
+    assert!(app.link_index(44).is_none(), "the link is gone");
 }

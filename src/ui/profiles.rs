@@ -609,6 +609,9 @@ impl ProfileForm {
         if self.profile.cfg.auth == Auth::None {
             self.profile.cfg.user.clear();
             self.password.clear();
+            // A broker on None wants no token: its issuer and audience go with the login.
+            self.profile.cfg.issuer_url = None;
+            self.profile.cfg.audience = None;
         } else if self.is_api_key() {
             self.profile.cfg.user.clear();
         }
@@ -2086,17 +2089,62 @@ mod tests {
         assert_eq!(password.as_deref(), Some("hunter2"), "the store is told");
     }
 
-    // A paste that is not a credentials.json leaves the fields alone and says what was wrong.
+    // A paste that is not a credentials.json — no JSON, the wrong shape, or one of the three fields
+    // missing — leaves every field as it was and says what was wrong: half a service account saved is
+    // a profile that connects unauthenticated.
     #[test]
-    fn a_paste_that_is_not_credentials_json_is_refused() {
-        let (mut form, ctx) = open(broker(1));
-        press(&mut form, &ctx, PASTE_CREDENTIALS);
-        type_in(&mut form, &ctx, CREDENTIALS_HINT, "token=abc");
-        press(&mut form, &ctx, FILL_CREDENTIALS);
+    fn a_paste_that_is_not_a_credentials_json_changes_nothing() {
+        for paste in [
+            "token=abc",
+            "[]",
+            r#"{"issuer_url":"https://signin.example.test/am/oauth2","client_id":"ce"}"#,
+            r#"{"issuer_url":"https://signin.example.test/am/oauth2","client_secret":"hunter2"}"#,
+            r#"{"client_id":"ce","client_secret":"hunter2"}"#,
+            r#"{"issuer_url":"","client_id":"ce","client_secret":"hunter2"}"#,
+        ] {
+            let (mut form, ctx) = open(broker(1));
+            press(&mut form, &ctx, PASTE_CREDENTIALS);
+            type_in(&mut form, &ctx, CREDENTIALS_HINT, paste);
+            press(&mut form, &ctx, FILL_CREDENTIALS);
 
-        assert!(form.error.is_some(), "{}", form.error.is_some());
-        assert_eq!(form.issuer_url, "https://t-signin.example.test/am/oauth2");
-        assert!(form.password.is_empty());
+            assert!(form.error.is_some(), "{paste} was accepted");
+            assert_eq!(
+                form.issuer_url, "https://t-signin.example.test/am/oauth2",
+                "{paste} changed the issuer"
+            );
+            assert_eq!(form.profile.cfg.user, "ce-pulsar-dashboard-service");
+            assert!(form.password.is_empty(), "{paste} filled a secret");
+        }
+    }
+
+    // The camelCase the Pulsar client itself writes, a `token_url` in place of an issuer, a paste with
+    // a trailing newline and an audience left out all fill the same fields: the audience stays the
+    // broker's default and the secret still goes to the credential store.
+    #[test]
+    fn every_shape_of_credentials_json_fills_the_service_account() {
+        for (paste, issuer, audience) in [
+            (
+                r#"{"issuerUrl":"https://signin.example.test/am/oauth2","clientId":"ce","clientSecret":"hunter2"}"#,
+                "https://signin.example.test/am/oauth2",
+                "",
+            ),
+            (
+                "{\"token_url\":\"https://signin.example.test/am/oauth2/access_token\",\"client_id\":\"ce\",\"client_secret\":\"hunter2\",\"audience\":\"pulsar\"}\n",
+                "https://signin.example.test/am/oauth2",
+                "pulsar",
+            ),
+        ] {
+            let (mut form, ctx) = open(broker(1));
+            press(&mut form, &ctx, PASTE_CREDENTIALS);
+            type_in(&mut form, &ctx, CREDENTIALS_HINT, paste);
+            press(&mut form, &ctx, FILL_CREDENTIALS);
+
+            assert_eq!(form.issuer_url, issuer, "{paste}");
+            assert_eq!(form.profile.cfg.user, "ce", "{paste}");
+            assert_eq!(form.password, "hunter2", "{paste}");
+            assert_eq!(form.audience, audience, "{paste}");
+            assert!(form.error.is_none(), "{paste} was rejected");
+        }
     }
 
     // A service account without its issuer or client id cannot mint a token; the profile that saves

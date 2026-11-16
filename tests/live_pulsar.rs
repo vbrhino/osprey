@@ -42,9 +42,35 @@ fn loopback(url: &str) -> bool {
         .next()
         .unwrap_or_default()
         .to_owned();
-    let name = host.split(':').next().unwrap_or_default().to_owned();
-    matches!(name.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]")
+    // An IPv6 address keeps its colons only inside brackets.
+    let name = match host.strip_prefix('[') {
+        Some(bracketed) => bracketed.split(']').next().unwrap_or_default().to_owned(),
+        None => host.split(':').next().unwrap_or_default().to_owned(),
+    };
+    matches!(name.as_str(), "127.0.0.1" | "localhost" | "::1")
         && !host.to_lowercase().contains(".acerta.io")
+}
+
+// The guard that keeps these tests off a company broker runs without a broker: a URL that is not this
+// machine is refused before a socket opens, an `*.acerta.io` host with it.
+#[test]
+fn only_a_loopback_url_is_accepted() {
+    for url in [
+        "http://127.0.0.1:18080",
+        "http://localhost:8080",
+        "http://[::1]:8080",
+    ] {
+        assert!(loopback(url), "{url}");
+    }
+    for url in [
+        "http://pulsar.example.test:8080",
+        "http://pulsar-proxy.prd.acerta.io",
+        "http://10.0.0.5:8080",
+        "http://[fd00::5]:8080",
+        "not a url",
+    ] {
+        assert!(!loopback(url), "{url}");
+    }
 }
 
 /// One topic of one test, created on construction and deleted on drop, by direct HTTP calls that
@@ -180,9 +206,10 @@ fn connect_shows_the_broker_version() {
     let Some(config) = live_broker() else { return };
     let (_worker, banner) = connected(&config);
     let version = banner.strip_prefix("Pulsar ").expect("a Pulsar banner");
+    let major = version.split('.').next().unwrap_or_default();
     assert!(
-        version.chars().next().is_some_and(|c| c.is_ascii_digit()),
-        "{banner}"
+        !major.is_empty() && major.chars().all(|c| c.is_ascii_digit()) && version.contains('.'),
+        "{banner}: a version, not a hostname"
     );
 }
 

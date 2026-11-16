@@ -14,7 +14,7 @@ use ureq::tls::TlsConfig;
 
 use crate::conn::config::{ConnConfig, DbKey};
 use crate::engine::event::Event;
-use crate::engine::http::encode_non_ascii;
+use crate::engine::http::{encode_non_ascii, excerpt};
 use crate::engine::{Handle, Uplink};
 use crate::pulsar::console::parse_console;
 use crate::pulsar::protocol::{Method, PulsarCommand, PulsarConfig, PulsarRequest};
@@ -28,8 +28,6 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 const BODY_LIMIT: u64 = 64 * 1024 * 1024;
 /// What the UI is told about a response over [`BODY_LIMIT`].
 const TOO_LARGE: &str = "response larger than 64 MiB; narrow the request";
-/// Bytes of a non-JSON error body the message quotes.
-const ERROR_EXCERPT: usize = 300;
 /// What the UI is told about a query it cancelled itself.
 const CANCELLED: &str = "cancelled";
 /// What the UI is told about a command with no broker to run on.
@@ -329,18 +327,10 @@ fn success_json(answer: &Answer) -> Result<Value, String> {
     Err(format!("{}: {}", answer.status, excerpt(&answer.body)))
 }
 
-/// The start of an error body, cut on a character boundary.
-fn excerpt(body: &str) -> String {
-    let mut end = body.len().min(ERROR_EXCERPT);
-    while !body.is_char_boundary(end) {
-        end -= 1;
-    }
-    body[..end].to_owned()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::http::base64;
     use std::io::{Read as _, Write as _};
     use std::net::TcpListener;
     use std::sync::mpsc::{self, RecvTimeoutError};
@@ -401,12 +391,17 @@ mod tests {
 
     /// A one-shot issuer answering every mint with `body`; the mints it saw come back over the channel.
     fn fake_issuer(body: &str) -> (String, mpsc::Receiver<String>) {
+        fake_issuer_answering(vec![body.to_owned()])
+    }
+
+    /// A one-shot issuer answering the n-th mint with `bodies[n]` and every later mint with its last
+    /// body; the mints it saw come back over the channel.
+    fn fake_issuer_answering(bodies: Vec<String>) -> (String, mpsc::Receiver<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("free port");
         let port = listener.local_addr().expect("address").port();
         let (seen_tx, seen) = mpsc::channel();
-        let body = body.to_owned();
         std::thread::spawn(move || {
-            for _ in 0.. {
+            for call in 0.. {
                 let Ok((mut stream, _)) = listener.accept() else {
                     break;
                 };
@@ -434,6 +429,7 @@ mod tests {
                     }
                 }
                 let _ = seen_tx.send(String::from_utf8_lossy(&request).into_owned());
+                let body = &bodies[call.min(bodies.len() - 1)];
                 let head = format!(
                     "HTTP/1.1 200 X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
@@ -674,6 +670,140 @@ mod tests {
             worker.events.recv_timeout(ANSWER_WITHIN).expect("event"),
             Event::ConnectFailed { message } if message.contains("127.0.0.1:1")
         ),);
+    }
+
+    // A token whose lifetime ran out is minted again and the broker gets the new bearer: one that is
+    // kept past its lifetime answers 401 on every request after the first.
+    #[test]
+    fn a_token_past_its_lifetime_is_minted_again() {
+        let (issuer, mints) = fake_issuer_answering(vec![
+            r#"{"access_token":"tok-1","expires_in":1}"#.to_owned(),
+            r#"{"access_token":"tok-2","expires_in":3600}"#.to_owned(),
+        ]);
+        let (mut config, seen) = fake_broker(vec![
+            (200, "4.0.4".to_owned()),
+            (200, r#"["public"]"#.to_owned()),
+            (200, r#"["public/default"]"#.to_owned()),
+        ]);
+        config.issuer_url = issuer;
+        config.client_id = "svc".to_owned();
+        config.client_secret = "hunter2".to_owned();
+        let worker = spawn(|| {});
+        worker
+            .commands
+            .send(PulsarCommand::Connect(config))
+            .unwrap();
+        events_until(&worker, |e| matches!(e, Event::ContextChanged(_)));
+        assert!(
+            mints.recv_timeout(ANSWER_WITHIN).is_ok(),
+            "the connect minted one"
+        );
+
+        // The one-second token is due again after half its lifetime.
+        std::thread::sleep(Duration::from_millis(1_100));
+        worker
+            .commands
+            .send(PulsarCommand::Execute {
+                query_id: 1,
+                script: "GET /admin/v2/tenants\nGET /admin/v2/namespaces/public".to_owned(),
+            })
+            .unwrap();
+        assert!(
+            matches!(
+                events_until(&worker, ended).last().unwrap(),
+                Event::QueryDone { total_rows: 2, .. }
+            ),
+            "the query after the lifetime ran"
+        );
+        assert!(
+            mints.recv_timeout(ANSWER_WITHIN).is_ok(),
+            "the request past the lifetime minted again"
+        );
+        assert!(
+            matches!(
+                mints.recv_timeout(Duration::from_millis(300)),
+                Err(RecvTimeoutError::Timeout)
+            ),
+            "the request behind it reused the new token"
+        );
+
+        let asked: Vec<String> = (0..3)
+            .filter_map(|_| seen.recv_timeout(ANSWER_WITHIN).ok())
+            .collect();
+        assert!(
+            asked.iter().any(|r| r.contains("Bearer tok-1")),
+            "{asked:?}"
+        );
+        assert!(
+            asked.iter().any(|r| r.contains("Bearer tok-2")),
+            "{asked:?}"
+        );
+    }
+
+    // What the user reads of a connection that failed names the broker and its refusal, never what
+    // was sent to get in: the client secret, its basic-auth form and the bearer it minted stay out of
+    // the app's log and off the screen.
+    #[test]
+    fn a_failed_connection_never_repeats_the_secret_or_the_bearer() {
+        let (issuer, _mints) = fake_issuer(r#"{"access_token":"tok-abc123","expires_in":3600}"#);
+        let (mut config, _seen) = fake_broker(vec![
+            (401, r#"{"reason":"Authentication required"}"#.to_owned()),
+            (401, r#"{"reason":"Authentication required"}"#.to_owned()),
+        ]);
+        config.issuer_url = issuer;
+        config.client_id = "ce-pulsar-dashboard-service".to_owned();
+        config.client_secret = "hunter2".to_owned();
+        let worker = spawn(|| {});
+        worker
+            .commands
+            .send(PulsarCommand::Connect(config))
+            .unwrap();
+        let events = events_until(&worker, |e| {
+            matches!(e, Event::ConnectFailed { .. } | Event::Connected { .. })
+        });
+
+        let text = format!("{events:?}");
+        assert!(
+            matches!(events.last(), Some(Event::ConnectFailed { .. })),
+            "{text}"
+        );
+        assert!(!text.contains("hunter2"), "{text}");
+        assert!(!text.contains("tok-abc123"), "{text}");
+        assert!(
+            !text.contains(&base64(b"ce-pulsar-dashboard-service:hunter2")),
+            "{text}"
+        );
+    }
+
+    // A host that takes the socket and answers nothing fails within its budget, naming the host: a
+    // proxy that is up but stuck would else leave the profile spinning without a reason, and a
+    // timeout that was dropped from the agent is invisible until the user closes the window.
+    #[test]
+    fn a_broker_that_stays_silent_fails_within_its_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("free port");
+        let port = listener.local_addr().expect("address").port();
+        std::thread::spawn(move || {
+            let mut unanswered = Vec::new();
+            while let Ok(stream) = listener.accept() {
+                unanswered.push(stream);
+            }
+        });
+        let started = Instant::now();
+        let error = test_connect_within(
+            PulsarConfig {
+                base_url: format!("http://127.0.0.1:{port}"),
+                client_secret: "hunter2".to_owned(),
+                ..PulsarConfig::default()
+            },
+            Duration::from_secs(1),
+        )
+        .expect_err("the listener never answers");
+        let elapsed = started.elapsed();
+
+        assert!(error.contains(&format!("127.0.0.1:{port}")), "{error}");
+        assert!(error.contains("no answer from"), "{error}");
+        assert!(!error.contains("hunter2"), "{error}");
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
     }
 
     // The gate runs on every request the thread sends, console ones included: a write typed in the
