@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [Y-33]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -27,10 +27,10 @@ As a CE developer, I want to see tenants, namespaces, topics, partitions and sub
 
 ## Acceptance criteria
 
-- [ ] live: with topics `persistent://public/default/orders` (3 partitions) and `.../audit` with subscription `s1` created by the test via the broker's own REST in the test setup (not via Osprey), the tree shows `public › default › orders 3 parts` and `audit › s1 backlog n · consumers 0`
-- [ ] kittest: a namespace answer of 2 000 topics stays virtualised (fixed rows) and the filter narrows it
-- [ ] test: every request the tree builds passes the gate; none carries `checkAllowAutoCreation`
-- [ ] kittest: the profile row of a Pulsar connection shows the BROADCAST glyph (Y-19)
+- [x] live: with topics `persistent://public/default/orders` (3 partitions) and `.../audit` with subscription `s1` created by the test via the broker's own REST in the test setup (not via Osprey), the tree shows `public › default › orders 3 parts` and `audit › s1 backlog n · consumers 0`
+- [x] kittest: a namespace answer of 2 000 topics stays virtualised (fixed rows) and the filter narrows it
+- [x] test: every request the tree builds passes the gate; none carries `checkAllowAutoCreation`
+- [x] kittest: the profile row of a Pulsar connection shows the BROADCAST glyph (Y-19)
 
 ## Artifacts
 
@@ -46,3 +46,4 @@ As a CE developer, I want to see tenants, namespaces, topics, partitions and sub
 - 2026-11-16 `3-review-plan` — accept.
 - 2026-11-16 23:53 kanban-flow: implement on local
 - 2026-11-17 00:20 kanban-flow: facets accept after 1 round(s) on local; merged; functional review: overseer
+- 2026-11-17 00:40 overseer: functional accept — functional accept: topic tree tenant > namespace > topic (partitioned as one row with parts) > subscriptions with summed backlog and consumers, profile scope as root, filter, virtualised 2 000-topic namespace, every request through the gate without query; live 8 green, 1809 unit green; BROADCAST on the profile row (conn_tree test). → 6-done
