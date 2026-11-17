@@ -135,6 +135,23 @@ mod tests {
             .expect("a recent object");
     }
 
+    /// The objects the store holds for `server_name`, as `database.schema.name`, whatever the
+    /// queries below filter on.
+    fn kept(store: &Store, server_name: &str) -> Vec<String> {
+        let mut statement = store
+            .conn()
+            .prepare(
+                "SELECT \"database\" || '.' || \"schema\" || '.' || name \
+                      FROM recent_objects WHERE server_name = ? ORDER BY 1",
+            )
+            .expect("statement");
+        statement
+            .query_map([server_name], |row| row.get::<_, String>(0))
+            .expect("rows")
+            .collect::<Result<Vec<String>, _>>()
+            .expect("recents")
+    }
+
     /// Every recent object in the store, whatever the queries below filter on.
     fn all_rows(store: &Store) -> Vec<String> {
         let mut statement = store
@@ -238,16 +255,12 @@ mod tests {
         );
     }
 
-    // A table that only ever adds rows lets a year of opening tables grow the store for ever: the
-    // tree shows ten recent objects, the file keeps every object the user ever opened.
+    // A bound kept by rowid, or one that forgets the server, throws out what the user opened last
+    // and takes another server's rows with it.
     #[test]
-    fn a_touch_past_the_cap_keeps_the_newest_rows_of_that_server() {
+    fn a_touch_past_the_cap_keeps_the_newest_uses_of_that_server_only() {
         let store = Store::open_in_memory().expect("in memory");
-        for n in 0..600 {
-            store
-                .touch_object(&key("example.test", "Sales"), "dbo", &format!("T{n:03}"))
-                .expect("the table opened");
-        }
+        // Another server, older than every use below: its rows are there while every prune runs.
         for n in 0..3 {
             seed(
                 &store,
@@ -258,32 +271,108 @@ mod tests {
                 1,
             );
         }
+        // This server, filled to its bound oldest first and then with one row inserted last but
+        // opened longest ago: the order rows went in must not agree with the order they were opened.
+        for n in 0..RECENT_ROWS_PER_SERVER - 1 {
+            seed(
+                &store,
+                "example.test",
+                "Sales",
+                "dbo",
+                &format!("Old{n:03}"),
+                1_000 + n as i64,
+            );
+        }
+        seed(&store, "example.test", "Sales", "dbo", "Stale", 1);
 
-        let rows = all_rows(&store);
-        let ours: Vec<&str> = rows
-            .iter()
-            .map(String::as_str)
-            .filter(|row| row.starts_with("example.test/"))
-            .collect();
-        assert_eq!(
-            rows.len() - ours.len(),
-            3,
-            "another server keeps every row it has"
-        );
+        store
+            .touch_object(&key("example.test", "Sales"), "dbo", "Fresh")
+            .expect("the table opened");
+        let ours = kept(&store, "example.test");
         assert_eq!(
             ours.len(),
             RECENT_ROWS_PER_SERVER,
             "the server keeps its bound, not one row per table it ever opened"
         );
-        assert_eq!(
-            ours.first().copied().expect("the oldest kept"),
-            "example.test/Sales.dbo.T100=1",
-            "the oldest uses of that server went first"
+        assert!(
+            !ours.iter().any(|object| object == "Sales.dbo.Stale"),
+            "the row inserted last but opened longest ago is the one that goes"
+        );
+        assert!(
+            ours.iter().any(|object| object == "Sales.dbo.Old498"),
+            "and the row inserted before it, opened a moment later, stays"
+        );
+        assert!(
+            ours.iter().any(|object| object == "Sales.dbo.Fresh"),
+            "what the user opened now is kept"
+        );
+
+        store
+            .touch_object(&key("example.test", "Sales"), "dbo", "Fresher")
+            .expect("another table opened");
+        let ours = kept(&store, "example.test");
+        assert!(
+            !ours.iter().any(|object| object == "Sales.dbo.Old000"),
+            "the next touch takes the next oldest use, not the next row that was inserted"
+        );
+        assert!(
+            ours.iter().any(|object| object == "Sales.dbo.Old001"),
+            "which is the one the user opened before that"
         );
         assert_eq!(
-            ours.last().copied().expect("the newest kept"),
-            "example.test/Sales.dbo.T599=1",
-            "what the user opened last stays"
+            kept(&store, "other.example.test").len(),
+            3,
+            "another server keeps every row it has, older as they are"
+        );
+    }
+
+    // A bound that prunes whatever the count, or an opening again that adds a second row, throws
+    // out the table the user opens every day once the server reaches its bound.
+    #[test]
+    fn a_touch_under_the_cap_adds_a_row_and_at_the_cap_renews_without_evicting() {
+        let store = Store::open_in_memory().expect("in memory");
+        seed(&store, "example.test", "Sales", "dbo", "Contract", 1_000);
+        seed(&store, "example.test", "Sales", "dbo", "Invoice", 1_100);
+
+        store
+            .touch_object(&key("example.test", "Sales"), "dbo", "Shipment")
+            .expect("a table opened under the bound");
+        assert_eq!(
+            kept(&store, "example.test").len(),
+            3,
+            "under the bound a touch only adds a row"
+        );
+
+        for n in 0..RECENT_ROWS_PER_SERVER - 3 {
+            seed(
+                &store,
+                "example.test",
+                "Sales",
+                "dbo",
+                &format!("T{n:03}"),
+                1_200 + n as i64,
+            );
+        }
+        store
+            .touch_object(&key("example.test", "Sales"), "dbo", "Contract")
+            .expect("a table opened again at the bound");
+        assert_eq!(
+            kept(&store, "example.test").len(),
+            RECENT_ROWS_PER_SERVER,
+            "opening a table again at the bound adds no row and takes none"
+        );
+
+        store
+            .touch_object(&key("example.test", "Sales"), "dbo", "Newcomer")
+            .expect("a new table past the bound");
+        let ours = kept(&store, "example.test");
+        assert!(
+            ours.iter().any(|object| object == "Sales.dbo.Contract"),
+            "the table opened again is the newest of its kind and stays"
+        );
+        assert!(
+            !ours.iter().any(|object| object == "Sales.dbo.Invoice"),
+            "the oldest use of the server is what the new table costs"
         );
     }
 

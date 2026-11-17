@@ -223,6 +223,7 @@ mod tests {
         for index in [
             "orders-2026-01-01",
             "orders-2026-06-01",
+            "orders-2026-06-20",
             "orders-2026-07-01",
         ] {
             store
@@ -246,6 +247,7 @@ mod tests {
             "orders-2026-06-01",
             i64::from(INDEX_VIEW_RETENTION_DAYS) - 1,
         );
+        left("orders-2026-06-20", i64::from(INDEX_VIEW_RETENTION_DAYS));
 
         assert_eq!(
             store.prune_index_views(now).expect("pruning"),
@@ -254,8 +256,12 @@ mod tests {
         );
         assert_eq!(
             indexes(&store),
-            ["orders-2026-06-01", "orders-2026-07-01"],
-            "a view left the day before the cutoff is kept"
+            [
+                "orders-2026-06-01",
+                "orders-2026-06-20",
+                "orders-2026-07-01",
+            ],
+            "a view left the day before the cutoff, and one left exactly on it, are kept"
         );
         assert_eq!(
             store.prune_index_views(now).expect("pruning again"),
