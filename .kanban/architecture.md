@@ -1627,6 +1627,21 @@ typing makes a free console tab. SQL tabs keep the editor. Renders: claude.ai/ar
   never replace an icon.
 - Targets (M-14): ingest 1 000 000 rows × 10 columns through `Batcher` + `ResultSet::append` in < 1 s
   release; memory ≤ text bytes + 4 B/cell + 1 bit/cell.
+- Budgets (release, `examples/perf_load.rs`; scenario name in `PERF_ONLY`):
+
+  | Scenario | Budget |
+  |---|---|
+  | `idle_20_links_50_tabs`: frame with 20 links and 50 tabs | p95 ≤ 4 ms |
+  | `tab_switch_50_tabs` | p95 ≤ 4 ms, no frame over 8 ms |
+  | `idle_repaints`: 10 s idle | 0 immediate repaints; the only wake-up is the health poll, one per connection per 60 s |
+  | 1 000 profiles in the tree; 50 links | frame p95 ≤ 1 ms each: cost follows what is on screen, not what is saved |
+  | `grid_forms_1m`: non-default format, 1 000 000 rows scrolled | frame p95 ≤ 4 ms, no frame over 16 ms; the app's own growth < 8 MiB (second pass, after the result set's pages are touched) |
+  | open state | ≤ 20 MiB for 50 tabs and 20 fake links; ≤ 40 MiB for 20 real connections |
+  | threads | one per open link plus at most 2 process helpers; a link's threads end within 2 s of closing it |
+  | startup, 1 000 profiles and 100 000 history rows | first frame ≤ 100 ms |
+
+- Memory after close: the app holds nothing (App dropped, link threads ended, no cache keeps a result set).
+  RSS returning to its start value is not a criterion: the macOS allocator keeps freed pages.
 
 ## Deferred scope (no card touches this)
 
