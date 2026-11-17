@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [Y-55]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -26,8 +26,8 @@ As a user who disconnects during a slow count, I want the count's thread and con
 
 ## Acceptance criteria
 
-- [ ] live (14330): a count over a slow query (`WAITFOR DELAY '00:00:05'` in a test view or a CTE) cancelled by closing the link leaves no extra thread after 1 s and no session left on the server (`sys.dm_exec_sessions` for the app's program name)
-- [ ] test: a count answer arriving after the link closed is dropped, not shown
+- [x] live (14330): a count over a slow query (`WAITFOR DELAY '00:00:05'` in a test view or a CTE) cancelled by closing the link leaves no extra thread after 1 s and no session left on the server (`sys.dm_exec_sessions` for the app's program name)
+- [x] test: a count answer arriving after the link closed is dropped, not shown
 
 ## Artifacts
 
@@ -43,3 +43,4 @@ As a user who disconnects during a slow count, I want the count's thread and con
 - 2026-11-17 `3-review-plan` — accept.
 - 2026-11-17 18:18 kanban-flow: implement on local
 - 2026-11-17 19:24 kanban-flow: facets accept after 2 round(s) on local; merged; functional review: overseer
+- 2026-11-17 19:30 overseer: functional accept — functional accept: a count takes a cancel flag set when its link closes; its connection and session end (live: closing_the_link_ends_a_running_count_and_its_session, a_count_cancelled_while_it_connects_ends_within_a_second); late answers dropped; 2031 unit green. → 6-done
