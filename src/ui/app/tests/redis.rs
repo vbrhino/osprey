@@ -100,6 +100,7 @@ fn command_kind(command: &KvCommand) -> &'static str {
         KvCommand::Connect(_) => "Connect",
         KvCommand::Execute { .. } => "Execute",
         KvCommand::ReadKey { .. } => "ReadKey",
+        KvCommand::FolderTable { .. } => "FolderTable",
         KvCommand::KeyConsumers { .. } => "KeyConsumers",
         KvCommand::Scan { .. } => "Scan",
         KvCommand::Analyse { .. } => "Analyse",
