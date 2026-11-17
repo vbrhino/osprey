@@ -95,7 +95,7 @@ fn tree_says(app: &mut App, needle: &str) -> bool {
 
 /// What kind of Redis command this is, for a failure message: `KvCommand` prints no `Debug`,
 /// because one would carry a password.
-fn command_kind(command: &KvCommand) -> &'static str {
+pub(super) fn command_kind(command: &KvCommand) -> &'static str {
     match command {
         KvCommand::Connect(_) => "Connect",
         KvCommand::Execute { .. } => "Execute",

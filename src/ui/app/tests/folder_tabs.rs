@@ -4,7 +4,7 @@
 use super::*;
 use crate::kv::reply::FOLDER_KEYS;
 
-use super::redis::{open_redis, redis_profile};
+use super::redis::{command_kind, open_redis, redis_profile};
 
 /// Answers the key tree's first scan with `keys`, so the tree lists the folder a test opens.
 fn answer_scan(app: &mut App, sent: &Receiver<KvCommand>, events: &Sender<Event>, keys: &[Item]) {
@@ -23,18 +23,7 @@ fn answer_scan(app: &mut App, sent: &Receiver<KvCommand>, events: &Sender<Event>
             .expect("the scan answer"),
         other => panic!(
             "the key tree asks for a scan, not for {}",
-            other.map_or("nothing", |command| match command {
-                KvCommand::Connect(_) => "Connect",
-                KvCommand::ReadKey { .. } => "ReadKey",
-                KvCommand::FolderTable { .. } => "FolderTable",
-                KvCommand::Scan { .. } => "Scan",
-                KvCommand::Execute { .. } => "Execute",
-                KvCommand::KeyConsumers { .. } => "KeyConsumers",
-                KvCommand::Analyse { .. } => "Analyse",
-                KvCommand::Health => "Health",
-                KvCommand::Disconnect => "Disconnect",
-                KvCommand::Shutdown => "Shutdown",
-            })
+            other.map_or("nothing", |command| command_kind(&command))
         ),
     };
     app.drain_events();
