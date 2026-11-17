@@ -115,8 +115,8 @@ impl Value {
         self.total > self.bytes.len()
     }
 
-    /// What the pane says the value is: `text · 9 B`, and `text · 1 MiB of 3 MiB` when the view cut
-    /// the value short.
+    /// What the pane says the value is: `text · 9 B`, and `text · 1,0 MB of 3,0 MB` when the view
+    /// cut the value short.
     pub fn label(&self) -> String {
         let kept = bytes(self.bytes.len() as u64);
         let size = if self.truncated() {
@@ -128,8 +128,8 @@ impl Value {
     }
 }
 
-/// The `app_settings`-independent cache: the value of one cell, parsed on the frame that first shows
-/// it and handed back to every frame that shows that cell on.
+/// The value of one cell, read on the frame that first shows it and handed back to every frame
+/// that shows that cell on; `cell` is what tells one cell's value from another's.
 pub fn cached(ui: &egui::Ui, cell: impl egui::AsIdSalt, source: &[u8]) -> Arc<Value> {
     let id = ui.scope_id().with(CACHE).with(cell);
     ui.ctx().data_mut(|data| {
@@ -165,7 +165,7 @@ impl Entry {
     }
 }
 
-/// What the cache of a pane [`egui::Ui`] is kept under.
+/// What a pane's [`egui::Ui`] keeps the value it last showed under.
 const CACHE: &str = "value view cache";
 
 /// Draws `value` in the shape it has: a JSON tree, a number beside its date, a hex dump, or wrapped

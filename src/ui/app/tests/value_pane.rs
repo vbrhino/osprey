@@ -111,17 +111,6 @@ fn pick(app: &mut App, wanted: &str) {
     frame_of(|ui| app.show_results(ui), &ctx, press_and_release(at));
 }
 
-/// The x of every drawing of `wanted` in `drawn`.
-fn lefts(drawn: &[egui::epaint::ClippedShape], wanted: &str) -> Vec<f32> {
-    drawn
-        .iter()
-        .filter_map(|clipped| match &clipped.shape {
-            egui::Shape::Text(text) if text.galley.text() == wanted => Some(text.pos.x),
-            _ => None,
-        })
-        .collect()
-}
-
 // the pane shows the cell the grid holds picked, in the shape it has: what the field holds, and
 // what kind of thing it is and how big, without the user opening another window for it.
 #[test]
@@ -129,19 +118,18 @@ fn the_picked_cell_of_a_key_shows_in_the_pane() {
     let mut app = on_key_tab();
     pick(&mut app, "Antwerpen");
 
-    let drawn = shapes(|ui| app.show_results(ui));
-    let shown = text_of(&drawn);
-    assert!(shown.iter().any(|text| text == "text · 9 B"), "{shown:?}");
+    let harness = window(app);
 
-    let pane = lefts(&drawn, "text · 9 B")
-        .into_iter()
-        .next()
-        .expect("the pane names the value it shows");
-    let value = lefts(&drawn, "Antwerpen");
-    assert_eq!(value.len(), 2, "the grid row and the pane: {shown:?}");
+    let pane = harness.get_by_label("text · 9 B").rect();
+    let drawn = harness
+        .get_all_by_label("Antwerpen")
+        .map(|node| node.rect())
+        .collect::<Vec<_>>();
     assert!(
-        value.iter().any(|left| (left - pane).abs() < 20.0),
-        "the pane draws the value at its own edge, not only the grid row: {value:?} by {pane}"
+        drawn
+            .iter()
+            .any(|value| value.left() >= pane.left() - 1.0 && value.top() > pane.top()),
+        "the pane draws the value under its own heading: {drawn:?} by {pane:?}"
     );
 }
 
