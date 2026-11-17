@@ -6,7 +6,7 @@ use crate::conn::config::DbKey;
 use crate::db::catalog::CatalogObject;
 use crate::db::protocol::Command;
 use crate::kv::protocol::{KeyCursor, KvCommand};
-use crate::kv::reply::view_command;
+use crate::kv::reply::{page_command, view_command};
 use crate::pulsar::protocol::PulsarCommand;
 use crate::sql::script_as::{ScriptAs, ScriptSubject, script};
 use crate::sql::table_query::TableQuery;
@@ -298,6 +298,7 @@ impl App {
             return;
         };
         let (key, kind) = (tab.key.clone(), tab.kind.clone());
+        let filter = tab.filter.clone();
         let from = if more {
             tab.next.clone().unwrap_or(KeyCursor::Start)
         } else {
@@ -309,7 +310,7 @@ impl App {
         if !more {
             self.clear_results();
         }
-        self.query_sql = Some(view_command(&key, &kind, &from));
+        self.query_sql = Some(page_command(&key, &kind, &from, &filter));
         self.send_kv(
             profile_id,
             KvCommand::ReadKey {
@@ -317,6 +318,7 @@ impl App {
                 key,
                 kind,
                 from,
+                filter,
             },
         );
     }

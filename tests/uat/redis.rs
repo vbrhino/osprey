@@ -67,6 +67,60 @@ fn a_redis_customer_opens_as_fields_and_values() {
     uat.shot("customer-opened");
 }
 
+// a key is opened to be read, not to be paged through a grid: a string that opens as a one-cell
+// table, a ranking that reads as two columns of numbers, and a list whose places are counted from
+// one all hide what the key holds.
+#[test]
+#[ignore]
+fn a_key_opens_in_the_shape_of_its_type() {
+    let Some(profile) = cache_profile("Cache", false) else {
+        return;
+    };
+    let mut uat = Uat::start("a_key_opens_in_the_shape_of_its_type", &[profile]);
+    open_cache(&mut uat);
+
+    uat.click_containing("shop");
+    uat.wait_for("config", ANSWER);
+    uat.click_containing("config");
+    uat.wait_for("feature", ANSWER);
+    uat.click_containing("feature");
+    uat.wait_for("dark", ANSWER);
+    uat.click("dark");
+    uat.wait_for("on", ANSWER);
+    assert!(uat.sees_exactly("on"), "a string opens as its value");
+    assert!(
+        !uat.sees_exactly("value"),
+        "no grid header stands over the value of a string"
+    );
+    uat.shot("string-value");
+
+    uat.click_containing("leaderboard");
+    uat.wait_for("Klant 12", ANSWER);
+    assert_eq!(
+        uat.first_text_starting_with("Klant"),
+        Some("Klant 12".to_owned()),
+        "the ranking starts at its highest score"
+    );
+    for wanted in ["980", "512", "Klant 48"] {
+        assert!(uat.sees_exactly(wanted), "{wanted} is not in the ranking");
+    }
+    uat.shot("zset-ranking");
+
+    uat.click_containing("cart");
+    uat.wait_for("7", ANSWER);
+    uat.click("7");
+    uat.wait_for("BK-001", ANSWER);
+    for index in ["0", "1", "2"] {
+        assert!(uat.sees_exactly(index), "the list counts from 0: {index}");
+    }
+    assert_eq!(
+        uat.first_text_starting_with("BK"),
+        Some("BK-001".to_owned()),
+        "a list reads head to tail"
+    );
+    uat.shot("list-indexes");
+}
+
 // the read-only gate is the only thing between a typed SET and a shared cache: a write that reaches
 // the server changes what every other app reads from it.
 #[test]

@@ -1278,6 +1278,18 @@ fn tables(events: Vec<Event>) -> Vec<(usize, osprey::model::result::ResultSet)> 
 /// Reads page `from` of `key` as one query and returns its events, which end in `QueryDone` or
 /// `QueryFailed`.
 fn read_key(worker: &KvHandle, key: &str, kind: &str, from: KeyCursor) -> Vec<Event> {
+    read_filtered(worker, key, kind, from, "")
+}
+
+/// A page of `key` the server narrows to the entries matching `filter`, a glob as Redis reads a
+/// `MATCH`; empty asks for every entry.
+fn read_filtered(
+    worker: &KvHandle,
+    key: &str,
+    kind: &str,
+    from: KeyCursor,
+    filter: &str,
+) -> Vec<Event> {
     worker
         .commands
         .send(KvCommand::ReadKey {
@@ -1285,6 +1297,7 @@ fn read_key(worker: &KvHandle, key: &str, kind: &str, from: KeyCursor) -> Vec<Ev
             key: key.to_owned(),
             kind: kind.to_owned(),
             from,
+            filter: filter.to_owned(),
         })
         .unwrap();
 
@@ -1616,8 +1629,8 @@ fn a_three_mebyte_string_shows_its_first_megabyte_and_its_size() {
 }
 
 // A list of 2 500 elements shows a thousand of them, and two more windows reach its end: a window
-// that starts over reads the same thousand again, and a `#` that counts from 1 per page numbers two
-// different elements the same.
+// that starts over reads the same thousand again, and an `index` that counts from 1 per page numbers
+// two different elements the same.
 #[test]
 #[ignore]
 fn a_big_list_pages_its_windows_to_the_end() {
@@ -1682,8 +1695,8 @@ fn a_big_list_pages_its_windows_to_the_end() {
     );
     assert_eq!(
         numbers,
-        (1..=KEY_ENTRIES).collect::<Vec<_>>(),
-        "the index of a window continues where the page before left off"
+        (0..KEY_ENTRIES).collect::<Vec<_>>(),
+        "the index of a window is the element's place in the list, counted from 0"
     );
     assert_eq!(
         values.len(),
@@ -1776,6 +1789,87 @@ fn a_big_set_is_read_in_pages_that_together_hold_every_member_once() {
     clear(&worker, &[key]);
 }
 
+// A set of 5 000 members narrowed to `sess-a*`: the server picks which members the read carries,
+// so the ones a scan only reaches on a later round still come — filtering the members of the first
+// page locally answers with the matches that happen to sit in its first thousand.
+#[test]
+#[ignore]
+fn a_filtered_set_reads_only_the_members_the_server_matches() {
+    const MEMBERS: usize = 5_000;
+    /// One member in ten starts with `sess-a`, spread over the whole keyspace of the set.
+    const MATCHES: usize = MEMBERS / 10;
+
+    let worker = connected(|_| {});
+    let key = "osprey-test:filtered-set:members";
+    clear(&worker, &[key]);
+
+    let mut seed = format!("SADD {key}");
+    for n in 0..MEMBERS {
+        let member = if n % 10 == 0 {
+            format!("sess-a{n}")
+        } else {
+            format!("sess-b{n}")
+        };
+        let _ = write!(seed, " {member}");
+    }
+    assert!(
+        matches!(
+            run(&worker, &seed, true).last(),
+            Some(Event::QueryDone { .. })
+        ),
+        "{MEMBERS} members did not go in"
+    );
+
+    let mut members = Vec::new();
+    let mut from = KeyCursor::Start;
+    let mut pages = 0;
+    loop {
+        let events = read_filtered(&worker, key, "set", from, "sess-a*");
+        let (entries, total, next) = page_state(&events);
+        let page = page_cells(&events, 0);
+        assert_eq!(
+            total,
+            Some(MEMBERS as u64),
+            "SCARD still counts the whole set, not the filter"
+        );
+        assert_eq!(
+            entries as usize,
+            page.len(),
+            "a filtered page counts members"
+        );
+        assert!(
+            page.len() < MATCHES,
+            "the filter came back with the whole of itself in one page: {} members",
+            page.len()
+        );
+        members.extend(page);
+        pages += 1;
+        match next {
+            None => break,
+            Some(KeyCursor::Scan(cursor)) => from = KeyCursor::Scan(cursor),
+            Some(other) => panic!("a set pages on a scan cursor, not {other:?}"),
+        }
+    }
+    assert!(pages > 1, "one page held every match: {pages} pages");
+    assert!(
+        members.iter().all(|member| member.starts_with("sess-a")),
+        "a member the filter does not match came back: {members:?}"
+    );
+
+    let mut once = members.clone();
+    once.sort();
+    once.dedup();
+    assert_eq!(
+        once.len(),
+        MATCHES,
+        "{} of the {} matching members came back",
+        once.len(),
+        MATCHES
+    );
+
+    clear(&worker, &[key]);
+}
+
 // A zset of 2 500 members pages by index window: the flat member/score reply counts as half its
 // cells, and a window that starts over or skips one shows a member twice or loses it — with a score
 // that belongs to another member beside it.
@@ -1822,6 +1916,21 @@ fn a_big_zset_pages_its_windows_with_each_score_by_its_member() {
             "a zset page counts members, not the cells they are sent in"
         );
         assert_eq!(members.len(), scores.len(), "a member lost its score cell");
+        if pages == 0 {
+            // a ranking read from its lowest score puts its top on the last page: the first page
+            // holds the highest score of the zset.
+            let top = format!("m{}", KEY_ENTRIES - 1);
+            assert_eq!(
+                members.first().map(String::as_str),
+                Some(top.as_str()),
+                "the first page of a ranking starts at its highest score"
+            );
+            assert_eq!(
+                scores.first().map(String::as_str),
+                Some("2499"),
+                "and carries the highest score with it"
+            );
+        }
         rows.extend(members.into_iter().zip(scores));
         pages += 1;
         match next {

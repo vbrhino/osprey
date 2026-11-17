@@ -18,6 +18,7 @@ pub mod icons;
 pub mod index_tree;
 pub mod key_header;
 pub mod key_tree;
+pub mod key_view;
 pub mod link;
 pub mod palette;
 pub mod password_prompt;
