@@ -34,4 +34,5 @@ pub mod topic_tree;
 pub(crate) mod transfer;
 pub mod tree;
 pub(crate) mod unlock;
+pub mod value_view;
 pub(crate) mod welcome;
