@@ -68,6 +68,18 @@ fn an_index_opens_as_hits_and_a_delete_is_refused() {
         uat.sees_exactly("customer_id"),
         "a _source field is a column"
     );
+    assert!(
+        ["0 lines", "1 line", "2 lines", "3 lines"]
+            .iter()
+            .any(|shown| uat.sees(shown)),
+        "a nested array shows what it holds, not its JSON"
+    );
+    for silent in ["_index", "_score"] {
+        assert!(
+            !uat.sees_exactly(silent),
+            "{silent} says nothing over one index"
+        );
+    }
     uat.shot("hits");
 
     uat.click("New tab");
