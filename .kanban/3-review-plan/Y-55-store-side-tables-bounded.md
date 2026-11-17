@@ -1,0 +1,44 @@
+---
+id: Y-55
+title: Bound the store's side tables
+type: build
+complexity: standard
+depends_on: [Y-54]
+reviews:
+  architecture: pending
+  code-guidelines: pending
+  functional: pending
+  test-coverage: pending
+---
+
+## Story
+
+As a long-time user, I want the local store to stay small, so that recent objects and saved index views do not grow forever.
+
+## Scope
+
+- `recent_objects`: at most 500 rows per server; a touch past that deletes the oldest `last_used` rows of that server in the same transaction
+- `index_views`: rows untouched for 180 days are pruned at startup next to `prune_history`
+
+## Out of scope
+
+- history (already bounded)
+
+## Acceptance criteria
+
+- [ ] store test: 600 touches on one server leave 500 rows, the newest; another server's rows are untouched
+- [ ] store test: a view older than 180 days is gone after startup pruning, a fresh one stays
+- [ ] a pruning failure is logged and does not stop startup
+
+## Artifacts
+
+- brief (= plan): `.kanban/briefs/Y-55.md`
+- design: `.kanban/architecture.md` (section "Performance rules")
+- report: `~/Agent/ce/mssql-ui/perf-round.md`
+- reports: `.kanban/reports/Y-55-*.md`
+
+## Log
+
+- 2026-11-17 `1-requirement` — Y-48 performance round (`~/Agent/ce/mssql-ui/perf-round.md`), owner 2026-11-16: "ook eens een performantie review ronde houden als refinement" (many connections, clean-up).
+- 2026-11-17 `2-plan` — brief written by the overseer (plan = brief).
+- 2026-11-17 `3-review-plan` — accept.

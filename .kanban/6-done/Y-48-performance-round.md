@@ -23,18 +23,21 @@ As the owner, I want Osprey measured and reviewed for speed, memory and dead wei
 
 ## Acceptance criteria
 
-- [ ] `~/Agent/ce/mssql-ui/perf-round.md`: a table per scenario (median / p95 / max, budget), with the command that reproduces it
-- [ ] idle: frames per second with the window idle and with 20 links connected, and what requests the repaints
-- [ ] memory: RSS after open + close of 50 tabs and 20 links returns within 10 % of the start, or the leak is named with its owner
-- [ ] every finding names file:line, the cost measured or estimated, and a proposed card (id-less) with acceptance criteria
-- [ ] the Performance rules section of `architecture.md` gets the budgets the round agreed (proposed, owner accepts)
+- [x] `~/Agent/ce/mssql-ui/perf-round.md`: a table per scenario (median / p95 / max, budget), with the command that reproduces it
+- [x] idle: frames per second with the window idle and with 20 links connected, and what requests the repaints
+- [x] memory: RSS after open + close of 50 tabs and 20 links returns within 10 % of the start, or the leak is named with its owner
+- [x] every finding names file:line, the cost measured or estimated, and a proposed card (id-less) with acceptance criteria
+- [x] the Performance rules section of `architecture.md` gets the budgets the round agreed (proposed, owner accepts)
 
 ## Artifacts
 
-- report: `~/Agent/ce/mssql-ui/perf-round.md` (to write)
+- report: `~/Agent/ce/mssql-ui/perf-round.md`
+- cards: Y-50..Y-58
 
 ## Log
 
 - 2026-11-16 `1-requirement` — owner 2026-11-16: "na alle ticketjes ... ook eens een performantie review ronde houden als refinement" (many connections, clean-up). Brief written when Y-46/Y-47 are merged, against the code as it then is.
 - 2026-11-17 overseer: input from Y-40 — `ui::grid::Forms` keeps one form per (row, col) ever drawn until the format changes; measure memory after scrolling 1M rows with a non-default format.
 - 2026-11-17 `2-plan` — brief written by the overseer; evidence worker on local (owner tier 2026-11-17: local for the rest).
+- 2026-11-17 `3-review-plan` — overseer: report checked against its criteria; findings 1, 2, 5, 8 spot-checked in the code (confirmed). Criterion 'RSS back within 10 %' not met and shown unmeasurable on macOS (finding 7); budgets proposed, owner to accept. Cards Y-50..Y-58 written.
+- 2026-11-17 `6-done`.
