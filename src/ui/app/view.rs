@@ -699,7 +699,7 @@ impl App {
                     if read_only {
                         read_only_chip(ui, color);
                     }
-                    if let Some(current) = database.as_deref() {
+                    if let Some(current) = database {
                         if has_databases {
                             switched = database_picker(ui, current, &databases);
                         } else if !current.is_empty() {

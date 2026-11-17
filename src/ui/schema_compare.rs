@@ -111,6 +111,11 @@ impl SchemaCompare {
         }
     }
 
+    /// Whether the window is on screen: what decides whether the app has anything to draw here.
+    pub fn shown(&self) -> bool {
+        self.open
+    }
+
     /// Files the answer of the read `request_id` under its side; an answer of a read that was
     /// replaced is dropped. Once both sides are in, the next frame works out the differences.
     pub fn file(&mut self, request_id: u64, answer: Result<Vec<SchemaObject>, String>) {

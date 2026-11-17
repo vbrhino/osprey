@@ -21,7 +21,12 @@ impl App {
     }
 
     /// Draws the compare window and sends the reads it asks for to the DB threads of its sides.
+    /// While the window is closed nothing of the connections is read for it: a frame of an idle app
+    /// copies nothing per open connection.
     pub(super) fn show_schema_compare(&mut self, ctx: &egui::Context) {
+        if !self.schema_compare.shown() {
+            return;
+        }
         let connections: Vec<Connection> = self
             .links
             .iter()

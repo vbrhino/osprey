@@ -1010,6 +1010,7 @@ mod export;
 mod filter;
 mod folder_tabs;
 mod follow;
+mod frame_alloc;
 mod gate;
 mod health;
 mod index_tabs;
