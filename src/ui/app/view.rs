@@ -6,8 +6,10 @@ use egui::RichText;
 
 use crate::db::protocol::Command;
 use crate::engine::Kind;
+use crate::es::reply::ID_COLUMN;
 use crate::kv::reply::{KEY_COLUMN, MAX_VALUE_BYTES, MAX_VALUE_LABEL};
 use crate::model::format::{DateFormat, NullDisplay, NumberFormat};
+use crate::model::result::ResultSet;
 use crate::store::profiles::{Environment, Profile};
 use crate::store::settings::{EditorFontSize, Preferences, TabWidth, TextSize, TreeView};
 use crate::ui::conn_tree;
@@ -385,6 +387,7 @@ impl App {
         let index = slot_index(self.tabs.active(), slot);
         let slots = slot_count(self.tabs.active());
         self.widths.resize(slots, Vec::new());
+        let documents = self.tabs.active().index().is_some();
         let Some(set) = set_of(self.tabs.active(), slot) else {
             return;
         };
@@ -399,6 +402,7 @@ impl App {
             MIN_SAMPLED_WIDTH,
             MAX_SAMPLED_WIDTH,
             formats,
+            documents,
         );
     }
 
@@ -1365,8 +1369,12 @@ impl App {
                     None
                 },
                 // the place an element has in a list is not the element it counts: only a key read
-                // names such a column, and it reads as the row numbers beside the grid do.
-                weak: tab.key_tab().and_then(|_| key_view::weak_column(set)),
+                // names such a column, and it reads as the row numbers beside the grid do. The id of
+                // a hit names a document the same way.
+                weak: weak_column(tab, set),
+                // the columns of a hit are the fields of a JSON document: an array or object among
+                // them shows what it holds, and stays raw in the set for copy and export.
+                documents: tab.index().is_some(),
             },
             &mut self.forms[index],
         );
@@ -1816,4 +1824,20 @@ fn choices<T: Copy + PartialEq>(
 /// Whether Esc was pressed this frame, taken out of the input so nothing else answers to it.
 fn escape_pressed(ui: &egui::Ui) -> bool {
     ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+}
+
+/// The column drawn as the row numbers beside the grid: the place an element has in a Redis list, or
+/// the id of an Elasticsearch hit, which names a document rather than holding a value.
+fn weak_column(tab: &Tab, set: &ResultSet) -> Option<usize> {
+    if tab.key_tab().is_some() {
+        return key_view::weak_column(set);
+    }
+    tab.index()
+        .is_some()
+        .then(|| {
+            set.columns()
+                .iter()
+                .position(|column| column.name == ID_COLUMN)
+        })
+        .flatten()
 }
