@@ -28,7 +28,8 @@ fn types() -> BTreeMap<String, String> {
         .collect()
 }
 
-/// Two hits as the ES thread shapes them: every string a `keyword`, every number a `double`.
+/// Two hits as the ES thread shapes them: every string a `keyword`, every number a `double`, the
+/// nested `lines` array the raw JSON of what it holds.
 fn hits() -> ResultSet {
     typed_set(
         &[
@@ -38,6 +39,7 @@ fn hits() -> ResultSet {
             ("name", "keyword"),
             ("status", "keyword"),
             ("total", "double"),
+            ("lines", "keyword"),
         ],
         &[
             "1",
@@ -46,12 +48,14 @@ fn hits() -> ResultSet {
             "Klant 42",
             "paid",
             "9.5",
+            r#"[{"sku":"BK-001","qty":2},{"sku":"LK-020","qty":1}]"#,
             "2",
             "2026-02-03",
             "7",
             "Klant 7",
             "open",
             "3",
+            "[]",
         ],
     )
 }
@@ -140,6 +144,21 @@ fn chip_typed(app: &mut App, ctx: &egui::Context, field: &str, value: &str) {
     click_in_results(app, ctx, "Filter on column");
     frame_of(|ui| app.show_results(ui), ctx, Vec::new());
     frame_of(|ui| app.show_results(ui), ctx, typed(value));
+}
+
+// an index tab draws a document grid: a nested array shows what it holds, in the count of its own
+// field name; a tab that forgot that shows the JSON of every `lines` array and pushes the rest of
+// the row out of the window.
+#[test]
+fn an_index_tab_shows_a_nested_array_as_what_it_holds() {
+    let (mut app, _sent, _events) = on_index_tab();
+    let drawn = texts(|ui| app.show_results(ui));
+    assert!(drawn.iter().any(|shown| shown == "2 lines"), "{drawn:?}");
+    assert!(drawn.iter().any(|shown| shown == "0 lines"), "{drawn:?}");
+    assert!(
+        !drawn.iter().any(|shown| shown.contains("BK-001")),
+        "the raw JSON stays out of the grid: {drawn:?}"
+    );
 }
 
 // a tab opened straight from the tree has no mapping, and without one `customer_id = 42` goes out
