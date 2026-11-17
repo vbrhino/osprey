@@ -34,6 +34,10 @@ const GROUPS: &str = "groups";
 const PENDING: &str = "pending";
 /// What the pill of a group says about the readers it has.
 const CONSUMERS: &str = "consumers";
+/// What the column of one consumer of a group is named.
+const CONSUMER: &str = "consumer";
+/// What the pill of a group offers when the pointer rests on it.
+const WHO: &str = "who reads this group";
 /// What the pill of a group says about the entries no reader has taken yet.
 const LAG: &str = "lag";
 /// What the value pane says while the readers of a group are on their way.
@@ -105,7 +109,7 @@ pub fn show_groups(ui: &mut Ui, groups: &[StreamGroup], picked: Option<&str>) ->
                 theme::pill(ui, &text, color)
             };
             let area = pill.rect;
-            pill.on_hover_text(CONSUMERS);
+            pill.on_hover_text(WHO);
             let hit = ui.interact(
                 area,
                 ui.scope_id().with(("stream-group", index)),
@@ -156,7 +160,7 @@ pub fn show_readers(ui: &mut Ui, readers: &GroupReaders) {
         .column(egui_extras::Column::auto())
         .column(egui_extras::Column::auto())
         .header(header_height, |mut header| {
-            for name in [CONSUMERS, PENDING, "idle"] {
+            for name in [CONSUMER, PENDING, "idle"] {
                 header.col(|ui| {
                     ui.strong(name);
                 });

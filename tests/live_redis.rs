@@ -1545,21 +1545,19 @@ fn consumers_of(worker: &KvHandle, key: &str, group: &str) -> Result<Vec<StreamC
             group: group.to_owned(),
         })
         .unwrap();
-    loop {
-        match worker.events.recv_timeout(QUERY_WITHIN) {
-            Ok(Event::KeyConsumers {
-                request_id: id,
-                group: named,
-                consumers,
-            }) => {
-                assert_eq!(id, request_id, "the answer belongs to the read that asked");
-                assert_eq!(named, group, "the answer names the group it is about");
-                return Ok(consumers);
-            }
-            Ok(Event::KeyConsumersFailed { message, .. }) => return Err(message),
-            Ok(other) => panic!("the readers were answered by {other:?}"),
-            Err(error) => panic!("the readers never answered: {error}"),
+    match worker.events.recv_timeout(QUERY_WITHIN) {
+        Ok(Event::KeyConsumers {
+            request_id: id,
+            group: named,
+            consumers,
+        }) => {
+            assert_eq!(id, request_id, "the answer belongs to the read that asked");
+            assert_eq!(named, group, "the answer names the group it is about");
+            Ok(consumers)
         }
+        Ok(Event::KeyConsumersFailed { message, .. }) => Err(message),
+        Ok(other) => panic!("the readers were answered by {other:?}"),
+        Err(error) => panic!("the readers never answered: {error}"),
     }
 }
 

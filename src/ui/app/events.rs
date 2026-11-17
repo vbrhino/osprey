@@ -528,7 +528,7 @@ impl App {
     /// Files the readers of a consumer group in the key tab that asked for them.
     pub(super) fn file_readers(&mut self, request_id: u64, readers: GroupReaders) {
         if let Some(key) = self.tabs.awaiting_readers(request_id) {
-            key.readers = Some(readers);
+            key.readers = Some(Box::new(readers));
         }
     }
 

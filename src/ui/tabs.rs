@@ -138,7 +138,8 @@ pub struct KeyTab {
     /// answers, and while a read of the key is on its way.
     pub header: Option<KeyHeader>,
     /// The consumer group of a stream whose readers the value pane shows; None until one is clicked.
-    pub readers: Option<GroupReaders>,
+    /// Boxed: a key tab is one variant of a tab's source, and the readers are drawn once per click.
+    pub readers: Option<Box<GroupReaders>>,
 }
 
 /// What the value pane of a stream key tab shows for the consumer group that was clicked.
@@ -718,8 +719,10 @@ impl Tabs {
     pub fn awaiting_readers(&mut self, request_id: u64) -> Option<&mut KeyTab> {
         self.tabs.iter_mut().find_map(|tab| {
             let key = tab.key_tab_mut()?;
-            (key.readers.as_ref().and_then(GroupReaders::request) == Some(request_id))
-                .then_some(key)
+            (key.readers
+                .as_ref()
+                .is_some_and(|readers| readers.request() == Some(request_id)))
+            .then_some(key)
         })
     }
 

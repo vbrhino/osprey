@@ -309,10 +309,10 @@ impl App {
         self.readers_id += 1;
         let request_id = self.readers_id;
         if let Some(key) = self.tabs.active().key_tab_mut() {
-            key.readers = Some(GroupReaders::Loading {
+            key.readers = Some(Box::new(GroupReaders::Loading {
                 group: group.clone(),
                 request_id,
-            });
+            }));
         }
         self.send_kv(
             profile_id,

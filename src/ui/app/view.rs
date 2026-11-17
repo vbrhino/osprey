@@ -22,7 +22,7 @@ use crate::ui::plan_view::show_plan;
 use crate::ui::profiles::profile_color;
 use crate::ui::run_gate::ConfirmKind;
 use crate::ui::session::Status;
-use crate::ui::tabs::{GroupReaders, Tab, TabSource};
+use crate::ui::tabs::{Tab, TabSource};
 use crate::ui::theme;
 use crate::ui::topic_view;
 use crate::ui::tree::TreeLook;
@@ -1367,7 +1367,7 @@ impl App {
         if header.groups.is_empty() {
             return;
         }
-        let picked = key.readers.as_ref().map(GroupReaders::group);
+        let picked = key.readers.as_ref().map(|readers| readers.group());
         let clicked = key_view::show_groups(ui, &header.groups, picked);
         if let Some(index) = clicked {
             self.read_group_readers(profile_id, index);
