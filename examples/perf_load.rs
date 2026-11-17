@@ -384,24 +384,29 @@ fn keychain() -> Keychain {
     }
 }
 
-/// The store of `profiles` mixed-engine profiles, the first `links` of them open, and `tabs` saved
-/// tabs bound to the open ones in turn.
+/// The store of the frame scenarios: `profiles` mixed-engine saved connections, the last `links` of
+/// them named `Link NN` and open, the rest named `Idle NN` and left closed, and `tabs` saved tabs
+/// bound to the open ones in turn. The open ones are the last the connections panel lists, so a bar
+/// that looks a connection up by walking the saved list walks the whole list for it.
 fn load_store(links: usize, tabs: usize, profiles: usize) -> Result<Store, Box<dyn Error>> {
     let store = Store::open_in_memory()?;
+    let closed = profiles - links;
     let mut ids = Vec::with_capacity(profiles);
     for index in 0..profiles {
         let mut profile = link_profile(index);
-        if index >= links {
-            profile.name = format!("Seed {index:04}");
-        }
+        profile.name = if index < closed {
+            format!("Idle {index:04}")
+        } else {
+            format!("Link {:04}", index - closed)
+        };
         ids.push(store.save_profile(&profile)?);
     }
-    store.set_open_profiles(&ids[..links])?;
+    store.set_open_profiles(&ids[closed..])?;
     let saved: Vec<SavedTab> = (0..tabs)
         .map(|tab| SavedTab {
             title: format!("{TAB_TITLE} {tab}"),
             sql: format!("select {tab}"),
-            profile_id: Some(ids[tab % links]),
+            profile_id: Some(ids[closed + tab % links]),
         })
         .collect();
     store.save_tabs(&saved)?;
