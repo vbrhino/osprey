@@ -466,10 +466,10 @@ fn success_json(answer: &Answer) -> Result<Value, String> {
 /// the start of the body.
 fn failure(answer: &Answer) -> String {
     let text = answer.text();
-    if let Ok(body) = serde_json::from_str::<Value>(&text) {
-        if let Some(reason) = body["reason"].as_str() {
-            return format!("{}: {reason}", answer.status);
-        }
+    if let Ok(body) = serde_json::from_str::<Value>(&text)
+        && let Some(reason) = body["reason"].as_str()
+    {
+        return format!("{}: {reason}", answer.status);
     }
     format!("{}: {}", answer.status, excerpt(&text))
 }

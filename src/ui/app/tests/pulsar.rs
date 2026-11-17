@@ -4,6 +4,7 @@ use crate::pulsar::protocol::PulsarCommand;
 use crate::pulsar::tree::{Subscription, TopicAnswer, TopicNode, TopicStats};
 use crate::ui::topic_tree::TopicTreeAction;
 use crate::ui::topic_view::TopicPage;
+use egui_kittest::kittest::Queryable;
 
 /// The Pulsar profile a test connects: a service account on a plain-HTTP proxy, browsing one tenant.
 fn pulsar_profile(id: i64) -> Profile {
@@ -718,9 +719,14 @@ fn a_message_read_shows_its_messages_as_they_are_read_and_grep_keeps_the_ones_ho
     );
 
     app.read_topic_messages(61, Ask::Earliest(3));
+    let topic = app.tabs.active().topic_tab().unwrap();
     assert!(
-        app.tabs.active().topic_tab().unwrap().messages.is_empty(),
+        topic.messages.is_empty(),
         "the read that starts over drops the messages of the one before"
+    );
+    assert_eq!(
+        topic.selected, None,
+        "and the row its pane showed with them"
     );
 }
 
@@ -764,5 +770,77 @@ fn the_messages_of_a_read_the_tab_replaced_do_not_reach_the_page() {
         app.tabs.active().topic_tab().unwrap().messages.len(),
         1,
         "the read still running is filed"
+    );
+}
+
+// The Messages tab reads on its connection's broker and Stop ends the walk: the page's Latest asks
+// for the walk it names, the stop the app asks for reaches the thread that walks, the message it
+// already read stays on the page, and the tab is no longer running when the thread reports the stop
+// — a Stop that only stills the page leaves a walk of a thousand requests running against the broker.
+#[test]
+fn the_pages_read_reaches_the_broker_and_stop_frees_the_tab() {
+    let (mut app, workers) = app_on_pulsar_workers();
+    let (sent, events, cancel) = open_pulsar(&mut app, &workers, 63);
+    list_topics(&mut app, &sent, &events, &[("audit", "")]);
+    open_topic(&mut app, 63, "acerta/ce-calendar/audit");
+    finish_the_opening_read(&mut app, &events, "acerta/ce-calendar/audit");
+    app.tabs.active().topic_tab_mut().unwrap().page = TopicPage::Messages;
+
+    let mut harness = egui_kittest::Harness::builder()
+        .with_context_setup(crate::ui::theme::install)
+        .with_size(egui::vec2(1200.0, 800.0))
+        .with_accessibility_check(false)
+        .build_ui_state(
+            |ui, app| {
+                app.show_panels(ui);
+                egui::CentralPanel::default().show(ui, |ui| app.show_results(ui));
+            },
+            app,
+        );
+    harness.run_steps(3);
+    harness.get_by_label("Latest").click();
+    harness.run_steps(3);
+    assert_eq!(
+        sent.try_iter()
+            .filter(|command| matches!(command, PulsarCommand::Messages { .. }))
+            .count(),
+        1,
+        "the page's Latest asks the broker for the walk it names"
+    );
+
+    let query_id = link(harness.state()).session.query_id;
+    events
+        .send(Event::PulsarMessage {
+            query_id,
+            message: message("247:1", 1_794_900_298_101, "agreement-42"),
+        })
+        .expect("the first message of the walk");
+    harness.state_mut().drain_events();
+
+    // The page's Stop is this same call: what it asks of the connection is the cancel of the read
+    // the page started, not a stilling of the page.
+    harness.state_mut().request_cancel();
+    assert!(
+        cancel.load(Ordering::Relaxed),
+        "the stop the page asks for reaches the thread that walks the topic"
+    );
+
+    events
+        .send(Event::QueryFailed {
+            query_id,
+            message: "cancelled".to_owned(),
+        })
+        .expect("the thread reports the stop");
+    let app = harness.state_mut();
+    app.drain_events();
+    assert!(
+        !matches!(app.tabs.active().status, Status::Running { .. }),
+        "the stopped read leaves the tab alone: {:?}",
+        app.tabs.active().status
+    );
+    assert_eq!(
+        app.tabs.active().topic_tab().unwrap().messages.len(),
+        1,
+        "the message already read stays on the page"
     );
 }

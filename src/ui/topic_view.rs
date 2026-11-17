@@ -887,6 +887,23 @@ mod tests {
         );
     }
 
+    // A payload that is no text is shown as the bytes it is: a pane that ran it through a lossy
+    // string would draw replacement characters and hide what the producer sent.
+    #[test]
+    fn a_payload_that_is_no_text_is_shown_as_a_hex_dump() {
+        let ctx = egui::Context::default();
+        let mut binary = held("247:4", 1_700_000_001_000, "x");
+        binary.payload = vec![0xff, 0x00, 0x42, 0x80, 0x01];
+        binary.size = 5;
+        let mut tab = messages_page(vec![binary]);
+        let drawn = frame(&ctx, &mut tab, false, Vec::new());
+        assert!(
+            drawn.has("hex · 5 B"),
+            "the pane names the shape of the payload: {:?}",
+            drawn.texts()
+        );
+    }
+
     // The read the page asks for is the read its controls name, with the count on the control: a
     // Latest read that asks for the count of the read before shows a window the user did not ask
     // for, and a `From` field that is no time would walk the topic from a moment nobody typed.
