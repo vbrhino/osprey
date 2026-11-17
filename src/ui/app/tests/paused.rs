@@ -26,7 +26,7 @@ fn paused_app_on(sql: &str) -> (App, Sender<Event>, u64) {
     let (mut app, _sent, events) = app_on_test_channels();
     connect_as(&mut app, Environment::Local, false, "reporting");
     app.settings.row_limit = 100_000;
-    app.count_rows = Box::new(|_cfg, query, _ctx| {
+    app.count_rows = Box::new(|_cfg, query, _cancel, _ctx| {
         let (answer, receiver) = mpsc::channel();
         answer.send(Ok(150_000)).unwrap();
         COUNTED.with(|counted| counted.borrow_mut().push(query));
@@ -46,7 +46,14 @@ fn paused_app_on(sql: &str) -> (App, Sender<Event>, u64) {
 thread_local! {
     /// The queries the fake counter was asked to run on this test's thread.
     static COUNTED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+
+    /// A count the test holds open: its answer channel and the cancel flag it watches.
+    static HELD_COUNT: std::cell::RefCell<Option<HeldCount>> =
+        const { std::cell::RefCell::new(None) };
 }
+
+/// A count the test answers itself: its answer channel and the cancel flag it watches.
+type HeldCount = (mpsc::Sender<Result<u64, String>>, Arc<AtomicBool>);
 
 /// Clicks the button drawn as `wanted` in the results area.
 fn click(app: &mut App, wanted: &str) {
@@ -182,6 +189,39 @@ fn no_keeps_the_pause() {
 
     assert_eq!(allowance(&app), 100_000);
     assert!(texts(|ui| app.show_results(ui)).contains(&LOAD_ALL.to_owned()));
+}
+
+// A count runs on a connection of its own: closing the link has to raise the cancel flag it watches
+// and let go of the run it was counting, or a reconnect hands out the same query ids again and the
+// bar shows the rows and the total of a connection the user already left.
+#[test]
+fn closing_the_link_cancels_its_count_and_lets_go_of_the_run_it_counted() {
+    let (mut app, _events, _id) = paused_app();
+    app.count_rows = Box::new(|_cfg, _query, cancel, _ctx| {
+        let (answer, receiver) = mpsc::channel();
+        HELD_COUNT.with(|held| {
+            *held.borrow_mut() = Some((answer, cancel));
+        });
+        receiver
+    });
+
+    click(&mut app, LOAD_ALL);
+    app.close_link(STORED_PROFILE);
+
+    HELD_COUNT.with(|held| {
+        let (answer, cancel) = held.borrow_mut().take().expect("Load all started a count");
+        assert!(cancel.load(Ordering::Relaxed), "the count was left running");
+        assert!(
+            answer.send(Ok(150_000)).is_err(),
+            "a closed link still holds a place for the count's answer"
+        );
+    });
+
+    assert!(
+        app.paused.is_empty(),
+        "the pause of a closed connection is kept: {:?}",
+        app.paused
+    );
 }
 
 // The export writes what is loaded: a menu that is silent about it lets the user think the whole
