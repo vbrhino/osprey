@@ -62,6 +62,9 @@ const APP_BUDGET_MS: f64 = 16.0;
 /// The p95 budget of an idle frame with the saved profiles in the tree, in milliseconds: a frame
 /// that changes nothing lays out the rows it shows, not the whole listing.
 const IDLE_TREE_BUDGET_MS: f64 = 1.0;
+/// The p95 budget of an idle frame whose tab bar holds its tabs over the saved profiles, in
+/// milliseconds: a frame that changes nothing looks up one profile per tab, not one per pair.
+const IDLE_BAR_BUDGET_MS: f64 = 1.0;
 /// The label the tab bar names its tabs by, and the tab it closes.
 const TAB_TITLE: &str = "Query";
 const CLOSE_TAB: &str = "Close tab";
@@ -105,7 +108,7 @@ struct Scenario {
 
 /// Every scenario, in run order. `rss_open_close` comes first: its baseline is this process's own
 /// RSS, so a scenario before it would be counted as part of what the load costs.
-const SCENARIOS: [Scenario; 7] = [
+const SCENARIOS: [Scenario; 8] = [
     Scenario {
         name: "rss_open_close",
         frames: 0,
@@ -123,6 +126,12 @@ const SCENARIOS: [Scenario; 7] = [
         frames: FRAMES,
         in_default_run: true,
         run: tab_switch,
+    },
+    Scenario {
+        name: "idle_1k_profiles_50_tabs",
+        frames: FRAMES,
+        in_default_run: true,
+        run: idle_tab_bar,
     },
     Scenario {
         name: "threads_real_links",
@@ -227,8 +236,15 @@ fn summary(value: &serde_json::Value) -> String {
         .unwrap_or_default()
 }
 
-/// The JSON line of a frame scenario: the keys `perf_frames` prints, plus the load the app held.
-fn frame_line(name: &str, links: usize, tabs: usize, timings: Vec<Duration>) -> serde_json::Value {
+/// The JSON line of a frame scenario: the keys `perf_frames` prints, plus the load the app held and
+/// the p95 budget its own acceptance names.
+fn frame_line(
+    name: &str,
+    links: usize,
+    tabs: usize,
+    budget_ms: f64,
+    timings: Vec<Duration>,
+) -> serde_json::Value {
     let n = timings.len();
     let (median, p95, max) = summarize(timings);
     serde_json::json!({
@@ -239,8 +255,8 @@ fn frame_line(name: &str, links: usize, tabs: usize, timings: Vec<Duration>) -> 
         "median_ms": round(median),
         "p95_ms": round(p95),
         "max_ms": round(max),
-        "budget_ms": APP_BUDGET_MS,
-        "over": p95 > APP_BUDGET_MS,
+        "budget_ms": budget_ms,
+        "over": p95 > budget_ms,
     })
 }
 
@@ -368,14 +384,19 @@ fn keychain() -> Keychain {
     }
 }
 
-/// The store of `links` mixed-engine profiles, every one of them open, and `tabs` saved tabs.
-fn load_store(links: usize, tabs: usize) -> Result<Store, Box<dyn Error>> {
+/// The store of `profiles` mixed-engine profiles, the first `links` of them open, and `tabs` saved
+/// tabs bound to the open ones in turn.
+fn load_store(links: usize, tabs: usize, profiles: usize) -> Result<Store, Box<dyn Error>> {
     let store = Store::open_in_memory()?;
-    let mut ids = Vec::with_capacity(links);
-    for index in 0..links {
-        ids.push(store.save_profile(&link_profile(index))?);
+    let mut ids = Vec::with_capacity(profiles);
+    for index in 0..profiles {
+        let mut profile = link_profile(index);
+        if index >= links {
+            profile.name = format!("Seed {index:04}");
+        }
+        ids.push(store.save_profile(&profile)?);
     }
-    store.set_open_profiles(&ids)?;
+    store.set_open_profiles(&ids[..links])?;
     let saved: Vec<SavedTab> = (0..tabs)
         .map(|tab| SavedTab {
             title: format!("{TAB_TITLE} {tab}"),
@@ -582,7 +603,7 @@ fn knobs() -> Result<(usize, usize), Box<dyn Error>> {
 /// Fails when the window does not show the query of the tab the store opened.
 fn idle_with_load(frames: usize) -> Result<serde_json::Value, Box<dyn Error>> {
     let (links, tabs) = knobs()?;
-    let (mut harness, fakes) = fake_app(load_store(links, tabs)?)?;
+    let (mut harness, fakes) = fake_app(load_store(links, tabs, links)?)?;
     connect_all(&mut harness, &fakes, 4)?;
     let timings = time_frames(&mut harness, frames);
     let shown = painted(&harness)
@@ -591,14 +612,46 @@ fn idle_with_load(frames: usize) -> Result<serde_json::Value, Box<dyn Error>> {
     if !shown {
         return Err("the query of the tab the store opened is not on screen".into());
     }
-    Ok(frame_line("idle_20_links_50_tabs", links, tabs, timings))
+    Ok(frame_line(
+        "idle_20_links_50_tabs",
+        links,
+        tabs,
+        APP_BUDGET_MS,
+        timings,
+    ))
+}
+
+/// Frame time of an idle app whose tab bar holds its tabs over `PERF_PROFILES` saved profiles, of
+/// which it only holds [`LINKS`] open. Fails when the window does not show the query of the tab the
+/// store opened.
+fn idle_tab_bar(frames: usize) -> Result<serde_json::Value, Box<dyn Error>> {
+    let (links, tabs) = knobs()?;
+    let profiles = positive("PERF_PROFILES", env::var("PERF_PROFILES").ok().as_deref())?
+        .unwrap_or(STORE_PROFILES)
+        .max(links);
+    let (mut harness, fakes) = fake_app(load_store(links, tabs, profiles)?)?;
+    connect_all(&mut harness, &fakes, 4)?;
+    let timings = time_frames(&mut harness, frames);
+    let shown = painted(&harness)
+        .iter()
+        .any(|text| text.contains("select 0"));
+    if !shown {
+        return Err("the query of the tab the store opened is not on screen".into());
+    }
+    Ok(frame_line(
+        "idle_1k_profiles_50_tabs",
+        links,
+        tabs,
+        IDLE_BAR_BUDGET_MS,
+        timings,
+    ))
 }
 
 /// Frame time of switching to another tab every frame, `tabs` tabs open.
 /// Fails when the tab a switch chose is not the one on screen afterwards.
 fn tab_switch(frames: usize) -> Result<serde_json::Value, Box<dyn Error>> {
     let (links, tabs) = knobs()?;
-    let (mut harness, fakes) = fake_app(load_store(links, tabs)?)?;
+    let (mut harness, fakes) = fake_app(load_store(links, tabs, links)?)?;
     connect_all(&mut harness, &fakes, 4)?;
     let mut timings = Vec::with_capacity(frames);
     for frame in 0..frames {
@@ -619,7 +672,13 @@ fn tab_switch(frames: usize) -> Result<serde_json::Value, Box<dyn Error>> {
             }
         }
     }
-    Ok(frame_line("tab_switch_50_tabs", links, tabs, timings))
+    Ok(frame_line(
+        "tab_switch_50_tabs",
+        links,
+        tabs,
+        APP_BUDGET_MS,
+        timings,
+    ))
 }
 
 /// Closes every tab but the one the bar keeps, one click per frame.
@@ -641,7 +700,7 @@ fn rss_open_close() -> Result<serde_json::Value, Box<dyn Error>> {
     let (links, tabs) = knobs()?;
     let start_rss = rss_kib()?;
     let start_threads = thread_count()?;
-    let (mut harness, fakes) = fake_app(load_store(links, tabs)?)?;
+    let (mut harness, fakes) = fake_app(load_store(links, tabs, links)?)?;
     connect_all(&mut harness, &fakes, 4)?;
     let open_rss = rss_kib()?;
     let open_threads = thread_count()?;
@@ -675,7 +734,7 @@ fn threads_real_links() -> Result<serde_json::Value, Box<dyn Error>> {
     let links = positive("PERF_LINKS", env::var("PERF_LINKS").ok().as_deref())?.unwrap_or(LINKS);
     let start_rss = rss_kib()?;
     let start_threads = thread_count()?;
-    let mut harness = real_app(load_store(links, TABS)?);
+    let mut harness = real_app(load_store(links, TABS, links)?);
     let mut steps = Vec::new();
     let mut opened = Vec::new();
     for batch in 1..=links.div_ceil(5) {
@@ -925,7 +984,7 @@ fn repaint_now(harness: &Harness<'_, App>) -> bool {
 /// how many of a 10 s idle window it asks for, and which call sites ask.
 fn idle_repaints() -> Result<serde_json::Value, Box<dyn Error>> {
     let (links, tabs) = knobs()?;
-    let (mut harness, fakes) = fake_app(load_store(links, tabs)?)?;
+    let (mut harness, fakes) = fake_app(load_store(links, tabs, links)?)?;
     connect_all(&mut harness, &fakes, 4)?;
     harness.run_steps(4);
     let settled = harness.try_run_realtime();
@@ -991,6 +1050,7 @@ mod tests {
                 "rss_open_close",
                 "idle_20_links_50_tabs",
                 "tab_switch_50_tabs",
+                "idle_1k_profiles_50_tabs",
                 "startup_1k_100k",
                 "idle_repaints",
             ]
@@ -1032,6 +1092,7 @@ mod tests {
             "idle_20_links_50_tabs",
             20,
             50,
+            APP_BUDGET_MS,
             vec![Duration::from_millis(1); 20],
         );
         let mut keys: Vec<&str> = line
@@ -1065,6 +1126,7 @@ mod tests {
             "idle_20_links_50_tabs",
             20,
             50,
+            APP_BUDGET_MS,
             (1..=20).map(Duration::from_millis).collect(),
         );
         assert_eq!(twenty["n"], 20);
@@ -1075,6 +1137,7 @@ mod tests {
             "idle_20_links_50_tabs",
             20,
             50,
+            APP_BUDGET_MS,
             vec![Duration::from_millis(3)],
         );
         assert_eq!(one["median_ms"], 3.0);
@@ -1090,6 +1153,7 @@ mod tests {
             "tab_switch_50_tabs",
             20,
             50,
+            APP_BUDGET_MS,
             (1..=20).map(Duration::from_millis).collect(),
         );
         assert!(every_frame_late["over"].as_bool().unwrap());
@@ -1097,6 +1161,7 @@ mod tests {
             "tab_switch_50_tabs",
             20,
             50,
+            APP_BUDGET_MS,
             (0..20)
                 .map(|frame| {
                     if frame == 0 {
