@@ -290,6 +290,11 @@ fn show_messages(ui: &mut Ui, tab: &mut TopicTab, reading: bool, actions: &mut V
         ui.weak(format!("{NO_MATCH} {}", tab.grep));
         return;
     }
+    // The pane shows a message the list holds: a pick the grep filtered out is replaced by the first
+    // row that survived it, so the payload beside the list is one the user can also see above it.
+    if !tab.selected.is_some_and(|picked| kept.contains(&picked)) {
+        tab.selected = Some(kept[0]);
+    }
     ui.columns(2, |columns| {
         show_list(&mut columns[0], &tab.messages, &kept, &mut tab.selected);
         show_payload(&mut columns[1], &tab.messages, tab.selected);
@@ -861,6 +866,11 @@ mod tests {
         assert!(
             !drawn.has("key-3"),
             "the message that does not hold it is gone: {:?}",
+            drawn.texts()
+        );
+        assert!(
+            drawn.has("\"agreement-42\""),
+            "and the payload beside the list is the message the list holds: {:?}",
             drawn.texts()
         );
 

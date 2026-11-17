@@ -668,8 +668,6 @@ mod tests {
     /// How long the Pulsar thread may take to answer a command that needs no broker.
     const ANSWER_WITHIN: Duration = Duration::from_secs(5);
 
-    /// A one-shot broker on a loopback port answering every request with `status` and `body`, in
-    /// order; the requests it read come back over the returned channel.
     /// One answer of a fake broker: its status, its body, and the headers it answers with.
     type Reply = (u16, String, Vec<(String, String)>);
 

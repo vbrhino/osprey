@@ -153,6 +153,25 @@ impl TestTopic {
         assert_eq!(status, 200, "publishing to {path}");
     }
 
+    /// Puts `payloads` on the topic exactly as the broker will hold them: a test that greps a
+    /// payload or reads it as JSON names the bytes it wants back.
+    fn publish_payloads(&self, payloads: &[&str]) {
+        let body = format!(
+            "{{\"messages\":[{}]}}",
+            payloads
+                .iter()
+                .map(|payload| format!(
+                    "{{\"payload\":{}}}",
+                    serde_json::to_string(payload).expect("a payload that is text")
+                ))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let path = self.path.clone();
+        let status = self.post(&format!("/topics/{path}"), &body);
+        assert_eq!(status, 200, "publishing to {path}");
+    }
+
     /// Puts `count` messages on the topic, each with a partition key of its own: the broker spreads
     /// them over the parts of a topic it split, which is how a test knows every part holds some.
     fn publish_spread(&self, count: u32) {
@@ -751,7 +770,7 @@ mod topic_page {
 
     /// The figures the page reads for `topic`: the one stats command the app sends, answered by the
     /// broker.
-    fn page_stats(worker: &PulsarHandle, topic: &str, partitioned: bool) -> TopicStats {
+    pub(super) fn page_stats(worker: &PulsarHandle, topic: &str, partitioned: bool) -> TopicStats {
         worker
             .commands
             .send(PulsarCommand::Stats {
@@ -774,7 +793,7 @@ mod topic_page {
     }
 
     /// The text one frame of the page of `tab` paints.
-    fn painted(tab: &TopicTab) -> Vec<String> {
+    pub(super) fn painted(tab: &TopicTab) -> Vec<String> {
         let ctx = egui::Context::default();
         let mut tab = tab.clone();
         let output = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -792,7 +811,7 @@ mod topic_page {
     }
 
     /// The page of `topic` as the app would open it on the broker's figures.
-    fn tab(topic: &str, partitioned: bool, stats: TopicStats) -> TopicTab {
+    pub(super) fn tab(topic: &str, partitioned: bool, stats: TopicStats) -> TopicTab {
         TopicTab {
             topic: topic.to_owned(),
             partitioned,
@@ -886,7 +905,7 @@ mod topic_messages {
 
     /// Walks `topic` with `ask` and returns the messages it read, in the order they arrived, with
     /// the event the walk ended on.
-    fn walk(
+    pub(super) fn walk(
         worker: &PulsarHandle,
         topic: &str,
         partitioned: bool,
@@ -916,7 +935,7 @@ mod topic_messages {
     }
 
     /// The ids a walk read, in the order it read them.
-    fn ids(messages: &[Message]) -> Vec<String> {
+    pub(super) fn ids(messages: &[Message]) -> Vec<String> {
         messages.iter().map(|message| message.id.clone()).collect()
     }
 
@@ -1111,5 +1130,87 @@ mod topic_messages {
             "the walk stopped: {end:?}"
         );
         assert!(read < 40, "the walk stopped after {read} of 40 messages");
+    }
+}
+
+// The page of a topic painted out of what a walk read off the broker: the newest messages first,
+// the payload of the one picked as the JSON it is, and the grep box keeping one message.
+mod topic_message_page {
+    use super::topic_messages::walk;
+    use super::topic_page::{page_stats, painted, tab};
+    use super::*;
+    use osprey::pulsar::messages::Ask;
+    use osprey::ui::topic_view::TopicPage;
+
+    // Five JSON messages go on the topic; the page reads the three newest and paints them newest
+    // first, the payload of the one picked as a JSON tree, and the grep box keeps only the message
+    // whose payload holds the text — a page that lists what the broker did not send, or greps the
+    // message id instead of the payload, is a page a developer cannot trust.
+    #[test]
+    #[ignore]
+    fn the_page_shows_the_newest_messages_and_grep_keeps_the_one_holding_it() {
+        let Some(config) = live_broker() else { return };
+        let topic = TestTopic::new(&config, "messages-page", 0);
+        topic.publish_payloads(&[
+            r#"{"agreement":"agreement-40"}"#,
+            r#"{"agreement":"agreement-41"}"#,
+            r#"{"agreement":"agreement-42"}"#,
+            r#"{"agreement":"agreement-43"}"#,
+            r#"{"agreement":"agreement-44"}"#,
+        ]);
+        let (worker, _) = connected(&config);
+        let name = topic.topic();
+
+        let (messages, end) = walk(&worker, &name, false, Ask::Latest(3));
+        assert!(
+            matches!(end, Event::QueryDone { total_rows: 3, .. }),
+            "{end:?}"
+        );
+        let payloads: Vec<String> = messages
+            .iter()
+            .map(|message| String::from_utf8_lossy(&message.payload).into_owned())
+            .collect();
+        assert_eq!(
+            payloads,
+            [
+                r#"{"agreement":"agreement-44"}"#,
+                r#"{"agreement":"agreement-43"}"#,
+                r#"{"agreement":"agreement-42"}"#,
+            ],
+            "the three newest, newest first"
+        );
+
+        let mut page = tab(&name, false, page_stats(&worker, &name, false));
+        page.page = TopicPage::Messages;
+        page.messages = messages;
+        page.selected = Some(0);
+        let drawn = painted(&page);
+        assert!(
+            drawn.iter().any(|shown| shown == "agreement:"),
+            "the payload of the picked message is drawn as a JSON tree: {drawn:?}"
+        );
+        assert!(
+            drawn.iter().any(|shown| shown == "\"agreement-44\""),
+            "the tree names the value of the picked message: {drawn:?}"
+        );
+
+        page.grep = "agreement-42".to_owned();
+        let drawn = painted(&page);
+        let matched = page.messages[2].id.clone();
+        assert!(
+            drawn.contains(&matched),
+            "the row of the message whose payload holds it stays: {drawn:?}"
+        );
+        assert!(
+            drawn.iter().any(|shown| shown == "\"agreement-42\""),
+            "and the payload beside the list is that message's: {drawn:?}"
+        );
+        for message in page.messages.iter().filter(|held| held.id != matched) {
+            assert!(
+                !drawn.contains(&message.id),
+                "the row of {} is gone under the grep: {drawn:?}",
+                message.id
+            );
+        }
     }
 }
