@@ -1,5 +1,6 @@
 use super::*;
 use crate::kv::protocol::KeyCursor;
+use crate::kv::reply::MAX_VALUE_BYTES;
 use crate::ui::app::ai::NO_AI_FOR_REDIS;
 use crate::ui::app::run::NO_PLAN_FOR_REDIS;
 use crate::ui::app::view::LOAD_MORE;
@@ -126,7 +127,7 @@ fn ship_page(
     query_id: u64,
     rows: usize,
     entries: u64,
-    total: u64,
+    total: Option<u64>,
     next: Option<KeyCursor>,
 ) {
     ship_page_opening(events, query_id, rows, entries, total, next, true);
@@ -138,7 +139,7 @@ fn ship_page_opening(
     query_id: u64,
     rows: usize,
     entries: u64,
-    total: u64,
+    total: Option<u64>,
     next: Option<KeyCursor>,
     opens: bool,
 ) {
@@ -163,7 +164,7 @@ fn ship_page_opening(
         .send(Event::KeyPage {
             query_id,
             entries,
-            total: Some(total),
+            total,
             next,
         })
         .expect("the paging arrives");
@@ -461,7 +462,7 @@ fn a_key_tab_offers_the_next_page_until_the_cursor_runs_out() {
         query_id,
         3,
         1_000,
-        2_500,
+        Some(2_500),
         Some(KeyCursor::Scan(42)),
     );
     app.drain_events();
@@ -488,7 +489,7 @@ fn a_key_tab_offers_the_next_page_until_the_cursor_runs_out() {
         link(&app).session.query_id,
         2,
         1_500,
-        2_500,
+        Some(2_500),
         None,
         false,
     );
@@ -519,12 +520,121 @@ fn a_string_longer_than_a_mebyte_says_what_is_not_shown() {
     let (mut app, workers) = app_on_kv_workers();
     let (sent, events, _cancel) = open_redis(&mut app, &workers, redis_profile(7, true, "0"));
     let query_id = open_key(&mut app, 7, &sent, &events, "blob", "string");
-    ship_page(&events, query_id, 1, 1 << 20, 3 * 1024 * 1024, None);
+    ship_page(&events, query_id, 1, 1 << 20, Some(3 * 1024 * 1024), None);
     app.drain_events();
 
     assert!(
         status_says(&mut app, "first 1 MiB of 3145728"),
         "the status line names the size of the value"
+    );
+}
+
+// A value that fits whole is not announced as cut: a `>` that should be a `>=` labels a 1 MiB string
+// "first 1 MiB of 1048576" and the user looks for a rest that is already on screen.
+#[test]
+fn a_string_of_exactly_a_mebyte_is_not_announced_as_cut() {
+    let (mut app, workers) = app_on_kv_workers();
+    let (sent, events, _cancel) = open_redis(&mut app, &workers, redis_profile(7, true, "0"));
+    let query_id = open_key(&mut app, 7, &sent, &events, "blob", "string");
+    ship_page(
+        &events,
+        query_id,
+        1,
+        MAX_VALUE_BYTES,
+        Some(MAX_VALUE_BYTES),
+        None,
+    );
+    app.drain_events();
+
+    assert!(
+        status_says(&mut app, "1 rows in"),
+        "the whole value is on screen, so the status line says nothing about a cut: {:?}",
+        texts(|ui| app.show_status(ui))
+    );
+}
+
+// A key the server would not count has no total to divide by: a status line of "3 of " or a paging
+// state that drops the rows is what a `total: None` reply must never produce.
+#[test]
+fn a_key_page_without_a_total_says_nothing_about_it() {
+    let (mut app, workers) = app_on_kv_workers();
+    let (sent, events, _cancel) = open_redis(&mut app, &workers, redis_profile(7, true, "0"));
+    let query_id = open_key(&mut app, 7, &sent, &events, "mystery", "");
+    let no_total: Option<u64> = None;
+    ship_page(&events, query_id, 3, 3, no_total, None);
+    app.drain_events();
+
+    assert_eq!(
+        app.tabs.active().sets[0].row_count(),
+        3,
+        "the rows arrive anyway"
+    );
+    assert!(
+        status_says(&mut app, "3 rows in"),
+        "no total means the ordinary status line: {:?}",
+        texts(|ui| app.show_status(ui))
+    );
+}
+
+// A page that fails leaves the pages already on screen where they are: a grid wiped by a transient
+// error throws away what the user was reading, and a cursor lost with it starts the key over.
+#[test]
+fn a_page_that_fails_leaves_its_rows_and_its_cursor_on_screen() {
+    let (mut app, workers) = app_on_kv_workers();
+    let (sent, events, _cancel) = open_redis(&mut app, &workers, redis_profile(7, true, "0"));
+    let query_id = open_key(&mut app, 7, &sent, &events, "big", "hash");
+    let (_key, _kind, from) = sent_kv_read(&sent);
+    assert_eq!(from, KeyCursor::Start, "the tab opens on the first page");
+    ship_page(
+        &events,
+        query_id,
+        3,
+        1_000,
+        Some(2_500),
+        Some(KeyCursor::Scan(42)),
+    );
+    app.drain_events();
+
+    click(&mut app, LOAD_MORE);
+    let (_key, _kind, from) = sent_kv_read(&sent);
+    assert_eq!(
+        from,
+        KeyCursor::Scan(42),
+        "the page was asked for by cursor"
+    );
+    events
+        .send(Event::QueryFailed {
+            query_id: link(&app).session.query_id,
+            message: "connection lost".to_owned(),
+        })
+        .expect("the page fails");
+    app.drain_events();
+
+    assert_eq!(
+        app.tabs.active().sets[0].row_count(),
+        3,
+        "the page already on screen stays"
+    );
+    let drawn = texts(|ui| app.show_results(ui));
+    assert!(
+        drawn.iter().any(|text| text == LOAD_MORE),
+        "the cursor outlives the failed page: {drawn:?}"
+    );
+}
+
+// A key the tree has no type for is still opened: the tab asks for a page of kind "" and the worker
+// answers with `TYPE`, so an unknown key says what it is instead of showing an empty grid.
+#[test]
+fn a_key_of_an_unknown_kind_is_read_as_its_type() {
+    let (mut app, workers) = app_on_kv_workers();
+    let (sent, events, _cancel) = open_redis(&mut app, &workers, redis_profile(7, true, "0"));
+    open_key(&mut app, 7, &sent, &events, "mystery", "");
+
+    let (key, kind, from) = sent_kv_read(&sent);
+    assert_eq!(
+        (key.as_str(), kind.as_str(), from),
+        ("mystery", "", KeyCursor::Start),
+        "an unknown kind is sent as it is, not guessed into a read"
     );
 }
 

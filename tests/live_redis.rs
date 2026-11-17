@@ -44,6 +44,8 @@ const SEED_CANCEL: usize = 5_000;
 /// Fields, members, elements or entries one live test puts in one key: enough that the worker's
 /// page of 1 000 is not the whole of it.
 const KEY_ENTRIES: usize = 2_500;
+/// Entries one page of a key holds: what the worker reads at a time.
+const PAGE: usize = 1_000;
 /// Bytes of a string value one read takes: what the worker cuts a longer value at.
 const MEBYTE: usize = 1 << 20;
 /// Query ids: every query of this suite gets its own, so an event can be traced back to its query.
@@ -1315,6 +1317,15 @@ fn page_cells(events: &[Event], column: usize) -> Vec<String> {
         .collect()
 }
 
+/// How many result sets a key read opened. Only the page that starts one may: a page that opens a
+/// set of its own shows up beside the one already on screen instead of appending to it.
+fn set_opens(events: &[Event]) -> usize {
+    events
+        .iter()
+        .filter(|event| matches!(event, Event::ResultStarted { .. }))
+        .count()
+}
+
 /// What a key read left for the next page: the entries its page carried, what the key holds, and
 /// where the page after that starts.
 fn page_state(events: &[Event]) -> (u64, Option<u64>, Option<KeyCursor>) {
@@ -1501,6 +1512,7 @@ fn a_big_hash_is_read_in_pages_that_together_hold_every_field_once() {
     );
 
     let events = read_key(&worker, key, "hash", KeyCursor::Start);
+    assert_eq!(set_opens(&events), 1, "the first read opens the set");
     let (entries, total, mut next) = page_state(&events);
     let page = page_cells(&events, 0);
     assert!(!page.is_empty(), "the first page read nothing");
@@ -1527,6 +1539,11 @@ fn a_big_hash_is_read_in_pages_that_together_hold_every_field_once() {
             "the cursor that ends a scan is no page to ask for"
         );
         let events = read_key(&worker, key, "hash", KeyCursor::Scan(cursor));
+        assert_eq!(
+            set_opens(&events),
+            0,
+            "a page after the first appends to the set on screen"
+        );
         let (entries, _, more) = page_state(&events);
         let page = page_cells(&events, 0);
         assert_eq!(entries as usize, page.len(), "the page counted its fields");
@@ -1616,8 +1633,16 @@ fn a_big_list_pages_its_windows_to_the_end() {
     let mut pages = 0;
     loop {
         let events = read_key(&worker, key, "list", from);
+        assert_eq!(
+            set_opens(&events),
+            usize::from(pages == 0),
+            "only the page that starts the read opens a set"
+        );
         let (entries, total, next) = page_state(&events);
         let page = page_cells(&events, 1);
+        if pages == 0 {
+            assert_eq!(page.len(), PAGE, "a list of {KEY_ENTRIES} shows a thousand");
+        }
         assert_eq!(
             entries as usize,
             page.len(),
@@ -1660,6 +1685,161 @@ fn a_big_list_pages_its_windows_to_the_end() {
     clear(&worker, &[key]);
 }
 
+// A set of 2 500 members is read in `SSCAN` pages: a page counted as field/value pairs (the way a
+// hash page is) halves `shown of total`, and a scan that asks for cursor 0 again shows the same
+// members for ever.
+#[test]
+#[ignore]
+fn a_big_set_is_read_in_pages_that_together_hold_every_member_once() {
+    let worker = connected(|_| {});
+    let key = "osprey-test:paged-set:members";
+    clear(&worker, &[key]);
+
+    let mut seed = format!("SADD {key}");
+    for n in 0..KEY_ENTRIES {
+        let _ = write!(seed, " m{n}");
+    }
+    assert!(
+        matches!(
+            run(&worker, &seed, true).last(),
+            Some(Event::QueryDone { .. })
+        ),
+        "{KEY_ENTRIES} members did not go in"
+    );
+
+    let events = read_key(&worker, key, "set", KeyCursor::Start);
+    assert_eq!(set_opens(&events), 1, "the first read opens the set");
+    let (entries, total, mut next) = page_state(&events);
+    let page = page_cells(&events, 0);
+    assert!(!page.is_empty(), "the first page read nothing");
+    assert!(
+        page.len() < KEY_ENTRIES,
+        "the first page read the whole set: {} members",
+        page.len()
+    );
+    assert_eq!(
+        total,
+        Some(KEY_ENTRIES as u64),
+        "SCARD says what the set holds"
+    );
+    assert_eq!(
+        entries as usize,
+        page.len(),
+        "a set page counts members, not pairs"
+    );
+    let mut members = page;
+
+    while let Some(cursor) = next {
+        let KeyCursor::Scan(cursor) = cursor else {
+            panic!("a set pages on a scan cursor, not {cursor:?}");
+        };
+        assert_ne!(
+            cursor, 0,
+            "the cursor that ends a scan is no page to ask for"
+        );
+        let events = read_key(&worker, key, "set", KeyCursor::Scan(cursor));
+        assert_eq!(
+            set_opens(&events),
+            0,
+            "a page after the first appends to the set on screen"
+        );
+        let (entries, _, more) = page_state(&events);
+        let page = page_cells(&events, 0);
+        assert_eq!(
+            entries as usize,
+            page.len(),
+            "a set page counts members, not pairs"
+        );
+        members.extend(page);
+        next = more;
+    }
+
+    let mut once = members.clone();
+    once.sort();
+    once.dedup();
+    assert_eq!(
+        members.len(),
+        KEY_ENTRIES,
+        "the pages showed a member twice"
+    );
+    assert_eq!(once.len(), KEY_ENTRIES, "a member of the set never came");
+
+    clear(&worker, &[key]);
+}
+
+// A zset of 2 500 members pages by index window: the flat member/score reply counts as half its
+// cells, and a window that starts over or skips one shows a member twice or loses it — with a score
+// that belongs to another member beside it.
+#[test]
+#[ignore]
+fn a_big_zset_pages_its_windows_with_each_score_by_its_member() {
+    let worker = connected(|_| {});
+    let key = "osprey-test:paged-zset:ranking";
+    clear(&worker, &[key]);
+
+    let mut seed = format!("ZADD {key}");
+    for n in 0..KEY_ENTRIES {
+        let _ = write!(seed, " {n} m{n}");
+    }
+    assert!(
+        matches!(
+            run(&worker, &seed, true).last(),
+            Some(Event::QueryDone { .. })
+        ),
+        "{KEY_ENTRIES} members did not go in"
+    );
+
+    let mut rows: Vec<(String, String)> = Vec::new();
+    let mut from = KeyCursor::Start;
+    let mut pages = 0;
+    loop {
+        let events = read_key(&worker, key, "zset", from);
+        assert_eq!(
+            set_opens(&events),
+            usize::from(pages == 0),
+            "only the page that starts the read opens a set"
+        );
+        let (entries, total, next) = page_state(&events);
+        let members = page_cells(&events, 0);
+        let scores = page_cells(&events, 1);
+        assert_eq!(
+            total,
+            Some(KEY_ENTRIES as u64),
+            "ZCARD says what the zset holds"
+        );
+        assert_eq!(
+            entries as usize,
+            members.len(),
+            "a zset page counts members, not the cells they are sent in"
+        );
+        assert_eq!(members.len(), scores.len(), "a member lost its score cell");
+        rows.extend(members.into_iter().zip(scores));
+        pages += 1;
+        match next {
+            None => break,
+            Some(KeyCursor::Index(index)) => from = KeyCursor::Index(index),
+            Some(other) => panic!("a zset pages on an index, not {other:?}"),
+        }
+    }
+
+    assert_eq!(
+        pages, 3,
+        "a thousand at a time reaches {KEY_ENTRIES} in three"
+    );
+    let mut once = rows.clone();
+    once.sort();
+    once.dedup();
+    assert_eq!(rows.len(), KEY_ENTRIES, "a member came twice");
+    assert_eq!(once.len(), KEY_ENTRIES, "a member never came");
+    assert!(
+        rows.iter()
+            .all(|(member, score)| member[1..].parse::<f64>() == score.parse::<f64>()),
+        "a member carries the score of another member: {rows:?}"
+    );
+
+    clear(&worker, &[key]);
+}
+
 // A stream of 2 500 entries pages below its oldest entry shown: a range that starts at that id
 // again shows the entry twice, and one that starts a window too low hides the entries between.
 #[test]
@@ -1682,8 +1862,14 @@ fn a_big_stream_pages_below_its_oldest_entry() {
 
     let mut ids = Vec::new();
     let mut from = KeyCursor::Start;
+    let mut pages = 0;
     loop {
         let events = read_key(&worker, key, "stream", from);
+        assert_eq!(
+            set_opens(&events),
+            usize::from(pages == 0),
+            "only the page that starts the read opens a set"
+        );
         let (entries, total, next) = page_state(&events);
         let page = page_cells(&events, 0);
         assert_eq!(
@@ -1697,6 +1883,7 @@ fn a_big_stream_pages_below_its_oldest_entry() {
             "a page counts entries, not the field rows they make"
         );
         ids.extend(page);
+        pages += 1;
         match next {
             None => break,
             Some(cursor @ KeyCursor::Stream(_)) => from = cursor,

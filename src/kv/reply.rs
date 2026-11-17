@@ -19,6 +19,8 @@ const MEMBER: [(&str, &str); 1] = [("member", "")];
 pub const PAGE_ENTRIES: usize = 1_000;
 /// Bytes of a string value one read takes: a longer value is cut to this.
 pub const MAX_VALUE_BYTES: u64 = 1 << 20;
+/// How [`MAX_VALUE_BYTES`] is named to the user: the cut of a longer value is announced as this much.
+pub const MAX_VALUE_LABEL: &str = "1 MiB";
 
 /// The reply of `args` as a table: `SLOWLOG GET` one row per entry (`id`, `time`, `duration_us`,
 /// `command`, `client`); `CLIENT LIST` one row per client with its `key=value` fields as columns;
@@ -87,8 +89,8 @@ pub fn string_read(key: &str, size: u64) -> String {
     }
 }
 
-/// The command that says how many entries the key of `kind` holds; "" for a type that has no count
-/// to give, which is every type the tab does not read in pages.
+/// The command that says how many entries the key of `kind` holds; None for a type that has no
+/// count to give, which is every type the tab does not read in pages.
 pub fn length_command(key: &str, kind: &str) -> Option<String> {
     let count = match kind.to_ascii_lowercase().as_str() {
         "string" => "STRLEN",
@@ -159,14 +161,49 @@ pub fn scan_cursor(reply: &Value) -> Option<u64> {
 /// How many entries of the key one page reply carries: fields for a hash, members for a set or a
 /// zset, elements for a list, entries for a stream.
 pub fn page_entries(kind: &str, reply: &Value) -> u64 {
-    let scans = matches!(kind.to_ascii_lowercase().as_str(), "hash" | "set");
+    let kind = kind.to_ascii_lowercase();
     let items = match reply {
-        Value::Array(items) if scans => scan_entries(items),
+        Value::Array(items) if matches!(kind.as_str(), "hash" | "set") => scan_entries(items),
         Value::Array(items) | Value::Set(items) => items.as_slice(),
         _ => return 0,
     };
-    let pairs = matches!(kind.to_ascii_lowercase().as_str(), "hash" | "zset");
+    let pairs = matches!(kind.as_str(), "hash" | "zset");
     u64::try_from(if pairs { items.len() / 2 } else { items.len() }).unwrap_or(u64::MAX)
+}
+
+/// Where the page after this one starts; None when the key is read to its end. A scan stops when
+/// its cursor comes back 0, a window when it came back short or reached the count of the key, a
+/// stream when it came back short, because the ids below it have no order the app can skip by.
+pub fn next_page(
+    kind: &str,
+    from: &KeyCursor,
+    reply: &Value,
+    total: Option<u64>,
+    entries: u64,
+) -> Option<KeyCursor> {
+    let full = usize::try_from(entries).is_ok_and(|entries| entries >= PAGE_ENTRIES);
+    match kind.to_ascii_lowercase().as_str() {
+        "hash" | "set" => match scan_cursor(reply) {
+            None | Some(0) => None,
+            Some(cursor) => Some(KeyCursor::Scan(cursor)),
+        },
+        "list" | "zset" => {
+            let next = index_from(from) + entries;
+            if !full {
+                return None;
+            }
+            total
+                .is_none_or(|total| next < total)
+                .then_some(KeyCursor::Index(next))
+        }
+        "stream" => {
+            if !full {
+                return None;
+            }
+            page_end_id(reply).map(KeyCursor::Stream)
+        }
+        _ => None,
+    }
 }
 
 /// The id of the oldest entry of an `XREVRANGE` reply, which is where the next page starts below;
@@ -583,7 +620,7 @@ fn has_arg(args: &[String], word: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_VALUE_BYTES, shape, string_read, view_command};
+    use super::{MAX_VALUE_BYTES, PAGE_ENTRIES, next_page, shape, string_read, view_command};
     use super::{length_command, page_end_id, page_entries, scan_cursor};
     use crate::kv::command::parse_line;
     use crate::kv::protocol::KeyCursor;
@@ -1094,12 +1131,187 @@ mod tests {
             bulk("two"),
             Value::Double(2.0),
         ]);
+        let list = Value::Array(vec![bulk("v0"), bulk("v1"), bulk("v2")]);
+        let set_page = Value::Array(vec![
+            Value::BulkString(b"17".to_vec()),
+            Value::Array(vec![bulk("m1"), bulk("m2")]),
+        ]);
         assert_eq!(page_entries("hash", &hash), 2);
         assert_eq!(page_entries("stream", &stream), 2);
         assert_eq!(page_entries("zset", &zset), 2);
-        assert_eq!(page_entries("list", &zset), 4);
+        assert_eq!(page_entries("list", &list), 3);
+        assert_eq!(page_entries("set", &set_page), 2);
+        assert_eq!(
+            page_entries("set", &Value::Set(vec![bulk("m1"), bulk("m2")])),
+            2
+        );
         assert_eq!(page_end_id(&stream).as_deref(), Some("2-0"));
         assert_eq!(page_end_id(&Value::Array(vec![])), None);
+    }
+
+    // A scan page: the cursor Redis came back with and the entries behind it.
+    fn scan_page(cursor: u64, entries: Vec<Value>) -> Value {
+        Value::Array(vec![
+            Value::BulkString(cursor.to_string().into_bytes()),
+            Value::Array(entries),
+        ])
+    }
+
+    /// A window reply of `count` members: the values of an `LRANGE`, or the pairs of a
+    /// `ZRANGE … WITHSCORES`.
+    fn window(count: usize, scores: bool) -> Value {
+        let mut items = Vec::new();
+        for n in 0..count {
+            items.push(bulk(&format!("m{n}")));
+            if scores {
+                items.push(Value::Double(1.0));
+            }
+        }
+        Value::Array(items)
+    }
+
+    /// An `XREVRANGE` page of `count` entries, newest first: ids `count-1` down to `0-0`.
+    fn stream_page(count: usize) -> Value {
+        Value::Array(
+            (0..count)
+                .map(|n| {
+                    Value::Array(vec![
+                        bulk(&format!("{}-0", count - n - 1)),
+                        Value::Array(vec![bulk("f"), bulk("v")]),
+                    ])
+                })
+                .collect(),
+        )
+    }
+
+    // Where the next page starts is what `Load more` offers or withholds: a window that counts the
+    // last thousand of a key twice over reads the same rows again, one that stops a thousand short
+    // hides the rest, and a scan that asks for cursor 0 never ends.
+    #[test]
+    fn the_next_page_starts_where_this_one_left_off() {
+        /// One page of a key: its kind, where the page started, the reply it came back with, what
+        /// the key holds, how many entries the page carried, and where the next page must start.
+        struct Case {
+            kind: &'static str,
+            from: KeyCursor,
+            reply: Value,
+            total: Option<u64>,
+            entries: u64,
+            wanted: Option<KeyCursor>,
+        }
+        let full = PAGE_ENTRIES as u64;
+        let cases = [
+            // a scan pages on its cursor, however many entries a round happened to carry
+            Case {
+                kind: "hash",
+                from: KeyCursor::Start,
+                reply: scan_page(17, vec![bulk("a"), bulk("1")]),
+                total: Some(2_500),
+                entries: 1,
+                wanted: Some(KeyCursor::Scan(17)),
+            },
+            Case {
+                kind: "set",
+                from: KeyCursor::Scan(17),
+                reply: scan_page(0, vec![bulk("m1")]),
+                total: Some(3),
+                entries: 1,
+                wanted: None,
+            },
+            // a window of exactly the count of the key is its last page
+            Case {
+                kind: "list",
+                from: KeyCursor::Start,
+                reply: window(PAGE_ENTRIES, false),
+                total: Some(full),
+                entries: full,
+                wanted: None,
+            },
+            Case {
+                kind: "list",
+                from: KeyCursor::Start,
+                reply: window(PAGE_ENTRIES, false),
+                total: Some(2_500),
+                entries: full,
+                wanted: Some(KeyCursor::Index(full)),
+            },
+            // a short window that has not reached the count of the key still has no next page
+            Case {
+                kind: "list",
+                from: KeyCursor::Index(2_000),
+                reply: window(500, false),
+                total: Some(2_500),
+                entries: 500,
+                wanted: None,
+            },
+            // a key the server would not count still pages while its windows come back full
+            Case {
+                kind: "list",
+                from: KeyCursor::Start,
+                reply: window(PAGE_ENTRIES, false),
+                total: None,
+                entries: full,
+                wanted: Some(KeyCursor::Index(full)),
+            },
+            Case {
+                kind: "zset",
+                from: KeyCursor::Index(1_000),
+                reply: window(PAGE_ENTRIES, true),
+                total: Some(2_500),
+                entries: full,
+                wanted: Some(KeyCursor::Index(2_000)),
+            },
+            Case {
+                kind: "zset",
+                from: KeyCursor::Start,
+                reply: window(PAGE_ENTRIES, true),
+                total: Some(full),
+                entries: full,
+                wanted: None,
+            },
+            // a stream continues below its oldest entry shown, and stops at a short page
+            Case {
+                kind: "stream",
+                from: KeyCursor::Start,
+                reply: stream_page(PAGE_ENTRIES),
+                total: Some(2_500),
+                entries: full,
+                wanted: Some(KeyCursor::Stream("0-0".to_owned())),
+            },
+            Case {
+                kind: "stream",
+                from: KeyCursor::Stream("999-0".to_owned()),
+                reply: stream_page(2),
+                total: Some(2_500),
+                entries: 2,
+                wanted: None,
+            },
+            // a string and a type the app does not page have no next page
+            Case {
+                kind: "string",
+                from: KeyCursor::Start,
+                reply: bulk("x"),
+                total: Some(1),
+                entries: 1,
+                wanted: None,
+            },
+            Case {
+                kind: "",
+                from: KeyCursor::Start,
+                reply: bulk("hash"),
+                total: None,
+                entries: 0,
+                wanted: None,
+            },
+        ];
+        for case in cases {
+            let found = next_page(case.kind, &case.from, &case.reply, case.total, case.entries);
+            assert_eq!(
+                found, case.wanted,
+                "{} from {:?} of {:?} with {} entries",
+                case.kind, case.from, case.total, case.entries
+            );
+        }
     }
 
     // The worker sends these commands itself, and a user can type them back: one the read-only gate

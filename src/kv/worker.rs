@@ -20,8 +20,7 @@ use crate::kv::memory::{self, KeyUsage};
 use crate::kv::protocol::{KeyCursor, KvCommand, KvConfig};
 use crate::kv::readonly::check_read_only;
 use crate::kv::reply::{
-    PAGE_ENTRIES, count_of, length_command, page_end_id, page_entries, scan_cursor, shape,
-    string_read, view_command,
+    count_of, length_command, next_page, page_entries, shape, string_read, view_command,
 };
 use crate::model::result::ResultSet;
 
@@ -732,38 +731,6 @@ fn run_line(open: &mut Connection, line: &str) -> Result<(Vec<String>, Value), F
         .query::<Value>(&mut open.con)
         .map_err(|error| Failure::of(&open.con, &error))?;
     Ok((words, reply))
-}
-
-/// Where the page after this one starts; None when the key is read to its end. A scan stops when
-/// its cursor comes back 0, a window when it came back short or reached the count of the key, a
-/// stream when it came back short, because the ids below it have no order the app can skip by.
-fn next_page(
-    kind: &str,
-    from: &KeyCursor,
-    reply: &Value,
-    total: Option<u64>,
-    entries: u64,
-) -> Option<KeyCursor> {
-    let full = usize::try_from(entries).is_ok_and(|entries| entries >= PAGE_ENTRIES);
-    match kind {
-        "hash" | "set" => match scan_cursor(reply) {
-            None | Some(0) => None,
-            Some(cursor) => Some(KeyCursor::Scan(cursor)),
-        },
-        "list" | "zset" => {
-            let start = match from {
-                KeyCursor::Index(index) => *index,
-                _ => 0,
-            };
-            let next = start + entries;
-            (full && total.is_none_or(|total| next < total)).then_some(KeyCursor::Index(next))
-        }
-        "stream" => full
-            .then(|| page_end_id(reply))
-            .flatten()
-            .map(KeyCursor::Stream),
-        _ => None,
-    }
 }
 
 /// The keys under `prefix`, each with its type: `SCAN` rounds until the cursor comes back to 0 or

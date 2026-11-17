@@ -6,7 +6,7 @@ use egui::RichText;
 
 use crate::db::protocol::Command;
 use crate::engine::Kind;
-use crate::kv::reply::MAX_VALUE_BYTES;
+use crate::kv::reply::{MAX_VALUE_BYTES, MAX_VALUE_LABEL};
 use crate::model::format::{DateFormat, NullDisplay, NumberFormat};
 use crate::store::profiles::{Environment, Profile};
 use crate::store::settings::{EditorFontSize, Preferences, TabWidth, TextSize, TreeView};
@@ -1466,7 +1466,7 @@ fn key_status(tab: &Tab) -> Option<String> {
     let key = tab.key_tab()?;
     let total = key.total?;
     if key.kind == "string" {
-        return (total > MAX_VALUE_BYTES).then(|| format!("first 1 MiB of {total}"));
+        return (total > MAX_VALUE_BYTES).then(|| format!("first {MAX_VALUE_LABEL} of {total}"));
     }
     Some(format!("{} of {total}", key.shown))
 }

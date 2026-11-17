@@ -1746,7 +1746,10 @@ mod tests {
             tabs.tabs[index].sets.is_empty(),
             "a fresh run starts a new result"
         );
-        assert_eq!(tabs.tabs[index].key_tab().unwrap().next, None);
+        let key = tabs.tabs[index].key_tab().unwrap();
+        assert_eq!(key.next, None);
+        assert_eq!(key.shown, 0, "a fresh read counts its entries from none");
+        assert_eq!(key.total, None, "a fresh read knows nothing of the key yet");
     }
 
     // A table tab that survived its SQL being edited by hand re-runs the generated query over what

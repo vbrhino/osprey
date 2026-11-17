@@ -849,9 +849,12 @@ empty = default), password (keychain), database (index, empty = 0), `encrypt` (�
   `SUBSCRIBE`. The single-use override and confirm-before-write work as for SQL (the classifier is this
   function).
 - Key tree: `SCAN cursor MATCH <prefix>* COUNT 1000` until 10 000 keys or the cursor ends, with `TYPE` of each
-  key pipelined; keys are grouped into folders on `:`. Clicking a key opens a key tab running
-  `kv::reply::view_command(key, kind)`: `GET`, `HGETALL`, `LRANGE k 0 999`, `SMEMBERS`, `ZRANGE k 0 999
-  WITHSCORES`, `XRANGE k - + COUNT 1000`.
+  key pipelined; keys are grouped into folders on `:`. Clicking a key opens a key tab reading one page of
+  it, `kv::reply::view_command(key, kind, from)`: string `STRLEN` then `GET` ≤ 1 MiB else `GETRANGE k 0
+  1048575`; hash `HSCAN k 0 COUNT 1000`; set `SSCAN k 0 COUNT 1000`; list `LRANGE k 0 999`; zset `ZRANGE k 0
+  999 WITHSCORES`; stream `XREVRANGE k + - COUNT 1000`; anything else `TYPE k`. `Load more` continues from
+  the cursor or window the page left and appends to the same result set; the status line says `<shown> of
+  <total>`, the total from `HLEN`/`SCARD`/`LLEN`/`ZCARD`/`XLEN`.
 
 ### Interfaces: connections, table tabs, look, Redis (fixed)
 
@@ -974,17 +977,30 @@ pub fn check_read_only(args: &[String]) -> Result<(), crate::sql::readonly::Refu
 /// The reply of `args` as a table: scalars one cell `value`; HGETALL/CONFIG GET pairs `field`,`value`;
 /// … WITHSCORES `member`,`score`; XRANGE `id`,`field`,`value`; other arrays `#`,`value`; nested as text; nil NULL.
 pub fn shape(args: &[String], reply: &redis::Value) -> ResultSet;
-pub fn view_command(key: &str, kind: &str) -> String;          // kind = TYPE reply ("string", "hash", …)
+pub fn view_command(key: &str, kind: &str, from: &KeyCursor) -> String;  // one bounded page; kind = TYPE reply
+/// The value read of a string: `GET` whole up to `MAX_VALUE_BYTES`, else `GETRANGE k 0 <that-1>`.
+pub fn string_read(key: &str, size: u64) -> String;
+/// What the key of `kind` holds: `STRLEN`/`HLEN`/`SCARD`/`LLEN`/`ZCARD`/`XLEN`; None with no count to give.
+pub fn length_command(key: &str, kind: &str) -> Option<String>;
+/// Where the page after this one starts; None when the value is read to its end.
+pub fn next_page(kind: &str, from: &KeyCursor, reply: &redis::Value, total: Option<u64>, entries: u64) -> Option<KeyCursor>;
+pub const PAGE_ENTRIES: usize = 1_000;      // entries one page holds
+pub const MAX_VALUE_BYTES: u64 = 1 << 20;   // bytes of a string value one read takes
 
 // kv/protocol.rs
+/// Where a paged read of one key starts: first page, scan cursor, index window, or below a stream id.
+pub enum KeyCursor { Start, Scan(u64), Index(u64), Stream(String) }
 pub struct KvConfig { pub host: String, pub port: u16, pub user: String, pub password: String, pub db: i64,
                       pub tls: bool, pub insecure: bool, pub read_only: bool }   // Debug prints password as ***
 impl KvConfig { pub fn from_conn(cfg: &ConnConfig) -> Result<Self, String>; pub fn url(&self) -> String; }
-pub enum KvCommand { Connect(KvConfig), Execute { query_id: u64, script: String, allow_write: bool },
+pub enum KvCommand { Connect(KvConfig),
+                     ReadKey { query_id: u64, key: String, kind: String, from: KeyCursor },
+                     Execute { query_id: u64, script: String, allow_write: bool },
                      Scan { request_id: u64, prefix: String }, Disconnect, Shutdown }
 // db/protocol.rs Event gains:
 //   KeysScanned { request_id: u64, prefix: String, keys: Vec<Item> /* name = key, detail = TYPE */, complete: bool }
 //   ScanFailed { request_id: u64, prefix: String, message: String }
+//   KeyPage { query_id: u64, entries: u64, total: Option<u64>, next: Option<KeyCursor> }  // paging of a key tab
 
 // kv/worker.rs
 pub struct KvHandle { pub commands: Sender<KvCommand>, pub events: Receiver<Event>, pub cancel: Arc<AtomicBool> }

@@ -281,9 +281,9 @@ impl App {
             .to_owned();
         let command = view_command(key, &kind, &KeyCursor::Start);
         self.tabs.open_key(profile_id, key, &kind);
-        self.tabs.active().editor.set_text(command.clone());
         // written by the app, not typed: the tab keeps its key
         self.editor_text.clone_from(&command);
+        self.tabs.active().editor.set_text(command);
         self.read_key(profile_id, false);
     }
     /// Reads a page of the key tab on screen: its first page, or the page after the cursor the last
@@ -293,11 +293,12 @@ impl App {
         if self.blocked(profile_id) || self.refused_while_running(profile_id) {
             return;
         }
-        let Some(key) = self.tabs.active().key_tab().cloned() else {
+        let Some(tab) = self.tabs.active().key_tab() else {
             return;
         };
+        let (key, kind) = (tab.key.clone(), tab.kind.clone());
         let from = if more {
-            key.next.clone().unwrap_or(KeyCursor::Start)
+            tab.next.clone().unwrap_or(KeyCursor::Start)
         } else {
             KeyCursor::Start
         };
@@ -307,13 +308,13 @@ impl App {
         if !more {
             self.clear_results();
         }
-        self.query_sql = Some(view_command(&key.key, &key.kind, &from));
+        self.query_sql = Some(view_command(&key, &kind, &from));
         self.send_kv(
             profile_id,
             KvCommand::ReadKey {
                 query_id,
-                key: key.key,
-                kind: key.kind,
+                key,
+                kind,
                 from,
             },
         );
