@@ -43,18 +43,17 @@ Standards section. Idiomatic Rust: borrow instead of clone, no needless `String`
 Your previous findings are below. Judge ONLY whether they are fixed, and whether the fix introduced a new defect.
 Do not raise new findings about code that did not change since then. Unfixed or newly broken = rework; otherwise accept.
 
-# Y-40 review — code-guidelines r1
+# Y-40 review — code-guidelines r2
 
-Checked: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`: clean. No `#[allow]` added.
+Only commit since r1: dd5981e (value pane row order; `view.rs`, tests). No r1 finding was touched.
 
-## Findings
-
-- src/ui/grid.rs:~495 (show_grid cell arm) — the `is_canonical()` fast path is removed; every visible cell now runs `shown_text` → `compact_json` and `moment_text` each frame, and a multi-line JSON cell is fully `serde_json`-parsed and re-serialised every frame per visible cell. Card says formatting runs once per selected cell, never per frame; this is the hot path. Cache by cell id (as `value_view::cached`) or keep the canonical shortcut.
-- src/ui/grid.rs:~636 `draw_cell_text` — `shown.to_owned()` / `format!` for `on_hover_text` is built eagerly for every cell every frame (old code borrowed `shown`). Use `on_hover_text` with a borrowed `&str` when no moment, or `on_hover_ui` so the allocation happens only on hover.
-- src/ui/grid.rs:~497 — comment "no cell is rebuilt and no `Cow` stands between the arena and the label" is now false (`shown_text` returns `Cow`, may build a `String`). Rewrite to current truth.
-- src/ui/value_view.rs:`Entry::holds` — memcmp of up to 1 MiB source against kept bytes on every frame, plus `cut` recomputed; cheap but is per-frame work on the 1 MiB case the perf criterion targets. Compare only on `source.len()` plus a cheap hash/ptr, or drop the byte compare.
-- src/ui/value_view.rs:`show_json`/`line` — per frame per visible node: `key.clone()`/`format!` path, `number.to_string()`, `moment_text` (chrono Local format) for every number leaf. Only objects' children are uncapped (arrays capped at MAX_ARRAY_ITEMS); a 1 MiB object with 50k fields lays out 50k lines when open. Cap object fields too, or draw rows lazily.
-- src/ui/value_view.rs:`Value::of` — `let mut json/moment = None` assigned from an `if let … else if let` chain; a `match` returning `(kind, json, moment)` removes the mutables (brief: match over if-let chains).
+## Not fixed
+- src/ui/grid.rs:497-510 — `show_grid` cell arm still runs `shown_text` (→ `compact_json`) and `moment_text` every frame per visible cell; `is_canonical` shortcut not restored, no cache.
+- src/ui/grid.rs:656-660 — `draw_cell_text` still builds `shown.to_owned()` / `format!` for `on_hover_text` every frame per cell.
+- src/ui/grid.rs:497-499 — stale comment ("no cell is rebuilt and no `Cow` …") unchanged.
+- src/ui/value_view.rs:163 — `Entry::holds` still compares up to 1 MiB per frame.
+- src/ui/value_view.rs — objects' fields still uncapped (only `MAX_ARRAY_ITEMS`).
+- src/ui/value_view.rs:78-79 — `let mut json/moment` if-let chain unchanged.
 
 VERDICT: rework
 

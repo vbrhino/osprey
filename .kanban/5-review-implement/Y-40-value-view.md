@@ -53,3 +53,4 @@ As a user reading a stored value (a Redis field, an ES field, a Pulsar payload),
 - 2026-11-17 03:53 kanban-flow: STOPPED for the overseer: rework round 3 ended without a report
 - 2026-11-17 overseer: STOPPED after round 3 (the local worker stalled on a permission prompt while the local arbiter answered http 400; round-2 findings unfixed, incl. per-frame JSON/date parsing of visible cells). Owner: rework on Sonnet (`tier: sonnet`). Brief got a round-4 section listing the findings.
 - 2026-11-17 07:50 kanban-flow: implement on sonnet
+- 2026-11-17 07:58 kanban-flow: facets accept after 1 round(s) on sonnet; merged; functional review: overseer
