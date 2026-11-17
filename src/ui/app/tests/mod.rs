@@ -1013,6 +1013,7 @@ mod follow;
 mod frame_alloc;
 mod gate;
 mod health;
+mod housekeeping;
 mod index_tabs;
 mod index_views;
 mod key_bodies;

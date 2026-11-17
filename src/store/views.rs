@@ -7,6 +7,12 @@ use rusqlite::{OptionalExtension, params};
 use crate::es::index_query::IndexView;
 use crate::store::db::{Store, StoreError};
 
+/// Days an index view is kept after the user last left that index the way it is saved.
+pub const INDEX_VIEW_RETENTION_DAYS: u32 = 180;
+
+/// Milliseconds in a day.
+const DAY_MS: i64 = 86_400_000;
+
 impl Store {
     /// The view saved for `index` on `server_name`; None when none was saved, or when what is
     /// stored is not a view this build reads — the index then opens as it does for anyone who
@@ -54,6 +60,16 @@ impl Store {
         )?;
         Ok(())
     }
+
+    /// Deletes the views left more than [`INDEX_VIEW_RETENTION_DAYS`] before `now_ms` and returns
+    /// how many went: an index the user stopped opening loses its row.
+    pub fn prune_index_views(&self, now_ms: i64) -> Result<usize, StoreError> {
+        let cutoff =
+            now_ms.saturating_sub(i64::from(INDEX_VIEW_RETENTION_DAYS).saturating_mul(DAY_MS));
+        Ok(self
+            .conn()
+            .execute("DELETE FROM index_views WHERE updated_at < ?", [cutoff])?)
+    }
 }
 
 /// The moment an index was left as it is, in unix milliseconds.
@@ -91,6 +107,19 @@ mod tests {
         let mut statement = store
             .conn()
             .prepare("SELECT server_name || '/' || index_name || '/' || view_json FROM index_views ORDER BY 1")
+            .expect("statement");
+        statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .expect("rows")
+            .collect::<Result<Vec<String>, _>>()
+            .expect("index views")
+    }
+
+    /// The indexes the table holds a view for, whatever their row says about when.
+    fn indexes(store: &Store) -> Vec<String> {
+        let mut statement = store
+            .conn()
+            .prepare("SELECT index_name FROM index_views ORDER BY 1")
             .expect("statement");
         statement
             .query_map([], |row| row.get::<_, String>(0))
@@ -182,6 +211,62 @@ mod tests {
                 .hidden,
             ["name"],
             "and replaces what was there"
+        );
+    }
+
+    // Nothing ever dropped a view: a cluster with an index per day grows one row of JSON per index
+    // for ever, and the store file with it.
+    #[test]
+    fn pruning_takes_the_views_left_half_a_year_ago_and_leaves_the_recent_ones() {
+        let store = Store::open_in_memory().expect("in memory");
+        let now = 1_767_000_000_000_i64;
+        for index in [
+            "orders-2026-01-01",
+            "orders-2026-06-01",
+            "orders-2026-06-20",
+            "orders-2026-07-01",
+        ] {
+            store
+                .set_index_view(SERVER, index, &view(&["name"], &[]))
+                .expect("a view");
+        }
+        let left = |index: &str, days: i64| {
+            store
+                .conn()
+                .execute(
+                    "UPDATE index_views SET updated_at = ? WHERE index_name = ?",
+                    params![now - days * DAY_MS, index],
+                )
+                .expect("a view left that long ago");
+        };
+        left(
+            "orders-2026-01-01",
+            i64::from(INDEX_VIEW_RETENTION_DAYS) + 1,
+        );
+        left(
+            "orders-2026-06-01",
+            i64::from(INDEX_VIEW_RETENTION_DAYS) - 1,
+        );
+        left("orders-2026-06-20", i64::from(INDEX_VIEW_RETENTION_DAYS));
+
+        assert_eq!(
+            store.prune_index_views(now).expect("pruning"),
+            1,
+            "only the row past the retention goes"
+        );
+        assert_eq!(
+            indexes(&store),
+            [
+                "orders-2026-06-01",
+                "orders-2026-06-20",
+                "orders-2026-07-01",
+            ],
+            "a view left the day before the cutoff, and one left exactly on it, are kept"
+        );
+        assert_eq!(
+            store.prune_index_views(now).expect("pruning again"),
+            0,
+            "and the next start finds nothing left to take"
         );
     }
 
