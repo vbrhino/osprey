@@ -111,6 +111,194 @@ impl IndexQuery {
     }
 }
 
+/// What the user left one index as: the fields its tab draws and the order it draws them in, the
+/// chips of its search, and the order its hits come in.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct IndexView {
+    /// The fields the grid draws, in the order it draws them; a field it names that the index does
+    /// not have is simply not drawn.
+    pub columns: Vec<String>,
+    /// The fields the grid leaves out.
+    pub hidden: Vec<String>,
+    /// The chips of the search, in the order the bar shows them.
+    pub filters: Vec<Filter>,
+    /// Field → ES mapping type of every field a chip or the order names: what they are typed by
+    /// before the cluster has answered for the index.
+    pub types: BTreeMap<String, String>,
+    /// The field the hits are ordered by and whether that descends.
+    pub order: Option<(String, bool)>,
+}
+
+impl IndexView {
+    /// The view of `query` as the grid draws its `columns` and leaves out its `hidden` fields, with
+    /// the mapping `types` of every field a chip or the order names.
+    pub fn of(
+        query: &IndexQuery,
+        columns: &[String],
+        hidden: &[String],
+        types: &BTreeMap<String, String>,
+    ) -> Self {
+        let named = |field: &str| types.get(field).is_some();
+        let mut kept = BTreeMap::new();
+        for chip in &query.filters {
+            if named(&chip.column) {
+                kept.insert(chip.column.clone(), types[&chip.column].clone());
+            }
+        }
+        if let Some((field, _)) = &query.order
+            && named(field)
+        {
+            kept.insert(field.clone(), types[field].clone());
+        }
+        Self {
+            columns: columns.to_vec(),
+            hidden: hidden.to_vec(),
+            filters: query.filters.clone(),
+            types: kept,
+            order: query.order.clone(),
+        }
+    }
+
+    /// This view as the JSON text the store keeps it in.
+    pub fn json(&self) -> String {
+        let chips = self
+            .filters
+            .iter()
+            .map(|chip| {
+                json!({
+                    "column": chip.column,
+                    "kind": kind_code(chip.kind),
+                    "op": op_code(chip.op),
+                    "value": chip.value,
+                })
+            })
+            .collect::<Vec<Value>>();
+        let order = self
+            .order
+            .as_ref()
+            .map(|(field, descending)| json!({"field": field, "descending": descending}));
+        serde_json::to_string(&json!({
+            "columns": self.columns,
+            "hidden": self.hidden,
+            "filters": chips,
+            "types": self.types,
+            "order": order,
+        }))
+        .unwrap_or_else(|_| "{}".to_owned())
+    }
+
+    /// The view stored as `text`; None for text that is not a view, so an index of a store this
+    /// build cannot read opens as one nobody changed.
+    pub fn parse(text: &str) -> Option<Self> {
+        let stored = serde_json::from_str::<Value>(text).ok()?;
+        let list = |field: &str| -> Vec<String> {
+            stored
+                .get(field)
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let chips = stored
+            .get("filters")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|chip| {
+                Some(Filter {
+                    column: chip.get("column")?.as_str()?.to_owned(),
+                    kind: kind_of(chip.get("kind")?.as_str()?)?,
+                    op: op_of(chip.get("op")?.as_str()?)?,
+                    value: chip.get("value").and_then(Value::as_str)?.to_owned(),
+                })
+            })
+            .collect();
+        let types = stored
+            .get("types")
+            .and_then(Value::as_object)
+            .map(|fields| {
+                fields
+                    .iter()
+                    .filter_map(|(field, es_type)| {
+                        Some((field.clone(), es_type.as_str()?.to_owned()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let order = stored.get("order").and_then(|order| {
+            Some((
+                order.get("field")?.as_str()?.to_owned(),
+                order
+                    .get("descending")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            ))
+        });
+        Some(Self {
+            columns: list("columns"),
+            hidden: list("hidden"),
+            filters: chips,
+            types,
+            order,
+        })
+    }
+}
+
+/// The name an operator is stored under.
+fn op_code(op: FilterOp) -> &'static str {
+    match op {
+        FilterOp::Like => "contains",
+        FilterOp::Equals => "equals",
+        FilterOp::NotEquals => "not-equals",
+        FilterOp::AtLeast => "at-least",
+        FilterOp::AtMost => "at-most",
+        FilterOp::IsNull => "is-null",
+        FilterOp::IsNotNull => "is-not-null",
+    }
+}
+
+/// The operator stored under `code`; None for a name no build wrote.
+fn op_of(code: &str) -> Option<FilterOp> {
+    Some(match code {
+        "contains" => FilterOp::Like,
+        "equals" => FilterOp::Equals,
+        "not-equals" => FilterOp::NotEquals,
+        "at-least" => FilterOp::AtLeast,
+        "at-most" => FilterOp::AtMost,
+        "is-null" => FilterOp::IsNull,
+        "is-not-null" => FilterOp::IsNotNull,
+        _ => return None,
+    })
+}
+
+/// The name a value kind is stored under.
+fn kind_code(kind: ValueKind) -> &'static str {
+    match kind {
+        ValueKind::Text => "text",
+        ValueKind::Number => "number",
+        ValueKind::Date => "date",
+        ValueKind::Bit => "bit",
+        ValueKind::Other => "other",
+    }
+}
+
+/// The value kind stored under `code`; None for a name no build wrote.
+fn kind_of(code: &str) -> Option<ValueKind> {
+    Some(match code {
+        "text" => ValueKind::Text,
+        "number" => ValueKind::Number,
+        "date" => ValueKind::Date,
+        "bit" => ValueKind::Bit,
+        "other" => ValueKind::Other,
+        _ => return None,
+    })
+}
+
 /// The operators a chip offers for an ES mapping type, default first.
 pub fn operators(es_type: &str) -> &'static [FilterOp] {
     use FilterOp::*;

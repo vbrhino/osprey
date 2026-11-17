@@ -11,3 +11,4 @@ pub mod settings;
 pub mod tabs;
 pub(crate) mod transfer;
 pub(crate) mod vault;
+pub mod views;
