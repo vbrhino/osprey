@@ -49,3 +49,4 @@ As a CE developer, I want to read the last N messages of a topic, or from a time
 - 2026-11-17 10:21 kanban-flow: STOPPED for the overseer: rework round 2 ended without a report
 - 2026-11-17 overseer: round 2 stalled 40 min on a model request that never returned (llama.cpp idle); pane closed, flow stopped the card. Resume after flow-y18 with a continue note.
 - 2026-11-17 11:01 kanban-flow: implement on local
+- 2026-11-17 11:31 kanban-flow: STOPPED for the overseer: merge conflict
