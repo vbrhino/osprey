@@ -6,10 +6,10 @@ complexity: hard
 tier: sonnet
 depends_on: [Y-39]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -31,11 +31,11 @@ As a user reading a stored value (a Redis field, an ES field, a Pulsar payload),
 
 ## Acceptance criteria
 
-- [ ] test: `{"user":7,"since":1763290000000}` classifies as JSON; `since` gets a date suffix; `7` does not
-- [ ] test: bytes `00 ff 10` classify as binary and render a hex line `00000000  00 ff 10` with `...` in the ASCII column
-- [ ] test: a 3 MiB JSON string parses only its first MiB and says so
-- [ ] kittest: selecting the `city` cell of `shop:customer:1` shows `Antwerpen` in the pane with `text · 9 B`
-- [ ] perf: drawing a selected 1 MiB JSON value costs no parse per frame (a counter in the test shows one parse over 10 frames)
+- [x] test: `{"user":7,"since":1763290000000}` classifies as JSON; `since` gets a date suffix; `7` does not
+- [x] test: bytes `00 ff 10` classify as binary and render a hex line `00000000  00 ff 10` with `...` in the ASCII column
+- [x] test: a 3 MiB JSON string parses only its first MiB and says so
+- [x] kittest: selecting the `city` cell of `shop:customer:1` shows `Antwerpen` in the pane with `text · 9 B`
+- [x] perf: drawing a selected 1 MiB JSON value costs no parse per frame (a counter in the test shows one parse over 10 frames)
 
 ## Artifacts
 
@@ -54,3 +54,4 @@ As a user reading a stored value (a Redis field, an ES field, a Pulsar payload),
 - 2026-11-17 overseer: STOPPED after round 3 (the local worker stalled on a permission prompt while the local arbiter answered http 400; round-2 findings unfixed, incl. per-frame JSON/date parsing of visible cells). Owner: rework on Sonnet (`tier: sonnet`). Brief got a round-4 section listing the findings.
 - 2026-11-17 07:50 kanban-flow: implement on sonnet
 - 2026-11-17 07:58 kanban-flow: facets accept after 1 round(s) on sonnet; merged; functional review: overseer
+- 2026-11-17 08:01 overseer: functional accept — functional accept (round 4 on Sonnet): value_view (JSON tree capped 1 000 fields/items, epoch dates, hex, text, 1 MiB cut), value pane on key tabs, grid forms built once per cell behind a cheap needs_form check (plain cells borrow as before), cache check compares ends not the whole value; 1867 unit green. Follow-up for Y-48: grid Forms cache is per (row, col) and only cleared on format change or clear(), so scrolling a 1M-row set with a non-default format keeps a form for every cell seen. → 6-done
