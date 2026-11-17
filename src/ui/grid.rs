@@ -3445,7 +3445,8 @@ mod tests {
     // an Elasticsearch `date` cell holds an ISO instant with seconds, a fraction and a zone: the grid
     // shows the minute the user reads, and a `date` field holding a plain day, free text or a date not
     // spelled as an instant is drawn as it came — as does an instant in a column that is no date,
-    // where nothing says what the text means.
+    // where nothing says what the text means. The near-misses matter on their own: the minute is cut
+    // out of the text by byte position, which is only safe where the shape proved those bytes ASCII.
     #[test]
     fn a_date_column_shows_an_instant_without_its_seconds_or_zone() {
         for (type_name, cell, shown) in [
@@ -3457,6 +3458,9 @@ mod tests {
             ("date", "gisteren", "gisteren"),
             ("date", "2026-1-15T08:30:00Z", "2026-1-15T08:30:00Z"),
             ("date", "2026-01-15T08:300Z", "2026-01-15T08:300Z"),
+            ("date", "2026-01-15T08:3", "2026-01-15T08:3"),
+            ("date", "2026-01-15T08:30:0", "2026-01-15T08:30:0"),
+            ("date", "2026-01-15T08:3é", "2026-01-15T08:3é"),
             ("keyword", "2026-01-15T08:30:00Z", "2026-01-15T08:30:00Z"),
         ] {
             let drawn = drawn_cell("created", type_name, cell);
