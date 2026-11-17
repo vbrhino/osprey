@@ -336,7 +336,7 @@ fn show_fields(ui: &mut egui::Ui, fields: &[Entry], path: &str) {
 /// Draws a nested array as a small table: its keys as columns, its items as rows, every row the
 /// height a row is everywhere else in the app.
 fn show_table(ui: &mut egui::Ui, name: &str, at: &str, table: &Table) {
-    ui.label(RichText::new(format!("{name} [{}]", table.rows.len())).strong());
+    ui.label(RichText::new(format!("{name} [{} items]", table.rows.len())).strong());
     let row_height = ui.text_style_height(&egui::TextStyle::Body);
     let header_height = row_height + 2.0 * ui.spacing().button_padding.y;
     let mut builder = egui_extras::TableBuilder::new(ui)
@@ -477,7 +477,7 @@ mod tests {
             "the subtable names the keys of its items: {drawn:?}"
         );
         assert!(
-            drawn.iter().any(|text| text == "lines [2]"),
+            drawn.iter().any(|text| text == "lines [2 items]"),
             "the nested array names itself: {drawn:?}"
         );
         assert!(

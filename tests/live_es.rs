@@ -736,6 +736,45 @@ fn browsing_the_fixture_index_shows_the_document_fields() {
     );
 }
 
+// the document pane reads a hit back out of the flat columns a real cluster answers with: the
+// nested `lines` array and the typed numbers have to come back as the `_source` they were.
+#[test]
+#[ignore]
+fn the_fixture_hit_reads_back_as_its_document() {
+    let Some(config) = live_server() else { return };
+    let (worker, _) = connected(&config);
+
+    let rows = searched(&worker, FIXTURE, "");
+    let document = osprey::ui::doc_view::Document::of(&rows, 0).expect("the first hit");
+    assert!(
+        !document.id().is_empty(),
+        "the pane titles itself with the hit's id"
+    );
+    let source: serde_json::Value =
+        serde_json::from_str(&document.json()).expect("the copy is JSON");
+    for field in ["created", "customer_id", "status", "total"] {
+        assert!(
+            source.get(field).is_some(),
+            "{field} of the order: {source}"
+        );
+    }
+    assert!(
+        source["customer_id"].is_number(),
+        "an integer field stays a number: {source}"
+    );
+    let lines = source["lines"]
+        .as_array()
+        .expect("the nested lines of the fixture");
+    assert!(!lines.is_empty(), "{source}");
+    for line in lines {
+        assert!(
+            line.get("sku").is_some_and(|sku| sku.is_string())
+                && line.get("qty").is_some_and(|qty| qty.is_number()),
+            "a line keeps its own keys: {line}"
+        );
+    }
+}
+
 // a search with a full-text clause ranks its hits, so the score it ranked on has to be a column, and
 // an alias over one index answers every hit from the index behind it: `_index` still says nothing.
 #[test]

@@ -63,7 +63,6 @@ fn an_index_opens_as_hits_and_a_delete_is_refused() {
         "the request is folded to one strip"
     );
     assert!(uat.editor_text().is_empty(), "no editor above the grid");
-    assert!(uat.sees_exactly("_id"), "hits open with their id column");
     assert!(
         uat.sees_exactly("customer_id"),
         "a _source field is a column"
@@ -80,6 +79,10 @@ fn an_index_opens_as_hits_and_a_delete_is_refused() {
             "{silent} says nothing over one index"
         );
     }
+    // the document pane takes the right of the results area: the id column that closes a hits row is
+    // reached by scrolling the grid, as a user reaches it
+    uat.scroll_until("_id", "customer_id", true);
+    assert!(uat.sees_exactly("_id"), "hits open with their id column");
     uat.shot("hits");
 
     uat.click("New tab");
@@ -154,4 +157,32 @@ fn finding_paid_orders_of_one_customer_without_a_query() {
         assert!(!uat.sees_exactly(other), "no customer in {other} is listed");
     }
     uat.shot("customers-in-gent");
+}
+
+// the hit a user clicks is read beside the grid as the document it is: its fields on lines of their
+// own and the fixture's nested `lines` array as a table of the items it holds.
+#[test]
+#[ignore]
+fn a_picked_hit_reads_as_a_document_beside_the_grid() {
+    let Some(profile) = search_profile() else {
+        return;
+    };
+    let mut uat = Uat::start(
+        "a_picked_hit_reads_as_a_document_beside_the_grid",
+        &[profile],
+    );
+    uat.click("Search");
+    uat.wait_for("shop-orders-", ANSWER);
+    uat.click(&format!("{} shop-orders-2026", icons::TABLE));
+    uat.wait_for("1000 rows in", ANSWER);
+
+    uat.click_containing("paid");
+    uat.wait_for("lines [", ANSWER);
+    for field in ["created:", "customer_id:", "status:", "total:"] {
+        assert!(uat.sees(field), "{field} is a line of the document");
+    }
+    for key in ["sku", "qty"] {
+        assert!(uat.sees_exactly(key), "the subtable of `lines` names {key}");
+    }
+    uat.shot("document-pane");
 }

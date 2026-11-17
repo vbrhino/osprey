@@ -1302,7 +1302,7 @@ impl App {
         }
         // the pane takes its width off the results area before the grid is laid out, so the grid
         // gets what is left of it and the two never fight over the same points
-        self.show_value_pane(ui, slot, index);
+        self.show_results_pane(ui, slot, index);
         if self.show_set_filter(ui, slot) {
             let Some(profile_id) = self.tabs.active().profile_id else {
                 return;
@@ -1449,7 +1449,7 @@ impl App {
     /// The pane right of the grid: the document of the hit an index tab holds picked, or the cell a
     /// key tab holds picked, in the shape the value view reads it. It folds away to a strip and
     /// keeps the width the user dragged it to.
-    fn show_value_pane(&mut self, ui: &mut egui::Ui, slot: ResultsTab, index: usize) {
+    fn show_results_pane(&mut self, ui: &mut egui::Ui, slot: ResultsTab, index: usize) {
         let document = self.tabs.active().index().is_some();
         if !document && self.tabs.active().key_tab().is_none() {
             return;

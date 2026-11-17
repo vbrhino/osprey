@@ -653,7 +653,7 @@ fn the_pane_shows_the_picked_hit_as_a_document() {
         "name:",
         "status:",
         "total:",
-        "lines [2]",
+        "lines [2 items]",
         "sku",
         "qty",
         "\"BK-001\"",
