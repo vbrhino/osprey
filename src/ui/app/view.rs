@@ -17,6 +17,7 @@ use crate::ui::grid::{Forms, GridAction, GridView, column_widths, show_grid};
 use crate::ui::health_widget::show_health;
 use crate::ui::icons;
 use crate::ui::key_header;
+use crate::ui::key_view;
 use crate::ui::plan_view::show_plan;
 use crate::ui::profiles::profile_color;
 use crate::ui::run_gate::ConfirmKind;
@@ -1245,7 +1246,8 @@ impl App {
         }
     }
     /// The grid of the set the results area draws: its widths sampled once, and the cell the
-    /// viewer shows.
+    /// viewer shows. A key tab draws its value in the shape of its type: a string is the value
+    /// view, a sorted set is a ranking, everything else is the grid of the rows the read gave.
     fn show_slot(&mut self, ui: &mut egui::Ui, slot: ResultsTab) {
         let font_id = egui::TextStyle::Body.resolve(ui.style());
         let char_width = ui.fonts_mut(|fonts| fonts.glyph_width(&font_id, '0'));
@@ -1258,9 +1260,25 @@ impl App {
         self.cell.resize(slots, None);
         self.extent.resize(slots, None);
         self.forms.resize(slots, Forms::default());
+        let body = self.key_body(slot);
+        // a string is one value: the value view fills the body, and the pane beside the grid has
+        // no picked cell left to show.
+        if body == key_view::Body::Value {
+            let tab: &Tab = self.tabs.active();
+            if let Some(set) = set_of(tab, slot) {
+                key_view::show_value(ui, set, index);
+            }
+            return;
+        }
         // the pane takes its width off the results area before the grid is laid out, so the grid
         // gets what is left of it and the two never fight over the same points
         self.show_value_pane(ui, slot, index);
+        if self.show_set_filter(ui, slot) {
+            let Some(profile_id) = self.tabs.active().profile_id else {
+                return;
+            };
+            self.read_key(profile_id, false);
+        }
         let tab: &Tab = self.tabs.active();
         let Some(set) = set_of(tab, slot) else {
             return;
@@ -1280,6 +1298,13 @@ impl App {
         // the arrow in a header marks the order these rows are drawn in: a table or index tab's
         // comes from its query, a free query tab's from the order this set was sorted into.
         let order = order_of(tab, self.sorted_slot, self.filtered.as_ref(), slot);
+        // a ranking comes in its own order already: its rows are drawn by rank, each with a bar of
+        // its score against the highest score the page holds.
+        if body == key_view::Body::Ranking {
+            let picked = key_view::show_ranking(ui, set, order, self.cell[index]);
+            self.cell[index] = picked;
+            return;
+        }
         let local = local_sort(tab, self.sorted_slot, slot)
             .map(|&(column, descending, _)| (column, descending));
         let sorted = local.or_else(|| {
@@ -1319,6 +1344,35 @@ impl App {
             self.apply_grid_action(ui.ctx(), slot, asked);
         }
         self.track_aggregate(ui.ctx(), slot);
+    }
+    /// The body the key tab on screen draws for `slot`: the grid for every tab that shows no key,
+    /// and for a key whose read did not come in the shape a body draws.
+    fn key_body(&mut self, slot: ResultsTab) -> key_view::Body {
+        let tab = self.tabs.active();
+        let Some(key) = tab.key_tab() else {
+            return key_view::Body::Grid;
+        };
+        set_of(tab, slot).map_or(key_view::Body::Grid, |set| key_view::body(&key.kind, set))
+    }
+    /// The box above the members of a set, which narrows them where they are; says whether the read
+    /// has to start over for the glob that was applied. Only the set the tab reads now gets a box:
+    /// a pinned set is a snapshot of the members as they were.
+    fn show_set_filter(&mut self, ui: &mut egui::Ui, slot: ResultsTab) -> bool {
+        if slot != ResultsTab::Set(0) {
+            return false;
+        }
+        let reads = self
+            .tabs
+            .active()
+            .key_tab()
+            .is_some_and(|key| key.kind.eq_ignore_ascii_case("set"));
+        if !reads {
+            return false;
+        }
+        self.tabs
+            .active()
+            .key_tab_mut()
+            .is_some_and(|key| key_view::show_filter(ui, &mut key.filter).is_some())
     }
     /// The pane right of the grid of a key tab: the cell the grid holds picked, in the shape the
     /// value view reads it. It folds away to a strip and keeps the width the user dragged it to.
@@ -1616,7 +1670,12 @@ fn key_status(tab: &Tab) -> Option<String> {
     if key.kind == "string" {
         return (total > MAX_VALUE_BYTES).then(|| format!("first {MAX_VALUE_LABEL} of {total}"));
     }
-    Some(format!("{} of {total}", key.shown))
+    if key.filter.is_empty() {
+        return Some(format!("{} of {total}", key.shown));
+    }
+    // the total is the count of the whole key: without the word about the filter, `12 of 5000`
+    // reads as if the rest of the members were still to load
+    Some(format!("{} of {total} matching {}", key.shown, key.filter))
 }
 
 /// What the status line says about the topic page on screen: the clock time the broker answered the
