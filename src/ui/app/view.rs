@@ -916,6 +916,8 @@ impl App {
                         connect_error,
                         preferences,
                         tree_kinds,
+                        connections,
+                        profiles_revision,
                         ..
                     } = self;
                     let preferences = *preferences;
@@ -927,14 +929,18 @@ impl App {
                         kinds: tree_kinds,
                         now_ms: now_ms(),
                     };
-                    let actions = conn_tree::show_tree(
+                    let current_db = |profile_id| current.get(&profile_id).cloned();
+                    let actions = connections.show(
                         ui,
-                        profiles,
-                        links,
-                        tree_filter,
-                        connect_error,
+                        conn_tree::Ctx {
+                            profiles,
+                            revision: *profiles_revision,
+                            links,
+                            filter: tree_filter,
+                            failed: connect_error,
+                            current_db: &current_db,
+                        },
                         &mut look,
-                        |profile_id| current.get(&profile_id).cloned(),
                     );
                     (fold, actions)
                 });

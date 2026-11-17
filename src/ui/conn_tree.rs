@@ -1,12 +1,12 @@
 //! The connections panel: saved profiles by folder, and below every open one its object tree.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::store::profiles::{Kind, Profile};
 use crate::ui::explorer::{StickyPath, branch_row_height};
 use crate::ui::icons;
 use crate::ui::link::Link;
-use crate::ui::profiles::{grouped, profile_color};
+use crate::ui::profiles::{folder_label, list_order, profile_color};
 use crate::ui::theme;
 use crate::ui::tree::{TreeAsk, TreeCtx, TreeLook};
 use egui::collapsing_header::CollapsingState;
@@ -84,94 +84,261 @@ pub enum TreeAction {
     },
 }
 
-/// The saved profiles by folder, and below every open one the object tree of its connection.
-///
-/// `filter` is the panel's filter box, kept by the app so it survives the frames the panel is
-/// closed; `current_db` names the database queries of a profile run in, drawn bold in its tree;
-/// `failed` says why the connection of a profile could not be opened, shown under its row;
-/// `look` is how the app wants every object tree drawn: view, lit kinds and the moment of the frame.
-pub fn show_tree(
-    ui: &mut egui::Ui,
-    profiles: &[Profile],
-    links: &mut [Link],
-    filter: &mut String,
-    failed: &HashMap<i64, String>,
-    look: &mut TreeLook<'_>,
-    current_db: impl Fn(i64) -> Option<String>,
-) -> Vec<TreeAction> {
-    let mut actions = Vec::new();
+/// What the connections panel is given to draw one frame: the saved profiles it lists, the
+/// connections open under them, and what the app keeps around them.
+pub struct Ctx<'a> {
+    /// The saved connections, as the store holds them.
+    pub profiles: &'a [Profile],
+    /// How often the app read those profiles back: the panel lists them again when this changes.
+    pub revision: u64,
+    /// The open connections, each with the tree of its own connection.
+    pub links: &'a mut [Link],
+    /// The panel's filter box, kept by the app so it survives the frames the panel is closed.
+    pub filter: &'a mut String,
+    /// Why the connection of a profile could not be opened, shown under its row.
+    pub failed: &'a HashMap<i64, String>,
+    /// The database queries of a profile run in, drawn bold in its tree.
+    pub current_db: &'a dyn Fn(i64) -> Option<String>,
+}
 
-    ui.horizontal(|ui| {
-        if ui.button(NEW_CONNECTION).clicked() {
-            actions.push(TreeAction::New {
-                folder: String::new(),
-            });
-        }
-        ui.add(
-            egui::TextEdit::singleline(filter)
-                .hint_text(FILTER_HINT)
-                .desired_width(f32::INFINITY),
-        );
-    });
+/// The saved profiles by folder, kept between frames, and below every open one the object tree of
+/// its connection.
+#[derive(Default)]
+pub struct Panel {
+    /// The folders and profiles the panel draws, as of the frame that last asked for them.
+    listing: Listing,
+}
 
-    ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
-    let scrolled = egui::ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            // A click on the pinned path is applied here, where the panel's scroll area can still
-            // take it; the frame that drew the path had already closed it.
-            let pending = ui
-                .ctx()
-                .data_mut(|data| data.remove_temp::<ScrolledTo>(egui::Id::unique(SCROLLED_TO)));
-            if let Some(ScrolledTo(Some(rect))) = pending {
-                // The jump a click on the path asks for: the header it names lands at the top of the
-                // panel the frame after the click, without a glide over the rows in between.
-                ui.scroll_to_rect_animation(
-                    rect,
-                    Some(egui::Align::TOP),
-                    egui::style::ScrollAnimation::none(),
-                );
-            }
-            for (label, members) in listed(profiles, filter) {
-                let folder = members
-                    .first()
-                    .map_or("", |(_, profile)| profile.folder.as_str());
-                let response = egui::CollapsingHeader::new(format!("{} {label}", icons::FOLDER))
-                    .id_salt(("folder", label))
-                    .default_open(true)
-                    .show(ui, |ui| {
-                        for &(id, profile) in &members {
-                            show_profile(ui, id, profile, links, look, &current_db, &mut actions);
-                            // Why a connection the user asked for did not open, under the row that
-                            // asked for it.
-                            if let Some(message) = failed.get(&id) {
-                                let color = ui.visuals().error_fg_color;
-                                ui.colored_label(color, message);
-                            }
-                        }
-                    });
-                response.header_response.context_menu(|ui| {
-                    if ui.button(NEW_IN_FOLDER).clicked() {
-                        actions.push(TreeAction::New {
-                            folder: folder.to_owned(),
-                        });
-                        ui.close();
-                    }
-                    if ui.button(EXPORT).clicked() {
-                        let ids = members.iter().map(|(id, _)| *id).collect();
-                        actions.push(TreeAction::Export(ids));
-                        ui.close();
-                    }
+impl Panel {
+    /// One frame of the panel in `ui`: what it asks the app to do about the connections it shows.
+    /// `look` is how the app wants every object tree drawn: view, lit kinds and the moment of the
+    /// frame.
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: Ctx<'_>,
+        look: &mut TreeLook<'_>,
+    ) -> Vec<TreeAction> {
+        let Ctx {
+            profiles,
+            revision,
+            links,
+            filter,
+            failed,
+            current_db,
+        } = ctx;
+        self.listing.refresh(profiles, filter, revision);
+        let folders = &self.listing.folders;
+        // The connections whose row carries a tree of its own, and so a height of its own.
+        let open: HashSet<i64> = links.iter().filter_map(link_profile).collect();
+        let mut actions = Vec::new();
+
+        ui.horizontal(|ui| {
+            if ui.button(NEW_CONNECTION).clicked() {
+                actions.push(TreeAction::New {
+                    folder: String::new(),
                 });
             }
+            ui.add(
+                egui::TextEdit::singleline(filter)
+                    .hint_text(FILTER_HINT)
+                    .desired_width(f32::INFINITY),
+            );
         });
-    edge_hints(ui, &scrolled);
-    // the pinned path is the user's to switch off
-    if look.sticky_path {
-        sticky_path(ui, &scrolled, &pinned_paths(links));
-    }
 
-    actions
+        ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+        let scrolled = egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                // A click on the pinned path is applied here, where the panel's scroll area can still
+                // take it; the frame that drew the path had already closed it.
+                let pending = ui
+                    .ctx()
+                    .data_mut(|data| data.remove_temp::<ScrolledTo>(egui::Id::unique(SCROLLED_TO)));
+                if let Some(ScrolledTo(Some(rect))) = pending {
+                    // The jump a click on the path asks for: the header it names lands at the top of the
+                    // panel the frame after the click, without a glide over the rows in between.
+                    ui.scroll_to_rect_animation(
+                        rect,
+                        Some(egui::Align::TOP),
+                        egui::style::ScrollAnimation::none(),
+                    );
+                }
+                for folder in folders {
+                    // The folder a new connection in it belongs in: the empty one for the folderless.
+                    let of = folder
+                        .members
+                        .first()
+                        .map_or("", |member| profiles[member.at].folder.as_str());
+                    let response =
+                        egui::CollapsingHeader::new(format!("{} {}", icons::FOLDER, folder.name))
+                            .id_salt(("folder", folder.name.as_str()))
+                            .default_open(true)
+                            .show(ui, |ui| {
+                                show_members(
+                                    ui,
+                                    &folder.members,
+                                    profiles,
+                                    &open,
+                                    failed,
+                                    |ui, id, profile| {
+                                        show_profile(
+                                            ui,
+                                            id,
+                                            profile,
+                                            links,
+                                            look,
+                                            &current_db,
+                                            &mut actions,
+                                        );
+                                        // Why a connection the user asked for did not open, under the row
+                                        // that asked for it.
+                                        if let Some(message) = failed.get(&id) {
+                                            let color = ui.visuals().error_fg_color;
+                                            ui.colored_label(color, message);
+                                        }
+                                    },
+                                );
+                            });
+                    response.header_response.context_menu(|ui| {
+                        if ui.button(NEW_IN_FOLDER).clicked() {
+                            actions.push(TreeAction::New {
+                                folder: of.to_owned(),
+                            });
+                            ui.close();
+                        }
+                        if ui.button(EXPORT).clicked() {
+                            let ids = folder.members.iter().map(|member| member.id).collect();
+                            actions.push(TreeAction::Export(ids));
+                            ui.close();
+                        }
+                    });
+                }
+            });
+        edge_hints(ui, &scrolled);
+        // the pinned path is the user's to switch off
+        if look.sticky_path {
+            sticky_path(ui, &scrolled, &pinned_paths(links));
+        }
+
+        actions
+    }
+}
+
+/// The folders and profiles the panel draws, as of the frame that last asked for them.
+#[derive(Default)]
+struct Listing {
+    /// The filter box the listing was cut with.
+    filter: String,
+    /// The saved profiles the listing was built from: how many of them, and which revision.
+    count: usize,
+    revision: u64,
+    /// The folders in the order the panel draws them, each with the profiles it holds.
+    folders: Vec<Folder>,
+    /// How often the listing was built: the frames that changed nothing did not build it.
+    builds: u64,
+}
+
+/// One folder of the listing: the name it is drawn under, and the saved profiles it holds.
+struct Folder {
+    /// The name the folder is listed under.
+    name: String,
+    /// Its saved profiles in the order the panel draws them.
+    members: Vec<Member>,
+}
+
+/// One saved profile of the listing: its store id, and where it sits in the saved profiles the
+/// listing was built from.
+struct Member {
+    /// The store id of the profile.
+    id: i64,
+    /// Its place in the saved profiles the listing was built from.
+    at: usize,
+}
+
+impl Listing {
+    /// The listing to draw: the one already here while the saved profiles and the filter are what
+    /// it was built from, a new one the frame after any of them changes.
+    fn refresh(&mut self, profiles: &[Profile], filter: &str, revision: u64) {
+        if self.filter == filter && self.revision == revision && self.count == profiles.len() {
+            return;
+        }
+        let mut order: Vec<usize> = (0..profiles.len()).collect();
+        order.sort_by(|a, b| list_order(&profiles[*a], &profiles[*b]));
+
+        let mut folders: Vec<Folder> = Vec::new();
+        for at in order {
+            let profile = &profiles[at];
+            // A profile the store has no row for is not listed, and a folder whose profiles all
+            // miss the filter is left out.
+            let Some(id) = profile.id else { continue };
+            if !named(&profile.name, filter) {
+                continue;
+            }
+            let name = folder_label(profile);
+            match folders.last_mut() {
+                Some(folder) if folder.name == name => folder.members.push(Member { id, at }),
+                _ => folders.push(Folder {
+                    name: name.to_owned(),
+                    members: vec![Member { id, at }],
+                }),
+            }
+        }
+
+        self.builds += 1;
+        self.filter = filter.to_owned();
+        self.count = profiles.len();
+        self.revision = revision;
+        self.folders = folders;
+    }
+}
+
+/// The profiles of one folder: the rows the panel's viewport shows are laid out, the rows above it
+/// and below it become the space they would take. A profile whose connection is open, or that
+/// carries the reason a connection did not open, is drawn whole: what hangs under such a row is
+/// not a row of the panel's fixed height.
+fn show_members(
+    ui: &mut egui::Ui,
+    members: &[Member],
+    profiles: &[Profile],
+    open: &HashSet<i64>,
+    failed: &HashMap<i64, String>,
+    mut draw: impl FnMut(&mut egui::Ui, i64, &Profile),
+) {
+    let row = branch_row_height(ui);
+    let view = ui.clip_rect();
+    let whole = |member: &Member| open.contains(&member.id) || failed.contains_key(&member.id);
+
+    let mut at = 0;
+    while at < members.len() {
+        if whole(&members[at]) {
+            let member = &members[at];
+            draw(ui, member.id, &profiles[member.at]);
+            at += 1;
+            continue;
+        }
+        // The run of rows of one height each that starts here.
+        let end = members[at..]
+            .iter()
+            .position(&whole)
+            .map_or(members.len(), |run| at + run);
+
+        let above = view.min.y - ui.cursor().min.y;
+        let mut space = 0.0;
+        let mut next = at;
+        while next < end && space + row <= above {
+            space += row;
+            next += 1;
+        }
+        ui.add_space(space);
+        while next < end && ui.cursor().min.y <= view.max.y {
+            let member = &members[next];
+            draw(ui, member.id, &profiles[member.at]);
+            next += 1;
+        }
+        ui.add_space((end - next) as f32 * row);
+        at = end;
+    }
 }
 
 /// The header paths every object tree in the panel laid out this frame: a tree that drew nothing
@@ -430,22 +597,6 @@ fn kind_glyph(ui: &mut egui::Ui, kind: Kind) {
 /// The profile a connection was made from, None for a connection the store has no profile for.
 fn link_profile(link: &Link) -> Option<i64> {
     link.profile.id
-}
-
-/// The folders of the panel, sorted, each holding its saved profiles by environment then name and
-/// only those `filter` names; a folder whose profiles all miss the filter is left out.
-fn listed<'a>(profiles: &'a [Profile], filter: &str) -> Vec<(&'a str, Vec<(i64, &'a Profile)>)> {
-    grouped(profiles)
-        .into_iter()
-        .filter_map(|(folder, members)| {
-            let kept: Vec<(i64, &Profile)> = members
-                .into_iter()
-                .filter(|profile| named(&profile.name, filter))
-                .filter_map(|profile| profile.id.map(|id| (id, profile)))
-                .collect();
-            (!kept.is_empty()).then_some((folder, kept))
-        })
-        .collect()
 }
 
 /// Does `name` hold `filter` somewhere, ignoring case? An empty filter names every profile.
@@ -772,9 +923,11 @@ mod tests {
         switches: Switches,
     }
 
-    /// One frame of the panel in `at`, with `events` as its only input.
+    /// One frame of the panel in `at`, with `events` as its only input; `panel` is the panel the
+    /// frame belongs to, so it keeps its listing over the frames of one test.
     fn frame_switched(
         at: At,
+        panel: &mut Panel,
         profiles: &[Profile],
         links: &mut [Link],
         filter: &mut String,
@@ -801,14 +954,18 @@ mod tests {
                     kinds: &mut kinds,
                     now_ms: 0,
                 };
-                actions = show_tree(
+                let no_db = |_id: i64| None;
+                actions = panel.show(
                     ui,
-                    profiles,
-                    links,
-                    filter,
-                    &HashMap::new(),
+                    Ctx {
+                        profiles,
+                        revision: 0,
+                        links,
+                        filter,
+                        failed: &HashMap::new(),
+                        current_db: &no_db,
+                    },
                     &mut look,
-                    |_| None,
                 )
             },
         );
@@ -941,6 +1098,7 @@ mod tests {
                 dt,
                 switches: Switches::ON,
             },
+            &mut Panel::default(),
             profiles,
             links,
             filter,
@@ -1014,18 +1172,36 @@ mod tests {
             profile(3, "clients", "orders dev", Environment::Dev),
             profile(4, "clients", "billing", Environment::Dev),
         ];
+        let ctx = ctx_without_animation();
 
         let folders = |filter: &str| {
-            listed(&profiles, filter)
+            let mut filter = filter.to_owned();
+            let mut links: [Link; 0] = [];
+            let drawn = frame(&profiles, &mut links, &mut filter, &ctx, Vec::new());
+            // what the panel painted, in the order it painted it: a folder header and the names of
+            // the profiles under it
+            let mut rows = drawn
+                .painted
                 .iter()
-                .map(|(folder, members)| {
-                    let names = members
-                        .iter()
-                        .map(|(_, profile)| profile.name.as_str())
-                        .collect::<Vec<_>>();
-                    format!("{folder}: {}", names.join(" "))
+                .filter(|(text, _)| {
+                    text.starts_with(icons::FOLDER)
+                        || profiles.iter().any(|profile| text == &profile.name)
                 })
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            rows.sort_by(|a, b| a.1.min.y.total_cmp(&b.1.min.y));
+            let mut lines: Vec<String> = Vec::new();
+            for (text, _) in rows {
+                match text.strip_prefix(icons::FOLDER) {
+                    Some(folder) => lines.push(format!("{}:", folder.trim())),
+                    None => {
+                        if let Some(line) = lines.last_mut() {
+                            line.push(' ');
+                            line.push_str(text);
+                        }
+                    }
+                }
+            }
+            lines
         };
 
         assert_eq!(
@@ -1051,8 +1227,14 @@ mod tests {
             id: None,
             ..profile(1, "clients", "draft", Environment::Local)
         };
-
-        assert!(listed(&[draft], "").is_empty());
+        let profiles = [draft];
+        let mut links: [Link; 0] = [];
+        let drawn = panel(&profiles, &mut links, &egui::Context::default());
+        assert!(
+            !drawn.texts().contains(&"draft"),
+            "a profile with no store row is not listed: {:?}",
+            drawn.texts()
+        );
     }
 
     // an action leaking every frame, e.g. a click guard dropped, opens a connection or a tab per
@@ -1621,26 +1803,67 @@ mod tests {
             ..link(&one)
         }];
         let mut filter = String::new();
+        let mut panel = Panel::default();
         let at = At {
             size: egui::vec2(400.0, 800.0),
             dt: 1.0 / 60.0,
             switches,
         };
-        let mut drawn = frame_switched(at, &profiles, &mut links, &mut filter, &ctx, Vec::new());
+        let mut drawn = frame_switched(
+            at,
+            &mut panel,
+            &profiles,
+            &mut links,
+            &mut filter,
+            &ctx,
+            Vec::new(),
+        );
         answer_asks(&mut links, &drawn, rows);
         if kind == Kind::Mssql {
             for header in ["Sales", "dbo"] {
-                drawn = frame_switched(at, &profiles, &mut links, &mut filter, &ctx, Vec::new());
+                drawn = frame_switched(
+                    at,
+                    &mut panel,
+                    &profiles,
+                    &mut links,
+                    &mut filter,
+                    &ctx,
+                    Vec::new(),
+                );
                 let pos = drawn.center(header);
-                drawn = frame_switched(at, &profiles, &mut links, &mut filter, &ctx, click_at(pos));
+                drawn = frame_switched(
+                    at,
+                    &mut panel,
+                    &profiles,
+                    &mut links,
+                    &mut filter,
+                    &ctx,
+                    click_at(pos),
+                );
                 answer_asks(&mut links, &drawn, rows);
             }
         }
         for _ in 0..2 {
-            drawn = frame_switched(at, &profiles, &mut links, &mut filter, &ctx, Vec::new());
+            drawn = frame_switched(
+                at,
+                &mut panel,
+                &profiles,
+                &mut links,
+                &mut filter,
+                &ctx,
+                Vec::new(),
+            );
             answer_asks(&mut links, &drawn, rows);
         }
-        drawn = frame_switched(at, &profiles, &mut links, &mut filter, &ctx, Vec::new());
+        drawn = frame_switched(
+            at,
+            &mut panel,
+            &profiles,
+            &mut links,
+            &mut filter,
+            &ctx,
+            Vec::new(),
+        );
         (ctx, profiles, links, drawn)
     }
 
@@ -1755,16 +1978,33 @@ mod tests {
             switches,
         };
         let mut filter = String::new();
+        let mut panel = Panel::default();
         let over = egui::pos2(100.0, 400.0);
-        let mut drawn = frame_switched(at, profiles, links, &mut filter, ctx, Vec::new());
+        let mut drawn = frame_switched(
+            at,
+            &mut panel,
+            profiles,
+            links,
+            &mut filter,
+            ctx,
+            Vec::new(),
+        );
         let mut events = vec![egui::Event::PointerMoved(over)];
         for _ in 0..notches {
             events.push(wheel(-2_000.0));
-            drawn = frame_switched(at, profiles, links, &mut filter, ctx, events);
+            drawn = frame_switched(at, &mut panel, profiles, links, &mut filter, ctx, events);
             events = vec![egui::Event::PointerMoved(over)];
         }
         for _ in 0..6 {
-            drawn = frame_switched(at, profiles, links, &mut filter, ctx, Vec::new());
+            drawn = frame_switched(
+                at,
+                &mut panel,
+                profiles,
+                links,
+                &mut filter,
+                ctx,
+                Vec::new(),
+            );
         }
         drawn
     }
