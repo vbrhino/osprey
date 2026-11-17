@@ -20,9 +20,9 @@ use crate::kv::memory::{self, KeyUsage};
 use crate::kv::protocol::{KeyCursor, KeyHeader, KvCommand, KvConfig, StreamConsumer};
 use crate::kv::readonly::check_read_only;
 use crate::kv::reply::{
-    FOLDER_BATCH, consumers_command, count_of, folder_batches, folder_read_command, folder_table,
-    groups_command, header_commands, key_header, length_command, next_page, page_command,
-    page_entries, shape, stream_consumers, string_read, timeline,
+    consumers_command, count_of, folder_batches, folder_read_command, folder_table, groups_command,
+    header_commands, key_header, length_command, next_page, page_command, page_entries, shape,
+    stream_consumers, string_read, timeline,
 };
 use crate::model::result::ResultSet;
 
@@ -1158,6 +1158,7 @@ fn connect_text(cfg: &KvConfig, waited: Duration, error: &RedisError) -> String 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kv::reply::FOLDER_BATCH;
     use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc::RecvTimeoutError;
 

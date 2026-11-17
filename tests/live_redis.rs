@@ -2593,7 +2593,13 @@ fn a_folder_of_hashes_opens_as_one_table() {
     let worker = connected(|_| {});
     let (found, complete) = scan(&worker, "shop:customer:");
     assert!(complete, "the fixture folder is scanned whole");
-    let keys: Vec<String> = found.iter().map(|item| item.name.clone()).collect();
+    // the tree hands its folder in key order and the read keeps the order it is given: the rows of
+    // the table are the rows of the tree, so a read that sorted or shuffled them would put the table
+    // out of step with the folder it came from. Reversed here, so the assertion says that and not
+    // "the scan happened to answer in order".
+    let mut keys: Vec<String> = found.iter().map(|item| item.name.clone()).collect();
+    keys.sort();
+    keys.reverse();
     assert_eq!(keys.len(), 50, "the fixture folder holds 50 customers");
 
     let events = read_folder(&worker, &keys);
@@ -2601,7 +2607,10 @@ fn a_folder_of_hashes_opens_as_one_table() {
     assert_eq!(columns_of(&events), ["key", "name", "city"]);
     assert_eq!(set_opens(&events), 1, "the folder is one table");
     let rows = page_cells(&events, 0);
-    assert_eq!(rows, keys, "one row per key, in key order");
+    assert_eq!(
+        rows, keys,
+        "one row per key, in the order the folder gave them"
+    );
     let at = rows
         .iter()
         .position(|key| key == "shop:customer:1")
@@ -2661,4 +2670,154 @@ fn a_folder_of_four_hundred_and_fifty_hashes_is_read_as_two_hundred_bounded_scan
     );
 
     unseed_hashes(&worker, prefix, FOLDER);
+}
+
+// The tree lists a folder by its keys, not by what they turned out to be: a key that is no hash, or
+// went away between the scan and the click, costs its own row and not the table of the folder. One
+// error reply that failed the pipeline left the user with no table at all.
+#[test]
+#[ignore]
+fn a_folder_table_keeps_a_key_that_is_no_hash() {
+    let keys = [
+        "osprey-test:folder-table:mixed:1".to_owned(),
+        "osprey-test:folder-table:mixed:2".to_owned(),
+        "osprey-test:folder-table:mixed:3".to_owned(),
+    ];
+    let worker = connected(|_| {});
+    clear(
+        &worker,
+        &keys.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
+    for line in [
+        format!("HSET {} name \"Klant 1\" city Antwerpen", keys[0]),
+        format!("SET {} nothing", keys[1]),
+        format!("HSET {} name \"Klant 2\" city Gent", keys[2]),
+    ] {
+        assert!(
+            matches!(
+                run(&worker, &line, true).last(),
+                Some(Event::QueryDone { .. })
+            ),
+            "{line}: {}",
+            failure(&run(&worker, &line, true))
+        );
+    }
+
+    let events = read_folder(&worker, &keys);
+
+    assert_eq!(columns_of(&events), ["key", "name", "city"]);
+    assert_eq!(
+        page_cells(&events, 0),
+        keys,
+        "the key that is no hash keeps its row"
+    );
+    assert_eq!(
+        page_cells(&events, 1),
+        ["Klant 1", "<nil>", "Klant 2"],
+        "and only its own fields stay empty"
+    );
+    assert_eq!(
+        page_cells(&events, 2),
+        ["Antwerpen", "<nil>", "Gent"],
+        "the hashes beside it are read whole"
+    );
+    assert!(
+        matches!(events.last(), Some(Event::QueryDone { .. })),
+        "the folder still answered: {}",
+        failure(&events)
+    );
+
+    clear(
+        &worker,
+        &keys.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
+}
+
+// The cancel flag is read between the pipelines of a folder table: a read the user stopped says it
+// was cancelled and stops asking the server for hashes, instead of shipping a part of the folder as
+// if it were all of it.
+#[test]
+#[ignore]
+fn a_cancelled_folder_read_reports_cancelled_and_stops_reading() {
+    const FOLDER: usize = 450;
+    let prefix = "osprey-test:folder-table:cancelled:";
+    let worker = connected(|_| {});
+    seed_hashes(&worker, prefix, FOLDER);
+    let keys: Vec<String> = (0..FOLDER).map(|n| format!("{prefix}{n}")).collect();
+    let scans = calls("hscan");
+
+    // The read clears the flag when it starts, so the flag goes up again the moment it can: the read
+    // has to see it before one of its batches, and stop there.
+    let answered = Arc::new(AtomicBool::new(false));
+    let raising = {
+        let cancel = Arc::clone(&worker.cancel);
+        let answered = Arc::clone(&answered);
+        std::thread::spawn(move || {
+            while !answered.load(Ordering::Relaxed) {
+                cancel.store(true, Ordering::Relaxed);
+                std::hint::spin_loop();
+            }
+        })
+    };
+    let events = read_folder(&worker, &keys);
+    answered.store(true, Ordering::Relaxed);
+    raising.join().unwrap();
+    let asked = calls("hscan") - scans;
+    unseed_hashes(&worker, prefix, FOLDER);
+
+    assert_eq!(failure(&events), "cancelled");
+    assert!(
+        asked < FOLDER_KEYS as u64,
+        "{asked} hashes were read after the cancel"
+    );
+}
+
+// A folder table reopens a lost connection like a run, a key read or a scan: one outside the
+// commands that reopen left the dead socket in its slot, so every later command on that connection
+// failed, and one that never reopened stayed failed for a folder the user still sees in the tree.
+#[test]
+#[ignore]
+fn a_folder_read_on_a_dropped_connection_marks_it_lost_and_the_next_one_reopens_it() {
+    let keys = [
+        "osprey-test:folder-table:dropped:1".to_owned(),
+        "osprey-test:folder-table:dropped:2".to_owned(),
+    ];
+    let mut proxy = KillableProxy::start();
+    let worker = through(&proxy);
+    for key in &keys {
+        assert!(
+            matches!(
+                run(&worker, &format!("HSET {key} name \"Klant 1\""), true).last(),
+                Some(Event::QueryDone { .. })
+            ),
+            "{key} did not go in"
+        );
+    }
+
+    proxy.kill();
+    let failed = read_folder(&worker, &keys);
+    assert!(
+        failure(&failed).ends_with(LOST),
+        "the folder read does not find the connection lost: {failed:?}"
+    );
+
+    proxy.revive();
+    let events = read_folder(&worker, &keys);
+    assert!(
+        matches!(
+            events.as_slice(),
+            [
+                Event::Connected { .. },
+                Event::ContextChanged(_),
+                ..,
+                Event::QueryDone { .. }
+            ]
+        ),
+        "the folder read after the network came back did not reopen the connection: {events:?}"
+    );
+
+    clear(
+        &worker,
+        &keys.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
 }
