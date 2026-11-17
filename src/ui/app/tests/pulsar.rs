@@ -569,3 +569,38 @@ fn the_figures_of_a_read_the_tab_replaced_do_not_reach_the_page() {
         Some("acerta/ce-calendar/audit")
     );
 }
+
+// The line in the strip of a topic page names the read that opened it: running it again asks the
+// broker for the page's figures once more, not for the same line as a query whose table the page
+// would hide.
+#[test]
+fn running_a_topic_page_again_reads_its_figures_and_nothing_else() {
+    let (mut app, workers) = app_on_pulsar_workers();
+    let (sent, events, _cancel) = open_pulsar(&mut app, &workers, 49);
+    list_topics(
+        &mut app,
+        &sent,
+        &events,
+        &[("calendar-timespend", "partitioned")],
+    );
+    open_topic(&mut app, 49, "acerta/ce-calendar/calendar-timespend");
+    let line = app.tabs.active().editor.text.clone();
+
+    app.run(line);
+    let commands: Vec<PulsarCommand> = sent.try_iter().collect();
+    let (reads, queries) = (
+        commands
+            .iter()
+            .filter(|command| matches!(command, PulsarCommand::Stats { .. }))
+            .count(),
+        commands
+            .iter()
+            .filter(|command| matches!(command, PulsarCommand::Execute { .. }))
+            .count(),
+    );
+    assert_eq!(
+        (reads, queries),
+        (1, 0),
+        "the page's line re-reads the page, once, and sends no query"
+    );
+}
