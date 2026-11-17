@@ -11,6 +11,7 @@ use crate::model::format::{CellFormat, ColumnType};
 use crate::model::result::{MATCH_TYPE, MatchLine, ResultSet, match_lines, unmarked};
 use crate::ui::icons;
 use crate::ui::text_fit::{elide_middle, text_width};
+use crate::ui::value_view::{compact_json, moment_text};
 
 /// Narrowest column the grid accepts, for a column whose sampled content is empty.
 const MIN_COLUMN_WIDTH: f32 = 32.0;
@@ -26,6 +27,9 @@ const MATCH_TINT: f32 = 0.35;
 
 /// How many rows a double-clicked column edge measures to fit its column.
 const FIT_SAMPLE_ROWS: usize = 200;
+
+/// Air between the number of a cell and the date that stands beside it.
+const SPACING: f32 = 8.0;
 
 /// What a caller that passes `None` keeps its selection in between frames.
 const SELECTION_ID: &str = "result grid selection";
@@ -144,15 +148,26 @@ pub fn column_widths(
             for row in 0..rows {
                 let cell = rs.cell(row, col);
                 chars = chars.max(cell.map_or(null_chars, |text| {
-                    formats
-                        .display(text, column_type(&types, col))
-                        .chars()
-                        .count()
+                    let ty = column_type(&types, col);
+                    // the date beside an epoch cell is drawn as a second label: the column has to
+                    // hold it too, or the suffix the user reads the cell for is elided away
+                    shown_text(text, formats, ty).chars().count()
+                        + moment_text(text).map_or(0, |moment| moment.chars().count() + 1)
                 }));
             }
             (chars as f32 * char_width).clamp(min, max)
         })
         .collect()
+}
+
+/// What a cell of a column shows: the text in the format the user picked, a JSON document on one
+/// line. Neither is rebuilt when the cell is already drawn as the server sent it.
+fn shown_text<'a>(text: &'a str, formats: CellFormat, ty: ColumnType) -> Cow<'a, str> {
+    let formatted = formats.display(text, ty);
+    match compact_json(&formatted) {
+        Some(compact) => Cow::Owned(compact),
+        None => formatted,
+    }
 }
 
 /// The server type of every column, for the display transform; empty while the formats draw what
@@ -480,14 +495,18 @@ pub fn show_grid(
                                 }
                                 Some(text) => {
                                     // the default format draws the arena's own bytes: no cell is
-                                    // rebuilt and no `Cow` stands between the arena and the label
-                                    if view.formats.is_canonical() {
-                                        draw_cell_text(ui, &font, &display_text(text));
-                                    } else {
-                                        let formatted =
-                                            view.formats.display(text, column_type(&types, col));
-                                        draw_cell_text(ui, &font, &display_text(&formatted));
-                                    }
+                                    // rebuilt and no `Cow` stands between the arena and the label;
+                                    // a cell holding a moment shows the date it stands for beside it
+                                    draw_cell_text(
+                                        ui,
+                                        &font,
+                                        &display_text(&shown_text(
+                                            text,
+                                            view.formats,
+                                            column_type(&types, col),
+                                        )),
+                                        moment_text(text).as_deref(),
+                                    );
                                 }
                                 None => {
                                     if !null_text.is_empty() {
@@ -614,12 +633,31 @@ pub fn show_grid(
 }
 
 /// Draws one cell's text: cut to the width the column has, and the whole of it on hover.
-fn draw_cell_text(ui: &mut egui::Ui, font: &egui::FontId, shown: &str) {
-    let fitted = elide_middle(shown, ui.available_width(), |text| {
-        text_width(ui, font, text)
-    });
-    ui.add(egui::Label::new(fitted.as_ref()).truncate())
-        .on_hover_text(shown);
+fn draw_cell_text(ui: &mut egui::Ui, font: &egui::FontId, shown: &str, moment: Option<&str>) {
+    // the date keeps the room it needs and the number gives way: the date is what the user reads
+    // the cell for, and a number cut in half is still the number it was
+    let room = ui.available_width() - moment.map_or(0.0, |at| text_width(ui, font, at) + SPACING);
+    let fitted = elide_middle(shown, room, |text| text_width(ui, font, text));
+    let visuals = ui.visuals();
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        fitted.as_ref(),
+        0.0,
+        egui::TextFormat::simple(font.clone(), visuals.text_color()),
+    );
+    if let Some(moment) = moment {
+        job.append(
+            moment,
+            SPACING,
+            egui::TextFormat::simple(font.clone(), visuals.weak_text_color()),
+        );
+    }
+    let hovered = match moment {
+        Some(moment) => format!("{shown} {moment}"),
+        None => shown.to_owned(),
+    };
+    ui.add(egui::Label::new(job).truncate())
+        .on_hover_text(hovered);
 }
 
 /// What a cell shows: its first line, cut to [`DISPLAY_CHARS`] characters, with `…` where it was cut.
@@ -1344,6 +1382,68 @@ mod tests {
         assert!(drawn.texts().contains(&"short…"));
         assert_eq!(drawn.copied, long);
         assert!(row_tsv(&rs, 0, CellFormat::default()).starts_with(&"é".repeat(300)));
+    }
+
+    // a JSON value the server sent over several lines is one cell of one row: drawn from its first
+    // line it shows a lone brace, and the row the user clicked says nothing about what is in it.
+    #[test]
+    fn a_json_cell_draws_its_document_on_one_line() {
+        let ctx = egui::Context::default();
+        let stored = "{\n  \"city\": \"Antwerpen\",\n  \"id\": 7\n}";
+        let rs = table(&["payload"], &[Some(stored)]);
+        let drawn = frame(&ctx, &rs, &mut [300.0], None, &[]);
+        assert!(
+            drawn
+                .texts()
+                .iter()
+                .any(|text| *text == r#"{"city":"Antwerpen","id":7}"#),
+            "{:?}",
+            drawn.texts()
+        );
+    }
+
+    // a cell holding a moment in milliseconds reads as the moment it stands for, and only such a
+    // cell does: a count or an identifier gets no date it never was.
+    #[test]
+    fn an_epoch_cell_carries_its_date_beside_the_number() {
+        use chrono::{Local, TimeZone};
+
+        let ctx = egui::Context::default();
+        let rs = table(&["since"], &[Some("1763290000000"), Some("7")]);
+        let drawn = frame(&ctx, &rs, &mut [300.0], None, &[]);
+        let at = Local
+            .timestamp_millis_opt(1_763_290_000_000)
+            .single()
+            .expect("a moment in range")
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        assert!(
+            drawn.texts().iter().any(|text| text.ends_with(at.as_str())),
+            "the date beside the number: {:?}",
+            drawn.texts()
+        );
+        assert_eq!(
+            drawn
+                .texts()
+                .iter()
+                .filter(|text| text.contains(':'))
+                .count(),
+            1,
+            "only the epoch row carries a date: {:?}",
+            drawn.texts()
+        );
+    }
+
+    // the column is sampled for what its rows show, which is the number and the date beside it: a
+    // width measured on the number alone elides the date the user reads the cell for.
+    #[test]
+    fn an_epoch_column_is_sampled_wide_enough_for_its_dates() {
+        let rs = table(&["since"], &[Some("1763290000000")]);
+        assert_eq!(
+            column_widths(&rs, 10, 1.0, 0.0, 1_000.0, CellFormat::default()),
+            vec![13.0 + 20.0],
+            "thirteen digits, a date of nineteen characters and the air between them"
+        );
     }
 
     // a column scrolled out of the view is not laid out: drawing all 200 columns of a wide set is

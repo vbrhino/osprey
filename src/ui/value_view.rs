@@ -238,6 +238,15 @@ fn cut(source: &[u8], max: usize) -> &[u8] {
     &source[..end]
 }
 
+/// The one-line form of the JSON document in `text`: None when `text` holds no document, or is
+/// already one line, which is how the grid draws a cell without rebuilding it.
+pub fn compact_json(text: &str) -> Option<String> {
+    if !text.contains('\n') {
+        return None;
+    }
+    serde_json::to_string(&document(text)?).ok()
+}
+
 /// The JSON document `text` holds: an object or an array, and nothing else — a number, a quoted
 /// string or a stray bracket is text the user has to read as it came.
 fn document(text: &str) -> Option<serde_json::Value> {
@@ -542,7 +551,8 @@ mod tests {
         let drawn = shown_in(&value, 30_000.0);
         assert!(
             drawn.iter().any(|text| text == "… 1500 more items"),
-            "the count of what is left out, {} rows drawn", drawn.len()
+            "the count of what is left out, {} rows drawn",
+            drawn.len()
         );
         assert!(drawn.iter().any(|text| text == "999:"), "row 999 is drawn");
         assert!(
