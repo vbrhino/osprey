@@ -45,3 +45,4 @@ As a user browsing an index, I want the selected hit shown as a whole document b
 - 2026-11-16 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-16 `3-review-plan` — accept.
 - 2026-11-17 13:24 kanban-flow: implement on local
+- 2026-11-17 13:48 kanban-flow: facets accept after 1 round(s) on local; merged; functional review: overseer
