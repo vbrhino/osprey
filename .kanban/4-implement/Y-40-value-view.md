@@ -3,6 +3,7 @@ id: Y-40
 title: One value view: JSON tree, dates from epoch, hex, text
 type: build
 complexity: hard
+tier: sonnet
 depends_on: [Y-39]
 reviews:
   architecture: pending
@@ -50,3 +51,4 @@ As a user reading a stored value (a Redis field, an ES field, a Pulsar payload),
 - 2026-11-16 `3-review-plan` — accept.
 - 2026-11-17 01:51 kanban-flow: implement on local
 - 2026-11-17 03:53 kanban-flow: STOPPED for the overseer: rework round 3 ended without a report
+- 2026-11-17 overseer: STOPPED after round 3 (the local worker stalled on a permission prompt while the local arbiter answered http 400; round-2 findings unfixed, incl. per-frame JSON/date parsing of visible cells). Owner: rework on Sonnet (`tier: sonnet`). Brief got a round-4 section listing the findings.
