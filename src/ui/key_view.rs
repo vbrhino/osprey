@@ -17,6 +17,8 @@ const VALUE: &str = "value";
 const MEMBER: &str = "member";
 /// The column of a member's score.
 const SCORE: &str = "score";
+/// The column of an element's place in a list.
+const INDEX: &str = "index";
 
 /// Width of the column holding a member's place in the ranking.
 const RANK_WIDTH: f32 = 44.0;
@@ -52,6 +54,15 @@ pub fn body(kind: &str, set: &ResultSet) -> Body {
         "zset" if column(set, SCORE).is_some() => Body::Ranking,
         _ => Body::Grid,
     }
+}
+
+/// The column of the read whose text is a place in the collection rather than the thing that sits
+/// there: a list counts its elements from 0, and that number is drawn weak, as the row numbers
+/// beside the grid are.
+pub fn weak_column(set: &ResultSet) -> Option<usize> {
+    set.columns()
+        .iter()
+        .position(|column| column.name.eq_ignore_ascii_case(INDEX))
 }
 
 /// The box that narrows the members of a set where they are: says the glob the members were
@@ -267,6 +278,18 @@ mod tests {
         set
     }
 
+    /// A set of `columns` and no rows: only the names a read came with matter here.
+    fn read<const N: usize>(columns: [(&str, &str); N]) -> ResultSet {
+        ResultSet::new(
+            columns
+                .map(|(name, type_name)| ColumnMeta {
+                    name: name.to_owned(),
+                    type_name: type_name.to_owned(),
+                })
+                .to_vec(),
+        )
+    }
+
     /// The text a frame of the ranking of `set` painted.
     fn painted(set: &ResultSet, order: Option<&[u32]>) -> Vec<String> {
         text_of(&shapes(set, order))
@@ -329,6 +352,22 @@ mod tests {
             body("string", &ranking(&[("m", "1")])),
             Body::Grid,
             "a string read without a value column has no value to fill the body"
+        );
+    }
+
+    // The index of a list names the place an element has, not the element that sits there: it is the
+    // one column of a read drawn weak. The field of a hash and the member of a zset are values, so
+    // nothing in their read is.
+    #[test]
+    fn a_list_read_names_the_column_that_is_a_place_not_a_value() {
+        assert_eq!(
+            weak_column(&read([("index", "int"), ("value", "")])),
+            Some(0)
+        );
+        assert_eq!(weak_column(&read([("field", ""), ("value", "")])), None);
+        assert_eq!(
+            weak_column(&read([("member", ""), ("score", "float")])),
+            None
         );
     }
 

@@ -1336,6 +1336,9 @@ impl App {
                     &[]
                 },
                 formats: self.preferences.cell_format(),
+                // the place an element has in a list is not the element it counts: only a key read
+                // names such a column, and it reads as the row numbers beside the grid do.
+                weak: tab.key_tab().and_then(|_| key_view::weak_column(set)),
             },
             &mut self.forms[index],
         );

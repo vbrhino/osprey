@@ -104,6 +104,9 @@ pub struct GridView<'a> {
     pub changed: &'a [(usize, usize)],
     /// How a number, a date and a NULL are drawn, and what the plain copy hands over.
     pub formats: CellFormat,
+    /// The column whose text is a place in a collection rather than a value: drawn weak, like the
+    /// row numbers beside the grid.
+    pub weak: Option<usize>,
 }
 
 /// What a click in the grid asks the caller to do.
@@ -622,7 +625,13 @@ pub fn show_grid(
                                         view.formats,
                                         column_type(&types, col),
                                     );
-                                    draw_cell_text(ui, &font, &display_text(&shown), moment);
+                                    draw_cell_text(
+                                        ui,
+                                        &font,
+                                        &display_text(&shown),
+                                        moment,
+                                        view.weak == Some(col),
+                                    );
                                 }
                                 None => {
                                     if !null_text.is_empty() {
@@ -749,7 +758,13 @@ pub fn show_grid(
 }
 
 /// Draws one cell's text: cut to the width the column has, and the whole of it on hover.
-fn draw_cell_text(ui: &mut egui::Ui, font: &egui::FontId, shown: &str, moment: Option<&str>) {
+fn draw_cell_text(
+    ui: &mut egui::Ui,
+    font: &egui::FontId,
+    shown: &str,
+    moment: Option<&str>,
+    weak: bool,
+) {
     // the date keeps the room it needs and the number gives way: the date is what the user reads
     // the cell for, and a number cut in half is still the number it was
     let room = ui.available_width() - moment.map_or(0.0, |at| text_width(ui, font, at) + SPACING);
@@ -759,7 +774,14 @@ fn draw_cell_text(ui: &mut egui::Ui, font: &egui::FontId, shown: &str, moment: O
     job.append(
         fitted.as_ref(),
         0.0,
-        egui::TextFormat::simple(font.clone(), visuals.text_color()),
+        egui::TextFormat::simple(
+            font.clone(),
+            if weak {
+                visuals.weak_text_color()
+            } else {
+                visuals.text_color()
+            },
+        ),
     );
     if let Some(moment) = moment {
         job.append(
