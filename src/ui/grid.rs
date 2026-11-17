@@ -4,11 +4,12 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 
 use egui::RichText;
+use serde_json::Value;
 
 use crate::model::copy_as::CopyAs;
 use crate::model::export::copy_tsv;
 use crate::model::format::{CellFormat, ColumnType};
-use crate::model::result::{MATCH_TYPE, MatchLine, ResultSet, match_lines, unmarked};
+use crate::model::result::{ColumnMeta, MATCH_TYPE, MatchLine, ResultSet, match_lines, unmarked};
 use crate::ui::icons;
 use crate::ui::text_fit::{elide_middle, text_width};
 use crate::ui::value_view::{compact_json, moment_text};
@@ -155,7 +156,7 @@ pub fn column_widths(
 ) -> Vec<f32> {
     let rows = rs.row_count().min(sample_rows);
     let null_chars = formats.null.text().chars().count();
-    let types = column_types(rs);
+    let types = column_types(rs, formats);
     rs.columns()
         .iter()
         .enumerate()
@@ -219,9 +220,9 @@ fn document_summary(text: &str, column: &str) -> Option<String> {
     if !opens_document(text) {
         return None;
     }
-    match serde_json::from_str::<serde_json::Value>(text).ok()? {
-        serde_json::Value::Array(items) => Some(array_summary(&items, column)),
-        serde_json::Value::Object(fields) => Some(format!(
+    match serde_json::from_str::<Value>(text).ok()? {
+        Value::Array(items) => Some(array_summary(&items, column)),
+        Value::Object(fields) => Some(format!(
             "{{{} {}}}",
             fields.len(),
             if fields.len() == 1 { "field" } else { "fields" }
@@ -233,15 +234,13 @@ fn document_summary(text: &str, column: &str) -> Option<String> {
 /// What an array of a document field shows: `N <field>` when every item is an object, named by the
 /// last part of the column and singular for one item; the items joined with `, `, cut short, for
 /// anything else.
-fn array_summary(items: &[serde_json::Value], column: &str) -> String {
-    if items.iter().all(serde_json::Value::is_object) {
+fn array_summary(items: &[Value], column: &str) -> String {
+    if items.iter().all(Value::is_object) {
         let field = column.rsplit('.').next().unwrap_or(column);
         let name = if items.len() == 1 {
-            field.strip_suffix('s').unwrap_or(field).to_owned()
-        } else if field.ends_with('s') {
-            field.to_owned()
+            singular(field)
         } else {
-            format!("{field}s")
+            plural(field)
         };
         return format!("{} {name}", items.len());
     }
@@ -251,7 +250,7 @@ fn array_summary(items: &[serde_json::Value], column: &str) -> String {
             joined.push_str(", ");
         }
         match item {
-            serde_json::Value::String(text) => joined.push_str(text),
+            Value::String(text) => joined.push_str(text),
             other => joined.push_str(&other.to_string()),
         }
         if joined.chars().count() >= SUMMARY_CHARS {
@@ -259,6 +258,41 @@ fn array_summary(items: &[serde_json::Value], column: &str) -> String {
         }
     }
     cut_at(&joined, SUMMARY_CHARS)
+}
+
+/// The field name read as one thing: `lines` → `line`, `cities` → `city`, `statuses` → `status`. A
+/// name that is no regular plural (`status`, `data`, `menu`) keeps its own spelling: guessing at an
+/// irregular singular cuts real words in half, and the count in front of it already says one.
+fn singular(field: &str) -> String {
+    if let Some(stem) = field.strip_suffix("ies") {
+        return format!("{stem}y");
+    }
+    if let Some(stem) = field.strip_suffix("es")
+        && (stem.ends_with(['s', 'x', 'z']) || stem.ends_with("ch") || stem.ends_with("sh"))
+    {
+        return stem.to_owned();
+    }
+    match field.strip_suffix('s') {
+        Some(stem) if !stem.is_empty() && !stem.ends_with(['s', 'u']) => stem.to_owned(),
+        _ => field.to_owned(),
+    }
+}
+
+/// The field name read as more than one thing: `line` → `lines`, `box` → `boxes`, `city` → `cities`;
+/// a field already spelled as a plural (`lines`) is spelled as it came.
+fn plural(field: &str) -> String {
+    if singular(field) != field {
+        return field.to_owned();
+    }
+    if field.ends_with(['s', 'x', 'z']) || field.ends_with("ch") || field.ends_with("sh") {
+        return format!("{field}es");
+    }
+    match field.strip_suffix('y') {
+        Some(stem) if !stem.is_empty() && !stem.ends_with(['a', 'e', 'i', 'o', 'u']) => {
+            format!("{stem}ies")
+        }
+        _ => format!("{field}s"),
+    }
 }
 
 /// `text` cut to `chars` characters, with `…` where it was cut.
@@ -280,8 +314,9 @@ fn instant_text(text: &str, ty: ColumnType) -> Option<String> {
 }
 
 /// Whether `text` opens with an instant as Elasticsearch writes one in a `date` column: an ISO day, a
-/// `T`, a time of day. The cheap look before [`instant_text`] cuts one; a `date` field holds whatever
-/// the source sent, which is why the whole shape is checked before a byte of it is cut.
+/// `T`, a time of day, and after the minute only a terminator — nothing, a zone, or seconds that a
+/// fraction or zone may follow. The cheap look before [`instant_text`] cuts one; a `date` field holds
+/// whatever the source sent, which is why the whole shape is checked before a byte of it is cut.
 fn instant_like(text: &str, ty: ColumnType) -> bool {
     let bytes = text.as_bytes();
     ty == ColumnType::Date
@@ -295,6 +330,18 @@ fn instant_like(text: &str, ty: ColumnType) -> bool {
         && digits(&bytes[8..10])
         && digits(&bytes[11..13])
         && digits(&bytes[14..16])
+        && match &bytes[16..] {
+            [] | [b'Z' | b'+' | b'-', ..] => true,
+            [b':', tens, ones, rest @ ..] => {
+                digits(&[*tens, *ones])
+                    && match rest {
+                        [] | [b'Z' | b'+' | b'-', ..] => true,
+                        [b'.', tenth, ..] => tenth.is_ascii_digit(),
+                        _ => false,
+                    }
+            }
+            _ => false,
+        }
 }
 
 /// Whether every byte is an ASCII digit.
@@ -451,12 +498,23 @@ fn build(
     }
 }
 
-/// The server type of every column, for the display transform; once per frame, never per cell.
-fn column_types(rs: &ResultSet) -> Vec<ColumnType> {
+/// The server type of every column, for the display transform; empty when nothing in the frame reads
+/// a type: the formats draw what the server sent and no column can hold an instant.
+fn column_types(rs: &ResultSet, formats: CellFormat) -> Vec<ColumnType> {
+    if formats.is_canonical() && !rs.columns().iter().any(holds_instant) {
+        return Vec::new();
+    }
     rs.columns()
         .iter()
         .map(|column| ColumnType::parse(&column.type_name))
         .collect()
+}
+
+/// Whether a column's server type can hold an instant: the one type the display transform reads even
+/// while the formats draw what the server sent. Four ASCII bytes are the cheapest look that tells.
+fn holds_instant(column: &ColumnMeta) -> bool {
+    let name = column.type_name.as_bytes();
+    name.len() >= 4 && name[..4].eq_ignore_ascii_case(b"date")
 }
 
 /// The type of column `col` as far as the display transform cares: `Other` when nothing is transformed.
@@ -554,7 +612,7 @@ pub fn show_grid(
     let rows = display_rows(rs, view.order);
     let cols = rs.columns().len();
     // the server type behind each column, once a frame, for the cells the display transform touches
-    let types = column_types(rs);
+    let types = column_types(rs, view.formats);
     let null_text = view.formats.null.text();
     let match_col = rs
         .columns()
@@ -3206,7 +3264,7 @@ mod tests {
         rs
     }
 
-    /// A grid of an index tab: document cells are summarised and the hit's id column is drawn weak.
+    /// A grid of an index tab: document cells are summarised and the column `id` names is drawn weak.
     fn documents(id: usize) -> GridView<'static> {
         GridView {
             documents: true,
@@ -3215,9 +3273,58 @@ mod tests {
         }
     }
 
-    // a nested array of objects shows as a count of the field it is, singular for one, and the hit's
-    // id reads weak as the row numbers do: a grid of 20 000 orders that shows every `lines` array in
-    // full is unreadable, and a summary written into the set would export documents nobody stored.
+    /// A grid of an index tab with no weak column: every column holds a document field.
+    fn doc_grid() -> GridView<'static> {
+        GridView {
+            documents: true,
+            ..GridView::default()
+        }
+    }
+
+    /// What the grid draws for one cell of `cell` in a column named `name` of server type `type_name`.
+    fn drawn_cell(name: &str, type_name: &str, cell: &str) -> Drawn {
+        let rs = hit(&[(name, type_name)], &[cell]);
+        let ctx = egui::Context::default();
+        let mut widths = vec![400.0];
+        frame_of(&ctx, &rs, &mut widths, None, &doc_grid(), &[])
+    }
+
+    /// The texts on screen once the pointer has rested on the cell showing `shown`.
+    fn hovered(
+        ctx: &egui::Context,
+        rs: &ResultSet,
+        widths: &mut [f32],
+        view: &GridView<'_>,
+        shown: &str,
+    ) -> Vec<String> {
+        let at = frame_of(ctx, rs, widths, None, view, &[]).center(shown);
+        ctx.global_style_mut(|style| style.interaction.tooltip_delay = 0.0);
+        let mut texts = Vec::new();
+        for step in 1..9 {
+            let out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_max(
+                        egui::Pos2::ZERO,
+                        egui::pos2(1_200.0, 800.0),
+                    )),
+                    time: Some(f64::from(step) * 0.5),
+                    focused: true,
+                    events: vec![egui::Event::PointerMoved(at)],
+                    ..Default::default()
+                },
+                |ui| {
+                    show_grid(ui, rs, widths, None, view, &mut Forms::default());
+                },
+            );
+            texts = text_of_shapes(&out.shapes);
+            out.drop_without_applying_deltas();
+        }
+        texts
+    }
+
+    // a nested array of objects shows as a count of the field it is, and the hit's id reads weak as the
+    // row numbers do: a grid of 20 000 orders that shows every `lines` array in full is unreadable,
+    // and a summary written into the set would export documents nobody stored.
     #[test]
     fn a_nested_array_shows_its_count_and_copies_its_json() {
         let raw = r#"[{"sku":"A-1","qty":2},{"sku":"B-2","qty":1}]"#;
@@ -3247,57 +3354,132 @@ mod tests {
             format!("{raw}\to-1"),
             "the copy stays canonical"
         );
-
-        let one = hit(
-            &[("lines", "keyword"), ("_id", "keyword")],
-            &[r#"[{"sku":"A-1","qty":2}]"#, "o-2"],
-        );
-        let mut widths = vec![200.0; 2];
-        let drawn = frame_of(&ctx, &one, &mut widths, None, &documents(1), &[]);
-        assert!(drawn.texts().contains(&"1 line"), "{:?}", drawn.texts());
-    }
-
-    // an array of scalars shows its values and an object its number of fields, cut short: a cell of a
-    // hundred tags would otherwise push every other column out of the window.
-    #[test]
-    fn an_array_of_scalars_and_an_object_show_what_they_hold() {
-        let tags: Vec<String> = (0..30).map(|tag| format!("\"tag{tag:02}\"",)).collect();
-        let rs = hit(
-            &[("tags", "keyword"), ("settings", "keyword")],
-            &[&format!("[{}]", tags.join(",")), r#"{"a":1,"b":2,"c":3}"#],
-        );
-        let ctx = egui::Context::default();
-        let mut widths = vec![200.0; 2];
-        let drawn = frame_of(&ctx, &rs, &mut widths, None, &documents(1), &[]);
-        let texts = drawn.texts();
+        let mut json = Vec::new();
+        export(&rs, (0..1).into(), None, Format::Json, "", &mut json).expect("an export");
+        let json = String::from_utf8(json).expect("utf-8");
         assert!(
-            texts.iter().any(|t| t.starts_with("tag00, tag01")),
-            "{texts:?}"
+            json.contains("A-1"),
+            "the export carries the document: {json}"
         );
-        let shown = texts
-            .iter()
-            .find(|text| text.starts_with("tag00"))
-            .expect("the tags are drawn");
-        assert_eq!(shown.chars().count(), SUMMARY_CHARS + 1, "{shown}");
-        assert!(shown.ends_with('…'), "{shown}");
-        assert!(texts.contains(&"{3 fields}"), "{texts:?}");
+        assert!(!json.contains("2 lines"), "never the summary: {json}");
+        let hovered = hovered(&ctx, &rs, &mut widths, &documents(1), "2 lines");
+        assert!(
+            hovered.iter().any(|text| text == raw),
+            "a hover shows what the cell holds: {hovered:?}"
+        );
     }
 
-    // an Elasticsearch `date` cell holds an ISO instant with seconds and a zone: the grid shows the
-    // minute the user reads, and a `date` field holding a plain day or free text is drawn as it came.
+    // the summary of a document cell names the field it is and counts what it holds: a dotted column
+    // names its last part, a field that is no regular plural keeps its own spelling, an array that
+    // holds more than objects shows those values, and a cell that only starts like JSON keeps its text.
+    #[test]
+    fn a_document_summary_names_its_field_and_counts_what_it_holds() {
+        for (column, cell, shown) in [
+            ("lines", r#"[{"a":1}]"#, "1 line"),
+            ("lines", r#"[{"a":1},{"a":2}]"#, "2 lines"),
+            ("order.lines", r#"[{"a":1}]"#, "1 line"),
+            ("item", r#"[{"a":1}]"#, "1 item"),
+            ("item", r#"[{"a":1},{"a":2}]"#, "2 items"),
+            ("status", r#"[{"a":1}]"#, "1 status"),
+            ("status", r#"[{"a":1},{"a":2}]"#, "2 statuses"),
+            ("address", r#"[{"a":1}]"#, "1 address"),
+            ("city", r#"[{"a":1},{"a":2}]"#, "2 cities"),
+            ("cities", r#"[{"a":1}]"#, "1 city"),
+            ("box", r#"[{"a":1},{"a":2}]"#, "2 boxes"),
+            ("tags", r#"["a",{"b":1}]"#, r#"a, {"b":1}"#),
+            ("rows", "[[1,2],[3]]", "[1,2], [3]"),
+            ("settings", r#"{"a":1}"#, "{1 field}"),
+            ("settings", "{}", "{0 fields}"),
+            ("broken", "[abc", "[abc"),
+            ("note", "plain", "plain"),
+        ] {
+            let drawn = drawn_cell(column, "keyword", cell);
+            assert!(
+                drawn.texts().contains(&shown),
+                "{column} {cell}: {:?}",
+                drawn.texts()
+            );
+        }
+    }
+
+    // an array of scalars shows its values, whole while they fit and cut with an ellipsis past
+    // SUMMARY_CHARS: a hundred tags would push every other column out of the window, and a cut that
+    // ignores character boundaries turns the cell into replacement characters.
+    #[test]
+    fn an_array_of_scalars_shows_its_values_cut_at_sixty() {
+        for (cell, shown) in [
+            (r#"["a","b","c"]"#, "a, b, c"),
+            (r#"[1,true,null,"x"]"#, "1, true, null, x"),
+        ] {
+            let drawn = drawn_cell("tags", "keyword", cell);
+            assert!(
+                drawn.texts().contains(&shown),
+                "{cell}: {:?}",
+                drawn.texts()
+            );
+        }
+        for (items, letter) in [(20, "x"), (21, "x"), (21, "é")] {
+            let cell = scalar_cell(items, letter);
+            let drawn = drawn_cell("tags", "keyword", &cell);
+            let shown = drawn
+                .texts()
+                .into_iter()
+                .find(|text| !text.is_empty() && text.chars().count() > 10)
+                .expect("the tags are drawn");
+            let whole = 3 * items - 2;
+            assert_eq!(
+                shown.chars().count(),
+                whole.min(SUMMARY_CHARS) + usize::from(whole > SUMMARY_CHARS),
+                "{items} tags of {letter}: {shown}"
+            );
+            assert_eq!(shown.ends_with('…'), whole > SUMMARY_CHARS, "{shown}");
+        }
+    }
+
+    /// A JSON array of `items` copies of `letter`, as one cell.
+    fn scalar_cell(items: usize, letter: &str) -> String {
+        let list: Vec<String> = (0..items).map(|_| format!("\"{letter}\"")).collect();
+        format!("[{}]", list.join(","))
+    }
+
+    // an Elasticsearch `date` cell holds an ISO instant with seconds, a fraction and a zone: the grid
+    // shows the minute the user reads, and a `date` field holding a plain day, free text or a date not
+    // spelled as an instant is drawn as it came — as does an instant in a column that is no date,
+    // where nothing says what the text means.
     #[test]
     fn a_date_column_shows_an_instant_without_its_seconds_or_zone() {
-        let rs = hit(
-            &[("created", "date")],
-            &["2026-01-15T08:30:00Z", "2026-02-03", "gisteren"],
-        );
+        for (type_name, cell, shown) in [
+            ("date", "2026-01-15T08:30:00Z", "2026-01-15 08:30"),
+            ("date", "2026-01-15T08:30:45.123456Z", "2026-01-15 08:30"),
+            ("date", "2026-01-15T08:30:00+01:00", "2026-01-15 08:30"),
+            ("date_nanos", "2026-01-15T08:30:00Z", "2026-01-15 08:30"),
+            ("date", "2026-02-03", "2026-02-03"),
+            ("date", "gisteren", "gisteren"),
+            ("date", "2026-1-15T08:30:00Z", "2026-1-15T08:30:00Z"),
+            ("date", "2026-01-15T08:300Z", "2026-01-15T08:300Z"),
+            ("keyword", "2026-01-15T08:30:00Z", "2026-01-15T08:30:00Z"),
+        ] {
+            let drawn = drawn_cell("created", type_name, cell);
+            assert!(
+                drawn.texts().contains(&shown),
+                "{type_name} {cell}: {:?}",
+                drawn.texts()
+            );
+        }
+        let rs = hit(&[("created", "date")], &["2026-01-15T08:30:00Z"]);
         let ctx = egui::Context::default();
         let mut widths = vec![200.0];
-        let drawn = frame_of(&ctx, &rs, &mut widths, None, &GridView::default(), &[]);
-        let texts = drawn.texts();
-        assert!(texts.contains(&"2026-01-15 08:30"), "{texts:?}");
-        assert!(texts.contains(&"2026-02-03"), "{texts:?}");
-        assert!(texts.contains(&"gisteren"), "{texts:?}");
+        let hovered = hovered(
+            &ctx,
+            &rs,
+            &mut widths,
+            &GridView::default(),
+            "2026-01-15 08:30",
+        );
+        assert!(
+            hovered.iter().any(|text| text == "2026-01-15T08:30:00Z"),
+            "a hover shows the whole instant: {hovered:?}"
+        );
         assert_eq!(rs.cell(0, 0), Some("2026-01-15T08:30:00Z"));
     }
 
