@@ -143,16 +143,18 @@ fn show_schema(ui: &mut Ui, schema: &Schema) {
             ui.colored_label(ui.visuals().error_fg_color, why);
         }
         Schema::Held(held) => {
-            egui::Grid::new("topic schema").striped(true).show(ui, |ui| {
-                for (name, value) in [
-                    ("type", held.kind.label()),
-                    ("version", held.version.to_string()),
-                ] {
-                    ui.weak(name);
-                    ui.label(value);
-                    ui.end_row();
-                }
-            });
+            egui::Grid::new("topic schema")
+                .striped(true)
+                .show(ui, |ui| {
+                    for (name, value) in [
+                        ("type", held.kind.label()),
+                        ("version", held.version.to_string()),
+                    ] {
+                        ui.weak(name);
+                        ui.label(value);
+                        ui.end_row();
+                    }
+                });
             ui.separator();
             show_definition(ui, &held.definition);
         }
@@ -593,7 +595,10 @@ fn pill(ui: &mut Ui, text: &str, color: Color32) {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use crate::pulsar::messages::{DEFAULT_MESSAGES, Filter};
+    use crate::pulsar::schema::{TopicSchema, answer};
 
     use super::*;
 
@@ -755,6 +760,28 @@ mod tests {
                 ),
             ],
         }
+    }
+
+    /// The definition of a record of a long, a string and a nullable string, as a broker answers it.
+    const AGREEMENT: &str = r#"{"type":"record","name":"Agreement","fields":[{"name":"id","type":"long"},{"name":"kind","type":"string"},{"name":"note","type":["null","string"]}]}"#;
+
+    /// The topic's Avro schema, out of the answer a broker gives for it.
+    fn avro_schema() -> TopicSchema {
+        answer(
+            "public/default/orders",
+            &json!({"version": 3, "type": "AVRO", "data": AGREEMENT}),
+        )
+        .expect("an answer with a kind")
+    }
+
+    /// That record as Avro binary: `42` as a zigzag long, `agreement` as a length and its bytes, and
+    /// the null branch of the `["null","string"]` union — written out here, so the reader the app
+    /// makes of the schema is not what the test trusts.
+    fn record() -> Vec<u8> {
+        let mut bytes = vec![0x54, 0x12];
+        bytes.extend_from_slice(b"agreement");
+        bytes.push(0x00);
+        bytes
     }
 
     /// A subscription of `name` waiting on `backlog` messages for `consumers` consumers.
@@ -1026,6 +1053,103 @@ mod tests {
             drawn.has("hex · 5 B"),
             "the pane names the shape of the payload: {:?}",
             drawn.texts()
+        );
+    }
+
+    // The pane reads a payload with the topic's schema: an Avro payload shows as the fields the
+    // schema says it holds, and one the schema does not fit shows the bytes the broker holds with the
+    // reason weak above them — a pane that only ever shows bytes shows a record nobody can read, and
+    // one that drops the payload on a read failure shows nothing at all.
+    #[test]
+    fn the_page_reads_a_payload_with_the_topics_schema() {
+        let ctx = egui::Context::default();
+        let mut good = held("247:4", 1_700_000_001_000, "x");
+        good.payload = record();
+        good.size = good.payload.len() as u64;
+        let mut tab = TopicTab {
+            schema: Schema::Held(avro_schema()),
+            ..messages_page(vec![good])
+        };
+        let drawn = frame(&ctx, &mut tab, false, Vec::new());
+        for wanted in ["id:", "42", "kind:", "\"agreement\"", "note:", "null"] {
+            assert!(
+                drawn.has(wanted),
+                "{wanted} is not in the payload the schema read: {:?}",
+                drawn.texts()
+            );
+        }
+
+        let mut cut = held("247:5", 1_700_000_002_000, "x");
+        cut.payload = record()[..4].to_vec();
+        cut.size = cut.payload.len() as u64;
+        let mut tab = TopicTab {
+            schema: Schema::Held(avro_schema()),
+            ..messages_page(vec![cut])
+        };
+        let drawn = frame(&ctx, &mut tab, false, Vec::new());
+        assert!(
+            drawn.texts().iter().any(|text| text.ends_with("· 4 B")),
+            "the bytes the broker holds stay on screen: {:?}",
+            drawn.texts()
+        );
+        assert!(
+            drawn
+                .texts()
+                .iter()
+                .any(|text| text.contains("not what the topic's schema says")),
+            "and the reason for them stands above them: {:?}",
+            drawn.texts()
+        );
+    }
+
+    // The Schema tab says what the broker said of the topic's schema — its kind, its version and its
+    // definition on lines — and when it said nothing, or refused, which of those it is: a tab that
+    // reads "no schema" while the read is still on its way tells the user something that is not true.
+    #[test]
+    fn the_schema_tab_shows_the_definition_or_why_there_is_none() {
+        let held = TopicTab {
+            page: TopicPage::Schema,
+            schema: Schema::Held(avro_schema()),
+            ..page(Vec::new())
+        };
+        let drawn = painted(&held);
+        for wanted in ["type", "AVRO", "version", "3"] {
+            assert!(
+                drawn.iter().any(|text| text == wanted),
+                "{wanted} is not on the Schema tab: {drawn:?}"
+            );
+        }
+        assert!(
+            drawn.iter().any(|text| text.contains("\"name\": \"kind\"")),
+            "the definition is drawn on lines: {drawn:?}"
+        );
+
+        for (state, wanted) in [
+            (Schema::Waiting, READING_SCHEMA),
+            (Schema::Absent, NO_SCHEMA),
+        ] {
+            let tab = TopicTab {
+                page: TopicPage::Schema,
+                schema: state,
+                ..page(Vec::new())
+            };
+            let drawn = painted(&tab);
+            assert!(
+                drawn.iter().any(|text| text == wanted),
+                "{wanted} is not what the Schema tab says: {drawn:?}"
+            );
+        }
+
+        let failed = TopicTab {
+            page: TopicPage::Schema,
+            schema: Schema::Failed("401: the broker refused this service account".to_owned()),
+            ..page(Vec::new())
+        };
+        assert!(
+            painted(&failed)
+                .iter()
+                .any(|text| text == "401: the broker refused this service account"),
+            "a read that failed says why"
         );
     }
 

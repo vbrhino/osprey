@@ -445,7 +445,12 @@ impl App {
         if self.blocked(profile_id) {
             return;
         }
-        let Some(topic) = self.tabs.active().topic_tab().map(|topic| topic.topic.clone()) else {
+        let Some(topic) = self
+            .tabs
+            .active()
+            .topic_tab()
+            .map(|topic| topic.topic.clone())
+        else {
             return;
         };
         // what this connection already knows of the topic needs no second call of the broker

@@ -201,13 +201,11 @@ impl TestTopic {
             kind,
             serde_json::to_string(definition).expect("a definition that is text")
         );
-        let mut builder = ureq::http::Request::builder()
-            .method("POST")
-            .uri(format!(
-                "{}/admin/v2/schemas/{}/schema",
-                self.config.base_url,
-                self.topic()
-            ));
+        let mut builder = ureq::http::Request::builder().method("POST").uri(format!(
+            "{}/admin/v2/schemas/{}/schema",
+            self.config.base_url,
+            self.topic()
+        ));
         if self.config.service_account() {
             let token = osprey::pulsar::token::mint(&self.agent, &self.config)
                 .expect("a token to call with");
@@ -229,7 +227,11 @@ impl TestTopic {
             .limit(4096)
             .read_to_string()
             .unwrap_or_default();
-        assert_eq!(status, 200, "giving {} a {kind} schema: {answer}", self.path);
+        assert_eq!(
+            status, 200,
+            "giving {} a {kind} schema: {answer}",
+            self.path
+        );
     }
 
     /// Sends one `METHOD /admin/v2/<path><suffix>` request and returns its status.
@@ -1306,7 +1308,8 @@ mod topic_schema {
         let (worker, _) = connected(&config);
         let name = topic.topic();
 
-        let schema = read_schema(&worker, &name).expect("the broker holds the schema the test gave");
+        let schema =
+            read_schema(&worker, &name).expect("the broker holds the schema the test gave");
         assert_eq!(schema.topic, name);
         assert_eq!(schema.kind, SchemaKind::Json);
         assert!(

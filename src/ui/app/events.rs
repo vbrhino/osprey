@@ -383,7 +383,11 @@ impl App {
             // heard it: the page reads its payloads with it, and the next page of the same topic gets
             // the answer without another call of the broker.
             Event::PulsarSchema { topic, schema } => {
-                self.file_topic_schema(profile_id, &topic, schema.map_or(Schema::Absent, Schema::Held));
+                self.file_topic_schema(
+                    profile_id,
+                    &topic,
+                    schema.map_or(Schema::Absent, Schema::Held),
+                );
                 return;
             }
             Event::PulsarSchemaFailed { topic, message } => {

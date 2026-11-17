@@ -1,6 +1,7 @@
 use super::*;
 use crate::pulsar::messages::{Ask, Message};
 use crate::pulsar::protocol::PulsarCommand;
+use crate::pulsar::schema::{Schema, SchemaKind, TopicSchema};
 use crate::pulsar::tree::{Subscription, TopicAnswer, TopicNode, TopicStats};
 use crate::ui::topic_tree::TopicTreeAction;
 use crate::ui::topic_view::TopicPage;
@@ -361,6 +362,26 @@ fn message_reads(sent: &Receiver<PulsarCommand>) -> Vec<(u64, String, Ask)> {
         .collect()
 }
 
+/// The schema reads that went out to the broker since the last look: the topic each asked for.
+fn schema_reads(sent: &Receiver<PulsarCommand>) -> Vec<String> {
+    sent.try_iter()
+        .filter_map(|command| match command {
+            PulsarCommand::Schema { topic } => Some(topic),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The schema of `topic` as the broker answered it.
+fn topic_schema(topic: &str) -> TopicSchema {
+    TopicSchema {
+        topic: topic.to_owned(),
+        kind: SchemaKind::Avro,
+        version: 3,
+        definition: "{\n  \"type\": \"record\"\n}".to_owned(),
+    }
+}
+
 /// Ends the read that opened the page of a topic, on the broker's figures for it.
 fn finish_the_opening_read(app: &mut App, events: &Sender<Event>, topic: &str) {
     let query_id = link(app).session.query_id;
@@ -485,6 +506,79 @@ fn opening_a_topic_asks_one_stats_read_and_opening_it_again_one_more() {
     assert_eq!(
         app.tabs.active().editor.text,
         "GET /admin/v2/persistent/acerta/ce-calendar/audit/stats"
+    );
+}
+
+// A topic page that never asks for the schema shows no definition and reads its payloads as the bytes
+// the broker holds, and a connection that asked for the definition of every topic it opened pays for
+// the same one again on every open: the broker holds one per topic, so one read per topic serves
+// every page of it until the connection ends.
+#[test]
+fn a_topic_schema_is_read_once_per_topic_per_connection() {
+    let (mut app, workers) = app_on_pulsar_workers();
+    let (sent, events, _cancel) = open_pulsar(&mut app, &workers, 62);
+    list_topics(
+        &mut app,
+        &sent,
+        &events,
+        &[("calendar-timespend", "partitioned"), ("audit", "")],
+    );
+
+    open_topic(&mut app, 62, "acerta/ce-calendar/calendar-timespend");
+    assert_eq!(
+        schema_reads(&sent),
+        ["acerta/ce-calendar/calendar-timespend"],
+        "the page asks for the schema of the topic it opened"
+    );
+    events
+        .send(Event::PulsarSchema {
+            topic: "acerta/ce-calendar/calendar-timespend".to_owned(),
+            schema: Some(topic_schema("acerta/ce-calendar/calendar-timespend")),
+        })
+        .expect("the topic's schema");
+    app.drain_events();
+    assert!(
+        matches!(
+            app.tabs.active().topic_tab().map(|page| &page.schema),
+            Some(Schema::Held(_))
+        ),
+        "the page holds the schema the broker answered"
+    );
+
+    open_topic(&mut app, 62, "acerta/ce-calendar/audit");
+    assert_eq!(
+        schema_reads(&sent),
+        ["acerta/ce-calendar/audit"],
+        "the next topic asks for its own schema, not the first one's again"
+    );
+    events
+        .send(Event::PulsarSchema {
+            topic: "acerta/ce-calendar/audit".to_owned(),
+            schema: None,
+        })
+        .expect("a topic without a schema");
+    app.drain_events();
+    assert!(
+        matches!(
+            app.tabs.active().topic_tab().map(|page| &page.schema),
+            Some(Schema::Absent)
+        ),
+        "a broker that holds no schema says so on the page"
+    );
+
+    app.tabs.close_active();
+    open_topic(&mut app, 62, "acerta/ce-calendar/calendar-timespend");
+    assert!(
+        schema_reads(&sent).is_empty(),
+        "the connection already read this topic's schema: {:?}",
+        schema_reads(&sent)
+    );
+    assert!(
+        matches!(
+            app.tabs.active().topic_tab().map(|page| &page.schema),
+            Some(Schema::Held(_))
+        ),
+        "and the new page of that topic shows it"
     );
 }
 

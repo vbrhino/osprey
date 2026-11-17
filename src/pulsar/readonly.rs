@@ -274,14 +274,8 @@ mod tests {
                 Method::Get,
                 "/admin/v2/persistent/a/b/c/permissions?authoritative=true",
             ),
-            (
-                Method::Get,
-                "/admin/v2/schemas/a/b/c/versions",
-            ),
-            (
-                Method::Post,
-                "/admin/v2/schemas/a/b/c/schema",
-            ),
+            (Method::Get, "/admin/v2/schemas/a/b/c/versions"),
+            (Method::Post, "/admin/v2/schemas/a/b/c/schema"),
             (Method::Get, "/admin/v2/namespaces"),
             (Method::Get, "/lookup/v2/topic/persistent/a/b/c"),
             (

@@ -145,8 +145,9 @@ fn pretty(text: &str) -> String {
 /// An Avro payload read with the topic's definition, as JSON text; Err is what the definition and
 /// the bytes disagree on, which is the payload shown raw with that reason above it.
 fn avro_json(definition: &str, payload: &[u8]) -> Result<String, String> {
-    let schema = apache_avro::Schema::parse_str(definition)
-        .map_err(|error| format!("the topic's Avro definition is not one this app reads: {error}"))?;
+    let schema = apache_avro::Schema::parse_str(definition).map_err(|error| {
+        format!("the topic's Avro definition is not one this app reads: {error}")
+    })?;
     let reader = apache_avro::reader::datum::GenericDatumReader::builder(&schema)
         .build()
         .map_err(|error| format!("the topic's Avro definition cannot be read: {error}"))?;
@@ -155,7 +156,8 @@ fn avro_json(definition: &str, payload: &[u8]) -> Result<String, String> {
         .map_err(|error| format!("the payload is not what the topic's schema says: {error}"))?;
     let json =
         Value::try_from(value).map_err(|error| format!("the read payload is no JSON: {error}"))?;
-    serde_json::to_string(&json).map_err(|error| format!("the read payload cannot be shown: {error}"))
+    serde_json::to_string(&json)
+        .map_err(|error| format!("the read payload cannot be shown: {error}"))
 }
 
 #[cfg(test)]
@@ -216,7 +218,9 @@ mod tests {
         );
         assert_eq!(
             serde_json::from_str::<Value>(&schema.definition).ok(),
-            Some(json!(serde_json::from_str::<Value>(AGREEMENT).expect("a definition"))),
+            Some(json!(
+                serde_json::from_str::<Value>(AGREEMENT).expect("a definition")
+            )),
             "the lines hold the same definition as the one line the broker answered"
         );
 
@@ -231,7 +235,10 @@ mod tests {
         assert_eq!(text.definition, "syntax = \"proto3\";");
         assert_eq!(text.version, 0);
 
-        assert_eq!(answer("public/default/orders", &json!({"reason": "no schema"})), None);
+        assert_eq!(
+            answer("public/default/orders", &json!({"reason": "no schema"})),
+            None
+        );
     }
 
     // An Avro payload is the message: read with the wrong schema, or read wrong, it has to say so
