@@ -22,15 +22,14 @@ const FRAMES: usize = 10;
 /// The database every connection of the measured apps runs its queries in.
 const MASTER: &str = "master";
 
-/// Blocks of its own one connection row of the panel may take over `FRAMES` frames: it costs 420
-/// today — a pill, a kind glyph, the plugs and the row's own state — and a copy of what the row's
-/// connection holds would cost ten more.
-const ROW_BLOCKS: usize = 425;
+/// Blocks of its own one connection row of the panel may take over `FRAMES` frames: the pill the
+/// row draws costs it one a frame today, and a copy of what its connection holds would cost another.
+const ROW_BLOCKS: usize = 12;
 
-/// Blocks of its own the bar of an open connection may take over `FRAMES` frames: what the pill,
-/// the health widget and the buttons cost today, and no more. A bar that copies the server line or
-/// the database of its connection instead of reading them off the link goes over it.
-const BAR_BLOCKS: usize = 210;
+/// Blocks of its own the bar of an open connection may take over `FRAMES` frames: its pill and its
+/// health widget cost four a frame today; a copy of the server line or of the database would cost
+/// two more.
+const BAR_BLOCKS: usize = 44;
 
 /// The allocator of the test binary: the system allocator, counting the blocks it hands out on the
 /// thread — in total, and, while a test asks for it, only those the app's own code asked for.
