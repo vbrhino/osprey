@@ -195,6 +195,15 @@ pub enum KvCommand {
         /// entry, and a type read in a window has nothing to match against.
         filter: String,
     },
+    /// Ask for the hashes `keys` as one table under `query_id`: one row per key, its fields as
+    /// columns. The Redis thread reads at most [`crate::kv::reply::FOLDER_KEYS`] of them.
+    FolderTable {
+        /// Identifies this read so the UI can ignore events of older ones.
+        query_id: u64,
+        /// The keys of one folder of the key tree, as the tree shows them: bytes written by
+        /// `escape_bytes`.
+        keys: Vec<String>,
+    },
     /// Run `script` as one query, one command per non-empty line, reported under `query_id`.
     Execute {
         /// Identifies this query so the UI can ignore events of older ones.

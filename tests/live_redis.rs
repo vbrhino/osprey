@@ -19,6 +19,7 @@ use osprey::engine::health::Level;
 use osprey::kv::protocol::{
     KeyCursor, KeyHeader, KvCommand, KvConfig, StreamConsumer, StreamGroup, Ttl,
 };
+use osprey::kv::reply::FOLDER_KEYS;
 use osprey::kv::worker::{KvHandle, spawn};
 
 /// How long the server may take for one command.
@@ -322,6 +323,59 @@ fn through(proxy: &KillableProxy) -> KvHandle {
         cfg.host = "127.0.0.1".to_owned();
         cfg.port = port;
     })
+}
+
+/// Reads the folder table of `keys` as one query and returns its events, which end in `QueryDone`
+/// or `QueryFailed`.
+fn read_folder(worker: &KvHandle, keys: &[String]) -> Vec<Event> {
+    worker
+        .commands
+        .send(KvCommand::FolderTable {
+            query_id: QUERY_ID.fetch_add(1, Ordering::Relaxed),
+            keys: keys.to_vec(),
+        })
+        .unwrap();
+
+    let mut events = Vec::new();
+    loop {
+        let event = match worker.events.recv_timeout(QUERY_WITHIN) {
+            Ok(event) => event,
+            Err(RecvTimeoutError::Timeout) => panic!("the folder table never answered"),
+            Err(RecvTimeoutError::Disconnected) => panic!("the Redis thread went away"),
+        };
+        let ended = matches!(event, Event::QueryDone { .. } | Event::QueryFailed { .. });
+        events.push(event);
+        if ended {
+            break;
+        }
+    }
+    events
+}
+
+/// Puts `count` hashes of two fields under `prefix`, in lines of [`SEED_BATCH`] keys.
+fn seed_hashes(worker: &KvHandle, prefix: &str, count: usize) {
+    for start in (0..count).step_by(SEED_BATCH) {
+        let script: String = (start..(start + SEED_BATCH).min(count))
+            .map(|n| format!("HSET {prefix}{n} name \"Klant {n}\" city Antwerpen\n"))
+            .collect();
+        assert!(
+            matches!(
+                run(worker, &script, true).last(),
+                Some(Event::QueryDone { .. })
+            ),
+            "{count} hashes did not go in"
+        );
+    }
+}
+
+/// Deletes `count` hashes under `prefix`.
+fn unseed_hashes(worker: &KvHandle, prefix: &str, count: usize) {
+    for start in (0..count).step_by(SEED_BATCH) {
+        let script: String = (start..(start + SEED_BATCH).min(count))
+            .map(|n| format!("UNLINK {prefix}{n}\n"))
+            .collect();
+        run(worker, &script, true);
+    }
 }
 
 /// A proxy on a free local port that copies every command to the scratch server and writes down the
@@ -2528,4 +2582,242 @@ fn a_later_page_of_a_key_brings_no_header() {
     );
 
     clear(&worker, &[key]);
+}
+
+// The folder of hashes the key tree lists opens as one table: a row per key and every field the
+// folder shares in a column of its own. A table built from `HGETALL` per key reads fields no row of
+// the folder shows, and one set per key buries the table under fifty result tabs.
+#[test]
+#[ignore]
+fn a_folder_of_hashes_opens_as_one_table() {
+    let worker = connected(|_| {});
+    let (found, complete) = scan(&worker, "shop:customer:");
+    assert!(complete, "the fixture folder is scanned whole");
+    // the tree hands its folder in key order and the read keeps the order it is given: the rows of
+    // the table are the rows of the tree, so a read that sorted or shuffled them would put the table
+    // out of step with the folder it came from. Reversed here, so the assertion says that and not
+    // "the scan happened to answer in order".
+    let mut keys: Vec<String> = found.iter().map(|item| item.name.clone()).collect();
+    keys.sort();
+    keys.reverse();
+    assert_eq!(keys.len(), 50, "the fixture folder holds 50 customers");
+
+    let events = read_folder(&worker, &keys);
+
+    assert_eq!(columns_of(&events), ["key", "name", "city"]);
+    assert_eq!(set_opens(&events), 1, "the folder is one table");
+    let rows = page_cells(&events, 0);
+    assert_eq!(
+        rows, keys,
+        "one row per key, in the order the folder gave them"
+    );
+    let at = rows
+        .iter()
+        .position(|key| key == "shop:customer:1")
+        .expect("customer 1 is a row of the folder");
+    assert_eq!(page_cells(&events, 1)[at], "Klant 1");
+    assert_eq!(page_cells(&events, 2)[at], "Antwerpen");
+}
+
+// A folder larger than the table is read to its limit and no further: 450 hashes cost 200 bounded
+// `HSCAN`s and nothing else. Reading every key of the folder, or asking a hash for all of its
+// fields, is the unbounded read the key tree exists to keep out of a menu entry.
+#[test]
+#[ignore]
+fn a_folder_of_four_hundred_and_fifty_hashes_is_read_as_two_hundred_bounded_scans() {
+    const FOLDER: usize = 450;
+    let prefix = "osprey-test:folder-table:customer:";
+    let seeder = connected(|_| {});
+    unseed_hashes(&seeder, prefix, FOLDER);
+    seed_hashes(&seeder, prefix, FOLDER);
+    drop(seeder);
+
+    let proxy = RecordingProxy::start();
+    let port = proxy.port;
+    let worker = connected(|cfg| {
+        cfg.host = "127.0.0.1".to_owned();
+        cfg.port = port;
+    });
+    let keys: Vec<String> = (0..FOLDER).map(|n| format!("{prefix}{n}")).collect();
+
+    let events = read_folder(&worker, &keys);
+
+    assert_eq!(
+        page_cells(&events, 0).len(),
+        FOLDER_KEYS,
+        "the table holds its limit of the folder"
+    );
+    // what the connection costs to open is not part of the read: the login, the version the worker
+    // asks for and the client library's own handshake
+    let sent: Vec<String> = proxy
+        .commands()
+        .into_iter()
+        .filter(|command| {
+            !(command.starts_with("AUTH")
+                || command.starts_with("INFO")
+                || command.starts_with("CLIENT"))
+        })
+        .collect();
+    assert_eq!(
+        sent.len(),
+        FOLDER_KEYS,
+        "one read per key the table shows, and no other command"
+    );
+    assert!(
+        sent.iter().all(|command| command.starts_with("HSCAN ")),
+        "the folder read sends nothing but bounded scans: {} of them",
+        sent.len()
+    );
+
+    unseed_hashes(&worker, prefix, FOLDER);
+}
+
+// The tree lists a folder by its keys, not by what they turned out to be: a key that is no hash, or
+// went away between the scan and the click, costs its own row and not the table of the folder. One
+// error reply that failed the pipeline left the user with no table at all.
+#[test]
+#[ignore]
+fn a_folder_table_keeps_a_key_that_is_no_hash() {
+    let keys = [
+        "osprey-test:folder-table:mixed:1".to_owned(),
+        "osprey-test:folder-table:mixed:2".to_owned(),
+        "osprey-test:folder-table:mixed:3".to_owned(),
+    ];
+    let worker = connected(|_| {});
+    clear(
+        &worker,
+        &keys.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
+    for line in [
+        format!("HSET {} name \"Klant 1\" city Antwerpen", keys[0]),
+        format!("SET {} nothing", keys[1]),
+        format!("HSET {} name \"Klant 2\" city Gent", keys[2]),
+    ] {
+        assert!(
+            matches!(
+                run(&worker, &line, true).last(),
+                Some(Event::QueryDone { .. })
+            ),
+            "{line}: {}",
+            failure(&run(&worker, &line, true))
+        );
+    }
+
+    let events = read_folder(&worker, &keys);
+
+    assert_eq!(columns_of(&events), ["key", "name", "city"]);
+    assert_eq!(
+        page_cells(&events, 0),
+        keys,
+        "the key that is no hash keeps its row"
+    );
+    assert_eq!(
+        page_cells(&events, 1),
+        ["Klant 1", "<nil>", "Klant 2"],
+        "and only its own fields stay empty"
+    );
+    assert_eq!(
+        page_cells(&events, 2),
+        ["Antwerpen", "<nil>", "Gent"],
+        "the hashes beside it are read whole"
+    );
+    assert!(
+        matches!(events.last(), Some(Event::QueryDone { .. })),
+        "the folder still answered: {}",
+        failure(&events)
+    );
+
+    clear(
+        &worker,
+        &keys.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
+}
+
+// The cancel flag is read between the pipelines of a folder table: a read the user stopped says it
+// was cancelled and stops asking the server for hashes, instead of shipping a part of the folder as
+// if it were all of it.
+#[test]
+#[ignore]
+fn a_cancelled_folder_read_reports_cancelled_and_stops_reading() {
+    const FOLDER: usize = 450;
+    let prefix = "osprey-test:folder-table:cancelled:";
+    let worker = connected(|_| {});
+    seed_hashes(&worker, prefix, FOLDER);
+    let keys: Vec<String> = (0..FOLDER).map(|n| format!("{prefix}{n}")).collect();
+    let scans = calls("hscan");
+
+    // The read clears the flag when it starts, so the flag goes up again the moment it can: the read
+    // has to see it before one of its batches, and stop there.
+    let answered = Arc::new(AtomicBool::new(false));
+    let raising = {
+        let cancel = Arc::clone(&worker.cancel);
+        let answered = Arc::clone(&answered);
+        std::thread::spawn(move || {
+            while !answered.load(Ordering::Relaxed) {
+                cancel.store(true, Ordering::Relaxed);
+                std::hint::spin_loop();
+            }
+        })
+    };
+    let events = read_folder(&worker, &keys);
+    answered.store(true, Ordering::Relaxed);
+    raising.join().unwrap();
+    let asked = calls("hscan") - scans;
+    unseed_hashes(&worker, prefix, FOLDER);
+
+    assert_eq!(failure(&events), "cancelled");
+    assert!(
+        asked < FOLDER_KEYS as u64,
+        "{asked} hashes were read after the cancel"
+    );
+}
+
+// A folder table reopens a lost connection like a run, a key read or a scan: one outside the
+// commands that reopen left the dead socket in its slot, so every later command on that connection
+// failed, and one that never reopened stayed failed for a folder the user still sees in the tree.
+#[test]
+#[ignore]
+fn a_folder_read_on_a_dropped_connection_marks_it_lost_and_the_next_one_reopens_it() {
+    let keys = [
+        "osprey-test:folder-table:dropped:1".to_owned(),
+        "osprey-test:folder-table:dropped:2".to_owned(),
+    ];
+    let mut proxy = KillableProxy::start();
+    let worker = through(&proxy);
+    for key in &keys {
+        assert!(
+            matches!(
+                run(&worker, &format!("HSET {key} name \"Klant 1\""), true).last(),
+                Some(Event::QueryDone { .. })
+            ),
+            "{key} did not go in"
+        );
+    }
+
+    proxy.kill();
+    let failed = read_folder(&worker, &keys);
+    assert!(
+        failure(&failed).ends_with(LOST),
+        "the folder read does not find the connection lost: {failed:?}"
+    );
+
+    proxy.revive();
+    let events = read_folder(&worker, &keys);
+    assert!(
+        matches!(
+            events.as_slice(),
+            [
+                Event::Connected { .. },
+                Event::ContextChanged(_),
+                ..,
+                Event::QueryDone { .. }
+            ]
+        ),
+        "the folder read after the network came back did not reopen the connection: {events:?}"
+    );
+
+    clear(
+        &worker,
+        &keys.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
 }

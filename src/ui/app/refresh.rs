@@ -237,7 +237,11 @@ impl App {
     pub(super) fn show_refresh_menu(&mut self, ui: &mut egui::Ui) {
         let tab = self.tabs.active();
         let id = tab.id;
-        if tab.profile_id.is_none() || (tab.sets.is_empty() && !self.refreshes.contains_key(&id)) {
+        // a folder table has no command to run again: its rows come from the menu that opened it.
+        if tab.profile_id.is_none()
+            || tab.folder_tab().is_some()
+            || (tab.sets.is_empty() && !self.refreshes.contains_key(&id))
+        {
             return;
         }
         let now = ui.ctx().input(|input| input.time);

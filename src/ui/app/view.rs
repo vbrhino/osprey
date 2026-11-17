@@ -6,7 +6,7 @@ use egui::RichText;
 
 use crate::db::protocol::Command;
 use crate::engine::Kind;
-use crate::kv::reply::{MAX_VALUE_BYTES, MAX_VALUE_LABEL};
+use crate::kv::reply::{KEY_COLUMN, MAX_VALUE_BYTES, MAX_VALUE_LABEL};
 use crate::model::format::{DateFormat, NullDisplay, NumberFormat};
 use crate::store::profiles::{Environment, Profile};
 use crate::store::settings::{EditorFontSize, Preferences, TabWidth, TextSize, TreeView};
@@ -1237,7 +1237,10 @@ impl App {
                 if let Some(filters) = match &mut tab.source {
                     TabSource::Table(table) => Some(&mut table.filters),
                     TabSource::Index(query) => Some(&mut query.filters),
-                    TabSource::Free | TabSource::Key(_) | TabSource::Topic(_) => None,
+                    TabSource::Free
+                    | TabSource::Key(_)
+                    | TabSource::Folder(_)
+                    | TabSource::Topic(_) => None,
                 } && index < filters.len()
                 {
                     filters.remove(index);
@@ -1252,7 +1255,10 @@ impl App {
                         query.filters.clear();
                         query.search.clear();
                     }
-                    TabSource::Free | TabSource::Key(_) | TabSource::Topic(_) => {}
+                    TabSource::Free
+                    | TabSource::Key(_)
+                    | TabSource::Folder(_)
+                    | TabSource::Topic(_) => {}
                 }
                 self.run_tab_query();
             }
@@ -1349,6 +1355,15 @@ impl App {
                     &[]
                 },
                 formats: self.preferences.cell_format(),
+                // the key of a folder table names the key its own tab shows: its column is the one
+                // a click leads somewhere else.
+                open: if slot == ResultsTab::Set(0) && tab.folder_tab().is_some() {
+                    set.columns()
+                        .iter()
+                        .position(|column| column.name == KEY_COLUMN)
+                } else {
+                    None
+                },
                 // the place an element has in a list is not the element it counts: only a key read
                 // names such a column, and it reads as the row numbers beside the grid do.
                 weak: tab.key_tab().and_then(|_| key_view::weak_column(set)),
@@ -1555,6 +1570,7 @@ impl App {
                 self.kill_session(slot, row)
             }
             GridAction::Follow { link, row } => self.follow_link(slot, link, row),
+            GridAction::Open { row } => self.open_row_key(slot, row),
             GridAction::FilterValue { col, row, exclude } => {
                 if let Some((column, type_name, value)) = self.cell_of(slot, row, col) {
                     if index {
@@ -1565,6 +1581,25 @@ impl App {
                 }
             }
         }
+    }
+    /// The name in the `key` column of the clicked folder-table row: its key gets a tab of its own,
+    /// the way a click in the key tree opens one.
+    fn open_row_key(&mut self, slot: ResultsTab, row: usize) {
+        let Some(profile_id) = self.tabs.active().profile_id else {
+            return;
+        };
+        let Some(key) = set_of(self.tabs.active(), slot)
+            .and_then(|set| {
+                set.columns()
+                    .iter()
+                    .position(|column| column.name == KEY_COLUMN)
+                    .and_then(|column| set.cell(row, column))
+            })
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        self.open_key_tab(profile_id, &key);
     }
     /// The name and server type of column `col` of the set the results area draws.
     fn column_of(&mut self, slot: ResultsTab, col: usize) -> Option<(String, String)> {
@@ -1655,6 +1690,7 @@ impl App {
         } else {
             topic_status(self.tabs.active())
                 .or_else(|| key_status(self.tabs.active()))
+                .or_else(|| folder_status(self.tabs.active()))
                 .or_else(|| status_text(&status))
         };
         match text {
@@ -1728,6 +1764,13 @@ fn key_status(tab: &Tab) -> Option<String> {
     // the total is the count of the whole key: without the word about the filter, `12 of 5000`
     // reads as if the rest of the members were still to load
     Some(format!("{} of {total} matching {}", key.shown, key.filter))
+}
+
+/// What the status line says about the folder table on screen: how many of the folder's keys its
+/// rows come from. None when the tab shows no folder.
+fn folder_status(tab: &Tab) -> Option<String> {
+    let folder = tab.folder_tab()?;
+    Some(format!("{} of {} keys", folder.keys.len(), folder.total))
 }
 
 /// What the status line says about the topic page on screen: the clock time the broker answered the

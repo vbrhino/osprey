@@ -634,6 +634,9 @@ impl App {
                 TreeAsk::Objects(action) => self.apply_explorer_action(profile_id, action),
                 TreeAsk::Keys(KeyTreeAction::Send(command)) => self.send_kv(profile_id, command),
                 TreeAsk::Keys(KeyTreeAction::Open(key)) => self.open_key_tab(profile_id, &key),
+                TreeAsk::Keys(KeyTreeAction::OpenTable(prefix)) => {
+                    self.open_folder_tab(profile_id, &prefix);
+                }
                 TreeAsk::Indices(IndexTreeAction::Send(command)) => {
                     self.send_es(profile_id, command);
                 }

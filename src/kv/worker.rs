@@ -20,8 +20,9 @@ use crate::kv::memory::{self, KeyUsage};
 use crate::kv::protocol::{KeyCursor, KeyHeader, KvCommand, KvConfig, StreamConsumer};
 use crate::kv::readonly::check_read_only;
 use crate::kv::reply::{
-    consumers_command, count_of, groups_command, header_commands, key_header, length_command,
-    next_page, page_command, page_entries, shape, stream_consumers, string_read, timeline,
+    consumers_command, count_of, folder_batches, folder_read_command, folder_table, groups_command,
+    header_commands, key_header, length_command, next_page, page_command, page_entries, shape,
+    stream_consumers, string_read, timeline,
 };
 use crate::model::result::ResultSet;
 
@@ -180,6 +181,7 @@ fn reopens(cmd: &KvCommand) -> bool {
         cmd,
         KvCommand::Execute { .. }
             | KvCommand::ReadKey { .. }
+            | KvCommand::FolderTable { .. }
             | KvCommand::KeyConsumers { .. }
             | KvCommand::Scan { .. }
             | KvCommand::Analyse { .. }
@@ -199,6 +201,10 @@ fn failure_of(cmd: &KvCommand, message: String) -> Option<Event> {
             message,
         }),
         KvCommand::ReadKey { query_id, .. } => Some(Event::QueryFailed {
+            query_id: *query_id,
+            message,
+        }),
+        KvCommand::FolderTable { query_id, .. } => Some(Event::QueryFailed {
             query_id: *query_id,
             message,
         }),
@@ -311,14 +317,7 @@ fn handle(cmd: KvCommand, slot: &mut Slot, uplink: Uplink<'_>) -> bool {
                 // the connection itself allows.
                 Some(open) => execute(open, query_id, &script, allow_write, uplink),
             };
-            match ended {
-                Ended::Reported => true,
-                Ended::Lost => {
-                    slot.lose();
-                    true
-                }
-                Ended::Gone => false,
-            }
+            carry_on(ended, slot)
         }
         KvCommand::ReadKey {
             query_id,
@@ -339,14 +338,22 @@ fn handle(cmd: KvCommand, slot: &mut Slot, uplink: Uplink<'_>) -> bool {
                 }
                 Some(open) => read_key(open, query_id, &key, &kind, from, &filter, uplink),
             };
-            match ended {
-                Ended::Reported => true,
-                Ended::Lost => {
-                    slot.lose();
-                    true
+            carry_on(ended, slot)
+        }
+        KvCommand::FolderTable { query_id, keys } => {
+            // As for a page of one key: a cancel flag left over from the query before it may not
+            // stop this one before its first pipeline goes out.
+            uplink.cancel.store(false, Ordering::Relaxed);
+            let ended = match slot.open() {
+                None => {
+                    return uplink.send(Event::QueryFailed {
+                        query_id,
+                        message: NOT_CONNECTED.to_owned(),
+                    });
                 }
-                Ended::Gone => false,
-            }
+                Some(open) => read_folder(open, query_id, &keys, uplink),
+            };
+            carry_on(ended, slot)
         }
         KvCommand::Scan { request_id, prefix } => {
             uplink.cancel.store(false, Ordering::Relaxed);
@@ -645,6 +652,19 @@ enum Ended {
     Gone,
 }
 
+/// Whether the command loop goes on after a query ended: a connection that broke on the way is
+/// marked lost for the next command to reopen, and only a UI that went away ends the loop.
+fn carry_on(ended: Ended, slot: &mut Slot) -> bool {
+    match ended {
+        Ended::Reported => true,
+        Ended::Lost => {
+            slot.lose();
+            true
+        }
+        Ended::Gone => false,
+    }
+}
+
 /// One page of a key's value: its rows, how many entries of the key they are, what the key holds,
 /// where the next page starts, and what the server says about the key when this page opened it.
 struct Page {
@@ -782,6 +802,74 @@ fn read_page(
         next,
         header,
     })
+}
+
+/// Reads the hashes `keys` as one table under `query_id`: at most [`FOLDER_KEYS`] of them, each
+/// with one `HSCAN k 0 COUNT 100` of its own, [`FOLDER_BATCH`] of those reads per pipeline. Nothing
+/// here reads a whole hash with `HGETALL`, and the cancel flag is read before every pipeline.
+fn read_folder(open: &mut Connection, query_id: u64, keys: &[String], uplink: Uplink<'_>) -> Ended {
+    let started = Instant::now();
+    let mut replies: Vec<Value> = Vec::new();
+    for batch in folder_batches(keys) {
+        if uplink.cancel.load(Ordering::Relaxed) {
+            return end_folder(query_id, Failure::kept(CANCELLED.to_owned()), uplink);
+        }
+        let pipeline = match folder_pipeline(batch) {
+            Ok(pipeline) => pipeline,
+            Err(failure) => return end_folder(query_id, failure, uplink),
+        };
+        match pipeline.query::<Vec<Value>>(&mut open.con) {
+            // an error reply stays in its own slot: a key that went away, or is no hash, costs its
+            // own row and not the table of the folder
+            Ok(got) => replies.extend(got),
+            Err(error) => return end_folder(query_id, Failure::of(&open.con, &error), uplink),
+        }
+    }
+    // one reply per key the read covered, in the order it asked for them
+    let set = folder_table(&keys[..replies.len()], &replies);
+    let total_rows = set.row_count() as u64;
+    let columns = set.columns().to_vec();
+    if !uplink.send(Event::ResultStarted {
+        query_id,
+        set_index: 0,
+        columns,
+    }) || !uplink.send(Event::Rows {
+        query_id,
+        set_index: 0,
+        rows: set,
+    }) || !uplink.send(Event::QueryDone {
+        query_id,
+        elapsed: started.elapsed(),
+        total_rows,
+    }) {
+        return Ended::Gone;
+    }
+    Ended::Reported
+}
+
+/// Ends a folder read that failed: its words go to the tab that asked, and a connection out of step
+/// with the server goes with it.
+fn end_folder(query_id: u64, failure: Failure, uplink: Uplink<'_>) -> Ended {
+    match uplink.send(Event::QueryFailed {
+        query_id,
+        message: failure.message,
+    }) {
+        false => Ended::Gone,
+        true if failure.lost => Ended::Lost,
+        true => Ended::Reported,
+    }
+}
+
+/// The `HSCAN` reads of one batch of a folder table as one pipeline: the server answers every one,
+/// so a folder of fifty hashes costs one round trip and not fifty.
+fn folder_pipeline(keys: &[String]) -> Result<redis::Pipeline, Failure> {
+    let mut pipeline = redis::pipe();
+    pipeline.ignore_errors();
+    for key in keys {
+        let args = parse_line(&folder_read_command(key)).map_err(Failure::kept)?;
+        pipeline.add_command(command_of(&args));
+    }
+    Ok(pipeline)
 }
 
 /// What the server says about `key`, read in one round trip.
@@ -1062,6 +1150,7 @@ fn connect_text(cfg: &KvConfig, waited: Duration, error: &RedisError) -> String 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kv::reply::FOLDER_BATCH;
     use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc::RecvTimeoutError;
 
@@ -1150,6 +1239,54 @@ mod tests {
         let event = worker.events.recv_timeout(ANSWER_WITHIN).unwrap();
         assert!(
             matches!(event, Event::QueryFailed { query_id: 9, message } if message == NOT_CONNECTED)
+        );
+    }
+
+    // A folder table opens with a read of its own; without a connection it still answers under the
+    // query it was asked under, or the tab waits on "running" for ever.
+    #[test]
+    fn a_folder_read_without_a_connection_answers_its_own_query() {
+        let worker = spawn(|| {});
+        worker
+            .commands
+            .send(KvCommand::FolderTable {
+                query_id: 11,
+                keys: vec!["shop:customer:1".to_owned()],
+            })
+            .unwrap();
+
+        let event = worker.events.recv_timeout(ANSWER_WITHIN).unwrap();
+        assert!(
+            matches!(event, Event::QueryFailed { query_id: 11, message } if message == NOT_CONNECTED)
+        );
+    }
+
+    // One batch of a folder table is one request: sent command by command, a folder of fifty hashes
+    // pays fifty waits on the server and another client answers between them.
+    #[test]
+    fn one_batch_of_a_folder_table_goes_out_as_one_pipeline_of_bounded_hash_reads() {
+        let keys: Vec<String> = (0..FOLDER_BATCH)
+            .map(|n| format!("shop:customer:{n}"))
+            .collect();
+        let packed = |keys: &[String]| {
+            let pipeline = folder_pipeline(keys)
+                .unwrap_or_else(|failure| panic!("a folder read: {}", failure.message));
+            String::from_utf8(pipeline.get_packed_pipeline()).unwrap()
+        };
+
+        let batch = packed(&keys);
+        assert_eq!(
+            batch.lines().filter(|line| line.starts_with('*')).count(),
+            FOLDER_BATCH,
+            "one bounded read per hash in one request: {batch}"
+        );
+        assert!(
+            batch.contains("$3\r\n100\r\n"),
+            "each read asks for the fields one table shows: {batch}"
+        );
+        assert!(
+            !batch.contains("HGETALL"),
+            "a folder read never asks a hash for all of it: {batch}"
         );
     }
 
