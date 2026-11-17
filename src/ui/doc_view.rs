@@ -1,0 +1,557 @@
+//! One Elasticsearch hit as the document it is: its `_id`, its fields in the order the grid has
+//! them, an array of objects as a small table, an object as a group, scalars as the value view
+//! reads them.
+//!
+//! The hits set carries the document flat: one column per dotted path of `_source`, an array left
+//! as the JSON text of the cell. Reading it back is what puts `lines` under `lines` again.
+
+use std::sync::Arc;
+
+use egui::RichText;
+use serde_json::{Map, Value};
+
+use crate::es::reply::ID_COLUMN;
+use crate::model::result::ResultSet;
+use crate::ui::theme::{self, Tone};
+use crate::ui::value_view;
+
+/// The columns a hits set carries around the document rather than in it.
+const META_COLUMNS: [&str; 3] = ["match", "_index", "_score"];
+
+/// What a pane keeps the document it last showed under.
+const CACHE: &str = "document view cache";
+
+/// One hit as the pane shows it: the id the server answered and the fields of its `_source`.
+pub struct Document {
+    /// The `_id` of the hit as the set carries it; empty when the set names none.
+    id: String,
+    /// The fields of its `_source`, in the order the set has its columns.
+    fields: Vec<Entry>,
+}
+
+impl Document {
+    /// The document of `row` of `set`: the hit's `_id` and the fields its columns carry, read back
+    /// into the shape they had in `_source`. None when the set has no such row.
+    pub fn of(set: &ResultSet, row: usize) -> Option<Self> {
+        if row >= set.row_count() {
+            return None;
+        }
+        let mut id = String::new();
+        let mut fields: Vec<Entry> = Vec::new();
+        for (col, column) in set.columns().iter().enumerate() {
+            if column.name == ID_COLUMN {
+                id = set.cell(row, col).unwrap_or_default().to_owned();
+                continue;
+            }
+            if META_COLUMNS.contains(&column.name.as_str()) {
+                continue;
+            }
+            let Some(text) = set.cell(row, col) else {
+                // a field this hit does not carry: the set has the column because another hit does
+                continue;
+            };
+            let value = cell(text, &column.type_name);
+            let path: Vec<&str> = column.name.split('.').collect();
+            insert(&mut fields, &path, value);
+        }
+        Some(Self { id, fields })
+    }
+
+    /// The `_id` the server answered for this hit.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// The `_source` of this hit as JSON text: what `Copy as JSON` puts on the clipboard.
+    pub fn json(&self) -> String {
+        let mut source = Map::new();
+        for entry in &self.fields {
+            source.insert(entry.name.clone(), entry.value.value());
+        }
+        serde_json::to_string(&Value::Object(source)).unwrap_or_else(|_| "{}".to_owned())
+    }
+}
+
+/// One field of a document: the name its column names it with, and what it holds.
+struct Entry {
+    /// The field's own name, without the path that leads to it.
+    name: String,
+    /// What the field holds.
+    value: Field,
+}
+
+/// What a field of a document holds, in the shape the pane draws it.
+enum Field {
+    /// A scalar: a string, a number, a flag or a null.
+    Leaf(Value),
+    /// An object: its fields, in the order the set has them.
+    Group(Vec<Entry>),
+    /// An array of objects: one column per key, one row per item.
+    Table(Table),
+    /// An array of anything else: its items.
+    List(Vec<Field>),
+}
+
+/// A nested array as a small table: the keys of its items, and the fields under them.
+struct Table {
+    /// The keys of its items, in first-seen order.
+    columns: Vec<String>,
+    /// One row per item: a field under every column, None where the item holds no such key.
+    rows: Vec<Vec<Option<Field>>>,
+}
+
+impl Field {
+    /// The JSON value this field holds, its nested shape put back the way the set flattened it.
+    fn value(&self) -> Value {
+        match self {
+            Self::Leaf(value) => value.clone(),
+            Self::Group(fields) => {
+                let mut object = Map::new();
+                for entry in fields {
+                    object.insert(entry.name.clone(), entry.value.value());
+                }
+                Value::Object(object)
+            }
+            Self::Table(table) => Value::Array(
+                table
+                    .rows
+                    .iter()
+                    .map(|row| {
+                        let mut item = Map::new();
+                        for (name, cell) in table.columns.iter().zip(row) {
+                            if let Some(field) = cell {
+                                item.insert(name.clone(), field.value());
+                            }
+                        }
+                        Value::Object(item)
+                    })
+                    .collect(),
+            ),
+            Self::List(items) => Value::Array(items.iter().map(Self::value).collect()),
+        }
+    }
+}
+
+/// The text of a cell as the JSON value it holds: an array or an object is what the set kept as
+/// JSON text; anything else follows the type the column was given, so a keyword that reads as a
+/// number stays the text it was.
+fn cell(text: &str, type_name: &str) -> Value {
+    if let Ok(value @ (Value::Array(_) | Value::Object(_))) = serde_json::from_str(text) {
+        return value;
+    }
+    match type_name {
+        "long" | "integer" | "short" | "byte" | "unsigned_long" | "double" | "float"
+        | "half_float" | "scaled_float" => {
+            serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_owned()))
+        }
+        "boolean" => match text {
+            "true" => Value::Bool(true),
+            "false" => Value::Bool(false),
+            _ => Value::String(text.to_owned()),
+        },
+        _ => Value::String(text.to_owned()),
+    }
+}
+
+/// Adds the field `path` names to `fields`, opening the group every segment but the last names and
+/// keeping the order the set has its columns in.
+fn insert(fields: &mut Vec<Entry>, path: &[&str], value: Value) {
+    let Some(head) = path.first().copied() else {
+        return;
+    };
+    let rest = &path[1..];
+    if rest.is_empty() {
+        push(fields, head, shaped(value));
+        return;
+    }
+    match fields.iter_mut().find(|entry| entry.name == *head) {
+        // the group is already open: the rest of the path goes into it
+        Some(entry) => {
+            if let Field::Group(children) = &mut entry.value {
+                insert(children, rest, value);
+            }
+        }
+        // no field of that name yet: open the group the path runs through and put the field in it
+        None => {
+            let mut group: Vec<Entry> = Vec::new();
+            insert(&mut group, rest, value);
+            push(fields, head, Field::Group(group));
+        }
+    }
+}
+
+/// Appends `name` and what it holds, or writes over the field of that name that is already there.
+fn push(fields: &mut Vec<Entry>, name: &str, value: Field) {
+    match fields.iter_mut().find(|entry| entry.name == name) {
+        Some(entry) => entry.value = value,
+        None => fields.push(Entry {
+            name: name.to_owned(),
+            value,
+        }),
+    }
+}
+
+/// The field a JSON value becomes: an array of objects a table, any other array a list, an object a
+/// group, a scalar itself.
+fn shaped(value: Value) -> Field {
+    match value {
+        Value::Array(items) if items.iter().all(Value::is_object) && !items.is_empty() => {
+            Field::Table(table(items))
+        }
+        Value::Array(items) => Field::List(items.into_iter().map(shaped).collect()),
+        Value::Object(object) => Field::Group(
+            object
+                .into_iter()
+                .map(|(name, child)| Entry {
+                    name,
+                    value: shaped(child),
+                })
+                .collect(),
+        ),
+        leaf => Field::Leaf(leaf),
+    }
+}
+
+/// The rows of an array of objects as a table: every key the items carry becomes a column, in the
+/// order the items first carry it.
+fn table(items: Vec<Value>) -> Table {
+    let mut columns: Vec<String> = Vec::new();
+    for item in &items {
+        for name in item.as_object().into_iter().flatten().map(|(name, _)| name) {
+            if !columns.contains(name) {
+                columns.push(name.to_owned());
+            }
+        }
+    }
+    let rows = items
+        .iter()
+        .map(|item| {
+            columns
+                .iter()
+                .map(|name| {
+                    item.get(name.as_str())
+                        .map(|value| shaped(value.clone()))
+                        .filter(|field| !matches!(field, Field::Leaf(Value::Null)))
+                })
+                .collect()
+        })
+        .collect();
+    Table { columns, rows }
+}
+
+/// The document of `row` of `set`, read once for that row and handed back to every frame that shows
+/// it; None when the set has no such row.
+pub fn cached(ui: &egui::Ui, set: &Arc<ResultSet>, row: usize) -> Option<Arc<Document>> {
+    let id = ui.scope_id().with(CACHE);
+    ui.ctx().data_mut(|data| {
+        let held = data.get_temp_mut_or_insert_with(id, Held::default);
+        if !held.holds(set, row) {
+            *held = Held::of(set, row);
+        }
+        held.document.as_ref().map(Arc::clone)
+    })
+}
+
+/// What a pane holds: the set and row its document was read from, and that document.
+#[derive(Clone, Default)]
+struct Held {
+    /// The set the document was read from; None while the pane holds nothing.
+    set: Option<Arc<ResultSet>>,
+    /// The row of that set it was read from.
+    row: usize,
+    /// The document a frame draws.
+    document: Option<Arc<Document>>,
+}
+
+impl Held {
+    /// The entry for `row` of `set`.
+    fn of(set: &Arc<ResultSet>, row: usize) -> Self {
+        Self {
+            set: Some(Arc::clone(set)),
+            row,
+            document: Document::of(set, row).map(Arc::new),
+        }
+    }
+
+    /// Whether this is the document of exactly this row of exactly this set: a search run again
+    /// answers with another set, and the document of the old one says nothing about the new.
+    fn holds(&self, set: &Arc<ResultSet>, row: usize) -> bool {
+        self.set.as_ref().is_some_and(|held| Arc::ptr_eq(held, set)) && self.row == row
+    }
+}
+
+/// Draws the fields of `document`: a scalar on a line of its own, an object as a group, a nested
+/// array as a small table.
+pub fn show(ui: &mut egui::Ui, document: &Document) {
+    egui::ScrollArea::vertical()
+        .id_salt("document")
+        .show(ui, |ui| show_fields(ui, &document.fields, ""));
+}
+
+/// Draws the fields of one group, each of them salted with the `path` that leads to it so two groups
+/// of the same name open on their own.
+fn show_fields(ui: &mut egui::Ui, fields: &[Entry], path: &str) {
+    for entry in fields {
+        let at = if path.is_empty() {
+            entry.name.clone()
+        } else {
+            format!("{path}.{}", entry.name)
+        };
+        match &entry.value {
+            Field::Leaf(value) => {
+                ui.horizontal(|ui| {
+                    ui.colored_label(theme::tone_color(Tone::Key), format!("{}:", entry.name));
+                    value_view::show_scalar(ui, value);
+                });
+            }
+            Field::Group(children) => {
+                egui::CollapsingHeader::new(format!(
+                    "{} {{{} fields}}",
+                    entry.name,
+                    children.len()
+                ))
+                .id_salt(&at)
+                .show(ui, |ui| show_fields(ui, children, &at));
+            }
+            Field::Table(table) => show_table(ui, &entry.name, &at, table),
+            Field::List(items) => {
+                egui::CollapsingHeader::new(format!("{} [{} items]", entry.name, items.len()))
+                    .id_salt(&at)
+                    .show(ui, |ui| {
+                        for (index, item) in items.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.colored_label(
+                                    theme::tone_color(Tone::Comment),
+                                    format!("{index}:"),
+                                );
+                                show_inline(ui, item);
+                            });
+                        }
+                    });
+            }
+        }
+    }
+}
+
+/// Draws a nested array as a small table: its keys as columns, its items as rows, every row the
+/// height a row is everywhere else in the app.
+fn show_table(ui: &mut egui::Ui, name: &str, at: &str, table: &Table) {
+    ui.label(RichText::new(format!("{name} [{}]", table.rows.len())).strong());
+    let row_height = ui.text_style_height(&egui::TextStyle::Body);
+    let header_height = row_height + 2.0 * ui.spacing().button_padding.y;
+    let mut builder = egui_extras::TableBuilder::new(ui)
+        .id_salt(at)
+        .striped(true)
+        .column(egui_extras::Column::auto());
+    for _ in 1..table.columns.len() {
+        builder = builder.column(egui_extras::Column::auto());
+    }
+    builder
+        .header(header_height, |mut header| {
+            for column in &table.columns {
+                header.col(|ui| {
+                    ui.strong(column);
+                });
+            }
+        })
+        .body(|body| {
+            body.rows(row_height, table.rows.len(), |mut row| {
+                for cell in &table.rows[row.index()] {
+                    row.col(|ui| {
+                        if let Some(field) = cell {
+                            show_inline(ui, field);
+                        }
+                    });
+                }
+            });
+        });
+}
+
+/// Draws a field where no line of its own fits: a scalar as the value view draws it, anything else
+/// as the JSON it holds.
+fn show_inline(ui: &mut egui::Ui, field: &Field) {
+    match field {
+        Field::Leaf(value) => value_view::show_scalar(ui, value),
+        nested => {
+            ui.label(nested.value().to_string());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::model::result::ColumnMeta;
+
+    /// A hits set of one row: these (`name`, `type`) columns with these cells, row-major; an empty
+    /// cell is NULL, the way the thread writes a field the hit does not carry.
+    fn hit(columns: &[(&str, &str)], cells: &[&str]) -> ResultSet {
+        let mut set = ResultSet::new(
+            columns
+                .iter()
+                .map(|(name, type_name)| ColumnMeta {
+                    name: (*name).to_owned(),
+                    type_name: (*type_name).to_owned(),
+                })
+                .collect(),
+        );
+        for cell in cells {
+            set.push_cell(|text| {
+                text.push_str(cell);
+                !cell.is_empty()
+            })
+            .expect("a cell inside the arena");
+        }
+        set
+    }
+
+    /// The text `document` draws in a pane of its own, `high` points tall.
+    fn drawn(document: &Document, high: f32) -> Vec<String> {
+        let ctx = egui::Context::default();
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_max(
+                    egui::Pos2::ZERO,
+                    egui::pos2(400.0, high),
+                )),
+                ..Default::default()
+            },
+            |ui| show(ui, document),
+        );
+        let drawn = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        output.drop_without_applying_deltas();
+        drawn
+    }
+
+    // The pane is the document, not the row: a dotted path has to open its group again, an array
+    // cell has to become a table of its items, and a number has to stay a number.
+    #[test]
+    fn a_hit_row_reads_back_as_its_document() {
+        let set = hit(
+            &[
+                ("created", "keyword"),
+                ("customer.city", "keyword"),
+                ("customer_id", "integer"),
+                ("lines", "keyword"),
+                ("status", "keyword"),
+                ("total", "double"),
+                ("_id", "keyword"),
+            ],
+            &[
+                "2026-01-02T00:00:00Z",
+                "Antwerpen",
+                "42",
+                r#"[{"sku":"BK-001","qty":2},{"sku":"LK-020","qty":1}]"#,
+                "paid",
+                "9.5",
+                "order-7",
+            ],
+        );
+        let document = Document::of(&set, 0).expect("the first hit");
+        assert_eq!(document.id(), "order-7");
+        let drawn = drawn(&document, 600.0);
+        for wanted in [
+            "created:",
+            "customer {1 fields}",
+            "customer_id:",
+            "status:",
+            "total:",
+            "\"paid\"",
+        ] {
+            assert!(
+                drawn.iter().any(|text| text == wanted),
+                "`{wanted}`: {drawn:?}"
+            );
+        }
+        assert!(
+            drawn.iter().any(|text| text == "qty") && drawn.iter().any(|text| text == "sku"),
+            "the subtable names the keys of its items: {drawn:?}"
+        );
+        assert!(
+            drawn.iter().any(|text| text == "lines [2]"),
+            "the nested array names itself: {drawn:?}"
+        );
+        assert!(
+            drawn.iter().any(|text| text == "\"BK-001\"")
+                && drawn.iter().any(|text| text == "\"LK-020\""),
+            "the subtable draws its items: {drawn:?}"
+        );
+        assert!(
+            !drawn
+                .iter()
+                .any(|text| text.contains("BK-001") && text.contains("qty")),
+            "the raw JSON stays out of the pane: {drawn:?}"
+        );
+    }
+
+    // `Copy as JSON` is the way to the whole document: the flat columns have to become the `_source`
+    // again, with its nested objects, its numbers bare and its text quoted.
+    #[test]
+    fn the_document_copies_as_its_source() {
+        let set = hit(
+            &[
+                ("customer.city", "keyword"),
+                ("customer.vip", "boolean"),
+                ("id", "keyword"),
+                ("lines", "keyword"),
+                ("total", "double"),
+                ("_id", "keyword"),
+            ],
+            &[
+                "Ghent",
+                "true",
+                "42",
+                r#"[{"sku":"BK-001","qty":2}]"#,
+                "9.5",
+                "order-7",
+            ],
+        );
+        let document = Document::of(&set, 0).expect("the first hit");
+        assert_eq!(
+            serde_json::from_str::<Value>(&document.json()).expect("JSON"),
+            json!({
+                "customer": {"city": "Ghent", "vip": true},
+                "id": "42",
+                "lines": [{"sku": "BK-001", "qty": 2}],
+                "total": 9.5,
+            }),
+            "{}",
+            document.json()
+        );
+    }
+
+    // a hit that carries no value for a field shows no line for it, and a hit whose id is missing
+    // still shows its fields: a pane that read the id column as a field would draw `_id` twice.
+    #[test]
+    fn a_field_the_hit_does_not_carry_shows_nothing() {
+        let set = hit(
+            &[
+                ("city", "keyword"),
+                ("status", "keyword"),
+                ("_id", "keyword"),
+            ],
+            &["", "open", "9"],
+        );
+        let document = Document::of(&set, 0).expect("the first hit");
+        assert_eq!(document.json(), r#"{"status":"open"}"#);
+        assert_eq!(document.id(), "9");
+        let drawn = drawn(&document, 300.0);
+        assert!(
+            !drawn.iter().any(|text| text == "_id:"),
+            "the id titles the pane, it is no field: {drawn:?}"
+        );
+        assert!(
+            !drawn.iter().any(|text| text == "city:"),
+            "a NULL field has no line: {drawn:?}"
+        );
+    }
+}

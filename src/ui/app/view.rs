@@ -14,6 +14,7 @@ use crate::store::profiles::{Environment, Profile};
 use crate::store::settings::{EditorFontSize, Preferences, TabWidth, TextSize, TreeView};
 use crate::ui::conn_tree;
 use crate::ui::details_view::{Details, show_details};
+use crate::ui::doc_view;
 use crate::ui::filter_bar::{FilterBarAction, show_filter_bar};
 use crate::ui::grid::{Forms, GridAction, GridView, column_widths, show_grid};
 use crate::ui::health_widget::show_health;
@@ -97,6 +98,12 @@ pub(super) const NO_CELL: &str = "no cell picked";
 
 /// The button in the value pane that puts the picked cell on the clipboard.
 pub(super) const COPY: &str = "Copy";
+
+/// The button in the document pane that puts the `_source` of the picked hit on the clipboard.
+pub(super) const COPY_AS_JSON: &str = "Copy as JSON";
+
+/// What the document pane says while the grid holds no picked hit.
+pub(super) const NO_HIT: &str = "no hit picked";
 
 /// Width of the strip a folded panel leaves.
 const STRIP_WIDTH: f32 = 28.0;
@@ -1439,10 +1446,12 @@ impl App {
         key.filter = key.narrowing.clone();
         true
     }
-    /// The pane right of the grid of a key tab: the cell the grid holds picked, in the shape the
-    /// value view reads it. It folds away to a strip and keeps the width the user dragged it to.
+    /// The pane right of the grid: the document of the hit an index tab holds picked, or the cell a
+    /// key tab holds picked, in the shape the value view reads it. It folds away to a strip and
+    /// keeps the width the user dragged it to.
     fn show_value_pane(&mut self, ui: &mut egui::Ui, slot: ResultsTab, index: usize) {
-        if self.tabs.active().key_tab().is_none() {
+        let document = self.tabs.active().index().is_some();
+        if !document && self.tabs.active().key_tab().is_none() {
             return;
         }
         if self.value_folded {
@@ -1460,11 +1469,59 @@ impl App {
         let shown = egui::Panel::right(VALUE_PANEL)
             .resizable(true)
             .default_size(self.value_width)
-            .show(ui, |ui| self.show_value_body(ui, slot, index));
+            .show(ui, |ui| {
+                if document {
+                    self.show_document_body(ui, slot, index)
+                } else {
+                    self.show_value_body(ui, slot, index)
+                }
+            });
         if shown.inner {
             self.set_folded(VALUE_PANEL, true);
         }
         self.remember_value_width(ui, shown.response.rect.width());
+    }
+    /// What the document pane draws: the `_id` of the picked hit as its title, a button that puts
+    /// its `_source` on the clipboard, and the document itself; says whether the button that folds
+    /// the pane away was clicked.
+    fn show_document_body(&mut self, ui: &mut egui::Ui, slot: ResultsTab, index: usize) -> bool {
+        let set = set_of(self.tabs.active(), slot).cloned();
+        let picked = self.cell.get(index).copied().flatten();
+        // the grid picks a row of the order it draws in: the pane reads the row of the set behind it
+        let order = order_of(
+            self.tabs.active(),
+            self.sorted_slot,
+            self.filtered.as_ref(),
+            slot,
+        );
+        let held = picked
+            .and_then(|cell| source_row(order, cell.row))
+            .zip(set.as_ref())
+            .and_then(|(row, set)| doc_view::cached(ui, set, row));
+        let mut fold = false;
+        ui.horizontal(|ui| {
+            match &held {
+                Some(document) => {
+                    ui.label(RichText::new(document.id()).strong());
+                    if ui
+                        .button(format!("{} {COPY_AS_JSON}", icons::COPY))
+                        .clicked()
+                    {
+                        ui.ctx().copy_text(document.json());
+                    }
+                }
+                None => {
+                    ui.weak(NO_HIT);
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                fold = theme::icon_button(ui, icons::CARET_RIGHT, HIDE_VALUE).clicked();
+            });
+        });
+        if let Some(document) = &held {
+            doc_view::show(ui, document);
+        }
+        fold
     }
     /// What the value pane draws: what the picked cell is and how large it is, a button that copies
     /// it, and the value itself; says whether the button that folds the pane away was clicked.

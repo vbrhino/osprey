@@ -8,6 +8,7 @@ pub mod conn_tree;
 pub mod connect;
 pub mod console_strip;
 pub mod details_view;
+pub mod doc_view;
 pub mod editor;
 pub mod explorer;
 pub mod filter_bar;
