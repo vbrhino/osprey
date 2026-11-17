@@ -2355,6 +2355,7 @@ mod tests {
         strip(tabs, ctx, Vec::new());
         strip(tabs, ctx, Vec::new())
     }
+
     /// The colour of every dot the strip draws, from the second frame: egui lays a widget out in the
     /// frame after the one that added it.
     fn dots(tabs: &mut Tabs, ctx: &egui::Context) -> Vec<egui::Color32> {
@@ -2869,6 +2870,102 @@ mod tests {
 
         assert!(has(&text, "C"), "the folder it is in now: {text:?}");
         assert!(!has(&text, "A"), "not the folder it left: {text:?}");
+    }
+
+    // A tab bound to another connection, or a tab opened onto another group, changes which folders
+    // hold a tab: rows kept from the frame before leave the new folder, or `No connection`, with no
+    // way to reach the tab behind them.
+    #[test]
+    fn the_bar_lists_the_folders_of_the_tabs_it_holds() {
+        let mut tabs = Tabs::new(vec![saved_on("orders", PROFILE)]);
+        let ctx = egui::Context::default();
+        assert!(!has(&drawn_in(&mut tabs, &ctx), "B"), "no tab sits in B");
+
+        tabs.active().profile_id = Some(THIRD);
+        let text = drawn_in(&mut tabs, &ctx);
+        assert!(has(&text, "B"), "the folder its tab is in now: {text:?}");
+        assert!(!has(&text, "A"), "not the folder its tab left: {text:?}");
+
+        tabs.add_for(None);
+        let text = drawn_in(&mut tabs, &ctx);
+        assert!(
+            has(&text, "No connection"),
+            "a tab of no connection: {text:?}"
+        );
+    }
+
+    // A saved connection the app picked up without a revision of its own: a bar that only watches
+    // the revision keeps the rows of the shorter list and leaves the tab of that connection under
+    // `No connection`.
+    #[test]
+    fn the_bar_notices_the_connections_the_saved_list_gained() {
+        let mut tabs = Tabs::new(vec![saved_on("b-orders", THIRD)]);
+        let fewer: Vec<Profile> = profiles()
+            .into_iter()
+            .filter(|profile| profile.id != Some(THIRD))
+            .collect();
+
+        let text = drawn_from(&mut tabs, &fewer, 0);
+        assert!(
+            has(&text, "No connection"),
+            "the app has no connection {THIRD}: {text:?}"
+        );
+
+        let text = drawn_from(&mut tabs, &profiles(), 0);
+        assert!(has(&text, "B"), "the connection it has now: {text:?}");
+        assert!(
+            !has(&text, "No connection"),
+            "no tab of no connection left: {text:?}"
+        );
+    }
+
+    // Several tabs in one folder are one row, and the rows come in the order the connection tree
+    // lists the folders: a row per tab, or rows in tab order, buries the folders the user is after.
+    #[test]
+    fn one_folder_is_one_row_in_the_order_the_tree_lists_them() {
+        let mut tabs = Tabs::new(vec![
+            saved_on("b-orders", THIRD),
+            saved_on("a-tst", OTHER),
+            saved_on("no-folder", FOLDERLESS),
+            saved_on("a-prod", PROFILE),
+        ]);
+
+        let text = drawn(&mut tabs);
+
+        for folder in ["A", "B"] {
+            assert_eq!(
+                text.iter().filter(|drawn| *drawn == folder).count(),
+                1,
+                "one row for {folder}: {text:?}"
+            );
+        }
+        assert!(
+            at(&text, NO_FOLDER) < at(&text, "A") && at(&text, "A") < at(&text, "B"),
+            "folders as the tree lists them: {text:?}"
+        );
+    }
+
+    // A frame that changes nothing may not build the lookups again: built per frame, the bar is back
+    // to walking the saved connections for every tab, which is what this card set out to stop.
+    #[test]
+    fn an_idle_frame_builds_the_bars_lookups_once() {
+        let mut tabs = Tabs::new(vec![saved_on("orders", PROFILE), saved_on("cache", REDIS)]);
+        let ctx = egui::Context::default();
+        strip(&mut tabs, &ctx, Vec::new());
+        assert!(
+            !tabs.bar.by_id.is_empty() && !tabs.bar.folders.is_empty(),
+            "the frame that starts the bar builds its lookups"
+        );
+
+        tabs.bar.by_id.clear();
+        tabs.bar.folders.clear();
+        strip(&mut tabs, &ctx, Vec::new());
+
+        assert!(
+            tabs.bar.by_id.is_empty() && tabs.bar.folders.is_empty(),
+            "an idle frame builds them again: {:?}",
+            tabs.bar.by_id
+        );
     }
 
     // A bar that colours nothing, or a band naming the environment of another tab, lets the user
