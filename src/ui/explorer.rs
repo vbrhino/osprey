@@ -1365,29 +1365,38 @@ impl Explorer {
                 // rect for every focus-interested id it has ever seen, and a schema of thousands
                 // of tables scrolls past every one of them.
                 let id = ui.make_persistent_id(("columns", slot));
+                let wants = self.open.contains(&columns);
                 let mut state = CollapsingState::load_with_default_open(ui.ctx(), id, false);
-                state.set_open(self.open.contains(&columns));
-                let (arrow, header, body) = state
-                    .show_header(ui, |ui| {
-                        let label = ui.add(
-                            egui::Label::new(object_label(ui, kind, name, starred, &self.filter))
-                                .sense(egui::Sense::click()),
-                        );
-                        // the count is the rows of the table itself; a view has no rows of its
-                        // own to count, whatever the metadata brought back for it.
-                        if frame.row_counts
-                            && kind == ObjectKind::Table
-                            && let Some(rows) = object.rows
-                        {
-                            show_row_count(ui, rows);
-                        }
-                        label
-                    })
-                    .body(|ui| {
-                        self.show_children(ui, &columns, frame);
-                    });
+                if state.is_open() != wants {
+                    // the slot came from another table: the state in it, and the tween running on
+                    // it, are that table's. This row starts where the tree says it is, and its
+                    // body does not spend a tenth of a second showing the columns before it.
+                    state.set_open(wants);
+                    ui.ctx().animate_bool_with_time(id, wants, 0.0);
+                }
+                let branch = state.show_header(ui, |ui| {
+                    let label = ui.add(
+                        egui::Label::new(object_label(ui, kind, name, starred, &self.filter))
+                            .sense(egui::Sense::click()),
+                    );
+                    // the count is the rows of the table itself; a view has no rows of its
+                    // own to count, whatever the metadata brought back for it.
+                    if frame.row_counts
+                        && kind == ObjectKind::Table
+                        && let Some(rows) = object.rows
+                    {
+                        show_row_count(ui, rows);
+                    }
+                    label
+                });
+                let open = branch.is_open();
+                let (arrow, header, _body) =
+                    branch.body(|ui| self.show_children(ui, &columns, frame));
                 if arrow.clicked() {
-                    if body.is_some() {
+                    // the state behind the arrow answers, not the body: while a table tweens, its
+                    // body is drawn on the way in and on the way out, and reading that back would
+                    // answer with the wrong end of the tween.
+                    if open {
                         self.open.insert(columns.clone());
                     } else {
                         self.open.remove(&columns);
@@ -3693,6 +3702,70 @@ mod tests {
         assert!(
             opened(&drawn).is_empty(),
             "a click on the arrow opens no table"
+        );
+    }
+
+    // the state behind a table's arrow answers for what is open, and not the body: while a closing
+    // table tweens shut its body is still drawn, and reading that back would snap the table open
+    // again. The other tests of this tree draw without a tween, so they cannot see it.
+    #[test]
+    fn a_table_closed_while_its_tween_runs_stays_closed() {
+        let ctx = egui::Context::default();
+        let favorites = BTreeMap::new();
+        let mut explorer = Explorer::new();
+        let mut look = Look::grouped();
+        let tables = named(4, "table");
+        let columns = named_items(4, "column");
+        // egui tweens a branch open over a tenth of a second: a test that wants the rows under a
+        // header runs frames of advancing time, answering what every one of them asks, before it
+        // clicks them.
+        // egui tweens a branch open over a tenth of a second and moves its own clock on every
+        // frame: a test that wants the rows under a header runs enough frames, answering what each
+        // of them asks, before it clicks them.
+        let mut at = |explorer: &mut Explorer, events: Vec<egui::Event>| {
+            let drawn = frame_tree(
+                explorer,
+                &ctx,
+                &mut look,
+                None,
+                &favorites,
+                &BTreeMap::new(),
+                events,
+            );
+            answer_with(explorer, &drawn, &tables, &columns);
+            drawn
+        };
+
+        at(&mut explorer, Vec::new());
+        let mut drawn = at(&mut explorer, Vec::new());
+        drawn = at(&mut explorer, click_at(drawn.center("Sales")));
+        for _ in 0..6 {
+            drawn = at(&mut explorer, Vec::new());
+        }
+        drawn = at(&mut explorer, click_at(drawn.center("dbo")));
+        for _ in 0..6 {
+            drawn = at(&mut explorer, Vec::new());
+        }
+
+        let arrow = arrow_of(&ctx, &drawn.rect("table 0"));
+        drawn = at(&mut explorer, click_at(arrow));
+        for _ in 0..6 {
+            drawn = at(&mut explorer, Vec::new());
+        }
+        assert!(
+            drawn.texts().contains(&"column 0"),
+            "the open table shows its columns: {:?}",
+            drawn.texts()
+        );
+
+        drawn = at(&mut explorer, click_at(arrow));
+        for _ in 0..8 {
+            drawn = at(&mut explorer, Vec::new());
+        }
+        assert!(
+            !drawn.texts().contains(&"column 0"),
+            "the table closes and stays closed: {:?}",
+            drawn.texts()
         );
     }
 

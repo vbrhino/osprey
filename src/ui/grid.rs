@@ -1852,6 +1852,20 @@ mod tests {
         click_with(pos, egui::PointerButton::Secondary)
     }
 
+    /// The wheel turned `points` points over the grid at `pos`: how a user moves its rows.
+    fn wheel_over(pos: egui::Pos2, points: f32) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, points),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    }
+
     fn click_with(pos: egui::Pos2, button: egui::PointerButton) -> Vec<egui::Event> {
         vec![
             egui::Event::PointerMoved(pos),
@@ -3627,23 +3641,32 @@ mod tests {
     // rows and a hundred-millisecond frame whenever the map rehashes.
     #[test]
     fn scrolling_a_million_rows_asks_egui_for_no_new_focus_ids() {
-        let mut rs = ResultSet::new(vec![ColumnMeta {
-            name: "n".to_owned(),
-            type_name: "int".to_owned(),
-        }]);
+        let mut rs = ResultSet::new(vec![
+            ColumnMeta {
+                name: "n".to_owned(),
+                type_name: "int".to_owned(),
+            },
+            ColumnMeta {
+                name: "m".to_owned(),
+                type_name: "int".to_owned(),
+            },
+        ]);
         for row in 0..1_000_000 {
-            rs.push_cell(|text| {
-                text.push_str(&row.to_string());
-                true
-            })
-            .expect("a cell inside the arena");
+            for _ in 0..2 {
+                rs.push_cell(|text| {
+                    text.push_str(&row.to_string());
+                    true
+                })
+                .expect("a cell inside the arena");
+            }
         }
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
-        let mut widths = vec![200.0];
+        let mut widths = vec![200.0, 200.0];
         let mut forms = Forms::default();
         let mut first: HashSet<egui::accesskit::NodeId> = HashSet::new();
         let mut seen: HashSet<egui::accesskit::NodeId> = HashSet::new();
+        let mut per_frame: Vec<usize> = Vec::new();
         for frame in 0..200 {
             let out = ctx.run_ui(
                 egui::RawInput {
@@ -3667,6 +3690,7 @@ mod tests {
             if frame == 0 {
                 first = ids.iter().copied().collect();
             }
+            per_frame.push(ids.len());
             seen.extend(ids.iter().copied());
             out.drop_without_applying_deltas();
         }
@@ -3681,6 +3705,77 @@ mod tests {
              first screen plus the handful egui keeps for its own chrome",
             seen.len(),
             first.len(),
+        );
+        // the ids of a frame name the places it draws: the row-number target and one per visible
+        // cell, so a frame asks for the same number of them however far it has scrolled.
+        let least = per_frame.iter().min().copied().unwrap_or(0);
+        let most = per_frame.iter().max().copied().unwrap_or(0);
+        assert!(
+            most - least <= 4,
+            "a frame of the grid asks egui for {} ids at the top and {most} at the most, {least} \
+             at the least, over {} frames",
+            per_frame[0],
+            per_frame.len(),
+        );
+    }
+
+    // the grid's click targets are named by the place on screen they are drawn in, so a click after
+    // a scroll has to reach the row the frame draws there now and not the row that first filled
+    // that slot.
+    #[test]
+    fn a_click_after_a_scroll_selects_the_row_drawn_there() {
+        let values: Vec<String> = (0..400)
+            .flat_map(|row| [format!("a{row}"), format!("b{row}")])
+            .collect();
+        let cells: Vec<Option<&str>> = values.iter().map(|value| Some(value.as_str())).collect();
+        let rs = table(&["left", "right"], &cells);
+        let mut widths = vec![120.0, 120.0];
+        let ctx = egui::Context::default();
+
+        let first = frame_of(&ctx, &rs, &mut widths, None, &GridView::default(), &[]);
+        // the wheel over the grid slides its rows up under the pointer
+        let over = first.center("a0");
+        frame_of(
+            &ctx,
+            &rs,
+            &mut widths,
+            None,
+            &GridView::default(),
+            &wheel_over(over, -400.0),
+        );
+        // the area keeps gliding to where the wheel asked it to go: a frame of its own settles it.
+        let mut scrolled = frame_of(&ctx, &rs, &mut widths, None, &GridView::default(), &[]);
+        for _ in 0..8 {
+            scrolled = frame_of(&ctx, &rs, &mut widths, None, &GridView::default(), &[]);
+        }
+        let fresh: Vec<&str> = scrolled
+            .texts()
+            .iter()
+            .filter(|text| text.starts_with('a') && !first.texts().contains(text))
+            .copied()
+            .collect();
+        assert!(
+            !fresh.is_empty(),
+            "the scroll drew rows the first screen did not: {:?}",
+            scrolled.texts()
+        );
+
+        let wanted = fresh[fresh.len() / 2];
+        let row: usize = wanted[1..]
+            .parse()
+            .unwrap_or_else(|_| panic!("{wanted} names a row"));
+        let asked = frame_of(
+            &ctx,
+            &rs,
+            &mut widths,
+            None,
+            &GridView::default(),
+            &click_in(scrolled.center(wanted)),
+        );
+        assert_eq!(
+            asked.selected,
+            Some(Selection { row, col: 0 }),
+            "the click lands on the row drawn at that place now",
         );
     }
 

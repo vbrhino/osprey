@@ -452,8 +452,15 @@ fn show_node(
             // named by the slot the row is drawn in and not by the prefix, so a scroll reuses the
             // ids instead of leaving one behind for every folder it passes.
             let id = ui.make_persistent_id(("keys", slot));
+            let wants = frame.open.contains(prefix.as_str());
             let mut state = CollapsingState::load_with_default_open(ui.ctx(), id, false);
-            state.set_open(frame.open.contains(prefix.as_str()));
+            if state.is_open() != wants {
+                // the slot came from another folder: the state in it, and the tween running on it,
+                // are that folder's. This row starts where the tree says it is, and its body does
+                // not spend a tenth of a second showing what the folder before it left behind.
+                state.set_open(wants);
+                ui.ctx().animate_bool_with_time(id, wants, 0.0);
+            }
             let mut clicked = false;
             let mut header = state.show_header(ui, |ui| {
                 let label = ui.add(
@@ -470,7 +477,9 @@ fn show_node(
             let open = header.is_open();
             let (arrow, header_row, _body) = header.body(|ui| show_level(ui, scans, prefix, frame));
             if open {
-                frame.open.insert(prefix.clone());
+                if !frame.open.contains(prefix.as_str()) {
+                    frame.open.insert(prefix.clone());
+                }
             } else {
                 frame.open.remove(prefix);
             }
@@ -1258,31 +1267,33 @@ mod tests {
             .collect()
     }
 
-    /// The ids of the widgets a frame of the tree asked egui for focus with.
-    fn asked_focus(
-        tree: &mut KeyTree,
-        ctx: &egui::Context,
-        events: Vec<egui::Event>,
-    ) -> Vec<egui::accesskit::NodeId> {
-        let output = ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(400.0, 400.0),
-                )),
-                focused: true,
-                events,
-                ..Default::default()
-            },
-            |ui| {
-                in_panel_scroll(ui, |ui| {
+    /// Two hundred screens of `keys` through the tree: the ids egui is left holding, against the
+    /// ids one screen of them asks for. A row named by the key or the folder it holds grows that
+    /// with every row the scroll passes.
+    fn focus_over_a_scroll(ctx: &egui::Context, keys: &[Item]) -> (usize, usize) {
+        let mut tree = KeyTree::new();
+        let asked = frame(&mut tree, ctx, Vec::new());
+        answer(&mut tree, &asked, keys, true);
+        let first: HashSet<egui::accesskit::NodeId> =
+            crate::ui::asked_focus(ctx, Vec::new(), |ui| {
+                tree.show(ui);
+            })
+            .into_iter()
+            .collect();
+        let mut seen = first.clone();
+        for _ in 0..200 {
+            seen.extend(crate::ui::asked_focus(
+                ctx,
+                wheel(egui::vec2(0.0, -400.0)),
+                |ui| {
                     tree.show(ui);
-                });
-            },
-        );
-        let ids = crate::ui::focus_ids(&output);
-        output.drop_without_applying_deltas();
-        ids
+                },
+            ));
+            seen.extend(crate::ui::asked_focus(ctx, Vec::new(), |ui| {
+                tree.show(ui);
+            }));
+        }
+        (first.len(), seen.len())
     }
 
     // egui keeps a rect for every focus-interested id it has ever seen, and only prunes that map
@@ -1296,28 +1307,39 @@ mod tests {
         let keys: Vec<Item> = (0..10_000)
             .map(|number| key(&format!("key{number:04}"), "string"))
             .collect();
-        let mut tree = KeyTree::new();
-        let asked = frame(&mut tree, &ctx, Vec::new());
-        answer(&mut tree, &asked, &keys, true);
-
-        let first: HashSet<egui::accesskit::NodeId> = asked_focus(&mut tree, &ctx, Vec::new())
-            .into_iter()
-            .collect();
-        let mut seen = first.clone();
-        for _ in 0..200 {
-            seen.extend(asked_focus(&mut tree, &ctx, wheel(egui::vec2(0.0, -400.0))));
-            seen.extend(asked_focus(&mut tree, &ctx, Vec::new()));
-        }
+        let (first, seen) = focus_over_a_scroll(&ctx, &keys);
         assert!(
-            first.len() > 10,
-            "the tree draws keys egui can focus: {} ids on the first screen",
-            first.len(),
+            first > 10,
+            "the tree draws keys egui can focus: {first} ids on the first screen",
         );
         assert!(
-            seen.len() <= first.len() + 16,
-            "two hundred screens of a 10 000-key list handed egui {} ids, more than the {} of one screen of them",
-            seen.len(),
-            first.len(),
+            seen <= first + 16,
+            "two hundred screens of a 10 000-key list handed egui {seen} ids, more than the {} of \
+             one screen of them",
+            first,
+        );
+    }
+
+    // the folder row is the one whose arrow state names a row of the keyspace: a list of keys
+    // without ':' never draws one, so the same scroll through 10 000 folders has to hold its ids
+    // bounded as well.
+    #[test]
+    fn scrolling_a_long_folder_list_asks_egui_for_no_new_focus_ids() {
+        let ctx = ctx_without_animation();
+        ctx.enable_accesskit();
+        let keys: Vec<Item> = (0..10_000)
+            .map(|number| key(&format!("folder{number:04}:1"), "string"))
+            .collect();
+        let (first, seen) = focus_over_a_scroll(&ctx, &keys);
+        assert!(
+            first > 10,
+            "the tree draws folders egui can focus: {first} ids on the first screen",
+        );
+        assert!(
+            seen <= first + 16,
+            "two hundred screens of a 10 000-folder list handed egui {seen} ids, more than the {} \
+             of one screen of them",
+            first,
         );
     }
 
@@ -1549,6 +1571,69 @@ mod tests {
             !drawn.texts().iter().any(|text| text.starts_with("fold")),
             "its children, not the folders below it: {:?}",
             drawn.texts()
+        );
+    }
+
+    // the state behind a folder's arrow lives on the slot its row is drawn in, so the tween egui
+    // runs on that id starts where that slot stood: a scroll that draws a closed folder into a slot
+    // an open one held may not spend a fifth of a second showing the open one's children under it.
+    // Every other test of this tree draws without a tween, so none of them sees this.
+    #[test]
+    fn a_scroll_into_an_open_folders_slot_shows_no_stray_children() {
+        let ctx = egui::Context::default();
+        let keys: Vec<Item> = (0..400)
+            .map(|number| key(&format!("fold{number:03}:child{number:03}"), "string"))
+            .collect();
+        let mut tree = KeyTree::new();
+        let asked = frame(&mut tree, &ctx, Vec::new());
+        answer(&mut tree, &asked, &keys, true);
+
+        // egui tweens a branch over a fifth of a second and moves its own clock every frame: a few
+        // frames and a click has landed and its branch has finished moving.
+        let settle = |tree: &mut KeyTree, ctx: &egui::Context| {
+            let mut drawn = frame(tree, ctx, Vec::new());
+            for _ in 0..14 {
+                drawn = frame(tree, ctx, Vec::new());
+            }
+            drawn
+        };
+        let click = |tree: &mut KeyTree, ctx: &egui::Context, label: &str| {
+            let at = settle(tree, ctx).center(label);
+            frame(tree, ctx, click_at(at));
+        };
+
+        // one folder open in the middle of the screen, another opened and closed lower down: the
+        // second keeps the children it scanned, and the scroll that draws it into the first one's
+        // slot is where a tween left there would show them.
+        click(&mut tree, &ctx, "fold010 1");
+        let opened = settle(&mut tree, &ctx);
+        assert!(
+            opened.texts().contains(&"child010"),
+            "the opened folder shows its child: {:?}",
+            opened.texts()
+        );
+        click(&mut tree, &ctx, "fold015 1");
+        click(&mut tree, &ctx, "fold015 1");
+        let closed = settle(&mut tree, &ctx);
+        assert!(
+            !closed.texts().contains(&"child015"),
+            "the second folder is closed again: {:?}",
+            closed.texts()
+        );
+
+        frame(&mut tree, &ctx, wheel(egui::vec2(0.0, -480.0)));
+        // the frame right after that scroll: a tween started on a slot the scroll took over is
+        // still running here, and this is where it draws the wrong row's children.
+        let drawn = frame(&mut tree, &ctx, Vec::new());
+        let strays: Vec<&str> = drawn
+            .texts()
+            .iter()
+            .filter(|text| text.starts_with("child") && **text != "child010")
+            .copied()
+            .collect();
+        assert!(
+            strays.is_empty(),
+            "the folder the scroll drew into the open one's slot stays closed: {strays:?}",
         );
     }
 

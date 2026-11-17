@@ -4,10 +4,10 @@
 //! `cargo run --release --example perf_load` runs the default scenarios in well under a minute.
 //! `grid_forms_1m`, `grid_forms_1m_warm` (minutes of scrolling) and `threads_real_links` (the local
 //! scratch servers) run only when `PERF_ONLY=<name>` names them. `PERF_RUNS` sets the frames of the
-//! frame scenarios and
-//! `PERF_LINKS` / `PERF_TABS` / `PERF_PROFILES` the load; every one of those a positive number, or
-//! the run says so instead of measuring nothing. Each scenario prints one JSON line to
-//! stdout, in the shape `perf_frames` prints, and a row to stderr; it reports and never gates.
+//! frame scenarios, `PERF_LINKS` / `PERF_TABS` / `PERF_PROFILES` the load; every one of those a
+//! positive number, or the run says so instead of measuring nothing. Each scenario prints one JSON
+//! line to stdout, in the shape `perf_frames` prints, and a row to stderr; it reports and never
+//! gates.
 //! The memory scenario runs first: it measures this process's own RSS, so a scenario before it
 //! would be counted as part of what the load costs.
 //!
