@@ -192,11 +192,13 @@ pub fn message(headers: &[(String, String)], body: &[u8]) -> Message {
     }
 }
 
-/// Whether a broker's refusal says the walk asked for a position the topic does not hold: the end of
-/// the walk, not a failure the user reads. `examinemessage` answers a position before the topic's
-/// first message with BookKeeper's "not enough" code.
+/// Whether a broker's refusal says the walk asked for a position the topic does not hold: the end
+/// of the walk, not a failure the user reads. `examinemessage` answers a position before the topic's
+/// first message with BookKeeper's "not enough" code, and a topic that holds no messages at all —
+/// one part of a partitioned topic among them — refuses the look outright.
 pub fn past_the_end(status: u16, body: &str) -> bool {
-    status == 500 && body.contains("Incorrect parameter input")
+    (status == 500 && body.contains("Incorrect parameter input"))
+        || (status == 412 && body.contains("total message is zero"))
 }
 
 /// Puts `message` into `kept`, which holds what one read brought in the order its [`Ask`] lists it,
@@ -377,13 +379,17 @@ mod tests {
     }
 
     // A walk ends where the topic ends: the answer BookKeeper gives for a position before the
-    // topic's first message is the end of the walk, while a topic that is not there at all is a
-    // failure the user has to read.
+    // topic's first message is the end of the walk, and so is the refusal of a topic holding no
+    // messages — while a topic that is not there at all is a failure the user has to read.
     #[test]
     fn walking_past_the_topic_is_the_end_and_not_a_failure() {
         assert!(past_the_end(
             500,
             r#"{"reason":"--- An unexpected error occurred --- Message: Incorrect parameter input error code: -14"}"#
+        ));
+        assert!(past_the_end(
+            412,
+            r#"{"reason":"Could not examine messages due to the total message is zero"}"#
         ));
         assert!(!past_the_end(
             404,
