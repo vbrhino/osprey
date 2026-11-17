@@ -7,6 +7,7 @@ use crate::db::catalog::{CatalogObject, DbObject, Node, SchemaObject, SearchHit,
 use crate::engine::health::Health;
 use crate::kv::protocol::{KeyCursor, KeyHeader};
 use crate::model::result::{ColumnMeta, ResultSet};
+use crate::pulsar::messages::Message;
 use crate::pulsar::tree::{TopicAnswer, TopicNode, TopicStats};
 use crate::sql::script_as::ScriptSubject;
 
@@ -303,6 +304,13 @@ pub enum Event {
         query_id: u64,
         /// The figures the page shows.
         stats: TopicStats,
+    },
+    /// One message of a topic walk, streamed back as the walk reads it.
+    PulsarMessage {
+        /// The read this message belongs to.
+        query_id: u64,
+        /// The message the page lists.
+        message: Message,
     },
 }
 

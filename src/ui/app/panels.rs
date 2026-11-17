@@ -7,6 +7,7 @@ use crate::db::catalog::CatalogObject;
 use crate::db::protocol::Command;
 use crate::kv::protocol::{KeyCursor, KvCommand};
 use crate::kv::reply::view_command;
+use crate::pulsar::messages::Ask;
 use crate::pulsar::protocol::PulsarCommand;
 use crate::sql::script_as::{ScriptAs, ScriptSubject, script};
 use crate::sql::table_query::TableQuery;
@@ -353,6 +354,34 @@ impl App {
                 query_id,
                 topic,
                 partitioned,
+            },
+        );
+    }
+    /// Reads the messages of the topic page on screen: a broker hands out one message per request,
+    /// so this is a walk of `ask` requests on the broker thread, each answer listed on the page as it
+    /// arrives, and Stop ends it between two of them.
+    pub(super) fn read_topic_messages(&mut self, profile_id: i64, ask: Ask) {
+        if self.blocked(profile_id) || self.refused_while_running(profile_id) {
+            return;
+        }
+        let Some(topic) = self.tabs.active().topic_tab() else {
+            return;
+        };
+        let (topic, partitioned) = (topic.topic.clone(), topic.partitioned);
+        let Some(query_id) = self.start_query_in_tab(profile_id, false) else {
+            return;
+        };
+        self.clear_results();
+        if let Some(topic) = self.tabs.active().topic_tab_mut() {
+            topic.ask = ask;
+        }
+        self.send_pulsar(
+            profile_id,
+            PulsarCommand::Messages {
+                query_id,
+                topic,
+                partitioned,
+                ask,
             },
         );
     }

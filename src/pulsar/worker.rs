@@ -17,6 +17,7 @@ use crate::engine::event::Event;
 use crate::engine::http::{encode_non_ascii, excerpt};
 use crate::engine::{Handle, Uplink};
 use crate::pulsar::console::parse_console;
+use crate::pulsar::messages::{self, Ask, Message, Position};
 use crate::pulsar::protocol::{Method, PulsarCommand, PulsarConfig, PulsarRequest};
 use crate::pulsar::readonly::check;
 use crate::pulsar::reply::shape;
@@ -94,10 +95,25 @@ impl Broker {
     }
 }
 
-/// One HTTP answer: its status and its body as read, within [`BODY_LIMIT`].
+/// One HTTP answer: its status, the `X-Pulsar-*` headers it came with, and its body as read,
+/// within [`BODY_LIMIT`]. The body is kept as bytes because a message payload is not required to be
+/// text; the JSON answers are read out of the same bytes.
 struct Answer {
     status: u16,
-    body: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Answer {
+    /// Whether the broker answered with a 2xx.
+    fn ok(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+
+    /// Its body as the text a JSON answer is.
+    fn text(&self) -> std::borrow::Cow<'_, str> {
+        String::from_utf8_lossy(&self.body)
+    }
 }
 
 /// Handles one command; false means the UI dropped its receiver and the thread should end.
@@ -172,6 +188,28 @@ fn handle(cmd: PulsarCommand, broker: &mut Option<Broker>, uplink: Uplink<'_>) -
                             total_rows: 0,
                         })
                 }
+                Err(message) => uplink.send(Event::QueryFailed { query_id, message }),
+            }
+        }
+        PulsarCommand::Messages {
+            query_id,
+            topic,
+            partitioned,
+            ask,
+        } => {
+            // A flag set for a query that already ended, or for none at all, may not eat this one.
+            uplink.cancel.store(false, Ordering::Relaxed);
+            let started = Instant::now();
+            let read = match broker.as_mut() {
+                None => Err(NOT_CONNECTED.to_owned()),
+                Some(open) => read_messages(open, &topic, partitioned, ask, query_id, &uplink),
+            };
+            match read {
+                Ok(messages) => uplink.send(Event::QueryDone {
+                    query_id,
+                    elapsed: started.elapsed(),
+                    total_rows: messages,
+                }),
                 Err(message) => uplink.send(Event::QueryFailed { query_id, message }),
             }
         }
@@ -342,14 +380,15 @@ fn request(open: &mut Broker, req: &PulsarRequest) -> Result<Answer, String> {
     if again.status == 401 {
         return Err(format!(
             "401: the broker refused this service account: {}",
-            excerpt(&again.body)
+            excerpt(&again.text())
         ));
     }
     Ok(again)
 }
 
 /// One GET on the broker: the token minted when the profile has a service account and none is in
-/// hand, the body read within [`BODY_LIMIT`], any transport failure worded for the user.
+/// hand, the body read within [`BODY_LIMIT`], the `X-Pulsar-*` headers a message is read from, and
+/// any transport failure worded for the user.
 fn send_once(open: &mut Broker, url: &str) -> Result<Answer, String> {
     let mut builder = http::Request::builder().method(http::Method::GET).uri(url);
     if open.config.service_account() {
@@ -366,16 +405,31 @@ fn send_once(open: &mut Broker, url: &str) -> Result<Answer, String> {
             other => format!("cannot reach {}: {other}", open.config.base_url),
         })?;
     let status = response.status().as_u16();
+    let headers = response
+        .headers()
+        .iter()
+        .filter(|(name, _)| name.as_str().starts_with("x-pulsar-"))
+        .map(|(name, value)| {
+            (
+                name.as_str().to_owned(),
+                value.to_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
     let body = response
         .body_mut()
         .with_config()
         .limit(BODY_LIMIT)
-        .read_to_string()
+        .read_to_vec()
         .map_err(|error| match error {
             ureq::Error::BodyExceedsLimit(_) => TOO_LARGE.to_owned(),
             other => other.to_string(),
         })?;
-    Ok(Answer { status, body })
+    Ok(Answer {
+        status,
+        headers,
+        body,
+    })
 }
 
 /// The `Authorization` header for one broker request: the token in hand while it is usable, a
@@ -394,22 +448,211 @@ fn authorize(open: &mut Broker) -> Result<String, String> {
     Ok(header)
 }
 
-/// The body of a 2xx answer as JSON (an empty body is `null`, text that is not JSON a string);
-/// any other status as the message the user reads: the broker's `reason`, else the status and the
-/// start of the body.
+/// The body of a 2xx answer as JSON (an empty body is `null`, text that is not JSON a string); any
+/// other status as the message the user reads.
 fn success_json(answer: &Answer) -> Result<Value, String> {
-    let parsed: Option<Value> = serde_json::from_str(&answer.body).ok();
-    if (200..300).contains(&answer.status) {
-        return Ok(match parsed {
+    if answer.ok() {
+        let text = answer.text();
+        return Ok(match serde_json::from_str(&text).ok() {
             Some(value) => value,
-            None if answer.body.trim().is_empty() => Value::Null,
-            None => Value::String(answer.body.clone()),
+            None if answer.body.is_empty() => Value::Null,
+            None => Value::String(text.into_owned()),
         });
     }
-    if let Some(reason) = parsed.as_ref().and_then(|body| body["reason"].as_str()) {
-        return Err(format!("{}: {reason}", answer.status));
+    Err(failure(answer))
+}
+
+/// What the user reads of an answer that is not a 2xx: the broker's `reason`, else the status and
+/// the start of the body.
+fn failure(answer: &Answer) -> String {
+    let text = answer.text();
+    if let Some(reason) = serde_json::from_str::<Value>(&text)
+        .ok()
+        .and_then(|body| body["reason"].as_str().map(str::to_owned))
+    {
+        return format!("{}: {reason}", answer.status);
     }
-    Err(format!("{}: {}", answer.status, excerpt(&answer.body)))
+    format!("{}: {}", answer.status, excerpt(&text))
+}
+
+/// Reads the messages of one topic's page: the parts it is split over, and in each of them the walk
+/// the page asked for. A broker hands out one message per request, so the walk is a request per
+/// message and every message reaches the page while the ones behind it are still being read.
+fn read_messages(
+    open: &mut Broker,
+    topic: &str,
+    partitioned: bool,
+    ask: Ask,
+    query_id: u64,
+    uplink: &Uplink<'_>,
+) -> Result<u64, String> {
+    let parts = if partitioned {
+        body(open, &messages::partitions_request(topic))?["partitions"]
+            .as_u64()
+            .unwrap_or_default()
+    } else {
+        0
+    };
+    let mut read = 0;
+    for part in messages::readable(topic, parts) {
+        read += walk(open, &part, ask, query_id, uplink)?;
+    }
+    Ok(read)
+}
+
+/// One walk of one readable topic: at most `count` requests, each answer sent on its way, ending
+/// where the topic ends, where the user stops the read, or where the broker refuses what the walk
+/// did not expect. The cancel flag is read between requests, never in the middle of one.
+fn walk(
+    open: &mut Broker,
+    topic: &str,
+    ask: Ask,
+    query_id: u64,
+    uplink: &Uplink<'_>,
+) -> Result<u64, String> {
+    match ask {
+        Ask::Latest(count) => walk_back(open, topic, count, query_id, uplink),
+        Ask::Earliest(count) => walk_front(open, topic, count, query_id, uplink),
+        Ask::From { at, count } => walk_from(open, topic, at, count, query_id, uplink),
+    }
+}
+
+/// The newest `count` messages of `topic`, counted back from its end: the broker answers its last
+/// message for 1 and its one before for 2, and refuses a count before the topic's first message.
+fn walk_back(
+    open: &mut Broker,
+    topic: &str,
+    count: u32,
+    query_id: u64,
+    uplink: &Uplink<'_>,
+) -> Result<u64, String> {
+    let mut read = 0;
+    for position in 1..=count {
+        stopped(uplink)?;
+        let Some(message) = step(open, &messages::latest_request(topic, position))? else {
+            break;
+        };
+        if !ship(message, query_id, uplink) {
+            return Ok(read);
+        }
+        read += 1;
+    }
+    Ok(read)
+}
+
+/// The oldest `count` messages of `topic`, counted forward from its start.
+fn walk_front(
+    open: &mut Broker,
+    topic: &str,
+    count: u32,
+    query_id: u64,
+    uplink: &Uplink<'_>,
+) -> Result<u64, String> {
+    let mut read = 0;
+    let mut last: Option<String> = None;
+    for position in 1..=count {
+        stopped(uplink)?;
+        let Some(message) = step(open, &messages::earliest_request(topic, position))? else {
+            break;
+        };
+        // Past its last message the broker keeps answering the same one: the walk is over when a
+        // request brings the message the one before it brought.
+        if last.as_ref() == Some(&message.id) {
+            break;
+        }
+        last = Some(message.id.clone());
+        if !ship(message, query_id, uplink) {
+            return Ok(read);
+        }
+        read += 1;
+    }
+    Ok(read)
+}
+
+/// The `count` messages of `topic` from `ms` on: the walk starts at the message the broker names for
+/// that time and goes on entry by entry, hopping to the next ledger when the entries of this one run
+/// out — a topic writes a new ledger long before it is read to its end.
+fn walk_from(
+    open: &mut Broker,
+    topic: &str,
+    ms: i64,
+    count: u32,
+    query_id: u64,
+    uplink: &Uplink<'_>,
+) -> Result<u64, String> {
+    let mut at = position(open, &messages::start_request(topic, ms), "at that time")?;
+    let end = position(open, &messages::end_request(topic), "as its last message")?;
+    let mut read: u64 = 0;
+    let mut published = ms;
+    let mut last: Option<Position> = None;
+    while read < count as u64 {
+        stopped(uplink)?;
+        let answer = request(open, &messages::entry_request(topic, at))?;
+        if answer.ok() {
+            let message = messages::message(&answer.headers, &answer.body);
+            published = message.published_at.max(0);
+            last = Some(at);
+            at.entry += 1;
+            read += 1;
+            if !ship(message, query_id, uplink) {
+                return Ok(read);
+            }
+            continue;
+        }
+        // A refused entry is not in this ledger. Asked in the ledger that holds the topic's last
+        // message, that is the end of the topic; asked in an earlier one, the topic rolls on to the
+        // next ledger, whose first message at or after the last one read is where the walk goes on.
+        if at.ledger >= end.ledger {
+            break;
+        }
+        let next = body(open, &messages::start_request(topic, published + 1))
+            .ok()
+            .and_then(|answer| messages::answer_position(&answer));
+        match next {
+            Some(next) if Some(next) != last && next.ledger > at.ledger => at = next,
+            _ => break,
+        }
+    }
+    Ok(read)
+}
+
+/// One request of a walk as the message it brings: None when the broker has no message at that
+/// position, which is the end of the walk; any other refusal is the failure the user reads.
+fn step(open: &mut Broker, req: &PulsarRequest) -> Result<Option<Message>, String> {
+    let answer = request(open, req)?;
+    if answer.ok() {
+        return Ok(Some(messages::message(&answer.headers, &answer.body)));
+    }
+    if ended(&answer) {
+        return Ok(None);
+    }
+    Err(failure(&answer))
+}
+
+/// The ledger and entry a `messageid` or `lastMessageId` answer names; a broker that names none has
+/// no such message and the read says so.
+fn position(open: &mut Broker, req: &PulsarRequest, why: &str) -> Result<Position, String> {
+    let answer = body(open, req)?;
+    messages::answer_position(&answer).ok_or_else(|| format!("the broker names no message {why}"))
+}
+
+/// The end of a walk: the broker has no message at the position it was asked for.
+fn ended(answer: &Answer) -> bool {
+    messages::past_the_end(answer.status, &answer.text())
+}
+
+/// One message as the event the page lists it under; false when the UI stopped listening.
+fn ship(message: Message, query_id: u64, uplink: &Uplink<'_>) -> bool {
+    uplink.send(Event::PulsarMessage { query_id, message })
+}
+
+/// The reason a walk stops where the user asked it to.
+fn stopped(uplink: &Uplink<'_>) -> Result<(), String> {
+    if uplink.cancel.load(Ordering::Relaxed) {
+        Err(CANCELLED.to_owned())
+    } else {
+        Ok(())
+    }
 }
 
 #[cfg(test)]

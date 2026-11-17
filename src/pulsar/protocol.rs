@@ -1,6 +1,7 @@
 //! Commands sent to the Pulsar thread and the settings one Pulsar profile carries.
 
 use crate::conn::config::ConnConfig;
+use crate::pulsar::messages::Ask;
 use crate::pulsar::tree::TopicNode;
 use crate::store::profiles::Auth;
 
@@ -201,6 +202,19 @@ pub enum PulsarCommand {
         topic: String,
         /// Whether the topic is split over partitions, which is what picks the request.
         partitioned: bool,
+    },
+    /// Walk the messages of one topic's page, answered one message at a time under `query_id`:
+    /// a broker hands out one message per request, so the walk is `count` of them and each answer
+    /// comes back while the ones behind it are still being read.
+    Messages {
+        /// Identifies this read so the UI can match its answers.
+        query_id: u64,
+        /// The topic as the admin API names it in a path: `tenant/namespace/name`.
+        topic: String,
+        /// Whether the topic is split over partitions, which is what picks the names walked.
+        partitioned: bool,
+        /// Where the walk starts and how many messages it asks for.
+        ask: Ask,
     },
     /// Forget the broker.
     Disconnect,

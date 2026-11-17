@@ -1195,11 +1195,24 @@ impl App {
         key_header::show(ui, header);
     }
     /// The page of the topic on screen: its header, its sub-tabs and the body of the one chosen.
-    /// Its figures come from the read that opened the topic, so the page asks nothing per frame.
+    /// Its figures come from the read that opened the topic, so the page asks nothing per frame;
+    /// what its Messages tab asks for goes to the broker as the read the page asked for.
     fn show_topic_page(&mut self, ui: &mut egui::Ui) {
-        let tab = self.tabs.active();
-        if let Some(topic) = tab.topic_tab_mut() {
-            topic_view::show(ui, topic);
+        let profile_id = self.tabs.active().profile_id;
+        let reading = matches!(self.tabs.active().status, Status::Running { .. });
+        let asked = match self.tabs.active().topic_tab_mut() {
+            Some(topic) => topic_view::show(ui, topic, reading),
+            None => Vec::new(),
+        };
+        for action in asked {
+            match action {
+                topic_view::TopicAction::Read(ask) => {
+                    if let Some(profile_id) = profile_id {
+                        self.read_topic_messages(profile_id, ask);
+                    }
+                }
+                topic_view::TopicAction::Stop => self.request_cancel(),
+            }
         }
     }
     /// The chips above the grid of a table or index tab (an index tab with its search box first),

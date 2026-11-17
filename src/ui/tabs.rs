@@ -7,6 +7,7 @@ use crate::es::index_query::IndexQuery;
 use crate::kv::protocol::{KeyCursor, KeyHeader};
 use crate::model::plan::Plan;
 use crate::model::result::ResultSet;
+use crate::pulsar::messages::{Ask, DEFAULT_MESSAGES, Message};
 use crate::pulsar::tree::{TopicStats, page_request};
 use crate::sql::table_query::TableQuery;
 use crate::store::profiles::{Environment, Kind};
@@ -134,7 +135,8 @@ pub struct KeyTab {
 }
 
 /// One topic of a Pulsar broker as its page shows it: the name the broker answers it by, whether it
-/// is split over partitions, the sub-tab on screen, and the figures of the read that opened it.
+/// is split over partitions, the sub-tab on screen, the figures of the read that opened it, and the
+/// messages of the read the Messages tab asked for.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TopicTab {
     /// The topic as the admin API names it in a path: `tenant/namespace/name`.
@@ -146,6 +148,18 @@ pub struct TopicTab {
     /// What the broker says of the topic, from the read that opened it; None until that read
     /// answers, and while a read of the topic is on its way.
     pub stats: Option<TopicStats>,
+    /// What the Messages tab asks for when a read starts: how many messages, and from where.
+    pub ask: Ask,
+    /// How many messages the page's control asks for, held to 1..=1 000.
+    pub count: u32,
+    /// The time a `From` read starts at, as the page's field holds it: `YYYY-MM-DD HH:MM:SS`.
+    pub from: String,
+    /// The text the Messages tab greps the payloads it lists for.
+    pub grep: String,
+    /// What the last message read brought, in the order the read that brought them lists them.
+    pub messages: Vec<Message>,
+    /// The message whose payload the pane beside the list shows: its index in `messages`.
+    pub selected: Option<usize>,
 }
 
 impl TopicTab {
@@ -153,6 +167,14 @@ impl TopicTab {
     pub fn request_line(&self) -> String {
         format!("GET {}", page_request(&self.topic, self.partitioned).path)
     }
+}
+
+/// The time one hour ago, as the Messages tab words the `From` field it starts with: a read from a
+/// time has a time in it the moment the page opens.
+fn an_hour_ago() -> String {
+    (chrono::Local::now() - chrono::Duration::hours(1))
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string()
 }
 
 impl Tab {
@@ -588,6 +610,12 @@ impl Tabs {
             partitioned,
             page: TopicPage::default(),
             stats: None,
+            ask: Ask::default(),
+            count: DEFAULT_MESSAGES,
+            from: an_hour_ago(),
+            grep: String::new(),
+            messages: Vec::new(),
+            selected: None,
         });
         tab.console_folded = true;
         self.tabs.push(tab);
@@ -621,9 +649,12 @@ impl Tabs {
             key.header = None;
         }
         // A topic page starts its figures over: kept from the read before, the page would show the
-        // backlog of a topic as it was before this run.
+        // backlog of a topic as it was before this run. Its messages start over too: a walk that is
+        // on its way streams into the list the read before filled would double every message.
         if let Some(topic) = tab.topic_tab_mut() {
             topic.stats = None;
+            topic.messages.clear();
+            topic.selected = None;
         }
         tab.status = Status::Running { rows: 0 };
         self.running.retain(|(owner, _, _)| *owner != profile_id);

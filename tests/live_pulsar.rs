@@ -728,6 +728,7 @@ mod tree_walk {
 // for itself, and the page painted out of them.
 mod topic_page {
     use super::*;
+    use osprey::pulsar::messages::{Ask, DEFAULT_MESSAGES};
     use osprey::pulsar::tree::TopicStats;
     use osprey::ui::icons;
     use osprey::ui::tabs::TopicTab;
@@ -762,7 +763,7 @@ mod topic_page {
         let ctx = egui::Context::default();
         let mut tab = tab.clone();
         let output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            topic_view::show(ui, &mut tab);
+            topic_view::show(ui, &mut tab, false);
         });
         let shapes = output.shapes.clone();
         output.drop_without_applying_deltas();
@@ -782,6 +783,12 @@ mod topic_page {
             partitioned,
             page: TopicPage::Overview,
             stats: Some(stats),
+            ask: Ask::default(),
+            count: DEFAULT_MESSAGES,
+            from: "2026-11-17 07:00:00".to_owned(),
+            grep: String::new(),
+            messages: Vec::new(),
+            selected: None,
         }
     }
 
