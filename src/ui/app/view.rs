@@ -23,6 +23,7 @@ use crate::ui::run_gate::ConfirmKind;
 use crate::ui::session::Status;
 use crate::ui::tabs::{Tab, TabSource};
 use crate::ui::theme;
+use crate::ui::topic_view;
 use crate::ui::tree::TreeLook;
 use crate::ui::value_view;
 
@@ -1041,6 +1042,10 @@ impl App {
         self.show_key_header(ui);
         self.show_tab_results();
         self.sync_table_tab();
+        if self.tabs.active().topic_tab().is_some() {
+            self.show_topic_page(ui);
+            return;
+        }
         // the bar scrolls on its own: a chip row wider than the results area would widen it, and the
         // grid below would count its right-hand columns as shown, out of reach of its scroll bar.
         egui::ScrollArea::horizontal()
@@ -1189,6 +1194,14 @@ impl App {
         };
         key_header::show(ui, header);
     }
+    /// The page of the topic on screen: its header, its sub-tabs and the body of the one chosen.
+    /// Its figures come from the read that opened the topic, so the page asks nothing per frame.
+    fn show_topic_page(&mut self, ui: &mut egui::Ui) {
+        let tab = self.tabs.active();
+        if let Some(topic) = tab.topic_tab_mut() {
+            topic_view::show(ui, topic);
+        }
+    }
     /// The chips above the grid of a table or index tab (an index tab with its search box first),
     /// and Apply and Clear beside them: what the bar asks for changes the tab's filters and runs
     /// its query again. A tab whose text is typed by hand has no filters to show.
@@ -1210,7 +1223,7 @@ impl App {
                 if let Some(filters) = match &mut tab.source {
                     TabSource::Table(table) => Some(&mut table.filters),
                     TabSource::Index(query) => Some(&mut query.filters),
-                    TabSource::Free | TabSource::Key(_) => None,
+                    TabSource::Free | TabSource::Key(_) | TabSource::Topic(_) => None,
                 } && index < filters.len()
                 {
                     filters.remove(index);
@@ -1225,7 +1238,7 @@ impl App {
                         query.filters.clear();
                         query.search.clear();
                     }
-                    TabSource::Free | TabSource::Key(_) => {}
+                    TabSource::Free | TabSource::Key(_) | TabSource::Topic(_) => {}
                 }
                 self.run_tab_query();
             }
@@ -1534,7 +1547,9 @@ impl App {
         let text = if cancelling {
             Some(CANCELLING.to_owned())
         } else {
-            key_status(self.tabs.active()).or_else(|| status_text(&status))
+            topic_status(self.tabs.active())
+                .or_else(|| key_status(self.tabs.active()))
+                .or_else(|| status_text(&status))
         };
         match text {
             Some(text) if failed => {
@@ -1602,6 +1617,13 @@ fn key_status(tab: &Tab) -> Option<String> {
         return (total > MAX_VALUE_BYTES).then(|| format!("first {MAX_VALUE_LABEL} of {total}"));
     }
     Some(format!("{} of {total}", key.shown))
+}
+
+/// What the status line says about the topic page on screen: the clock time the broker answered the
+/// figures it shows. None while the page has no figures to date.
+fn topic_status(tab: &Tab) -> Option<String> {
+    let stats = tab.topic_tab()?.stats.as_ref()?;
+    Some(topic_view::stats_time(stats))
 }
 
 /// What the status line says about `status`: nothing while no query has run yet.

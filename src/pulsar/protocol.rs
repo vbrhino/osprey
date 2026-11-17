@@ -192,6 +192,16 @@ pub enum PulsarCommand {
         /// The node whose children to list.
         node: TopicNode,
     },
+    /// Ask for the figures of one topic's page, answered under `query_id`: the one stats request
+    /// whose answer the broker already sums over the topic's partitions.
+    Stats {
+        /// Identifies this read so the UI can match its answer.
+        query_id: u64,
+        /// The topic as the admin API names it in a path: `tenant/namespace/name`.
+        topic: String,
+        /// Whether the topic is split over partitions, which is what picks the request.
+        partitioned: bool,
+    },
     /// Forget the broker.
     Disconnect,
     /// End the Pulsar thread.

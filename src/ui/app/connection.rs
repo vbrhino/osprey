@@ -643,6 +643,9 @@ impl App {
                 TreeAsk::Topics(TopicTreeAction::Send(command)) => {
                     self.send_pulsar(profile_id, command);
                 }
+                TreeAsk::Topics(TopicTreeAction::Open(topic)) => {
+                    self.open_topic_tab(profile_id, &topic);
+                }
             },
         }
     }

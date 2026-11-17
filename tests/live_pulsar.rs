@@ -480,7 +480,7 @@ mod tree_walk {
                     TopicTreeAction::Send(PulsarCommand::List { request_id, node }) => {
                         Some((*request_id, node.clone()))
                     }
-                    TopicTreeAction::Send(_) => None,
+                    TopicTreeAction::Send(_) | TopicTreeAction::Open(_) => None,
                 })
                 .collect()
         }

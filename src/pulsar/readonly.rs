@@ -43,6 +43,10 @@ const READS: &[Rule] = &[
         query: &[],
     },
     Rule {
+        segments: &["admin", "v2", "persistent", "*", "*", "*", "partitioned-stats"],
+        query: &[],
+    },
+    Rule {
         segments: &["admin", "v2", "persistent", "*", "*", "*", "internalStats"],
         query: &[],
     },
@@ -203,6 +207,7 @@ mod tests {
             "/admin/v2/persistent/acerta/ce-calendar/partitioned",
             "/admin/v2/persistent/acerta/ce-calendar/payroll/partitions",
             "/admin/v2/persistent/acerta/ce-calendar/payroll/stats",
+            "/admin/v2/persistent/acerta/ce-calendar/payroll/partitioned-stats",
             "/admin/v2/persistent/acerta/ce-calendar/payroll/internalStats",
             "/admin/v2/persistent/acerta/ce-calendar/payroll/subscriptions",
             "/admin/v2/persistent/acerta/ce-calendar/payroll/backlog",

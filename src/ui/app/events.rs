@@ -1,6 +1,7 @@
 //! The events the connections report: applied to the tree and to the tab that ran the query.
 
 use crate::kv::protocol::{KeyCursor, KeyHeader};
+use crate::pulsar::tree::TopicStats;
 
 use super::*;
 
@@ -346,6 +347,12 @@ impl App {
                 }
                 return;
             }
+            // What a topic's figures are belongs to the tab that read them: the page above them
+            // shows these and asks for no more of them.
+            Event::PulsarStats { query_id, stats } => {
+                self.file_topic_stats(profile_id, query_id, stats);
+                return;
+            }
             Event::Health(_) | Event::HealthFailed(_) => {
                 self.apply_health(profile_id, event);
                 return;
@@ -482,6 +489,23 @@ impl App {
             .and_then(Tab::key_tab_mut)
         {
             key.header = Some(header);
+        }
+    }
+
+    /// Files the figures of a topic read in the tab that ran it, so the page above its sub-tabs
+    /// shows what the broker said about the topic.
+    pub(super) fn file_topic_stats(
+        &mut self,
+        profile_id: i64,
+        query_id: u64,
+        stats: TopicStats,
+    ) {
+        if let Some(topic) = self
+            .tabs
+            .running(profile_id, query_id)
+            .and_then(Tab::topic_tab_mut)
+        {
+            topic.stats = Some(stats);
         }
     }
 
