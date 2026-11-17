@@ -43,3 +43,4 @@ As a user opening a Redis stream, I want its entries newest first with the field
 - 2026-11-16 `1-requirement` — owner 2026-11-16 after the middle-panel options page (renders at claude.ai/artifact/KuFBX2pwuprEaj9xB4C8rR): "R:A S:B P:A + RX1 RX2 RX3 SX3 PX2".
 - 2026-11-16 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-16 `3-review-plan` — accept.
+- 2026-11-17 11:31 kanban-flow: implement on local
