@@ -10,7 +10,7 @@ use crate::ui::icons;
 use crate::ui::theme::{self, Tone};
 
 /// What a pill says when the server gave no figure for it: the login may not have run that read.
-const NOT_SHOWN: &str = "n/a";
+pub const NOT_SHOWN: &str = "n/a";
 
 /// How long the window waits before it draws a running countdown again: the pill says whole seconds.
 const COUNTDOWN_TICK: Duration = Duration::from_secs(1);
@@ -161,4 +161,44 @@ fn pill(ui: &mut Ui, glyph: &str, text: RichText, color: Color32) {
                 ui.label(text);
             });
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A hash counts fields, a collection counts items and a string counts bytes: one unit for all
+    // three labels a 118-byte value "118 items" and a two-field hash "2 items".
+    #[test]
+    fn the_length_pill_counts_in_the_unit_of_the_type() {
+        assert_eq!(length_text("hash", Some(2)), "2 fields");
+        assert_eq!(length_text("set", Some(3)), "3 items");
+        assert_eq!(length_text("string", Some(118)), "118 B");
+        assert_eq!(length_text("", None), NOT_SHOWN);
+    }
+
+    // The countdown is what the clock makes of the one TTL that was read: a pill that ignores the
+    // time spent since that read stands still, and one that keeps counting under zero tells the
+    // user a key expires in a negative time.
+    #[test]
+    fn the_ttl_pill_counts_down_from_the_one_read_it_was_given() {
+        assert_eq!(ttl_text(&Ttl::Never, Duration::ZERO), "no TTL");
+        assert_eq!(ttl_text(&Ttl::Unknown, Duration::ZERO), NOT_SHOWN);
+        let five_minutes = Ttl::Left(300_000);
+        assert_eq!(ttl_text(&five_minutes, Duration::ZERO), "expires in 5m 00s");
+        assert_eq!(
+            ttl_text(&five_minutes, Duration::from_secs(48)),
+            "expires in 4m 12s"
+        );
+        assert_eq!(ttl_text(&five_minutes, Duration::from_secs(301)), "expired");
+        assert_eq!(
+            ttl_text(&Ttl::Left(47_000), Duration::ZERO),
+            "expires in 47s"
+        );
+        assert_eq!(
+            ttl_text(&Ttl::Left(7_260_000), Duration::ZERO),
+            "expires in 2h 01m"
+        );
+        assert_eq!(ttl_text(&Ttl::Left(400), Duration::ZERO), "expires in 1s");
+    }
 }

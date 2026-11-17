@@ -1,9 +1,10 @@
 use super::*;
-use crate::kv::protocol::KeyCursor;
+use crate::kv::protocol::{KeyCursor, KeyHeader, Ttl};
 use crate::kv::reply::MAX_VALUE_BYTES;
 use crate::ui::app::ai::NO_AI_FOR_REDIS;
 use crate::ui::app::run::NO_PLAN_FOR_REDIS;
 use crate::ui::app::view::LOAD_MORE;
+use crate::ui::key_header::NOT_SHOWN;
 
 /// What the quick search box hints, drawn only while the search is open.
 const PALETTE_HINT: &str = "table, view, procedure… · Alt+Enter shows it in the tree";
@@ -175,6 +176,30 @@ fn ship_page_opening(
             total_rows: rows as u64,
         })
         .expect("the read ends");
+}
+
+/// Ships the header of a key read the way the Redis thread does: the figures the read that opened
+/// the key brought back.
+fn ship_header(
+    events: &Sender<Event>,
+    query_id: u64,
+    figures: (Option<u64>, Ttl, Option<u64>, Option<&str>),
+) {
+    let (length, ttl, memory, encoding) = figures;
+    events
+        .send(Event::KeyHeader {
+            query_id,
+            header: KeyHeader {
+                key: "big".to_owned(),
+                kind: "hash".to_owned(),
+                length,
+                ttl,
+                memory,
+                encoding: encoding.map(str::to_owned),
+                read_at: std::time::Instant::now(),
+            },
+        })
+        .expect("the header arrives");
 }
 
 /// Clicks the button drawn as `wanted` in the results area.
@@ -635,6 +660,70 @@ fn a_key_of_an_unknown_kind_is_read_as_its_type() {
         (key.as_str(), kind.as_str(), from),
         ("mystery", "", KeyCursor::Start),
         "an unknown kind is sent as it is, not guessed into a read"
+    );
+}
+
+// The row above the value is the first thing a user reads about a key, so every figure the server
+// gave has to be in it, and a figure the login may not read has to say so on its own pill instead
+// of taking the answered ones with it.
+#[test]
+fn the_key_header_shows_every_figure_and_n_a_for_the_one_that_was_refused() {
+    let (mut app, workers) = app_on_kv_workers();
+    let (sent, events, _cancel) = open_redis(&mut app, &workers, redis_profile(7, true, "0"));
+    let query_id = open_key(&mut app, 7, &sent, &events, "big", "hash");
+    ship_header(
+        &events,
+        query_id,
+        (Some(2), Ttl::Never, None, Some("listpack")),
+    );
+    ship_page(&events, query_id, 2, 2, Some(2), None);
+    app.drain_events();
+
+    let drawn = texts(|ui| app.show_results(ui));
+    for wanted in ["big", "hash", "2 fields", "no TTL", NOT_SHOWN, "listpack"] {
+        assert!(
+            drawn.iter().any(|text| text == wanted),
+            "{wanted} is not in the header row: {drawn:?}"
+        );
+    }
+}
+
+// The header is read by the read that opens the key: an app that asked again per frame would send
+// a pipeline per frame for a row that is already on screen, and one that asked per page would pay
+// four commands for figures that do not change between pages.
+#[test]
+fn the_header_of_a_key_is_asked_once_when_it_opens_and_drawn_every_frame() {
+    let (mut app, workers) = app_on_kv_workers();
+    let (sent, events, _cancel) = open_redis(&mut app, &workers, redis_profile(7, true, "0"));
+    let query_id = open_key(&mut app, 7, &sent, &events, "big", "hash");
+    assert_eq!(
+        sent.try_iter()
+            .filter(|command| matches!(command, KvCommand::ReadKey { .. }))
+            .count(),
+        1,
+        "opening the key asks for one read"
+    );
+    ship_header(
+        &events,
+        query_id,
+        (Some(2), Ttl::Never, Some(64), Some("listpack")),
+    );
+    ship_page(&events, query_id, 2, 2, Some(2), None);
+    app.drain_events();
+
+    let ctx = egui::Context::default();
+    for _ in 0..3 {
+        frame_of(|ui| app.show_results(ui), &ctx, Vec::new());
+    }
+    assert!(
+        sent.try_iter()
+            .all(|command| !matches!(command, KvCommand::ReadKey { .. })),
+        "a frame asked the server about the key again"
+    );
+    let drawn = texts(|ui| app.show_results(ui));
+    assert!(
+        drawn.iter().any(|text| text == "64 B"),
+        "the row is still drawn after the frames: {drawn:?}"
     );
 }
 

@@ -677,9 +677,11 @@ fn has_arg(args: &[String], word: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{MAX_VALUE_BYTES, PAGE_ENTRIES, next_page, shape, string_read, view_command};
-    use super::{length_command, page_end_id, page_entries, scan_cursor};
+    use super::{
+        header_commands, key_header, length_command, page_end_id, page_entries, scan_cursor,
+    };
     use crate::kv::command::parse_line;
-    use crate::kv::protocol::KeyCursor;
+    use crate::kv::protocol::{KeyCursor, Ttl};
     use crate::model::result::ResultSet;
     use redis::Value;
 
@@ -1117,6 +1119,56 @@ mod tests {
             assert_eq!(length_command("k", kind).as_deref(), Some(*expected));
         }
         assert_eq!(length_command("k", "unknown"), None);
+    }
+
+    // The header commands and the read that parses their replies have to agree on the order: for a
+    // type with no count to give there is no count command, so replies read at a fixed offset put
+    // the expiry in the length and the weight in the TTL.
+    #[test]
+    fn the_header_replies_are_read_in_the_order_they_are_asked_for() {
+        assert_eq!(
+            header_commands("k", "hash"),
+            ["HLEN k", "PTTL k", "MEMORY USAGE k", "OBJECT ENCODING k"]
+        );
+        assert_eq!(
+            header_commands("k", ""),
+            ["PTTL k", "MEMORY USAGE k", "OBJECT ENCODING k"],
+            "a type with no count asks for no count"
+        );
+
+        let header = key_header("k", "", &[Value::Int(-1), Value::Int(64), bulk("embstr")]);
+        assert_eq!(header.length, None, "an unknown kind has no count");
+        assert_eq!(header.ttl, Ttl::Never, "-1 is no expiry, not a countdown");
+        assert_eq!(header.memory, Some(64));
+        assert_eq!(header.encoding.as_deref(), Some("embstr"));
+    }
+
+    // A header read the login may not run answers an error, not a number: weighing that error as a
+    // figure, or letting it fail the whole header, shows a size the server never gave or hides the
+    // ones it did. A key that expired between the scan and the read (`PTTL` -2) is such a reply too.
+    #[test]
+    fn a_refused_header_read_costs_only_its_own_figure() {
+        let refused =
+            redis::parse_redis_value(b"-NOPERM this user has no permissions\r\n").unwrap();
+        let header = key_header(
+            "k",
+            "hash",
+            &[Value::Int(2), Value::Int(-1), refused, bulk("listpack")],
+        );
+        assert_eq!(header.key, "k", "the header says which key it is about");
+        assert_eq!(header.kind, "hash");
+        assert_eq!(header.length, Some(2));
+        assert_eq!(header.ttl, Ttl::Never);
+        assert_eq!(header.memory, None, "MEMORY USAGE was refused");
+        assert_eq!(header.encoding.as_deref(), Some("listpack"));
+
+        let gone = key_header(
+            "k",
+            "hash",
+            &[Value::Nil, Value::Int(-2), Value::Int(9), bulk("listpack")],
+        );
+        assert_eq!(gone.length, None, "HLEN of a gone key answers nil");
+        assert_eq!(gone.ttl, Ttl::Unknown, "-2 is a key that is not there");
     }
 
     // A scan reply nests its entries behind the cursor: read flat, the cursor becomes a row and the

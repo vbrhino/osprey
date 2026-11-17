@@ -16,7 +16,7 @@ use osprey::conn::config::DbKey;
 use osprey::db::catalog::Item;
 use osprey::db::protocol::Event;
 use osprey::engine::health::Level;
-use osprey::kv::protocol::{KeyCursor, KvCommand, KvConfig};
+use osprey::kv::protocol::{KeyCursor, KeyHeader, KvCommand, KvConfig, Ttl};
 use osprey::kv::worker::{KvHandle, spawn};
 
 /// How long the server may take for one command.
@@ -1343,6 +1343,15 @@ fn page_state(events: &[Event]) -> (u64, Option<u64>, Option<KeyCursor>) {
         .expect("the page reported no paging state")
 }
 
+/// What a key read said about the key itself: its type, count, expiry, weight and encoding. None
+/// when the read brought no header, which only a page after the first may.
+fn header_of(events: &[Event]) -> Option<KeyHeader> {
+    events.iter().find_map(|event| match event {
+        Event::KeyHeader { header, .. } => Some(header.clone()),
+        _ => None,
+    })
+}
+
 // The largest key of a test set has to head the top-keys table, whatever order SCAN lists keys in,
 // and a key with an expiry has to show its seconds while one without shows "none": a TTL of -1
 // read as a number would empty the keys-without-TTL table.
@@ -1918,5 +1927,108 @@ fn a_key_of_an_unknown_kind_shows_its_type() {
         "the grid says what the key is"
     );
     assert_eq!(page_state(&events).2, None, "TYPE has no next page");
+    clear(&worker, &[key]);
+}
+
+// The row above the value is what the user reads first, so every figure in it has to be the
+// server's own: a count read from the wrong command, a `-1` shown as a countdown, or an encoding
+// guessed from the type instead of asked for, puts a lie above a true grid.
+#[test]
+#[ignore]
+fn the_header_of_a_fixture_hash_says_what_it_holds_and_how_it_is_stored() {
+    let worker = connected(|_| {});
+
+    let events = read_key(&worker, "shop:customer:1", "hash", KeyCursor::Start);
+    let header = header_of(&events).expect("opening a key reads its header");
+
+    assert_eq!(header.key, "shop:customer:1", "the header is about the key");
+    assert_eq!(header.kind, "hash", "the type the key was opened as");
+    assert_eq!(header.length, Some(2), "HLEN counts the fields");
+    assert_eq!(header.ttl, Ttl::Never, "a fixture key has no expiry");
+    assert!(
+        header.memory.is_some_and(|bytes| bytes > 0),
+        "MEMORY USAGE weighs the key: {:?}",
+        header.memory
+    );
+    assert_eq!(
+        header.encoding.as_deref(),
+        Some("listpack"),
+        "a small hash is stored as a listpack"
+    );
+}
+
+// A key the test gives a minute to live has to show between 50 and 60 seconds of it: `PTTL` read as
+// whole seconds, or its `-1` read as a countdown, puts the wrong number in the pill.
+#[test]
+#[ignore]
+fn a_key_set_to_expire_in_a_minute_shows_its_time_left() {
+    let worker = connected(|_| {});
+    let key = "osprey-test:header:expiring";
+    clear(&worker, &[key]);
+    run(&worker, &format!("SET {key} v PX 60000"), true);
+
+    let events = read_key(&worker, key, "string", KeyCursor::Start);
+    let header = header_of(&events).expect("opening a key reads its header");
+
+    assert_eq!(
+        header.length,
+        Some(1),
+        "STRLEN counts the bytes of the value"
+    );
+    match header.ttl {
+        Ttl::Left(ms) => assert!(
+            (50_000..=60_000).contains(&ms),
+            "{ms} ms is not the minute the key was given",
+        ),
+        other => panic!("a key set with PX 60000 does not report {other:?}"),
+    }
+
+    clear(&worker, &[key]);
+}
+
+// The header belongs to the read that opens the key: a page that asked for it again would send four
+// commands per page for a row that is already on screen, and a page that shipped one would replace
+// the row above the value halfway through a read.
+#[test]
+#[ignore]
+fn a_later_page_of_a_key_brings_no_header() {
+    let worker = connected(|_| {});
+    let key = "osprey-test:header-pages:row";
+    clear(&worker, &[key]);
+
+    let mut seed = format!("HSET {key}");
+    for n in 0..KEY_ENTRIES {
+        let _ = write!(seed, " f{n} v{n}");
+    }
+    assert!(
+        matches!(
+            run(&worker, &seed, true).last(),
+            Some(Event::QueryDone { .. })
+        ),
+        "{KEY_ENTRIES} fields did not go in"
+    );
+
+    let first = read_key(&worker, key, "hash", KeyCursor::Start);
+    let cursor = match page_state(&first).2 {
+        Some(cursor @ KeyCursor::Scan(_)) => cursor,
+        other => panic!("a hash of {KEY_ENTRIES} fields does not leave a scan cursor: {other:?}"),
+    };
+    assert_eq!(
+        header_of(&first).map(|header| header.length),
+        Some(Some(KEY_ENTRIES as u64)),
+        "the read that opens the key brings its header"
+    );
+
+    let second = read_key(&worker, key, "hash", cursor);
+    assert_eq!(
+        page_state(&second).1,
+        Some(KEY_ENTRIES as u64),
+        "the next page still knows what the key holds"
+    );
+    assert!(
+        header_of(&second).is_none(),
+        "a page after the first asks for no header"
+    );
+
     clear(&worker, &[key]);
 }
