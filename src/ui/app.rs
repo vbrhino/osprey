@@ -500,7 +500,9 @@ impl App {
         let (aggregate_tx, aggregate_rx) = std::sync::mpsc::channel();
         if let Some(store) = &store {
             // Housekeeping: a store that cannot prune is still a usable store.
-            let _ = store.prune_history(now_ms());
+            for failure in prune_store(store) {
+                eprintln!("{failure}");
+            }
         }
         let (mut tabs, tabs_error) = open_tabs(store.as_ref());
         let (ai_providers, ai_error) = open_ai_providers(store.as_ref());
@@ -825,6 +827,22 @@ fn objects_of<'a>(
         .and_then(|key| catalog.get(key))
         .map(Vec::as_slice)
         .unwrap_or_default()
+}
+
+/// Prunes what the store keeps without a bound of its own; one entry per table a failure left
+/// alone, so the start says what it could not do and goes on without it.
+fn prune_store(store: &Store) -> Vec<String> {
+    let now = now_ms();
+    let mut failed = Vec::new();
+    for (table, pruned) in [
+        ("history", store.prune_history(now)),
+        ("index views", store.prune_index_views(now)),
+    ] {
+        if let Err(error) = pruned {
+            failed.push(format!("{table} not pruned: {error}"));
+        }
+    }
+    failed
 }
 
 /// The tabs the store saved, and why it could not read them.

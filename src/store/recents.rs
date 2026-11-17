@@ -8,6 +8,9 @@ use rusqlite::{Row, params};
 use crate::conn::config::DbKey;
 use crate::store::db::{Store, StoreError};
 
+/// Recent objects kept for one server: a touch past this drops the oldest uses of that server.
+pub const RECENT_ROWS_PER_SERVER: usize = 500;
+
 /// One object the user opened recently, with when they last did it and how often.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecentObject {
@@ -50,9 +53,13 @@ impl Store {
     }
 
     /// Records one use of `schema`.`name` in the database of `key`, now: the object opened again
-    /// counts its use instead of getting a second row.
+    /// counts its use instead of getting a second row, and the server keeps at most
+    /// [`RECENT_ROWS_PER_SERVER`] rows, its oldest uses first out.
     pub fn touch_object(&self, key: &DbKey, schema: &str, name: &str) -> Result<(), StoreError> {
-        self.conn().execute(
+        // One transaction: an insert that commits on its own leaves the server over its bound when
+        // the pruning that follows it never runs.
+        let tx = self.conn().unchecked_transaction()?;
+        tx.execute(
             "INSERT INTO recent_objects \
              (server_name, \"database\", \"schema\", name, last_used, uses) \
              VALUES (?, ?, ?, ?, ?, 1) \
@@ -60,6 +67,18 @@ impl Store {
              last_used = excluded.last_used, uses = uses + 1",
             params![key.server_name, key.database, schema, name, now_ms()],
         )?;
+        tx.execute(
+            "DELETE FROM recent_objects WHERE server_name = ? AND rowid NOT IN ( \
+                 SELECT rowid FROM recent_objects WHERE server_name = ? \
+                 ORDER BY last_used DESC, rowid DESC LIMIT ? \
+             )",
+            params![
+                key.server_name,
+                key.server_name,
+                i64::try_from(RECENT_ROWS_PER_SERVER).unwrap_or(i64::MAX),
+            ],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 }
@@ -216,6 +235,55 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["Contract", "Invoice", "Zip"],
             "the same moment is ordered by name"
+        );
+    }
+
+    // A table that only ever adds rows lets a year of opening tables grow the store for ever: the
+    // tree shows ten recent objects, the file keeps every object the user ever opened.
+    #[test]
+    fn a_touch_past_the_cap_keeps_the_newest_rows_of_that_server() {
+        let store = Store::open_in_memory().expect("in memory");
+        for n in 0..600 {
+            store
+                .touch_object(&key("example.test", "Sales"), "dbo", &format!("T{n:03}"))
+                .expect("the table opened");
+        }
+        for n in 0..3 {
+            seed(
+                &store,
+                "other.example.test",
+                "Sales",
+                "dbo",
+                &format!("Keep{n}"),
+                1,
+            );
+        }
+
+        let rows = all_rows(&store);
+        let ours: Vec<&str> = rows
+            .iter()
+            .map(String::as_str)
+            .filter(|row| row.starts_with("example.test/"))
+            .collect();
+        assert_eq!(
+            rows.len() - ours.len(),
+            3,
+            "another server keeps every row it has"
+        );
+        assert_eq!(
+            ours.len(),
+            RECENT_ROWS_PER_SERVER,
+            "the server keeps its bound, not one row per table it ever opened"
+        );
+        assert_eq!(
+            ours.first().copied().expect("the oldest kept"),
+            "example.test/Sales.dbo.T100=1",
+            "the oldest uses of that server went first"
+        );
+        assert_eq!(
+            ours.last().copied().expect("the newest kept"),
+            "example.test/Sales.dbo.T599=1",
+            "what the user opened last stays"
         );
     }
 
