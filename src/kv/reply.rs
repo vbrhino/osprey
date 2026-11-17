@@ -118,9 +118,10 @@ pub fn header_commands(key: &str, kind: &str) -> Vec<String> {
     lines
 }
 
-/// The header of `key` of `kind` from the replies to [`header_commands`], in that order. A reply
-/// the server refused leaves its figure out, which shows that one pill as `n/a` and leaves the
-/// others as the server answered them.
+/// The header of `key` of `kind` from the replies to [`header_commands`], in that order, stamped
+/// with the moment they were read — the clock the TTL countdown runs on. A reply the server refused
+/// leaves its figure out, which shows that one pill as `n/a` and leaves the others as the server
+/// answered them.
 pub fn key_header(key: &str, kind: &str, replies: &[Value]) -> KeyHeader {
     // The count leads the replies only for a type that has one; the three other reads follow it.
     let at = usize::from(length_command(key, kind).is_some());

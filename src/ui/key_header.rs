@@ -15,7 +15,7 @@ pub const NOT_SHOWN: &str = "n/a";
 /// How long the window waits before it draws a running countdown again: the pill says whole seconds.
 const COUNTDOWN_TICK: Duration = Duration::from_secs(1);
 
-/// Corner radius of a header pill: a lozenge, like the pills everywhere else in the app.
+/// Corner radius of a header pill: a lozenge, half the height the pill draws at.
 const PILL_RADIUS: u8 = 9;
 /// Air between a pill's text and its edge.
 const PILL_MARGIN_X: i8 = 8;
