@@ -8,6 +8,7 @@ use crate::kv::protocol::{KeyCursor, KeyHeader, StreamConsumer};
 use crate::model::plan::Plan;
 use crate::model::result::ResultSet;
 use crate::pulsar::messages::{Ask, DEFAULT_MESSAGES, Filter, Message};
+use crate::pulsar::schema::Schema;
 use crate::pulsar::tree::{TopicStats, page_request};
 use crate::sql::table_query::TableQuery;
 use crate::store::profiles::{Environment, Kind};
@@ -18,7 +19,7 @@ use crate::ui::icons;
 use crate::ui::profiles::{NO_FOLDER, environment_color, environment_name};
 use crate::ui::session::Status;
 use crate::ui::theme;
-use crate::ui::topic_view::{MOMENT, TopicPage};
+use crate::ui::topic_view::{Decoded, MOMENT, TopicPage};
 
 /// Start of the name of a tab the user has not renamed.
 const QUERY: &str = "Query";
@@ -221,6 +222,12 @@ pub struct TopicTab {
     /// Which rows the grep leaves, kept between the frames: the payloads are searched once when the
     /// grep or the list changes, not on every paint of the list.
     pub filter: Filter,
+    /// What the broker says of the topic's schema: read once per topic per connection, and the
+    /// Messages tab reads its payloads with it.
+    pub schema: Schema,
+    /// The payload the pane beside the list shows, read by the schema once for the message it was
+    /// read from rather than on every frame the pane is drawn.
+    pub decoded: Decoded,
 }
 
 impl TopicTab {
@@ -757,6 +764,8 @@ impl Tabs {
             messages: Vec::new(),
             selected: None,
             filter: Filter::default(),
+            schema: Schema::default(),
+            decoded: Decoded::default(),
         });
         tab.console_folded = true;
         self.tabs.push(tab);
@@ -834,6 +843,18 @@ impl Tabs {
             .find(|(owner, _, running)| *owner == profile_id && *running == query_id)?
             .1;
         self.tabs.get_mut(index)
+    }
+
+    /// The page of `topic` on `profile_id`, whichever tab holds it: what a broker says of a topic's
+    /// schema belongs to that topic's page, whether or not it is the tab on screen.
+    pub fn topic_page(&mut self, profile_id: i64, topic: &str) -> Option<&mut TopicTab> {
+        self.tabs
+            .iter_mut()
+            .find(|tab| {
+                tab.profile_id == Some(profile_id)
+                    && tab.topic_tab().is_some_and(|held| held.topic == topic)
+            })
+            .and_then(Tab::topic_tab_mut)
     }
 
     /// The tab waiting for the details it asked for under `request_id`.

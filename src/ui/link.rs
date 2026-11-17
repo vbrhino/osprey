@@ -17,6 +17,7 @@ use crate::es::worker::EsHandle;
 use crate::kv::protocol::{KvCommand, KvConfig};
 use crate::kv::worker::KvHandle;
 use crate::pulsar::protocol::{PulsarCommand, PulsarConfig};
+use crate::pulsar::schema::Schema;
 use crate::pulsar::worker::PulsarHandle;
 use crate::sql::lex::{TokenKind, tokenize};
 use crate::store::favorites::{SchemaMark, TableRef};
@@ -227,6 +228,9 @@ pub struct Link {
     /// The database whose objects are on their way: asking again before the answer comes back
     /// should not fetch them a second time.
     pub catalog_pending: Option<DbKey>,
+    /// What this connection knows of a topic's schema, by topic: a broker holds one definition per
+    /// topic, so the page asks once per connection and `Waiting` says that ask is on its way.
+    pub topic_schemas: BTreeMap<String, Schema>,
     /// The write override of the editor bar: spent by the run it was asked for.
     pub override_on: bool,
     /// A cancel the DB thread has not answered yet.

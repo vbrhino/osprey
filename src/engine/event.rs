@@ -8,6 +8,7 @@ use crate::engine::health::Health;
 use crate::kv::protocol::{KeyCursor, KeyHeader, StreamConsumer};
 use crate::model::result::{ColumnMeta, ResultSet};
 use crate::pulsar::messages::Message;
+use crate::pulsar::schema::TopicSchema;
 use crate::pulsar::tree::{TopicAnswer, TopicNode, TopicStats};
 use crate::sql::script_as::ScriptSubject;
 
@@ -329,6 +330,20 @@ pub enum Event {
         query_id: u64,
         /// The message the page lists.
         message: Message,
+    },
+    /// What a broker says of one topic's schema: None when it holds none for the topic.
+    PulsarSchema {
+        /// The topic the schema was read for.
+        topic: String,
+        /// The schema the broker answered, or nothing when it holds none.
+        schema: Option<TopicSchema>,
+    },
+    /// Reading one topic's schema failed.
+    PulsarSchemaFailed {
+        /// The topic whose schema could not be read.
+        topic: String,
+        /// Message to show the user.
+        message: String,
     },
 }
 

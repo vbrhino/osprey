@@ -1,10 +1,11 @@
-//! The page a Pulsar topic opens as: its figures in a row on top, its subscriptions or its
-//! messages below them.
+//! The page a Pulsar topic opens as: its figures in a row on top, and below them its subscriptions,
+//! its messages, or the schema its payloads are read with.
 
 use egui::{Color32, Frame, Label, Margin, Rect, RichText, Stroke, TextEdit, Ui};
 
 use crate::engine::health::bytes;
 use crate::pulsar::messages::{self, Ask, MAX_MESSAGES, Message};
+use crate::pulsar::schema::{Payload, Schema};
 use crate::pulsar::tree::{Subscription, TopicStats};
 use crate::ui::explorer::branch_row_height;
 use crate::ui::icons;
@@ -35,6 +36,16 @@ const READING: &str = "reading messages…";
 
 /// Shown on the Messages tab when the grep leaves no message of the list.
 const NO_MATCH: &str = "no message holds";
+
+/// Shown on the Schema tab while the topic's schema is on its way.
+const READING_SCHEMA: &str = "schema…";
+
+/// Shown on the Schema tab of a topic the broker holds no schema for.
+const NO_SCHEMA: &str = "no schema";
+
+/// Bytes of a schema definition the page lays out; it names the rest instead, so a definition of a
+/// megabyte does not cost every frame its text.
+const DEFINITION_BYTES: usize = 1 << 16;
 
 /// Shown where a message's payload is when the list holds no message picked.
 const NO_MESSAGE: &str = "no message picked";
@@ -113,11 +124,67 @@ pub fn show(ui: &mut Ui, tab: &mut TopicTab, reading: bool) -> Vec<TopicAction> 
             }
         },
         TopicPage::Messages => show_messages(ui, tab, reading, &mut actions),
-        TopicPage::Schema => {
-            ui.weak("no schema read");
-        }
+        TopicPage::Schema => show_schema(ui, &tab.schema),
     }
     actions
+}
+
+/// The Schema body: what the broker says of the topic's schema — its kind, its version and its
+/// definition on lines — or why the page does not know them.
+fn show_schema(ui: &mut Ui, schema: &Schema) {
+    match schema {
+        Schema::Waiting => {
+            ui.weak(READING_SCHEMA);
+        }
+        Schema::Absent => {
+            ui.weak(NO_SCHEMA);
+        }
+        Schema::Failed(why) => {
+            ui.colored_label(ui.visuals().error_fg_color, why);
+        }
+        Schema::Held(held) => {
+            egui::Grid::new("topic schema").striped(true).show(ui, |ui| {
+                for (name, value) in [
+                    ("type", held.kind.label()),
+                    ("version", held.version.to_string()),
+                ] {
+                    ui.weak(name);
+                    ui.label(value);
+                    ui.end_row();
+                }
+            });
+            ui.separator();
+            show_definition(ui, &held.definition);
+        }
+    }
+}
+
+/// The definition of the topic's schema, in the font it was written in; a definition over
+/// [`DEFINITION_BYTES`] is drawn to that byte and the rest is named.
+fn show_definition(ui: &mut Ui, definition: &str) {
+    let mut end = DEFINITION_BYTES.min(definition.len());
+    // a byte of the form `10xxxxxx` continues the character before it: the cut backs off to where a
+    // character begins, so the text it keeps is whole characters to the last one
+    while end > 0 && !definition.is_char_boundary(end) {
+        end -= 1;
+    }
+    if end < definition.len() {
+        ui.weak(format!(
+            "first {} of {}",
+            bytes(end as u64),
+            bytes(definition.len() as u64)
+        ));
+    }
+    egui::ScrollArea::vertical()
+        .id_salt("topic schema definition")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.add(
+                egui::Label::new(RichText::new(&definition[..end]).monospace())
+                    .wrap()
+                    .selectable(false),
+            );
+        });
 }
 
 /// The row above the page: the topic the broker answered, then pills for what its stats say of it.
@@ -293,7 +360,13 @@ fn show_messages(ui: &mut Ui, tab: &mut TopicTab, reading: bool, actions: &mut V
     }
     ui.columns(2, |columns| {
         show_list(&mut columns[0], &tab.messages, kept, &mut tab.selected);
-        show_payload(&mut columns[1], &tab.messages, tab.selected);
+        show_payload(
+            &mut columns[1],
+            &mut tab.decoded,
+            &tab.schema,
+            &tab.messages,
+            tab.selected,
+        );
     });
 }
 
@@ -398,10 +471,16 @@ fn show_row(ui: &mut Ui, message: &Message, index: usize, selected: bool, height
     .clicked()
 }
 
-/// The payload of the picked message in the shape it has — a JSON tree, text, a hex dump — and the
-/// broker's `X-Pulsar-*` headers of it under that. A payload the walk cut short says how much of it
-/// the broker holds.
-fn show_payload(ui: &mut Ui, messages: &[Message], picked: Option<usize>) {
+/// The payload of the picked message in the shape it has — read by the topic's schema when the
+/// schema says how, and otherwise a JSON tree, text or a hex dump — and the broker's `X-Pulsar-*`
+/// headers of it under that. A payload the walk cut short says how much of it the broker holds.
+fn show_payload(
+    ui: &mut Ui,
+    decoded: &mut Decoded,
+    schema: &Schema,
+    messages: &[Message],
+    picked: Option<usize>,
+) {
     let Some(index) = picked.filter(|index| *index < messages.len()) else {
         ui.weak(NO_MESSAGE);
         return;
@@ -414,7 +493,17 @@ fn show_payload(ui: &mut Ui, messages: &[Message], picked: Option<usize>) {
         Some(at) => (at.ledger as usize, at.entry as usize),
         None => (index, 0),
     };
-    let value = value_view::cached(ui, (ledger, entry, 0), &message.payload);
+    let read = decoded.of(message, schema);
+    // A payload the schema does not fit is shown as the bytes the broker holds, with the reason weak
+    // above them; one it reads is shown as the JSON it read.
+    let source = match read {
+        Payload::Decoded(json) => json.as_bytes(),
+        Payload::Held | Payload::Corrupt(_) => message.payload.as_slice(),
+    };
+    let value = value_view::cached(ui, (ledger, entry, 0), source);
+    if let Payload::Corrupt(why) = read {
+        ui.weak(why);
+    }
     ui.label(RichText::new(value.label()).strong());
     if (message.size as usize) > message.payload.len() {
         ui.weak(format!(
@@ -428,6 +517,44 @@ fn show_payload(ui: &mut Ui, messages: &[Message], picked: Option<usize>) {
     ui.weak("properties");
     for (name, held) in &message.properties {
         ui.add(Label::new(RichText::new(format!("{name}={held}")).monospace()).truncate());
+    }
+}
+
+/// The payload the value pane shows, read by the topic's schema once for the message it was read
+/// from: a payload of a megabyte decoded again on every frame the pane is drawn would cost the pane
+/// its frame time.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Decoded {
+    /// The message the reading below is of, by the id the broker answered it with.
+    id: String,
+    /// The version of the schema it was read with; None while no schema is known for the topic.
+    version: Option<i64>,
+    /// Its payload as that schema reads it.
+    read: Payload,
+}
+
+impl Decoded {
+    /// The pane's reading of `message`'s payload: read once, and again only when the pane moves to
+    /// another message or the topic's schema turned up since it was read.
+    pub fn of(&mut self, message: &Message, schema: &Schema) -> &Payload {
+        let Schema::Held(held) = schema else {
+            if self.id != message.id || self.version.is_some() || self.read != Payload::Held {
+                *self = Self {
+                    id: message.id.clone(),
+                    version: None,
+                    read: Payload::Held,
+                };
+            }
+            return &self.read;
+        };
+        if self.id != message.id || self.version != Some(held.version) {
+            *self = Self {
+                id: message.id.clone(),
+                version: Some(held.version),
+                read: held.payload(&message.payload),
+            };
+        }
+        &self.read
     }
 }
 
@@ -596,6 +723,8 @@ mod tests {
             messages: Vec::new(),
             selected: None,
             filter: Filter::default(),
+            schema: Schema::default(),
+            decoded: Decoded::default(),
         }
     }
 

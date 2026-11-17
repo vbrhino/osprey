@@ -192,6 +192,46 @@ impl TestTopic {
         self.path.trim_start_matches("persistent/").to_owned()
     }
 
+    /// Gives the topic a schema by the broker's own admin call: Osprey only reads schemas, so a test
+    /// that wants one puts it on the broker itself. The definition goes under `schema`, the field a
+    /// 4.x broker reads it from, and the schema endpoint names the topic without its `persistent/`.
+    fn upload_schema(&self, kind: &str, definition: &str) {
+        let body = format!(
+            "{{\"type\":{:?},\"schema\":{}}}",
+            kind,
+            serde_json::to_string(definition).expect("a definition that is text")
+        );
+        let mut builder = ureq::http::Request::builder()
+            .method("POST")
+            .uri(format!(
+                "{}/admin/v2/schemas/{}/schema",
+                self.config.base_url,
+                self.topic()
+            ));
+        if self.config.service_account() {
+            let token = osprey::pulsar::token::mint(&self.agent, &self.config)
+                .expect("a token to call with");
+            builder = builder.header("Authorization", token.header());
+        }
+        let response = self
+            .agent
+            .run(
+                builder
+                    .header("Content-Type", "application/json")
+                    .body(body)
+                    .expect("a request"),
+            )
+            .expect("an answer from the broker");
+        let status = response.status().as_u16();
+        let answer = response
+            .into_body()
+            .with_config()
+            .limit(4096)
+            .read_to_string()
+            .unwrap_or_default();
+        assert_eq!(status, 200, "giving {} a {kind} schema: {answer}", self.path);
+    }
+
     /// Sends one `METHOD /admin/v2/<path><suffix>` request and returns its status.
     fn call(&self, method: &str, suffix: &str, body: Option<&str>) -> u16 {
         let path = self.path.clone();
@@ -763,10 +803,11 @@ mod tree_walk {
 mod topic_page {
     use super::*;
     use osprey::pulsar::messages::{Ask, DEFAULT_MESSAGES, Filter};
+    use osprey::pulsar::schema::Schema;
     use osprey::pulsar::tree::TopicStats;
     use osprey::ui::icons;
     use osprey::ui::tabs::TopicTab;
-    use osprey::ui::topic_view::{self, TopicPage};
+    use osprey::ui::topic_view::{self, Decoded, TopicPage};
 
     /// The figures the page reads for `topic`: the one stats command the app sends, answered by the
     /// broker.
@@ -824,6 +865,8 @@ mod topic_page {
             messages: Vec::new(),
             selected: None,
             filter: Filter::default(),
+            schema: Schema::default(),
+            decoded: Decoded::default(),
         }
     }
 
@@ -1213,5 +1256,95 @@ mod topic_message_page {
                 message.id
             );
         }
+    }
+}
+
+// The schema of a topic, read off a broker the test gave one: what the Schema tab shows, what the
+// messages of such a topic read as, and what a topic the broker holds no schema for answers.
+mod topic_schema {
+    use super::topic_page::{page_stats, painted, tab};
+    use super::*;
+    use osprey::pulsar::schema::{Schema, SchemaKind, TopicSchema};
+    use osprey::ui::topic_view::TopicPage;
+
+    /// The definition the test gives a topic: a JSON Schema for an object with one string field.
+    const AGREEMENT: &str = r#"{"type":"object","properties":{"agreement":{"type":"string"}}}"#;
+
+    /// The schema the worker reads for `topic`: the one command the page sends, answered by the
+    /// broker.
+    fn read_schema(worker: &PulsarHandle, topic: &str) -> Option<TopicSchema> {
+        worker
+            .commands
+            .send(PulsarCommand::Schema {
+                topic: topic.to_owned(),
+            })
+            .expect("the ask reaches the thread");
+        loop {
+            match worker
+                .events
+                .recv_timeout(ANSWER_WITHIN)
+                .expect("an answer from the broker")
+            {
+                Event::PulsarSchema { schema, .. } => return schema,
+                Event::PulsarSchemaFailed { message, .. } => panic!("{topic}: {message}"),
+                _ => {}
+            }
+        }
+    }
+
+    // A topic the test gave a JSON schema: the read comes back with the kind and the definition the
+    // broker holds, and the Schema tab shows them — a page that never asks for the schema, or asks a
+    // path the broker refuses, shows a topic with no schema at all. The broker will not take messages
+    // onto a topic that already carries an uploaded schema (its REST producer wants to add a STRING
+    // schema of its own), so the payloads of a schema'd topic are shown by the unit tests.
+    #[test]
+    #[ignore]
+    fn a_topic_with_a_json_schema_shows_its_kind_and_its_definition() {
+        let Some(config) = live_broker() else { return };
+        let topic = TestTopic::new(&config, "schema", 0);
+        topic.upload_schema("JSON", AGREEMENT);
+        let (worker, _) = connected(&config);
+        let name = topic.topic();
+
+        let schema = read_schema(&worker, &name).expect("the broker holds the schema the test gave");
+        assert_eq!(schema.topic, name);
+        assert_eq!(schema.kind, SchemaKind::Json);
+        assert!(
+            schema.definition.contains("\"agreement\": {"),
+            "the definition is put on lines: {}",
+            schema.definition
+        );
+
+        let definition = schema.definition.clone();
+        let mut page = tab(&name, false, page_stats(&worker, &name, false));
+        page.page = TopicPage::Schema;
+        page.schema = Schema::Held(schema);
+        let drawn = painted(&page);
+        for wanted in ["type", "JSON", "version", "0"] {
+            assert!(
+                drawn.iter().any(|shown| shown == wanted),
+                "{wanted} is not on the Schema tab: {drawn:?}"
+            );
+        }
+        assert!(
+            drawn.iter().any(|shown| shown == &definition),
+            "the Schema tab draws the definition the broker holds: {drawn:?}"
+        );
+    }
+
+    // A topic the broker holds no schema for answers the read with a refusal: the page has to take
+    // that as a topic without a schema and keep its payloads, not fail the read.
+    #[test]
+    #[ignore]
+    fn a_topic_without_a_schema_is_answered_and_not_refused() {
+        let Some(config) = live_broker() else { return };
+        let topic = TestTopic::new(&config, "no-schema", 0);
+        let (worker, _) = connected(&config);
+
+        assert_eq!(
+            read_schema(&worker, &topic.topic()),
+            None,
+            "the broker holds no schema for a topic the test just made"
+        );
     }
 }

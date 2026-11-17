@@ -461,6 +461,7 @@ fn new_link(handle: WorkerHandle, profile: Profile) -> Link {
         confirm_writes: BTreeMap::new(),
         catalog: HashMap::new(),
         catalog_pending: None,
+        topic_schemas: BTreeMap::new(),
         override_on: false,
         cancelling: false,
         health: None,
