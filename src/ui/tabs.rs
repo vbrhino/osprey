@@ -542,9 +542,8 @@ impl Tabs {
         true
     }
 
-    /// Marks the active tab as running `query_id` on top of what it already shows: its sets, its
-    /// order and its paging stay, only its row count starts over. False for a tab bound to another
-    /// connection.
+    /// Marks the active tab as running `query_id` on top of what it already shows: its sets and its
+    /// paging stay, only its row count starts over. False for a tab bound to another connection.
     pub fn continue_run(&mut self, profile_id: i64, query_id: u64) -> bool {
         let index = self.active;
         if self.tabs[index]
@@ -553,7 +552,11 @@ impl Tabs {
         {
             return false;
         }
-        self.tabs[index].status = Status::Running { rows: 0 };
+        let tab = &mut self.tabs[index];
+        // A local order permutes the rows it was computed over; kept over a longer set it hides the
+        // rows that come with the next page.
+        tab.order = None;
+        tab.status = Status::Running { rows: 0 };
         self.running.retain(|(owner, _, _)| *owner != profile_id);
         self.running.push((profile_id, index, query_id));
         true
@@ -1725,12 +1728,17 @@ mod tests {
         key.shown = 1_000;
         key.total = Some(2_500);
         key.next = Some(KeyCursor::Scan(42));
+        tabs.tabs[index].order = Some((0, false, vec![0]));
 
         assert!(tabs.continue_run(PROFILE, 2));
         assert_eq!(tabs.tabs[index].sets.len(), 1, "the page on screen stays");
         assert_eq!(
             tabs.tabs[index].key_tab().unwrap().next,
             Some(KeyCursor::Scan(42))
+        );
+        assert!(
+            tabs.tabs[index].order.is_none(),
+            "a page run drops an order over the rows it no longer covers"
         );
 
         assert!(tabs.start(PROFILE, 3));

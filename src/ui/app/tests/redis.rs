@@ -118,9 +118,9 @@ fn sent_kv_read(sent: &Receiver<KvCommand>) -> (String, String, KeyCursor) {
         .expect("the app sent no key read")
 }
 
-/// Ships one page of a key read the way the Redis thread does: the set opens with the first page,
-/// the page ends with its paging state, and the query ends behind it. `rows` is what the grid gets,
-/// `entries` what the page counted of the key.
+/// Ships one page of a key read the way the Redis thread does: `opens` is false for a page that
+/// continues a set already on screen, which the thread does not open again. `rows` is what the grid
+/// gets, `entries` what the page counted of the key.
 fn ship_page(
     events: &Sender<Event>,
     query_id: u64,
@@ -129,14 +129,29 @@ fn ship_page(
     total: u64,
     next: Option<KeyCursor>,
 ) {
+    ship_page_opening(events, query_id, rows, entries, total, next, true);
+}
+
+/// The page of a key read, with the set it belongs to opened only when `opens` says so.
+fn ship_page_opening(
+    events: &Sender<Event>,
+    query_id: u64,
+    rows: usize,
+    entries: u64,
+    total: u64,
+    next: Option<KeyCursor>,
+    opens: bool,
+) {
     let set = chunk(1, rows, "v");
-    events
-        .send(Event::ResultStarted {
-            query_id,
-            set_index: 0,
-            columns: set.columns().to_vec(),
-        })
-        .expect("the set opens");
+    if opens {
+        events
+            .send(Event::ResultStarted {
+                query_id,
+                set_index: 0,
+                columns: set.columns().to_vec(),
+            })
+            .expect("the set opens");
+    }
     events
         .send(Event::Rows {
             query_id,
@@ -468,9 +483,27 @@ fn a_key_tab_offers_the_next_page_until_the_cursor_runs_out() {
         ("big", "hash", KeyCursor::Scan(42)),
         "the next page continues from the cursor the first left"
     );
-    ship_page(&events, link(&app).session.query_id, 2, 1_500, 2_500, None);
+    ship_page_opening(
+        &events,
+        link(&app).session.query_id,
+        2,
+        1_500,
+        2_500,
+        None,
+        false,
+    );
     app.drain_events();
 
+    assert_eq!(
+        app.tabs.active().sets.len(),
+        1,
+        "a page lands in the set that is already on screen"
+    );
+    assert_eq!(
+        app.tabs.active().sets[0].row_count(),
+        5,
+        "the next page appends to the rows of the first"
+    );
     assert!(status_says(&mut app, "2500 of 2500"), "the pages add up");
     let drawn = texts(|ui| app.show_results(ui));
     assert!(

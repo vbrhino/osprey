@@ -628,7 +628,9 @@ fn read_key(
     uplink: Uplink<'_>,
 ) -> Ended {
     let started = Instant::now();
-    let first = from == KeyCursor::Start;
+    // A page the user asked for by cursor continues the set that is already on screen; only the
+    // read that starts one opens it, so a page that fails midway leaves what came before it.
+    let opens = matches!(from, KeyCursor::Start);
     let page = match read_page(open, key, kind, from) {
         Ok(page) => page,
         Err(failure) => {
@@ -643,7 +645,7 @@ fn read_key(
             };
         }
     };
-    if first {
+    if opens {
         let columns = page.set.columns().to_vec();
         if !uplink.send(Event::ResultStarted {
             query_id,
