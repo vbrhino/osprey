@@ -42,3 +42,4 @@ As a user who disconnects during a slow count, I want the count's thread and con
 - 2026-11-17 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-17 `3-review-plan` — accept.
 - 2026-11-17 18:18 kanban-flow: implement on local
+- 2026-11-17 19:24 kanban-flow: facets accept after 2 round(s) on local; merged; functional review: overseer
