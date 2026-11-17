@@ -1,16 +1,8 @@
----
-id: Y-59
-title: Grid and long lists use a bounded set of widget ids
-type: build
-complexity: hard
-depends_on: [Y-50]
-reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
----
+# Review brief Y-59 — facet: architecture
 
+You review ONE facet of card Y-59. You do not fix anything; you do not commit.
+
+## The card
 ## Story
 
 As a user who scrolls a big result, I want memory to stay flat and frames smooth, so that scrolling a million rows does not leave 400 MiB and 65 ms hitches behind.
@@ -31,14 +23,19 @@ As a user who scrolls a big result, I want memory to stay flat and frames smooth
 - [ ] the grid tests for click, shift-click, drag selection, double-click to the cell view, right-click menu and Ctrl+C pass unedited
 - [ ] a tree of 10 000 rows scrolled to the end and back keeps a bounded id count (one test per list that needed the change)
 
-## Artifacts
 
-- brief (= plan): `.kanban/briefs/Y-59.md`
-- report: `~/Agent/ce/mssql-ui/perf-round.md`, Y-50 report `.kanban/reports/Y-50-implement-r1.md` ("Left open")
+## What to judge (only this facet)
 
-## Log
+Judge only this card's commits: `git diff build...HEAD`. The card fills the file(s) `architecture.md`
+assigns to it and implements the exact public signatures listed there; nothing else changes (no other
+module, no `Cargo.toml`, no `lib.rs`/`mod.rs` beyond what the card names). Threading rules hold: the UI
+never blocks, the DB thread owns the client, channels are `std::sync::mpsc`. Over-engineering (extra
+abstractions, traits, generics nobody needs) is a finding as much as a gap.
 
-- 2026-11-17 `1-requirement` — Y-50 functional review: the Forms window works, but `grid_forms_1m` still grows +424 MiB with 66 ms frames; the Y-50 worker traced it to `egui::Memory::focus_widgets_cache` (egui-0.37.0 `memory/mod.rs:537/661`), one `Rect` per focus-interested widget id ever drawn, never pruned outside Tab/arrow navigation; the grid gives every cell `Sense::click_and_drag` with a per-(row, col) id. Overseer confirmed in the egui source.
-- 2026-11-17 `2-plan` — brief written by the overseer (plan = brief).
-- 2026-11-17 `3-review-plan` — accept.
-- 2026-11-17 19:30 kanban-flow: implement on local
+## How
+- The change is on this branch: `git log --oneline -5`, `git diff main...HEAD`.
+- You may run `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test -q`.
+
+## Report
+Findings as a short list: file:line — problem — why it matters. Only actionable findings; no praise.
+Then one line exactly: `VERDICT: accept` or `VERDICT: rework` (rework only for real defects in this facet, not taste).
