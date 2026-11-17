@@ -170,36 +170,35 @@ impl Panel {
                         .members
                         .first()
                         .map_or("", |member| profiles[member.at].folder.as_str());
-                    let response =
-                        egui::CollapsingHeader::new(format!("{} {}", icons::FOLDER, folder.name))
-                            .id_salt(("folder", folder.name.as_str()))
-                            .default_open(true)
-                            .show(ui, |ui| {
-                                show_members(
-                                    ui,
-                                    &folder.members,
-                                    profiles,
-                                    &open,
-                                    failed,
-                                    |ui, id, profile| {
-                                        show_profile(
-                                            ui,
-                                            id,
-                                            profile,
-                                            links,
-                                            look,
-                                            &current_db,
-                                            &mut actions,
-                                        );
-                                        // Why a connection the user asked for did not open, under the row
-                                        // that asked for it.
-                                        if let Some(message) = failed.get(&id) {
-                                            let color = ui.visuals().error_fg_color;
-                                            ui.colored_label(color, message);
-                                        }
-                                    },
-                                );
-                            });
+                    let response = egui::CollapsingHeader::new(folder.header.as_str())
+                        .id_salt(("folder", folder.header.as_str()))
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            show_members(
+                                ui,
+                                &folder.members,
+                                profiles,
+                                &open,
+                                failed,
+                                |ui, id, profile| {
+                                    show_profile(
+                                        ui,
+                                        id,
+                                        profile,
+                                        links,
+                                        look,
+                                        &current_db,
+                                        &mut actions,
+                                    );
+                                    // Why a connection the user asked for did not open, under the row
+                                    // that asked for it.
+                                    if let Some(message) = failed.get(&id) {
+                                        let color = ui.visuals().error_fg_color;
+                                        ui.colored_label(color, message);
+                                    }
+                                },
+                            );
+                        });
                     response.header_response.context_menu(|ui| {
                         if ui.button(NEW_IN_FOLDER).clicked() {
                             actions.push(TreeAction::New {
@@ -239,10 +238,10 @@ struct Listing {
     builds: u64,
 }
 
-/// One folder of the listing: the name it is drawn under, and the saved profiles it holds.
+/// One folder of the listing: the header it is drawn under, and the saved profiles it holds.
 struct Folder {
-    /// The name the folder is listed under.
-    name: String,
+    /// The header the folder is drawn under: its name behind the folder glyph.
+    header: String,
     /// Its saved profiles in the order the panel draws them.
     members: Vec<Member>,
 }
@@ -275,11 +274,11 @@ impl Listing {
             if !named(&profile.name, filter) {
                 continue;
             }
-            let name = folder_label(profile);
+            let header = format!("{} {}", icons::FOLDER, folder_label(profile));
             match folders.last_mut() {
-                Some(folder) if folder.name == name => folder.members.push(Member { id, at }),
+                Some(folder) if folder.header == header => folder.members.push(Member { id, at }),
                 _ => folders.push(Folder {
-                    name: name.to_owned(),
+                    header,
                     members: vec![Member { id, at }],
                 }),
             }
@@ -925,14 +924,20 @@ mod tests {
         revision: u64,
     }
 
-    /// One frame of the panel in `at`, with `events` as its only input; `panel` is the panel the
-    /// frame belongs to, so it keeps its listing over the frames of one test.
-    fn frame_switched(
+    /// The panel one test frame draws: the panel itself, and the saved profiles, connections and
+    /// connect failures the app hands it.
+    struct Pane<'a> {
+        panel: &'a mut Panel,
+        profiles: &'a [Profile],
+        links: &'a mut [Link],
+        filter: &'a mut String,
+        failed: &'a HashMap<i64, String>,
+    }
+
+    /// One frame of `pane` in `at`, with `events` as its only input.
+    fn frame_pane(
         at: At,
-        panel: &mut Panel,
-        profiles: &[Profile],
-        links: &mut [Link],
-        filter: &mut String,
+        pane: &mut Pane<'_>,
         ctx: &egui::Context,
         events: Vec<egui::Event>,
     ) -> Drawn {
@@ -962,14 +967,14 @@ mod tests {
                     now_ms: 0,
                 };
                 let no_db = |_id: i64| None;
-                actions = panel.show(
+                actions = pane.panel.show(
                     ui,
                     Ctx {
-                        profiles,
+                        profiles: pane.profiles,
                         revision,
-                        links,
-                        filter,
-                        failed: &HashMap::new(),
+                        links: &mut *pane.links,
+                        filter: &mut *pane.filter,
+                        failed: pane.failed,
                         current_db: &no_db,
                     },
                     &mut look,
@@ -1064,6 +1069,32 @@ mod tests {
             strips,
             runs,
         }
+    }
+
+    /// `frame_pane` on `profiles` with `links` open and no connection failing; `panel` is the panel
+    /// the frame belongs to, so it keeps its listing over the frames of one test.
+    fn frame_switched(
+        at: At,
+        panel: &mut Panel,
+        profiles: &[Profile],
+        links: &mut [Link],
+        filter: &mut String,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> Drawn {
+        let failed = HashMap::new();
+        frame_pane(
+            at,
+            &mut Pane {
+                panel,
+                profiles,
+                links,
+                filter,
+                failed: &failed,
+            },
+            ctx,
+            events,
+        )
     }
 
     /// A press and a release of the primary button at `pos`.
@@ -1166,6 +1197,50 @@ mod tests {
     fn panel(profiles: &[Profile], links: &mut [Link], ctx: &egui::Context) -> Drawn {
         let mut filter = String::new();
         frame(profiles, links, &mut filter, ctx, Vec::new())
+    }
+
+    /// `count` saved profiles in one folder, named `prefix 0000`, `prefix 0001`, …: a folder long
+    /// enough to run past the panel, whose rows a test can pick out by name.
+    fn seeds(from: i64, count: i64, folder: &str, prefix: &str) -> Vec<Profile> {
+        (from..from + count)
+            .map(|at| profile(at, folder, &format!("{prefix} {at:04}"), Environment::Test))
+            .collect()
+    }
+
+    /// The rows a frame painted under `prefix`, by their number in `seeds` and where they were
+    /// painted, top of the panel first.
+    fn painted_rows(drawn: &Drawn, prefix: &str) -> Vec<(i64, f32)> {
+        let mut rows = drawn
+            .painted
+            .iter()
+            .filter_map(|(text, rect)| {
+                let at = text.strip_prefix(&format!("{prefix} "))?.parse().ok()?;
+                Some((at, rect.min.y))
+            })
+            .collect::<Vec<_>>();
+        rows.sort_by(|a, b| a.1.total_cmp(&b.1));
+        rows
+    }
+
+    /// How far the panel's list is scrolled: egui's own idea of where the frame stands.
+    fn scrolled(ctx: &egui::Context) -> f32 {
+        ctx.data(|data| {
+            data.iter_temp_by_type::<egui::scroll_area::State>()
+                .map(|state| state.clamped_offset().y)
+                .fold(0.0, f32::max)
+        })
+    }
+
+    /// How many widgets the frame just drawn laid out, over every layer.
+    fn laid_out(ctx: &egui::Context) -> usize {
+        ctx.viewport(|state| {
+            state
+                .prev_pass
+                .widgets
+                .layers()
+                .map(|(_, rects)| rects.len())
+                .sum::<usize>()
+        })
     }
 
     // The panel is built from this list: a filter that leaves a folder with nothing in it paints a
@@ -1671,69 +1746,225 @@ mod tests {
             "and the frame lists what the profiles are now: {:?}",
             drawn.texts()
         );
+
+        // a profile the app gained without a revision of its own: the listing still notices the
+        // number of profiles it was handed, so it cannot keep a row that is not there
+        let grown = [
+            edited[0].clone(),
+            profile(2, "clients", "also", Environment::Test),
+        ];
+        frame_switched(
+            at,
+            &mut panel,
+            &grown,
+            &mut links,
+            &mut filter,
+            &ctx,
+            Vec::new(),
+        );
+        assert_eq!(
+            panel.listing.builds, 4,
+            "a different number of profiles on the same revision builds it again"
+        );
     }
 
     // a folder longer than the panel: a frame lays out the rows its viewport shows, and the rows it
-    // skips still take the space they would take, so scrolling reaches the last profile.
+    // skips still take the space they would take, so scrolling lands where the rows are and reaches
+    // the last one.
     #[test]
     fn a_folder_longer_than_the_panel_draws_its_viewport_and_scrolls_to_its_last_profile() {
         let ctx = ctx_without_animation();
-        let profiles: Vec<Profile> = (0..1_000)
-            .map(|at| {
-                profile(
-                    i64::from(at),
-                    "clients",
-                    &format!("Seed {at:04}"),
-                    Environment::Test,
-                )
-            })
-            .collect();
+        let profiles = seeds(0, 1_000, "clients", "Seed");
         let mut links: [Link; 0] = [];
         let mut filter = String::new();
+        let size = egui::vec2(400.0, 800.0);
 
-        let drawn = frame(&profiles, &mut links, &mut filter, &ctx, Vec::new());
-        let rows = |drawn: &Drawn| {
-            drawn
-                .painted
-                .iter()
-                .filter(|(text, _)| text.starts_with("Seed "))
-                .count()
-        };
+        let drawn = frame_in(size, &profiles, &mut links, &mut filter, &ctx, Vec::new());
+        let rows = painted_rows(&drawn, "Seed");
+        let pitch = rows[1].1 - rows[0].1;
+        // the rows that could fit the window at all, and the widgets a row is worth at most
+        let fits = (size.y / pitch).floor() as usize;
+        assert_eq!(rows[0].0, 0, "the panel opens on the top of the folder");
         assert!(
-            drawn.texts().contains(&"Seed 0000") && !drawn.texts().contains(&"Seed 0999"),
-            "the panel opens on the top of the folder: {:?}",
-            drawn.texts()
+            rows.len() <= fits && laid_out(&ctx) <= 12 * fits,
+            "a frame lays out no more than the {fits} rows that fit the panel: {} rows in {} \
+             widgets",
+            rows.len(),
+            laid_out(&ctx)
         );
-        let laid_out = ctx.viewport(|state| {
-            state
-                .prev_pass
-                .widgets
-                .layers()
-                .map(|(_, rects)| rects.len())
-                .sum::<usize>()
-        });
+        let top = drawn.rect(&format!("{} clients", icons::FOLDER)).min.y;
+
+        // mid-scroll: neighbours one pitch apart, starting at the top of the panel, and no more of
+        // them than the panel holds
+        let drawn = scroll_down(&ctx, &profiles, &mut links, 2, Switches::ON);
+        let rows = painted_rows(&drawn, "Seed");
         assert!(
-            drawn.texts().contains(&"Seed 0000") && !drawn.texts().contains(&"Seed 0999"),
-            "the panel opens on the top of the folder: {:?}",
-            drawn.texts()
+            laid_out(&ctx) <= 12 * fits,
+            "a scrolled frame still lays out a viewport, not the folder behind it: {} widgets",
+            laid_out(&ctx)
         );
         assert!(
-            rows(&drawn) < 40 && laid_out < 400,
-            "a frame lays out and paints the screenful it shows, not a thousand rows: {} rows \
-             painted in {laid_out} widgets",
-            rows(&drawn)
+            rows.windows(2).all(|pair| pair[0].0 + 1 == pair[1].0),
+            "the rows on screen are neighbours, none skipped or drawn twice: {:?}",
+            rows.iter().map(|(at, _)| *at).collect::<Vec<_>>()
+        );
+        assert!(
+            rows.windows(2)
+                .all(|pair| (pair[1].1 - pair[0].1 - pitch).abs() < 1.0),
+            "and one row pitch apart"
+        );
+        assert!(
+            rows.len() + 3 >= fits && rows.len() <= fits,
+            "a screenful of them: {} against the {fits} the panel holds",
+            rows.len()
+        );
+        assert!(
+            (rows[0].1 - top).abs() <= pitch,
+            "the first row on screen sits at the top of the panel, not a spacer away: {} against \
+             the panel top at {top}",
+            rows[0].1
+        );
+        let expected = (scrolled(&ctx) / pitch).floor() as i64;
+        assert!(
+            rows[0].0 == expected || rows[0].0 == expected + 1,
+            "the row at the top of the panel is the row the list is scrolled to: {pitch} px rows \
+             scrolled {} px put row {expected} at the top, the panel draws {}",
+            scrolled(&ctx),
+            rows[0].0
+        );
+        let last = rows.last().expect("rows painted");
+        assert!(
+            rows[0].0 > 0 && last.0 < 999,
+            "and it is the middle of the folder: {}..{}",
+            rows[0].0,
+            last.0
         );
 
-        let drawn = scroll_down(&ctx, &profiles, &mut links, 20, Switches::ON);
-        assert!(
-            drawn.texts().contains(&"Seed 0999"),
+        let drawn = scroll_down(&ctx, &profiles, &mut links, 60, Switches::ON);
+        assert_eq!(
+            painted_rows(&drawn, "Seed").last().expect("rows painted").0,
+            999,
             "the last profile sits at the end of a list as long as the space made for it: {:?}",
             drawn.texts()
         );
+    }
+
+    // a row that carries more than itself — an open connection with its tree, or the reason one did
+    // not open — sits in the middle of a virtualised folder: skipped, drawn twice, or drawn without
+    // what hangs under it, and the user loses the tree, the message, or the rows under it.
+    #[test]
+    fn a_folder_draws_its_open_and_failed_rows_whole_and_keeps_the_rows_around_them_in_order() {
+        let ctx = ctx_without_animation();
+        let profiles = seeds(0, 300, "clients", "Seed");
+        let mut links = [link(&profiles[180])];
+        let failed = HashMap::from([(190, "no route to host".to_owned())]);
+        let mut filter = String::new();
+        let mut panel = Panel::default();
+        let at = At {
+            size: egui::vec2(400.0, 800.0),
+            dt: 0.1,
+            switches: Switches::ON,
+            revision: 0,
+        };
+        let mut pane = Pane {
+            panel: &mut panel,
+            profiles: &profiles,
+            links: &mut links,
+            filter: &mut filter,
+            failed: &failed,
+        };
+
+        let drawn = frame_pane(at, &mut pane, &ctx, Vec::new());
         assert!(
-            rows(&drawn) < 40,
-            "and only a screenful of it is drawn: {}",
-            rows(&drawn)
+            drawn
+                .explorer_asks()
+                .iter()
+                .any(|(profile_id, node)| *profile_id == 180 && *node == Node::Databases),
+            "the open profile's tree is drawn and asks its own databases: {:?}",
+            drawn.explorer_asks()
+        );
+
+        // two notches down: the open profile and the failed one come into the viewport
+        let drawn = scroll(&mut pane, &ctx, 2, at);
+        let rows = painted_rows(&drawn, "Seed");
+        assert!(
+            rows.windows(2).all(|pair| pair[0].0 + 1 == pair[1].0),
+            "the open and the failed row are neither skipped nor drawn twice: {:?}",
+            rows.iter().map(|(at, _)| *at).collect::<Vec<_>>()
+        );
+        assert!(
+            rows.iter().any(|(at, _)| *at == 180) && rows.iter().any(|(at, _)| *at == 190),
+            "both are on screen to be checked: {:?}",
+            rows.iter().map(|(at, _)| *at).collect::<Vec<_>>()
+        );
+        assert!(
+            drawn.texts().contains(&"no route to host"),
+            "the reason a connection did not open is painted under its row: {:?}",
+            drawn.texts()
+        );
+        assert!(
+            drawn.texts().contains(&"loading…"),
+            "the open profile's tree is drawn under its row, not skipped with it: {:?}",
+            drawn.texts()
+        );
+
+        let drawn = scroll(&mut pane, &ctx, 60, at);
+        assert_eq!(
+            painted_rows(&drawn, "Seed").last().expect("rows painted").0,
+            299,
+            "and the folder still ends where the space made for it ends"
+        );
+    }
+
+    // two folders longer than the panel: each one's rows are laid out a viewport at a time, and the
+    // second folder starts where the space made for the first one ends.
+    #[test]
+    fn two_long_folders_scroll_their_rows_one_viewport_at_a_time() {
+        let ctx = ctx_without_animation();
+        let mut profiles = seeds(0, 150, "aardvark", "Alpha");
+        profiles.extend(seeds(150, 150, "badger", "Bravo"));
+        let mut links: [Link; 0] = [];
+        let mut filter = String::new();
+
+        let drawn = frame_in(
+            egui::vec2(400.0, 800.0),
+            &profiles,
+            &mut links,
+            &mut filter,
+            &ctx,
+            Vec::new(),
+        );
+        let alpha = painted_rows(&drawn, "Alpha");
+        let pitch = alpha[1].1 - alpha[0].1;
+        let fits = (800.0 / pitch).floor() as usize;
+        assert!(
+            !alpha.is_empty() && painted_rows(&drawn, "Bravo").is_empty(),
+            "the panel opens on the first folder: {:?}",
+            drawn.texts()
+        );
+        assert!(
+            alpha.len() <= fits,
+            "and a viewport of it: {} rows against the {fits} the panel holds",
+            alpha.len()
+        );
+
+        let drawn = scroll_down(&ctx, &profiles, &mut links, 2, Switches::ON);
+        let alpha = painted_rows(&drawn, "Alpha");
+        let bravo = painted_rows(&drawn, "Bravo");
+        assert!(
+            alpha.is_empty() && !bravo.is_empty(),
+            "scrolled past the first folder, into the second: {:?}",
+            drawn.texts()
+        );
+        assert!(
+            bravo.windows(2).all(|pair| pair[0].0 + 1 == pair[1].0),
+            "the second folder's rows on screen are neighbours: {:?}",
+            bravo.iter().map(|(at, _)| *at).collect::<Vec<_>>()
+        );
+        assert!(
+            bravo.len() <= fits,
+            "and no more of them than the panel holds: {} against {fits}",
+            bravo.len()
         );
     }
 
@@ -2105,8 +2336,24 @@ mod tests {
         }
     }
 
-    /// The panel of `long_panel` scrolled down `notches` notches of 2 000 px, at the frame that
+    /// The panel of `pane` scrolled down `notches` notches of 2 000 px in `at`, at the frame that
     /// draws it where it lands.
+    fn scroll(pane: &mut Pane<'_>, ctx: &egui::Context, notches: usize, at: At) -> Drawn {
+        let over = egui::pos2(100.0, 400.0);
+        let mut drawn = frame_pane(at, pane, ctx, Vec::new());
+        let mut events = vec![egui::Event::PointerMoved(over)];
+        for _ in 0..notches {
+            events.push(wheel(-2_000.0));
+            drawn = frame_pane(at, pane, ctx, events);
+            events = vec![egui::Event::PointerMoved(over)];
+        }
+        for _ in 0..6 {
+            drawn = frame_pane(at, pane, ctx, Vec::new());
+        }
+        drawn
+    }
+
+    /// `scroll` on a panel of its own listing `profiles` with `links` open, in an 800 px window.
     fn scroll_down(
         ctx: &egui::Context,
         profiles: &[Profile],
@@ -2121,35 +2368,19 @@ mod tests {
             revision: 0,
         };
         let mut filter = String::new();
-        let mut panel = Panel::default();
-        let over = egui::pos2(100.0, 400.0);
-        let mut drawn = frame_switched(
-            at,
-            &mut panel,
-            profiles,
-            links,
-            &mut filter,
-            ctx,
-            Vec::new(),
-        );
-        let mut events = vec![egui::Event::PointerMoved(over)];
-        for _ in 0..notches {
-            events.push(wheel(-2_000.0));
-            drawn = frame_switched(at, &mut panel, profiles, links, &mut filter, ctx, events);
-            events = vec![egui::Event::PointerMoved(over)];
-        }
-        for _ in 0..6 {
-            drawn = frame_switched(
-                at,
-                &mut panel,
+        let failed = HashMap::new();
+        scroll(
+            &mut Pane {
+                panel: &mut Panel::default(),
                 profiles,
                 links,
-                &mut filter,
-                ctx,
-                Vec::new(),
-            );
-        }
-        drawn
+                filter: &mut filter,
+                failed: &failed,
+            },
+            ctx,
+            notches,
+            at,
+        )
     }
 
     /// Answers what the trees in `drawn` asked for with two open databases: `Billing` holds five

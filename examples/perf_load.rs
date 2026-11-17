@@ -59,6 +59,9 @@ const TABS: usize = 50;
 const FRAMES: usize = 300;
 /// The p95 budget of an app frame, in milliseconds.
 const APP_BUDGET_MS: f64 = 16.0;
+/// The p95 budget of an idle frame with the saved profiles in the tree, in milliseconds: a frame
+/// that changes nothing lays out the rows it shows, not the whole listing.
+const IDLE_TREE_BUDGET_MS: f64 = 1.0;
 /// The label the tab bar names its tabs by, and the tab it closes.
 const TAB_TITLE: &str = "Query";
 const CLOSE_TAB: &str = "Close tab";
@@ -904,6 +907,8 @@ fn startup() -> Result<serde_json::Value, Box<dyn Error>> {
         "idle_median_ms": round(median),
         "idle_p95_ms": round(p95),
         "idle_max_ms": round(max),
+        "idle_budget_ms": IDLE_TREE_BUDGET_MS,
+        "idle_over": p95 > IDLE_TREE_BUDGET_MS,
     }))
 }
 

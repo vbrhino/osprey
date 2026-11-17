@@ -960,11 +960,20 @@ impl Link {
 
 // ui/conn_tree.rs
 pub enum TreeAction { Connect(i64), Disconnect(i64), NewQuery(i64), New { folder: String }, Edit(i64),
-                      Duplicate(i64), Delete(i64), Explorer { profile_id: i64, action: ExplorerAction },
-                      OpenKey { profile_id: i64, key: String } }
-/// Folders → profiles; an open profile shows its explorer (SQL) or key tree (Redis) below it.
-pub fn show_tree(ui: &mut egui::Ui, profiles: &[Profile], links: &mut [Link], filter: &str,
-                 favorites_of: impl Fn(i64) -> ..., /* exact params in Q-16's brief */) -> Vec<TreeAction>;
+                      Duplicate(i64), Delete(i64), Export(Vec<i64>),
+                      Tree { profile_id: i64, ask: TreeAsk } }
+/// The saved-connections panel: folders → profiles, an open profile showing its object tree (SQL)
+/// or key tree (Redis) below its row. It keeps its grouped, sorted listing between frames and
+/// lays out only the rows its viewport shows.
+pub struct Panel { /* listing: folders of profiles, rebuilt when the filter or the profiles change */ }
+impl Panel {
+    /// One frame: `ctx` is what the app hands the panel, `look` how every object tree is drawn;
+    /// returns what the rows asked the app to do.
+    pub fn show(&mut self, ui: &mut egui::Ui, ctx: Ctx<'_>, look: &mut TreeLook<'_>) -> Vec<TreeAction>;
+}
+/// What the panel is given to draw one frame: `profiles` and the `revision` they were read at, the
+/// open `links`, the `filter` box, why a connection `failed`, and the database each profile is on.
+pub struct Ctx<'a> { .. }
 
 // kv/command.rs
 /// One redis-cli line into arguments: whitespace splits, "…" (with \" \\ \n \t \xHH escapes) and '…' quote.
