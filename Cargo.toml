@@ -47,6 +47,10 @@ test = true
 name = "perf_frames"
 test = true
 
+[[example]]
+name = "perf_load"
+test = true
+
 [profile.release]
 debug = 1
 
