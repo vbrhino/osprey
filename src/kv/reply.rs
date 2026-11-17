@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use redis::Value;
 
-use crate::kv::command::{escape_bytes, quote_escaped};
+use crate::kv::command::{quote_arg, quote_escaped};
 use crate::kv::protocol::{KeyCursor, KeyHeader, Ttl};
 use crate::model::result::{ColumnMeta, ResultSet};
 
@@ -17,6 +17,8 @@ const MEMBER_SCORE: [(&str, &str); 2] = [("member", ""), ("score", "float")];
 const MEMBER: [(&str, &str); 1] = [("member", "")];
 /// Columns of an `LRANGE` window: the place an element has in the list, then the element.
 const INDEX_VALUE: [(&str, &str); 2] = [("index", "int"), ("value", "")];
+/// Columns of an array that is not a list window: a 1-based number, then the element.
+const NUMBER_VALUE: [(&str, &str); 2] = [("#", "int"), ("value", "")];
 
 /// Entries one page of a collection holds: the `COUNT` of a scan, the width of an index window.
 pub const PAGE_ENTRIES: usize = 1_000;
@@ -66,9 +68,10 @@ pub fn view_command(key: &str, kind: &str, from: &KeyCursor) -> String {
 pub fn page_command(key: &str, kind: &str, from: &KeyCursor, filter: &str) -> String {
     let key = quote_escaped(key);
     let last = PAGE_ENTRIES as u64 - 1;
-    let matched = match filter {
-        "" => String::new(),
-        filter => format!(" MATCH {}", quote_escaped(&escape_bytes(filter.as_bytes()))),
+    let matched = if filter.is_empty() {
+        String::new()
+    } else {
+        format!(" MATCH {}", quote_arg(filter))
     };
     match kind.to_ascii_lowercase().as_str() {
         "string" => format!("STRLEN {key}"),
@@ -398,26 +401,19 @@ fn map_set(args: &[String], pairs: &[(Value, Value)]) -> ResultSet {
 /// column names the place an element has in the list, counted from 0 as Redis counts it, and a
 /// second page continues the first instead of counting from 0 again.
 fn list_set(args: &[String], items: &[Value]) -> ResultSet {
-    let range = arg_is(args, 0, "LRANGE");
-    let start = if range {
-        args.get(2)
-            .and_then(|arg| arg.parse::<u64>().ok())
-            .unwrap_or(0)
+    let (spec, first) = if arg_is(args, 0, "LRANGE") {
+        (
+            &INDEX_VALUE[..],
+            args.get(2)
+                .and_then(|arg| arg.parse::<u64>().ok())
+                .unwrap_or(0),
+        )
     } else {
-        0
+        (&NUMBER_VALUE[..], 1)
     };
-    let spec = if range {
-        INDEX_VALUE
-    } else {
-        [("#", "int"), ("value", "")]
-    };
-    let mut set = ResultSet::new(columns(&spec));
+    let mut set = ResultSet::new(columns(spec));
     for (index, item) in items.iter().enumerate() {
-        let number = if range {
-            start + index as u64
-        } else {
-            start + index as u64 + 1
-        };
+        let number = first + index as u64;
         let _ = set.push_cell(|out| {
             let _ = write!(out, "{number}");
             true
@@ -1158,6 +1154,16 @@ mod tests {
             page_command("k", "set", &KeyCursor::Start, ""),
             "SSCAN k 0 COUNT 1000"
         );
+        // the glob stays one argument however the server would read its bytes: a quote, a backslash
+        // and a letter outside ASCII all survive the round trip
+        assert_eq!(
+            page_command("k", "set", &KeyCursor::Start, "a\"b\\*"),
+            "SSCAN k 0 MATCH \"a\\\"b\\\\*\" COUNT 1000"
+        );
+        assert_eq!(
+            page_command("k", "set", &KeyCursor::Start, "sél*"),
+            "SSCAN k 0 MATCH \"sél*\" COUNT 1000"
+        );
     }
 
     // A gigabyte string read whole blocks the server and the UI with it: the value is read up to
@@ -1421,6 +1427,16 @@ mod tests {
                 total: Some(3),
                 entries: 1,
                 wanted: None,
+            },
+            // a filtered round that matched nothing still has a cursor to carry on from: the
+            // members are further along the scan, not gone
+            Case {
+                kind: "set",
+                from: KeyCursor::Scan(17),
+                reply: scan_page(23, Vec::new()),
+                total: Some(5_000),
+                entries: 0,
+                wanted: Some(KeyCursor::Scan(23)),
             },
             // a window of exactly the count of the key is its last page
             Case {
