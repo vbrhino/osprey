@@ -328,6 +328,30 @@ fn a_store_that_refuses_the_view_leaves_the_tab_working() {
     );
 }
 
+// an index that is already open keeps its own tab: a second click in its tree must not lay the
+// saved view over what the user changed there and the store has not seen yet.
+#[test]
+fn opening_an_index_that_is_already_open_leaves_its_tab_alone() {
+    let (mut app, sent, events) = on_index_tab();
+    let ctx = egui::Context::default();
+
+    hide(&mut app, &ctx, "customer_id");
+    write_now(&mut app); // the store keeps the index with that field left out
+    click_in_results(&mut app, &ctx, &menu_label(icons::EYE, VIEW));
+    click_in_results(&mut app, &ctx, "customer_id"); // and the user puts it back, unsaved
+    assert!(draws(&mut app, "customer_id"), "the tab draws it again");
+
+    open_index(&mut app); // the same index, clicked again in the tree
+    forget(&sent);
+    rows_of(&mut app, &events, hits());
+    finish_query(&mut app, &events);
+
+    assert!(
+        draws(&mut app, "customer_id"),
+        "a second click leaves the tab the user has in hand alone"
+    );
+}
+
 // a view written on every frame costs the store a write per click, and one that never arrives loses
 // the change: the write belongs a second after the last change to the tab.
 #[test]

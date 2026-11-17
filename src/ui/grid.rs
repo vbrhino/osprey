@@ -2337,6 +2337,88 @@ mod tests {
         assert_eq!(asked, Some(GridAction::Sort(2)));
     }
 
+    // an arrow key moves to the column next to it on screen: moving by the set's order jumps to a
+    // field the user cannot see, or out of the grid.
+    #[test]
+    fn a_view_of_the_columns_moves_to_its_neighbour_on_screen() {
+        let ctx = egui::Context::default();
+        let rs = table(&["a", "b", "c"], &[Some("1"), Some("2"), Some("3")]);
+        let mut widths = vec![60.0, 60.0, 60.0];
+        // the view draws `c` first and leaves `b` out: its neighbour is `a`, not the set's next
+        let columns = [2usize, 0];
+        let view = GridView {
+            columns: Some(&columns),
+            ..GridView::default()
+        };
+
+        let moved = frame_of(
+            &ctx,
+            &rs,
+            &mut widths,
+            Some(Selection { row: 0, col: 2 }),
+            &view,
+            &arrow(egui::Key::ArrowRight),
+        )
+        .selected;
+        assert_eq!(moved, Some(Selection { row: 0, col: 0 }));
+
+        // a column the view left out holds no selection: it would be moved to, and copied from, a
+        // field the user never sees
+        let kept = frame_of(
+            &ctx,
+            &rs,
+            &mut widths,
+            Some(Selection { row: 0, col: 1 }),
+            &view,
+            &arrow(egui::Key::ArrowRight),
+        )
+        .selected;
+        assert_eq!(kept, None, "the hidden column starts nothing");
+    }
+
+    // a drag widens the column under the cursor: writing the widths back by the set's order widens
+    // the field the user never touched and leaves the one they dragged where it was.
+    #[test]
+    fn a_view_of_the_columns_widens_the_one_under_the_cursor() {
+        let ctx = egui::Context::default();
+        let rs = table(&["a", "b", "c"], &[Some("1"), Some("2"), Some("3")]);
+        let mut widths = vec![60.0, 60.0, 60.0];
+        let columns = [2usize, 0]; // `c` is drawn first, so its right edge is the first rule
+        let view = GridView {
+            columns: Some(&columns),
+            ..GridView::default()
+        };
+        let pressed = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+
+        let drawn = frame_of(&ctx, &rs, &mut widths, None, &view, &[]);
+        let from = egui::pos2(drawn.rules[0], drawn.center("c").y);
+        let to = from + egui::vec2(40.0, 0.0);
+        frame_of(
+            &ctx,
+            &rs,
+            &mut widths,
+            None,
+            &view,
+            &[egui::Event::PointerMoved(from), pressed(from, true)],
+        );
+        frame_of(
+            &ctx,
+            &rs,
+            &mut widths,
+            None,
+            &view,
+            &[egui::Event::PointerMoved(to)],
+        );
+        frame_of(&ctx, &rs, &mut widths, None, &view, &[pressed(to, false)]);
+
+        assert!(widths[2] > widths[0], "`c` widened, not `a`: {widths:?}");
+    }
+
     // `Hide column` belongs to the header the user clicked, and only to a tab whose columns the
     // view can leave out: offered for a table tab, it hides a column nothing can bring back.
     #[test]
