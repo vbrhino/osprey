@@ -102,8 +102,9 @@ fn app_with_links(listed: usize, hidden: usize) -> (App, Vec<Ends>) {
     (app, ends)
 }
 
-/// The blocks one frame of `app` takes from the heap, after the caches of its first frames are full.
-fn blocks_per_frame(app: App) -> usize {
+/// The blocks `frames` frames of `app` take from the heap, after the caches of its first frames
+/// are full.
+fn blocks_in_frames(app: App) -> usize {
     let mut harness = egui_kittest::Harness::builder()
         .with_size(egui::vec2(1200.0, 800.0))
         .with_context_setup(theme::install)
@@ -113,7 +114,7 @@ fn blocks_per_frame(app: App) -> usize {
     harness.run_steps(WARM_UP);
     blocks();
     harness.run_steps(FRAMES);
-    blocks() / FRAMES
+    blocks()
 }
 
 // a frame that copies the database of every open connection into a list for the trees, the name of
@@ -124,14 +125,14 @@ fn a_frame_copies_nothing_of_the_connections_it_holds_open() {
     let (narrow, narrow_ends) = app_with_links(LINKS, 0);
     let (wide, wide_ends) = app_with_links(LINKS, EXTRA);
 
-    let narrow = blocks_per_frame(narrow);
-    let wide = blocks_per_frame(wide);
+    let narrow = blocks_in_frames(narrow);
+    let wide = blocks_in_frames(wide);
     drop((narrow_ends, wide_ends));
 
     assert_eq!(
         wide,
         narrow,
-        "{EXTRA} more open connections cost {} blocks a frame",
+        "{EXTRA} more open connections cost {} blocks over {FRAMES} frames",
         wide as i64 - narrow as i64
     );
 }
