@@ -47,3 +47,4 @@ As a CE developer, I want a topic to open as one page with its partitions, rates
 - 2026-11-16 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-16 `3-review-plan` — accept.
 - 2026-11-17 07:58 kanban-flow: implement on local
+- 2026-11-17 08:22 kanban-flow: facets accept after 1 round(s) on local; merged; functional review: overseer
