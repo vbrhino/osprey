@@ -46,3 +46,4 @@ As a user who returns to the same index, I want the columns, filters and sort I 
 - 2026-11-16 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-16 `3-review-plan` — accept.
 - 2026-11-17 13:48 kanban-flow: implement on local
+- 2026-11-17 14:26 kanban-flow: facets accept after 2 round(s) on local; merged; functional review: overseer
