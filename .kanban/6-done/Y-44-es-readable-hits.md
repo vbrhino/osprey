@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [Y-43]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -27,9 +27,9 @@ As a user browsing an index, I want nested fields summarised and the meta column
 
 ## Acceptance criteria
 
-- [ ] live: `shop-orders-2026` match_all shows no `_index`/`_score`, `lines` as `2 lines` style text, `_id` last
-- [ ] live: searching `paid` shows `_score`; searching `shop-orders*` (an alias over one index) still hides `_index`
-- [ ] test: export and copy keep the raw JSON of `lines` (display only)
+- [x] live: `shop-orders-2026` match_all shows no `_index`/`_score`, `lines` as `2 lines` style text, `_id` last
+- [x] live: searching `paid` shows `_score`; searching `shop-orders*` (an alias over one index) still hides `_index`
+- [x] test: export and copy keep the raw JSON of `lines` (display only)
 
 ## Artifacts
 
@@ -45,3 +45,4 @@ As a user browsing an index, I want nested fields summarised and the meta column
 - 2026-11-16 `3-review-plan` — accept.
 - 2026-11-17 12:40 kanban-flow: implement on local
 - 2026-11-17 13:24 kanban-flow: facets accept after 3 round(s) on local; merged; functional review: overseer
+- 2026-11-17 13:40 overseer: functional accept — functional accept: nested arrays as 'N lines', objects as {N fields}, scalar arrays cut at 60, _index only across indexes, _score only with a scoring query clause, _id weak last, dates without seconds/zone; export/copy raw; non-index grids keep JSON; live ES 22 green, 1963 unit green. → 6-done
