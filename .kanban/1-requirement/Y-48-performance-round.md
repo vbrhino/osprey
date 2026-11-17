@@ -36,3 +36,4 @@ As the owner, I want Osprey measured and reviewed for speed, memory and dead wei
 ## Log
 
 - 2026-11-16 `1-requirement` — owner 2026-11-16: "na alle ticketjes ... ook eens een performantie review ronde houden als refinement" (many connections, clean-up). Brief written when Y-46/Y-47 are merged, against the code as it then is.
+- 2026-11-17 overseer: input from Y-40 — `ui::grid::Forms` keeps one form per (row, col) ever drawn until the format changes; measure memory after scrolling 1M rows with a non-default format.
