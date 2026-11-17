@@ -5,10 +5,10 @@ type: build
 complexity: mechanical
 depends_on: [Y-51]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -27,8 +27,8 @@ As a user with many tabs and connections, I want the tab bar to cost a lookup pe
 
 ## Acceptance criteria
 
-- [ ] perf: 50 tabs and 1 000 profiles, frame p95 ≤ 1 ms
-- [ ] the Y-22 tab bar tests pass unedited
+- [x] perf: 50 tabs and 1 000 profiles, frame p95 ≤ 1 ms
+- [x] the Y-22 tab bar tests pass unedited
 
 ## Artifacts
 
@@ -44,3 +44,4 @@ As a user with many tabs and connections, I want the tab bar to cost a lookup pe
 - 2026-11-17 `3-review-plan` — accept.
 - 2026-11-17 16:43 kanban-flow: implement on local
 - 2026-11-17 17:08 kanban-flow: facets accept after 2 round(s) on local; merged; functional review: overseer
+- 2026-11-17 17:21 overseer: functional accept — functional accept: tab owners borrow from profiles found by id through a map; folder list built on change; 50 tabs + 1 000 profiles idle p95 0.42 ms (worker), confirmed by the overseer; Y-22 tests unedited; 2016 unit green. → 6-done
