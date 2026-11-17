@@ -27,6 +27,17 @@ const SCORING_CLAUSES: [&str; 10] = [
     "script_score",
 ];
 
+/// The request keys whose clauses run in filter context, or answer with something other than scored
+/// hits: a clause below one of them never scores, whatever its name.
+const UNSCORED_KEYS: [&str; 6] = [
+    "filter",
+    "must_not",
+    "post_filter",
+    "aggs",
+    "aggregations",
+    "highlight",
+];
+
 /// The JSON response to `req` as result sets: hits, one set per aggregation, `_cat` arrays,
 /// SQL / ES|QL columnar answers, else `path`,`value` leaves.
 pub fn shape(req: &EsRequest, body: &Value) -> Vec<ResultSet> {
@@ -45,19 +56,22 @@ fn asks_marks(body: &str) -> bool {
     body.contains(MATCH_START) || body.to_ascii_lowercase().contains(&escape)
 }
 
-/// Whether the request asks Elasticsearch to score: its body names one of [`SCORING_CLAUSES`] as a clause.
+/// Whether the request asks Elasticsearch to score: its `query` names one of [`SCORING_CLAUSES`]
+/// outside filter context. A body that is no JSON asks for nothing.
 fn asks_scoring(body: Option<&str>) -> bool {
-    body.is_some_and(|body| {
-        serde_json::from_str::<Value>(body).is_ok_and(|request| scores(&request))
-    })
+    body.and_then(|body| serde_json::from_str::<Value>(body).ok())
+        .is_some_and(|request| request.get("query").is_some_and(scores))
 }
 
-/// Whether `value` is one of [`SCORING_CLAUSES`], or holds one below it.
+/// Whether `value` is a scoring clause, or holds one below it; the clauses of one of
+/// [`UNSCORED_KEYS`] are left out of the walk, because they answer with matches that carry no score.
+/// A clause body is always an object, which keeps a document field named `match` from reading as one.
 fn scores(value: &Value) -> bool {
     match value {
-        Value::Object(fields) => fields
-            .iter()
-            .any(|(name, child)| SCORING_CLAUSES.contains(&name.as_str()) || scores(child)),
+        Value::Object(fields) => fields.iter().any(|(name, child)| {
+            (SCORING_CLAUSES.contains(&name.as_str()) && child.is_object())
+                || (!UNSCORED_KEYS.contains(&name.as_str()) && scores(child))
+        }),
         Value::Array(items) => items.iter().any(scores),
         _ => false,
     }
@@ -155,17 +169,15 @@ fn match_cell(hit: &Value) -> Option<String> {
     (!cell.is_empty()).then_some(cell)
 }
 
-/// How many different indexes `hits` come from: an alias over one index answers with one of them.
-fn index_count(hits: &[Value]) -> usize {
-    let mut indexes: Vec<&str> = Vec::new();
-    for hit in hits {
-        if let Some(index) = hit.get("_index").and_then(Value::as_str)
-            && !indexes.contains(&index)
-        {
-            indexes.push(index);
-        }
-    }
-    indexes.len()
+/// Whether `hits` come from more than one index: an alias over one index answers every hit with the
+/// index behind it, which is the same for all of them and says nothing as a column.
+fn spans_indexes(hits: &[Value]) -> bool {
+    let first = hits
+        .iter()
+        .find_map(|hit| hit.get("_index").and_then(Value::as_str));
+    hits.iter()
+        .filter_map(|hit| hit.get("_index").and_then(Value::as_str))
+        .any(|index| Some(index) != first)
 }
 
 /// One row per hit: the `match` column first when the search asked for marked highlights (`marks`),
@@ -182,7 +194,7 @@ fn hits_set(hits: &[Value], marks: bool, scoring: bool) -> ResultSet {
     }
     let matches: Vec<Option<String>> = hits.iter().map(match_cell).collect();
     let matched = marks || matches.iter().any(Option::is_some);
-    let across = index_count(hits) > 1;
+    let across = spans_indexes(hits);
     let mut columns = Vec::new();
     if matched {
         columns.push(meta("match", MATCH_TYPE));
@@ -465,7 +477,8 @@ mod tests {
     }
 
     // An alias over one index answers every hit with the same `_index`: a column repeating it says
-    // nothing; hits that really come from two indexes must say which one each came from.
+    // nothing, as does a page whose hits carry no `_index` at all; hits that really come from two
+    // indexes must say which one each came from, even when one of them names neither.
     #[test]
     fn the_index_column_appears_only_when_the_hits_span_indexes() {
         let one = shaped(json!({"hits": {"hits": [
@@ -477,49 +490,120 @@ mod tests {
             "{:?}",
             names(&one[0])
         );
+        let none = shaped(json!({"hits": {"hits": [{"_id": "1"}, {"_id": "2"}]}}));
+        assert!(
+            names(&none[0]).iter().all(|(name, _)| *name != "_index"),
+            "{:?}",
+            names(&none[0])
+        );
         let two = shaped(json!({"hits": {"hits": [
             {"_index": "shop-orders-2026", "_id": "1"},
             {"_index": "shop-customers", "_id": "2"}
         ]}}));
         assert_eq!(names(&two[0])[0], ("_index", "keyword"));
         assert_eq!(two[0].cell(1, 0), Some("shop-customers"));
+        let half = shaped(json!({"hits": {"hits": [
+            {"_index": "shop-orders-2026", "_id": "1"},
+            {"_index": "shop-customers", "_id": "2"},
+            {"_id": "3"}
+        ]}}));
+        assert_eq!(names(&half[0])[0], ("_index", "keyword"));
+        assert_eq!(half[0].cell(2, 0), None, "the hit that carries no index");
     }
 
-    // A match_all or a filter-only search scores every hit the same, so its `_score` column is
-    // decoration; a search with a full-text clause must get one, or the ranking has no number to
-    // read against it.
+    // With marked highlights, hits from two indexes and a scoring clause at once, the columns come in
+    // the order the grid draws them: `match` first, then the meta columns, the document's fields and
+    // the id last — an `_id` pushed before the fields shifts every cell one column to the left.
+    #[test]
+    fn a_search_with_marks_two_indexes_and_a_score_orders_its_columns() {
+        let req = EsRequest {
+            method: Method::Post,
+            path: "/orders/_search".to_owned(),
+            body: Some(
+                r#"{"query":{"match":{"note":"paid"}},
+                    "highlight":{"pre_tags":["\ue000"],"post_tags":["\ue001"]}}"#
+                    .to_owned(),
+            ),
+        };
+        let sets = shape(
+            &req,
+            &json!({"hits": {"hits": [
+                {"_index": "a", "_id": "1", "_score": 2.5, "_source": {"note": "paid"},
+                 "highlight": {"note": ["\u{E000}paid\u{E001}"]}},
+                {"_index": "b", "_id": "2", "_score": 1.5, "_source": {"note": "paid"},
+                 "highlight": {"note": ["\u{E000}paid\u{E001}"]}}
+            ]}}),
+        );
+        assert_eq!(
+            names(&sets[0]),
+            [
+                ("match", MATCH_TYPE),
+                ("_index", "keyword"),
+                ("_score", "double"),
+                ("note", "keyword"),
+                ("_id", "keyword"),
+            ]
+        );
+        assert_eq!(sets[0].cell(0, 1), Some("a"));
+        assert_eq!(sets[0].cell(0, 2), Some("2.5"));
+        assert_eq!(sets[0].cell(1, 4), Some("2"), "the id of the second hit");
+    }
+
+    // Every clause that scores must give the hits a `_score`, wherever it sits in the query, and one
+    // in filter context — the clause a filter chip on a text field becomes — or in an aggregation,
+    // and a document field that happens to be named `match`, must not: that column would hold the
+    // same number on every row.
     #[test]
     fn the_score_column_follows_the_query_that_scored() {
-        let scored = |body: &str| {
+        let names_of = |body: Option<&str>| -> Vec<String> {
             let req = EsRequest {
                 method: Method::Post,
                 path: "/orders/_search".to_owned(),
-                body: Some(body.to_owned()),
+                body: body.map(str::to_owned),
             };
             shape(
                 &req,
                 &json!({"hits": {"hits": [{"_id": "1", "_score": 2.5}]}}),
-            )
+            )[0]
+            .columns()
+            .iter()
+            .map(|column| column.name.clone())
+            .collect()
         };
-        for body in [
-            r#"{"query":{"match_all":{}}}"#,
-            r#"{"query":{"bool":{"filter":[{"term":{"status":"paid"}}]}}}"#,
-        ] {
-            let set = &scored(body)[0];
+        let scores = |body: &str| names_of(Some(body)).iter().any(|name| name == "_score");
+        for clause in SCORING_CLAUSES {
             assert!(
-                names(set).iter().all(|(name, _)| *name != "_score"),
-                "{body}: {:?}",
-                names(set)
+                scores(&format!(r#"{{"query":{{"{clause}":{{"f":"paid"}}}}}}"#)),
+                "{clause}"
             );
         }
         for body in [
-            r#"{"query":{"simple_query_string":{"query":"paid"}}}"#,
-            r#"{"query":{"match":{"note":"paid"}}}"#,
+            r#"{"query":{"bool":{"must":[{"match":{"note":"paid"}}]}}}"#,
+            r#"{"query":{"bool":{"should":[{"multi_match":{"query":"paid"}}]}}}"#,
+            r#"{"query":{"function_score":{"query":{"match":{"note":"paid"}}}}}"#,
         ] {
-            let set = &scored(body)[0];
-            assert_eq!(names(set)[0], ("_score", "double"), "{body}");
-            assert_eq!(set.cell(0, 0), Some("2.5"), "{body}");
+            assert!(scores(body), "{body}");
         }
+        for body in [
+            r#"{"query":{"match_all":{}}}"#,
+            r#"{"query":{"bool":{"filter":[{"match":{"note":"paid"}}]}}}"#,
+            r#"{"query":{"bool":{"must_not":[{"match":{"note":"paid"}}]}}}"#,
+            r#"{"query":{"match_all":{}},"aggs":{"m":{"terms":{"field":"match"}}}}"#,
+            r#"{"query":{"term":{"match":"paid"}}}"#,
+            r#"{"query":{"bool":{"filter":[{"term":{"match":"paid"}}]}}}"#,
+            "{ not json",
+        ] {
+            assert!(!scores(body), "{body}");
+        }
+        assert!(
+            names_of(None).iter().all(|name| name != "_score"),
+            "a request without a body"
+        );
+        assert_eq!(
+            names_of(Some(r#"{"query":{"match":{"note":"paid"}}}"#))[0],
+            "_score",
+            "the score comes before the fields"
+        );
     }
 
     // A hit must keep each highlighted field with its fragment, flattened to one line so a match past
@@ -718,7 +802,11 @@ mod tests {
     fn hits_set_is_kept_unless_empty_beside_aggregations() {
         let empty = shaped(json!({"hits": {"hits": []}}));
         assert_eq!(empty.len(), 1);
-        assert_eq!(empty[0].columns().len(), 1);
+        assert_eq!(
+            empty[0].columns()[0].name,
+            "_id",
+            "an empty page keeps the column that names a row"
+        );
         assert_eq!(empty[0].row_count(), 0);
 
         let both = shaped(json!({"hits": {"hits": [{"_index": "i", "_id": "1"}]},
