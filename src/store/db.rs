@@ -177,6 +177,15 @@ ALTER TABLE profiles ADD COLUMN "namespace" TEXT;
 ALTER TABLE profiles ADD COLUMN issuer_url TEXT;
 ALTER TABLE profiles ADD COLUMN audience TEXT;
 "#,
+    r#"
+CREATE TABLE index_views (
+    server_name TEXT    NOT NULL,
+    index_name  TEXT    NOT NULL,
+    view_json   TEXT    NOT NULL,
+    updated_at  INTEGER NOT NULL,
+    PRIMARY KEY (server_name, index_name)
+);
+"#,
 ];
 
 /// The file name of the store inside the data dir.
@@ -317,6 +326,7 @@ fn stopped_at(conn: &Connection) -> Result<Option<usize>, StoreError> {
 mod tests {
     use super::*;
     use crate::conn::config::DbKey;
+    use crate::es::index_query::IndexView;
     use crate::store::favorites::{SchemaMark, TableRef};
     use crate::store::profiles::{Auth, Kind};
     use crate::store::tabs::SavedTab;
@@ -486,7 +496,7 @@ mod tests {
 
     // Without user_version the next open runs migration 1 again and dies on CREATE TABLE.
     #[test]
-    fn the_migrations_create_every_table_and_record_version_ten() {
+    fn the_migrations_create_every_table_and_record_version_eleven() {
         let store = Store::open_in_memory().expect("in memory");
 
         assert_eq!(
@@ -501,6 +511,7 @@ mod tests {
                 "db_settings",
                 "favorite_tables",
                 "history",
+                "index_views",
                 "profiles",
                 "recent_objects",
                 "schema_marks",
@@ -519,7 +530,7 @@ mod tests {
             .conn()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("user_version");
-        assert_eq!(version, 10);
+        assert_eq!(version, 11);
     }
 
     // A migration that only runs on a fresh file, or a NOT NULL column without a default,
@@ -551,7 +562,7 @@ mod tests {
             .conn()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("user_version");
-        assert_eq!(version, 10);
+        assert_eq!(version, 11);
         assert_eq!(
             names(
                 store.conn(),
@@ -663,7 +674,7 @@ mod tests {
             .conn()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("user_version");
-        assert_eq!(version, 10);
+        assert_eq!(version, 11);
         let profiles = store.profiles().expect("profiles of the older build");
         assert_eq!(
             profiles
@@ -712,7 +723,7 @@ mod tests {
             .conn()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("user_version");
-        assert_eq!(version, 10, "the store is on the newest schema");
+        assert_eq!(version, 11, "the store is on the newest schema");
         assert_eq!(
             store.favorite_tables("example.test").expect("stars"),
             BTreeMap::from([(
@@ -765,7 +776,7 @@ mod tests {
             .conn()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("user_version");
-        assert_eq!(version, 10, "the store is on the newest schema");
+        assert_eq!(version, 11, "the store is on the newest schema");
         assert_eq!(
             store.favorite_tables("example.test").expect("stars"),
             BTreeMap::from([(
@@ -910,7 +921,7 @@ mod tests {
 
         assert_eq!(
             error.to_string(),
-            "store: written by a newer osprey: schema 99, this build knows 10"
+            "store: written by a newer osprey: schema 99, this build knows 11"
         );
     }
 
@@ -926,7 +937,7 @@ mod tests {
             .conn()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("user_version");
-        assert_eq!(version, 10);
+        assert_eq!(version, 11);
     }
 
     // A profile column the migration leaves out, or lands on another table, makes every Pulsar
@@ -959,7 +970,7 @@ mod tests {
             .conn()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("user_version");
-        assert_eq!(version, 10, "the store is on the newest schema");
+        assert_eq!(version, 11, "the store is on the newest schema");
         let mut broker = store.profiles().expect("profile of the older build")[0].clone();
         assert_eq!(broker.kind, Kind::Pulsar);
         assert_eq!(broker.cfg.tenant, None, "the new column starts empty");
@@ -978,6 +989,59 @@ mod tests {
             Some("https://t-signin.example.test/am/oauth2")
         );
         assert_eq!(saved.cfg.audience.as_deref(), Some("pulsar"));
+    }
+
+    // A migration script in the wrong slot, or one that only runs on a fresh file, leaves an
+    // existing store without the table: every view the user left an index in is gone on the next open.
+    #[test]
+    fn a_version_ten_file_gains_index_views_and_keeps_its_rows() {
+        let file = TempPath::new("v10");
+        {
+            // A store as the build before this one left it: migrations 1 to 10, version 10.
+            let other = Connection::open(file.path()).expect("older build opens");
+            for script in &MIGRATIONS[..10] {
+                other.execute_batch(script).expect("older migration");
+            }
+            other
+                .pragma_update(None, "user_version", 10u32)
+                .expect("older version");
+            other
+                .execute(
+                    "INSERT INTO recent_objects \
+                     (server_name, \"database\", \"schema\", name, last_used) \
+                     VALUES ('example.test', 'Sales', 'dbo', 'Contract', 500)",
+                    [],
+                )
+                .expect("row of the older build");
+        }
+
+        let store = Store::open(file.path()).expect("open a version ten store");
+
+        let version: u32 = store
+            .conn()
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .expect("user_version");
+        assert_eq!(version, 11, "the store is on the newest schema");
+        assert_eq!(
+            store.recent_objects("example.test", 10).expect("recents")["Sales"][0].name,
+            "Contract",
+            "the rows the older build wrote are kept"
+        );
+
+        let view = IndexView {
+            hidden: ["customer_id".to_owned()].to_vec(),
+            ..IndexView::default()
+        };
+        store
+            .set_index_view("https://example.test:9200", "shop-orders-2026", &view)
+            .expect("a view is saved on the migrated store");
+        assert_eq!(
+            store
+                .index_view("https://example.test:9200", "shop-orders-2026")
+                .expect("the view of the index"),
+            Some(view),
+            "and read back"
+        );
     }
 
     // A migration that renumbers profiles strands their keychain entries `profile-<id>`, and one

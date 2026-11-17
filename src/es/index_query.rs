@@ -111,6 +111,200 @@ impl IndexQuery {
     }
 }
 
+/// What the user left one index as: the fields its tab draws and the order it draws them in, the
+/// chips of its search, and the order its hits come in.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct IndexView {
+    /// The fields the grid draws, in the order it draws them; a field it names that the index does
+    /// not have is simply not drawn.
+    pub columns: Vec<String>,
+    /// The fields the grid leaves out.
+    pub hidden: Vec<String>,
+    /// The chips of the search, in the order the bar shows them.
+    pub filters: Vec<Filter>,
+    /// Field → ES mapping type of every field a chip or the order names: what they are typed by
+    /// before the cluster has answered for the index.
+    pub types: BTreeMap<String, String>,
+    /// The field the hits are ordered by and whether that descends.
+    pub order: Option<(String, bool)>,
+}
+
+impl IndexView {
+    /// The view of `query` as the grid draws its `columns` and leaves out its `hidden` fields, with
+    /// the mapping `types` of every field a chip or the order names.
+    pub fn of(
+        query: &IndexQuery,
+        columns: &[String],
+        hidden: &[String],
+        types: &BTreeMap<String, String>,
+    ) -> Self {
+        let mut kept = BTreeMap::new();
+        let mut keep = |field: &str| {
+            if let Some(es_type) = types.get(field) {
+                kept.insert(field.to_owned(), es_type.clone());
+                // a full-text field sorts on its keyword sub-field, so a view that sorts on one
+                // needs that type too, or the reopened index cannot answer its own order
+                let keyword = format!("{field}.keyword");
+                if let Some(es_type) = types.get(&keyword) {
+                    kept.insert(keyword, es_type.clone());
+                }
+            }
+        };
+        for chip in &query.filters {
+            keep(&chip.column);
+        }
+        if let Some((field, _)) = &query.order {
+            keep(field);
+        }
+        Self {
+            columns: columns.to_vec(),
+            hidden: hidden.to_vec(),
+            filters: query.filters.clone(),
+            types: kept,
+            order: query.order.clone(),
+        }
+    }
+
+    /// This view as the JSON text the store keeps it in.
+    pub fn json(&self) -> String {
+        let chips = self
+            .filters
+            .iter()
+            .map(|chip| {
+                json!({
+                    "column": chip.column,
+                    "kind": kind_code(chip.kind),
+                    "op": op_code(chip.op),
+                    "value": chip.value,
+                })
+            })
+            .collect::<Vec<Value>>();
+        let order = self
+            .order
+            .as_ref()
+            .map(|(field, descending)| json!({"field": field, "descending": descending}));
+        serde_json::to_string(&json!({
+            "columns": self.columns,
+            "hidden": self.hidden,
+            "filters": chips,
+            "types": self.types,
+            "order": order,
+        }))
+        .unwrap_or_else(|_| "{}".to_owned())
+    }
+
+    /// The view stored as `text`; None for text that is not a view, so an index of a store this
+    /// build cannot read opens as one nobody changed.
+    pub fn parse(text: &str) -> Option<Self> {
+        let stored = serde_json::from_str::<Value>(text).ok()?;
+        let list = |field: &str| -> Vec<String> {
+            stored
+                .get(field)
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let chips = stored
+            .get("filters")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|chip| {
+                Some(Filter {
+                    column: chip.get("column")?.as_str()?.to_owned(),
+                    kind: kind_of(chip.get("kind")?.as_str()?)?,
+                    op: op_of(chip.get("op")?.as_str()?)?,
+                    value: chip.get("value").and_then(Value::as_str)?.to_owned(),
+                })
+            })
+            .collect();
+        let types = stored
+            .get("types")
+            .and_then(Value::as_object)
+            .map(|fields| {
+                fields
+                    .iter()
+                    .filter_map(|(field, es_type)| {
+                        Some((field.clone(), es_type.as_str()?.to_owned()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let order = stored.get("order").and_then(|order| {
+            Some((
+                order.get("field")?.as_str()?.to_owned(),
+                order
+                    .get("descending")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            ))
+        });
+        Some(Self {
+            columns: list("columns"),
+            hidden: list("hidden"),
+            filters: chips,
+            types,
+            order,
+        })
+    }
+}
+
+/// The name an operator is stored under.
+fn op_code(op: FilterOp) -> &'static str {
+    match op {
+        FilterOp::Like => "contains",
+        FilterOp::Equals => "equals",
+        FilterOp::NotEquals => "not-equals",
+        FilterOp::AtLeast => "at-least",
+        FilterOp::AtMost => "at-most",
+        FilterOp::IsNull => "is-null",
+        FilterOp::IsNotNull => "is-not-null",
+    }
+}
+
+/// The operator stored under `code`; None for a name no build wrote.
+fn op_of(code: &str) -> Option<FilterOp> {
+    Some(match code {
+        "contains" => FilterOp::Like,
+        "equals" => FilterOp::Equals,
+        "not-equals" => FilterOp::NotEquals,
+        "at-least" => FilterOp::AtLeast,
+        "at-most" => FilterOp::AtMost,
+        "is-null" => FilterOp::IsNull,
+        "is-not-null" => FilterOp::IsNotNull,
+        _ => return None,
+    })
+}
+
+/// The name a value kind is stored under.
+fn kind_code(kind: ValueKind) -> &'static str {
+    match kind {
+        ValueKind::Text => "text",
+        ValueKind::Number => "number",
+        ValueKind::Date => "date",
+        ValueKind::Bit => "bit",
+        ValueKind::Other => "other",
+    }
+}
+
+/// The value kind stored under `code`; None for a name no build wrote.
+fn kind_of(code: &str) -> Option<ValueKind> {
+    Some(match code {
+        "text" => ValueKind::Text,
+        "number" => ValueKind::Number,
+        "date" => ValueKind::Date,
+        "bit" => ValueKind::Bit,
+        "other" => ValueKind::Other,
+        _ => return None,
+    })
+}
+
 /// The operators a chip offers for an ES mapping type, default first.
 pub fn operators(es_type: &str) -> &'static [FilterOp] {
     use FilterOp::*;
@@ -759,5 +953,92 @@ mod tests {
         query.size = 25;
         let body = body_of(&query.console(&BTreeMap::new()).unwrap());
         assert_eq!(body["size"], 25);
+    }
+
+    // The store keeps a chip by the name this build gave its operator and its kind: a code written
+    // on one side of the pair and read on the other drops that chip from the saved view in silence.
+    #[test]
+    fn every_chip_and_both_orders_come_back_as_they_went() {
+        use FilterOp::*;
+        use ValueKind::*;
+        let mut view = IndexView::default();
+        for op in [Like, Equals, NotEquals, AtLeast, AtMost, IsNull, IsNotNull] {
+            for kind in [Text, Number, Date, Bit, Other] {
+                let mut chip = Filter::new("f", "keyword");
+                chip.op = op;
+                chip.kind = kind;
+                chip.value = "v".to_owned();
+                view.filters.push(chip);
+            }
+        }
+        for descending in [true, false] {
+            view.order = Some(("total".to_owned(), descending));
+            let back = IndexView::parse(&view.json()).expect("the view reads back");
+            assert_eq!(back.order, view.order, "descending {descending}");
+            assert_eq!(back.filters, view.filters, "descending {descending}");
+        }
+    }
+
+    // A view written by a newer build: the chip this build cannot name is left out and the ones it
+    // knows survive, so the index still opens with a search instead of no view at all.
+    #[test]
+    fn a_chip_this_build_cannot_name_is_left_out() {
+        let view = IndexView::parse(
+            r#"{"filters":[
+                 {"column":"a","kind":"text","op":"equals","value":"1"},
+                 {"column":"b","kind":"text","op":"regexp","value":"2"}
+               ],"order":{"field":"name","descending":true}}"#,
+        )
+        .expect("a view of a newer build still reads");
+        assert_eq!(
+            view.filters
+                .iter()
+                .map(|chip| chip.column.clone())
+                .collect::<Vec<String>>(),
+            ["a"],
+            "the chip with the unknown operator is left out"
+        );
+        assert_eq!(view.order, Some(("name".to_owned(), true)));
+    }
+
+    // A reopened chip and a reopened sort are typed by what the view carries: the type of every
+    // field it names, the keyword sub-field of a full-text one, and of no other field. Keeping the
+    // whole mapping grows the row with the index; keeping less refuses the index's own search.
+    #[test]
+    fn the_view_carries_a_type_only_for_the_fields_it_names() {
+        let mut query = IndexQuery::new("orders");
+        query
+            .filters
+            .push(chip("status", "keyword", FilterOp::Equals, "paid"));
+        query
+            .filters
+            .push(chip("ghost", "keyword", FilterOp::Equals, "here"));
+        query.order = Some(("name".to_owned(), true));
+        let view = IndexView::of(
+            &query,
+            &["total".to_owned()],
+            &["secret".to_owned()],
+            &types(&[
+                ("status", "keyword"),
+                ("name", "text"),
+                ("name.keyword", "keyword"),
+                ("total", "long"),
+                ("secret", "keyword"),
+            ]),
+        );
+        assert_eq!(
+            view.types
+                .iter()
+                .map(|(field, es_type)| (field.clone(), es_type.clone()))
+                .collect::<Vec<(String, String)>>(),
+            [
+                // the field the order names, and what a full-text field sorts on
+                ("name".to_owned(), "text".to_owned()),
+                ("name.keyword".to_owned(), "keyword".to_owned()),
+                // the chip
+                ("status".to_owned(), "keyword".to_owned())
+            ],
+            "a field only the grid draws brings no type"
+        );
     }
 }

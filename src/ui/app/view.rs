@@ -1091,6 +1091,7 @@ impl App {
             }
             self.show_result_menus(ui);
             self.show_refresh_menu(ui);
+            self.show_index_view_menu(ui);
         });
 
         if let Some(slot) = chosen {
@@ -1382,6 +1383,10 @@ impl App {
                 // the columns of a hit are the fields of a JSON document: an array or object among
                 // them shows what it holds, and stays raw in the set for copy and export.
                 documents: tab.index().is_some(),
+                // an index tab draws the fields the user left it in: the ones they hid are not in
+                // the list, and the rest come in the order they put them.
+                columns: self.index_views.drawn(tab.id, set).as_deref(),
+                hidable: tab.index().is_some(),
             },
             &mut self.forms[index],
         );
@@ -1624,6 +1629,13 @@ impl App {
                 }
             }
             GridAction::CopyAs { kind, col } => self.copy_set_as(ctx, kind, col),
+            GridAction::HideColumn(col) if index => {
+                if let Some((column, _)) = self.column_of(slot, col) {
+                    self.hide_index_column(&column);
+                }
+            }
+            // only an index tab offers leaving a column out, so no other tab asks for this
+            GridAction::HideColumn(_) => {}
             GridAction::Extend(corner) => {
                 let index = slot_index(self.tabs.active(), slot);
                 if self.extent.len() <= index {
@@ -1724,6 +1736,7 @@ impl App {
             .chain(self.history_error.iter())
             .chain(self.favorites_error.iter())
             .chain(self.recents_error.iter())
+            .chain(self.index_view_error.iter())
             .chain(self.use_error.iter())
             .chain(self.settings_error.iter())
             .chain(self.tabs_error.iter())
