@@ -6,6 +6,8 @@
 //! only when `PERF_ONLY=<name>` names them. `PERF_RUNS` sets the frames of the frame scenarios,
 //! `PERF_LINKS` / `PERF_TABS` / `PERF_PROFILES` the load. Each scenario prints one JSON line to
 //! stdout, in the shape `perf_frames` prints, and a row to stderr; it reports and never gates.
+//! The memory scenario runs first: it measures this process's own RSS, so a scenario before it
+//! would be counted as part of what the load costs.
 //!
 //! Memory is this process's resident set as `ps -o rss=` reports it, in KiB, read in-process.
 //! Threads are its kernel threads as `ps -M` lists them. The link scenarios either answer on fake
@@ -91,18 +93,19 @@ struct Scenario {
     in_default_run: bool,
 }
 
-/// Every scenario, in run order.
+/// Every scenario, in run order. `rss_open_close` comes first: its baseline is this process's own
+/// RSS, so a scenario before it would be counted as part of what the load costs.
 const SCENARIOS: [Scenario; 7] = [
+    Scenario {
+        name: "rss_open_close",
+        in_default_run: true,
+    },
     Scenario {
         name: "idle_20_links_50_tabs",
         in_default_run: true,
     },
     Scenario {
         name: "tab_switch_50_tabs",
-        in_default_run: true,
-    },
-    Scenario {
-        name: "rss_open_close",
         in_default_run: true,
     },
     Scenario {
@@ -964,9 +967,9 @@ mod tests {
         assert_eq!(
             selected(None).unwrap(),
             [
+                "rss_open_close",
                 "idle_20_links_50_tabs",
                 "tab_switch_50_tabs",
-                "rss_open_close",
                 "startup_1k_100k",
                 "idle_repaints",
             ]
