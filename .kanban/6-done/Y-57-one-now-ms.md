@@ -5,10 +5,10 @@ type: build
 complexity: mechanical
 depends_on: [Y-56]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -25,8 +25,8 @@ As a maintainer, I want one `now_ms`, so that four copies cannot drift.
 
 ## Acceptance criteria
 
-- [ ] `grep -rn "fn now_ms" src` finds one definition
-- [ ] verify green
+- [x] `grep -rn "fn now_ms" src` finds one definition
+- [x] verify green
 
 ## Artifacts
 
@@ -42,3 +42,4 @@ As a maintainer, I want one `now_ms`, so that four copies cannot drift.
 - 2026-11-17 `3-review-plan` — accept.
 - 2026-11-17 19:25 kanban-flow: implement on local
 - 2026-11-17 19:30 kanban-flow: facets accept after 1 round(s) on local; merged; functional review: overseer
+- 2026-11-17 19:30 overseer: functional accept — functional accept: one now_ms (grep finds one definition), four call sites use it; verify green. → 6-done
