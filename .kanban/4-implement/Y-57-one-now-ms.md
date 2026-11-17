@@ -40,3 +40,4 @@ As a maintainer, I want one `now_ms`, so that four copies cannot drift.
 - 2026-11-17 `1-requirement` — Y-48 performance round (`~/Agent/ce/mssql-ui/perf-round.md`), owner 2026-11-16: "ook eens een performantie review ronde houden als refinement" (many connections, clean-up).
 - 2026-11-17 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-17 `3-review-plan` — accept.
+- 2026-11-17 19:25 kanban-flow: implement on local
