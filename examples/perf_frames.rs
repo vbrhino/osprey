@@ -40,7 +40,7 @@ use osprey::store::settings::TreeView;
 use osprey::ui::app::{App, Keychain};
 use osprey::ui::editor::Editor;
 use osprey::ui::explorer::{Explorer, ExplorerAction, GROUPED_KINDS, KindChips, name_of};
-use osprey::ui::grid::{GridView, column_widths, show_grid};
+use osprey::ui::grid::{Forms, GridView, column_widths, show_grid};
 use osprey::ui::key_tree::{KeyTree, KeyTreeAction};
 use osprey::ui::theme;
 use osprey::ui::tree::TreeCtx;
@@ -319,6 +319,7 @@ fn grid_wide_scroll(
     frames: usize,
 ) -> Result<Vec<Duration>, Box<dyn Error>> {
     let rs = wide_set(rows, columns)?;
+    let mut forms = Forms::default();
     let mut widths = column_widths(
         &rs,
         SAMPLE_ROWS,
@@ -336,7 +337,7 @@ fn grid_wide_scroll(
                     egui::style::ScrollAnimation::none(),
                 );
             }
-            show_grid(ui, &rs, &mut widths, None, &view);
+            show_grid(ui, &rs, &mut widths, None, &view, &mut forms);
         },
         false,
     );
@@ -361,6 +362,7 @@ fn grid_wide_hscroll(
     frames: usize,
 ) -> Result<Vec<Duration>, Box<dyn Error>> {
     let rs = wide_set(rows, columns)?;
+    let mut forms = Forms::default();
     let mut widths = column_widths(
         &rs,
         SAMPLE_ROWS,
@@ -378,7 +380,7 @@ fn grid_wide_hscroll(
                     egui::style::ScrollAnimation::none(),
                 );
             }
-            show_grid(ui, &rs, &mut widths, None, &view);
+            show_grid(ui, &rs, &mut widths, None, &view, &mut forms);
         },
         false,
     );
@@ -414,6 +416,7 @@ fn grid_big_cells(
             true
         })?;
     }
+    let mut forms = Forms::default();
     let mut widths = column_widths(
         &rs,
         SAMPLE_ROWS,
@@ -424,7 +427,7 @@ fn grid_big_cells(
     );
     let view = GridView::default();
     let mut harness = Harness::builder().with_size(WINDOW).build_ui(|ui| {
-        show_grid(ui, &rs, &mut widths, None, &view);
+        show_grid(ui, &rs, &mut widths, None, &view, &mut forms);
     });
     harness.step();
     let timings = time_frames(&mut harness, frames);

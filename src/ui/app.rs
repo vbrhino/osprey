@@ -33,7 +33,7 @@ use crate::ui::ai_panel::AiPanel;
 use crate::ui::details_view::Details;
 use crate::ui::editor::EditorAction;
 use crate::ui::explorer::{GROUPED_KINDS, KindChips, select_top_sql};
-use crate::ui::grid::Selection;
+use crate::ui::grid::{Forms, Selection};
 use crate::ui::history::HistoryPanel;
 use crate::ui::link::{Link, SessionSet};
 use crate::ui::palette::{Palette, PaletteAction};
@@ -277,6 +277,9 @@ pub struct App {
     /// retires them with it.
     results_of: u64,
     widths: Vec<Vec<f32>>,
+    /// The display forms the grid of each slot built: a cell whose text needs a transform gets one
+    /// per result set, not per frame.
+    forms: Vec<Forms>,
     /// The cell format `widths` was sampled for: another format draws wider and narrower cells, so
     /// the sample starts over.
     width_formats: CellFormat,
@@ -590,6 +593,7 @@ impl App {
             tab: ResultsTab::Set(0),
             results_of,
             widths: Vec::new(),
+            forms: Vec::new(),
             width_formats: preferences.cell_format(),
             append_limit: ARENA_LIMIT,
             paused: BTreeMap::new(),

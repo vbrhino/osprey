@@ -13,7 +13,7 @@ use crate::store::settings::{EditorFontSize, Preferences, TabWidth, TextSize, Tr
 use crate::ui::conn_tree;
 use crate::ui::details_view::{Details, show_details};
 use crate::ui::filter_bar::{FilterBarAction, show_filter_bar};
-use crate::ui::grid::{GridAction, GridView, column_widths, show_grid};
+use crate::ui::grid::{Forms, GridAction, GridView, column_widths, show_grid};
 use crate::ui::health_widget::show_health;
 use crate::ui::icons;
 use crate::ui::key_header;
@@ -89,10 +89,10 @@ pub(super) const HIDE_VALUE: &str = "Hide value";
 pub(super) const SHOW_VALUE: &str = "Show value";
 
 /// What the value pane says while the grid holds no picked cell.
-const NO_CELL: &str = "no cell picked";
+pub(super) const NO_CELL: &str = "no cell picked";
 
 /// The button in the value pane that puts the picked cell on the clipboard.
-const COPY: &str = "Copy";
+pub(super) const COPY: &str = "Copy";
 
 /// Width of the strip a folded panel leaves.
 const STRIP_WIDTH: f32 = 28.0;
@@ -319,6 +319,7 @@ impl App {
         self.results_of = tab;
         self.tab = ResultsTab::Set(0);
         self.widths.clear();
+        self.forms.clear();
         self.cell.clear();
         self.extent.clear();
         self.query_sql = None;
@@ -1103,6 +1104,7 @@ impl App {
             self.tab = ResultsTab::Set(0);
             let sets = self.tabs.active().sets.len();
             self.widths.truncate(sets);
+            self.forms.clear();
             self.cell.truncate(sets);
             self.extent.truncate(sets);
         }
@@ -1242,6 +1244,7 @@ impl App {
         let slots = slot_count(self.tabs.active());
         self.cell.resize(slots, None);
         self.extent.resize(slots, None);
+        self.forms.resize(slots, Forms::default());
         // the pane takes its width off the results area before the grid is laid out, so the grid
         // gets what is left of it and the two never fight over the same points
         self.show_value_pane(ui, slot, index);
@@ -1296,6 +1299,7 @@ impl App {
                 },
                 formats: self.preferences.cell_format(),
             },
+            &mut self.forms[index],
         );
         self.cell[index] = cell;
         if let Some(asked) = asked {

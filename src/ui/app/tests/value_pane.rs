@@ -4,7 +4,7 @@ use egui_kittest::kittest::Queryable;
 
 use super::redis::{answer_first_scan, open_redis, redis_profile};
 use super::sort::{sort_qty, tab_order};
-use super::view::{HIDE_VALUE, SHOW_VALUE, VALUE_PANEL};
+use super::view::{COPY, HIDE_VALUE, NO_CELL, SHOW_VALUE, VALUE_PANEL};
 use super::*;
 
 /// The connection the key tab of this file opens on.
@@ -23,6 +23,11 @@ fn on_key_tab() -> App {
 
 /// The same, on `store`, so a test can read back what the pane saved.
 fn on_key_tab_in(store: Store) -> App {
+    on_key_tab_with(store, &FIELDS)
+}
+
+/// The same, on `store`, with `fields` as what the key holds.
+fn on_key_tab_with(store: Store, fields: &[(&str, &str)]) -> App {
     let (mut app, workers) = app_on_kv_worker_store(Some(store), None);
     let (sent, events, _cancel) =
         open_redis(&mut app, &workers, redis_profile(PROFILE, false, "0"));
@@ -38,14 +43,14 @@ fn on_key_tab_in(store: Store) -> App {
         Some(KvCommand::ReadKey { query_id, .. }) => query_id,
         _ => panic!("opening a key asks its thread for a page"),
     };
-    ship_fields(&events, query_id);
+    ship_fields(&events, query_id, fields);
     app.drain_events();
     app
 }
 
 /// Ships the page of a key read the way the Redis thread does: the `field | value` rows of the key,
 /// the page that says how many entries it holds, and the end of the read.
-fn ship_fields(events: &Sender<Event>, query_id: u64) {
+fn ship_fields(events: &Sender<Event>, query_id: u64, fields: &[(&str, &str)]) {
     let columns: Vec<ColumnMeta> = [("field", ""), ("value", "")]
         .map(|(name, type_name)| ColumnMeta {
             name: name.to_owned(),
@@ -53,7 +58,7 @@ fn ship_fields(events: &Sender<Event>, query_id: u64) {
         })
         .to_vec();
     let mut set = ResultSet::new(columns.clone());
-    for (field, value) in FIELDS {
+    for &(field, value) in fields {
         for cell in [field, value] {
             set.push_cell(|text| {
                 text.push_str(cell);
@@ -79,8 +84,8 @@ fn ship_fields(events: &Sender<Event>, query_id: u64) {
     events
         .send(Event::KeyPage {
             query_id,
-            entries: FIELDS.len() as u64,
-            total: Some(FIELDS.len() as u64),
+            entries: fields.len() as u64,
+            total: Some(fields.len() as u64),
             next: None,
         })
         .expect("the page ends");
@@ -88,7 +93,7 @@ fn ship_fields(events: &Sender<Event>, query_id: u64) {
         .send(Event::QueryDone {
             query_id,
             elapsed: Duration::from_millis(1),
-            total_rows: FIELDS.len() as u64,
+            total_rows: fields.len() as u64,
         })
         .expect("the read is done");
 }
@@ -224,4 +229,93 @@ fn the_pane_starts_at_the_stored_width_and_saves_it_only_when_it_moves() {
             .expect("nothing written"),
         500.0
     );
+}
+
+// the drag is what the store keeps: a pane whose separator is dragged to a new width saves that
+// width, once the pointer is up, so the next start opens where the user left it.
+#[test]
+fn a_dragged_pane_saves_the_width_it_was_dragged_to() {
+    let mut harness = window(on_key_tab());
+    harness.run_steps(3);
+    let before = harness.state().value_width;
+    // the side panel sits right of the pane: its right edge is where the fold button ends, plus the
+    // panel's own margin, and the separator is one width to the left of that
+    let right = harness.get_by_label(HIDE_VALUE).rect().right() + 8.0;
+    let edge = egui::pos2(right - before, 400.0);
+
+    harness.hover_at(edge);
+    harness.run_steps(2);
+    harness.drag_at(edge);
+    harness.run_steps(2);
+    harness.hover_at(edge - egui::vec2(120.0, 0.0));
+    harness.run_steps(2);
+    harness.drop_at(edge - egui::vec2(120.0, 0.0));
+    harness.run_steps(4);
+
+    let dragged = harness.state().value_width;
+    assert!(dragged > before + 60.0, "{before} → {dragged}");
+    assert_eq!(
+        store(harness.state())
+            .value_pane_width()
+            .expect("the dragged width"),
+        dragged,
+        "the store holds the width the drag ended on"
+    );
+}
+
+// Copy is the way to the whole value: the pane draws the first MiB of a larger value, and a copy
+// of what it drew would hand the user a value with its end cut off.
+#[test]
+fn copy_puts_the_whole_value_on_the_clipboard() {
+    let big = format!("BIG\n{}", "x".repeat(3 * (1 << 20)));
+    let mut app = on_key_tab_with(
+        Store::open_in_memory().expect("in memory store"),
+        &[("blob", &big), ("city", "Antwerpen")],
+    );
+    let ctx = egui::Context::default();
+    frame_of(|ui| app.show_results(ui), &ctx, Vec::new());
+    let at = text_center(&ctx, |ui| app.show_results(ui), "BIG…");
+    frame_of(|ui| app.show_results(ui), &ctx, press_and_release(at));
+
+    let mut harness = window(app);
+    // the cell viewer under the grid has a button of the same name: the pane's is the upper one
+    harness
+        .get_all_by_label(&format!("{} {COPY}", icons::COPY))
+        .min_by(|a, b| a.rect().top().total_cmp(&b.rect().top()))
+        .expect("the pane's copy button")
+        .click();
+    let mut copied = None;
+    for _ in 0..4 {
+        harness.step();
+        copied = copied.or_else(|| {
+            harness
+                .output()
+                .platform_output
+                .commands
+                .iter()
+                .find_map(|command| match command {
+                    egui::OutputCommand::CopyText(text) => Some(text.len()),
+                    _ => None,
+                })
+        });
+    }
+    assert_eq!(copied, Some(big.len()), "the clipboard holds all of it");
+}
+
+// before a cell is picked the pane says there is nothing to show, rather than staying blank.
+#[test]
+fn the_pane_says_so_while_no_cell_is_picked() {
+    let mut app = on_key_tab();
+    let shown = texts(|ui| app.show_results(ui));
+    assert!(shown.iter().any(|text| text == NO_CELL), "{shown:?}");
+}
+
+// a tab that is no key has no value to show: the pane is the key tab's, and a query tab that
+// carried one would take a third of its grid for nothing.
+#[test]
+fn a_tab_that_is_no_key_draws_no_pane() {
+    let (mut app, _workers) = app_on_kv_worker_store(None, None);
+    let shown = texts(|ui| app.show_results(ui));
+    assert!(!shown.iter().any(|text| text == NO_CELL), "{shown:?}");
+    assert!(window(app).query_by_label(HIDE_VALUE).is_none());
 }

@@ -497,6 +497,7 @@ impl App {
     pub(super) fn clear_results(&mut self) {
         self.tab = ResultsTab::Set(0);
         self.widths.clear();
+        self.forms.clear();
         self.cell.clear();
         self.copy_error = None;
         self.plan_error = None;

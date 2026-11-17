@@ -17,6 +17,9 @@ pub const MAX_VALUE_BYTES: usize = 1 << 20;
 /// Items of one JSON array the view draws; it names the rest instead of laying them out.
 pub const MAX_ARRAY_ITEMS: usize = 1_000;
 
+/// Fields of one JSON object the view draws; it names the rest instead of laying them out.
+pub const MAX_OBJECT_FIELDS: usize = 1_000;
+
 /// Bytes of a value one line of the hex dump covers.
 const HEX_BYTES: usize = 16;
 
@@ -75,29 +78,25 @@ impl Value {
     /// dump or text.
     pub fn of(source: &[u8]) -> Self {
         let kept: Arc<[u8]> = Arc::from(cut(source, MAX_VALUE_BYTES));
-        let mut json = None;
-        let mut moment = None;
-        let kind = match std::str::from_utf8(&kept) {
-            Err(_) => Kind::Hex,
-            Ok(text) => {
-                if let Some(document) = document(text) {
-                    json = Some(Arc::new(document));
-                    Kind::Json
-                } else if let Some(at) = moment_text(text) {
-                    moment = Some(at);
-                    Kind::Epoch
-                } else {
-                    Kind::Text
-                }
-            }
-        };
-        Self {
-            bytes: kept,
+        let mut value = Self {
             total: source.len(),
-            kind,
-            json,
-            moment,
+            kind: Kind::Text,
+            json: None,
+            moment: None,
+            bytes: Arc::clone(&kept),
+        };
+        let Ok(text) = std::str::from_utf8(&kept) else {
+            value.kind = Kind::Hex;
+            return value;
+        };
+        if let Some(document) = document(text) {
+            value.kind = Kind::Json;
+            value.json = Some(Arc::new(document));
+        } else if let Some(at) = moment_text(text) {
+            value.kind = Kind::Epoch;
+            value.moment = Some(at);
         }
+        value
     }
 
     /// What the value turned out to be.
@@ -128,42 +127,61 @@ impl Value {
     }
 }
 
-/// The value of one cell, read on the frame that first shows it and handed back to every frame
-/// that shows that cell on; `cell` is what tells one cell's value from another's.
-pub fn cached(ui: &egui::Ui, cell: impl egui::AsIdSalt, source: &[u8]) -> Arc<Value> {
-    let id = ui.scope_id().with(CACHE).with(cell);
+/// The value of one cell, read on the frame that first shows it and handed back to every frame that
+/// shows that cell on. A pane holds one cell's value at a time — the one the user is looking at — so
+/// walking a thousand cells costs one value, not a thousand.
+pub fn cached(ui: &egui::Ui, cell: Cell, source: &[u8]) -> Arc<Value> {
+    let id = ui.scope_id().with(CACHE);
     ui.ctx().data_mut(|data| {
-        let entry = data.get_temp_mut_or_insert_with(id, || Entry::of(source));
-        if !entry.holds(source) {
-            *entry = Entry::of(source);
+        let entry = data.get_temp_mut_or_insert_with(id, Entry::default);
+        if !entry.holds(cell, source) {
+            *entry = Entry::of(cell, source);
         }
-        Arc::clone(&entry.value)
+        Arc::clone(entry.value.as_ref().expect("an entry always holds a value"))
     })
 }
 
-/// What the value under [`CACHE`] was made from, so a frame can tell whether to parse again.
-#[derive(Clone)]
+/// Which cell a pane shows: its grid slot, row and column.
+pub type Cell = (usize, usize, usize);
+
+/// What a pane shows: the cell it was read from and the value of that cell, one at a time.
+#[derive(Clone, Default)]
 struct Entry {
+    /// The cell this value belongs to; `None` while the pane shows nothing.
+    cell: Option<Cell>,
+    /// Bytes it was made from.
+    len: usize,
     /// The value a frame draws.
-    value: Arc<Value>,
-    /// Bytes it was made from: another count, or other bytes behind the cut, is another value.
-    source: usize,
+    value: Option<Arc<Value>>,
 }
 
 impl Entry {
-    /// The entry for `source`.
-    fn of(source: &[u8]) -> Self {
+    /// The entry for `source` of cell `cell`.
+    fn of(cell: Cell, source: &[u8]) -> Self {
         Self {
-            value: Arc::new(Value::of(source)),
-            source: source.len(),
+            cell: Some(cell),
+            len: source.len(),
+            value: Some(Arc::new(Value::of(source))),
         }
     }
 
-    /// Whether this entry was made from exactly these bytes.
-    fn holds(&self, source: &[u8]) -> bool {
-        self.source == source.len() && self.value.bytes.as_ref() == cut(source, MAX_VALUE_BYTES)
+    /// Whether this entry is the value of exactly this cell: the same cell, the same number of bytes
+    /// and the same bytes at both ends. A cell read again with other text is another value; only the
+    /// ends are compared, so a megabyte is never walked every frame to find out.
+    fn holds(&self, cell: Cell, source: &[u8]) -> bool {
+        let edge = source.len().min(EDGE);
+        self.cell == Some(cell)
+            && self.len == source.len()
+            && self.value.as_ref().is_some_and(|value| {
+                let kept = &value.bytes;
+                kept.starts_with(&source[..edge.min(kept.len())])
+                    && (source.len() > kept.len() || kept.ends_with(&source[source.len() - edge..]))
+            })
     }
 }
+
+/// Bytes at the front of a value that are compared to tell one cell's text from another's.
+const EDGE: usize = 64;
 
 /// What a pane's [`egui::Ui`] keeps the value it last showed under.
 const CACHE: &str = "value view cache";
@@ -267,7 +285,7 @@ fn document(text: &str) -> Option<serde_json::Value> {
 fn show_json(ui: &mut egui::Ui, value: &serde_json::Value, path: &str) {
     match value {
         serde_json::Value::Object(fields) => {
-            for (key, child) in fields {
+            for (key, child) in fields.iter().take(MAX_OBJECT_FIELDS) {
                 let at = if path.is_empty() {
                     key.clone()
                 } else {
@@ -277,6 +295,12 @@ fn show_json(ui: &mut egui::Ui, value: &serde_json::Value, path: &str) {
                     Some(count) => header(ui, key, &count, &at, child),
                     None => line(ui, &format!("{key}:"), Tone::Key, child),
                 }
+            }
+            if fields.len() > MAX_OBJECT_FIELDS {
+                ui.weak(format!(
+                    "… {} more fields",
+                    fields.len() - MAX_OBJECT_FIELDS
+                ));
             }
         }
         serde_json::Value::Array(items) => {
@@ -561,50 +585,116 @@ mod tests {
         );
     }
 
+    /// Runs one frame of `show` over the value `cached` hands back for `cell`, and returns it.
+    fn frame_of(ctx: &egui::Context, cell: Cell, source: &[u8]) -> Arc<Value> {
+        let mut taken = None;
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_max(
+                    egui::Pos2::ZERO,
+                    egui::pos2(400.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                let value = cached(ui, cell, source);
+                show(ui, &value);
+                taken = Some(value);
+            },
+        );
+        output.drop_without_applying_deltas();
+        taken.expect("the value of the cell")
+    }
+
     // the pane repaints on every frame of its own; the value under it is read once, on the frame
     // that selects the cell: a re-parse would build another value, so the same one over ten frames
-    // is the count the perf card asks for.
+    // is the count the perf card asks for. The document is under the cap, so the JSON tree is what
+    // is kept and drawn.
     #[test]
-    fn a_cell_shown_over_ten_frames_is_read_once() {
+    fn a_json_cell_shown_over_ten_frames_is_parsed_once() {
         let ctx = egui::Context::default();
         let mut document = String::from("{\"a\":[");
-        for index in 0..40_000 {
+        for index in 0..2_000 {
             document.push_str(&format!("{{\"n\":{index},\"s\":\"value {index}\"}},"));
         }
         document.truncate(document.len() - 1);
         document.push_str("]}");
-        assert!(document.len() > MAX_VALUE_BYTES, "a value at the cap");
+        assert!(document.len() < MAX_VALUE_BYTES, "a value under the cap");
 
-        let mut shown: Option<Arc<Value>> = None;
-        let mut first = None;
-        for frame in 0..10 {
-            let mut taken = None;
-            let output = ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_max(
-                        egui::Pos2::ZERO,
-                        egui::pos2(400.0, 600.0),
-                    )),
-                    ..Default::default()
-                },
-                |ui| {
-                    taken = Some(cached(ui, (7, 3), document.as_bytes()));
-                    show(ui, taken.as_ref().expect("the value of the cell"));
-                },
-            );
-            output.drop_without_applying_deltas();
-            let taken = taken.expect("the value of the cell");
-            if frame == 0 {
-                first = Some(Arc::clone(&taken));
-            }
-            shown = Some(taken);
+        let first = frame_of(&ctx, (0, 7, 3), document.as_bytes());
+        assert_eq!(first.kind(), Kind::Json);
+        for _ in 1..10 {
+            let again = frame_of(&ctx, (0, 7, 3), document.as_bytes());
+            assert!(Arc::ptr_eq(&first, &again), "a frame read the cell again");
         }
-        assert!(
-            Arc::ptr_eq(
-                &first.expect("the first frame"),
-                &shown.expect("the last frame")
-            ),
-            "ten frames, one read"
+    }
+
+    // the cell id is the grid's address of a cell, and a query run again puts other text at the
+    // same address: a pane that answers from the id alone keeps showing the cell that was there.
+    #[test]
+    fn the_same_cell_with_other_bytes_is_read_again() {
+        let ctx = egui::Context::default();
+        let before = frame_of(&ctx, (0, 1, 1), b"{\"a\":1}");
+        let after = frame_of(&ctx, (0, 1, 1), b"{\"a\":2}");
+        assert!(!Arc::ptr_eq(&before, &after));
+        assert_eq!(after.bytes(), br#"{"a":2}"#);
+        let longer = frame_of(&ctx, (0, 1, 1), b"{\"a\":22}");
+        assert_eq!(
+            longer.bytes(),
+            br#"{"a":22}"#,
+            "another length is another value"
         );
+    }
+
+    // a cut inside a character would leave half of it in the text and turn a text value into hex:
+    // the view backs off to where the character began.
+    #[test]
+    fn a_cut_inside_a_multibyte_character_keeps_the_text_whole() {
+        let mut text = "a".repeat(MAX_VALUE_BYTES - 1);
+        text.push('é');
+        text.push_str("tail");
+        let value = Value::of(text.as_bytes());
+        assert_eq!(
+            value.bytes().len(),
+            MAX_VALUE_BYTES - 1,
+            "the cut backs off"
+        );
+        assert_eq!(
+            value.kind(),
+            Kind::Text,
+            "the kept bytes are whole characters"
+        );
+        assert!(value.truncated());
+    }
+
+    // a stray bracket, an unfinished object and a bare string are text the user reads as it came;
+    // an object behind whitespace is still the document it is.
+    #[test]
+    fn only_an_object_or_an_array_is_a_document() {
+        for text in ["[oops", "{", "\"x\"", "7", "true"] {
+            assert_eq!(Value::of(text.as_bytes()).kind(), Kind::Text, "`{text}`");
+        }
+        for text in ["  \n{\"a\":1}", "\t[1,2]"] {
+            assert_eq!(Value::of(text.as_bytes()).kind(), Kind::Json, "`{text}`");
+        }
+    }
+
+    // an object of ten thousand keys would lay out ten thousand rows for a frame that shows a few:
+    // the view draws a thousand fields and names the rest, as it does for an array.
+    #[test]
+    fn an_object_over_the_cap_draws_a_thousand_fields_and_names_the_rest() {
+        let fields: Vec<String> = (0..1_500)
+            .map(|index| format!("\"k{index}\":{index}"))
+            .collect();
+        let text = format!("{{{}}}", fields.join(","));
+        let value = Value::of(text.as_bytes());
+        let drawn = shown_in(&value, 30_000.0);
+        assert!(
+            drawn.iter().any(|text| text == "… 500 more fields"),
+            "{} rows drawn",
+            drawn.len()
+        );
+        let rows = drawn.iter().filter(|text| text.starts_with('k')).count();
+        assert_eq!(rows, 1_000, "the rest is not drawn");
     }
 }
