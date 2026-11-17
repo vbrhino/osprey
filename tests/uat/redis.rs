@@ -55,7 +55,7 @@ fn a_redis_customer_opens_as_fields_and_values() {
     uat.click("1");
     uat.wait_for("Klant 1", ANSWER);
     assert!(
-        uat.sees("HGETALL shop:customer:1"),
+        uat.sees("HSCAN shop:customer:1 0 COUNT 1000"),
         "the command is folded to one strip"
     );
     assert!(uat.editor_text().is_empty(), "no editor above the grid");

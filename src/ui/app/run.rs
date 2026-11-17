@@ -362,12 +362,19 @@ impl App {
     /// Starts the query of a run or a plan request in the tab on screen, under the id the session of
     /// `profile_id` hands out: None when that tab belongs to another connection, which leaves the
     /// session on what it said about its last query and puts the reason in the status line.
-    fn start_query_in_tab(&mut self, profile_id: i64) -> Option<u64> {
+    /// `keeps_rows` runs the query on top of the sets the tab already shows, for a read that appends
+    /// the next page to them instead of starting a new result.
+    pub(super) fn start_query_in_tab(&mut self, profile_id: i64, keeps_rows: bool) -> Option<u64> {
         let last = self.link(profile_id)?.session.status.clone();
         let query_id = self
             .link_mut(profile_id)
             .map(|link| link.session.start_query())?;
-        if self.tabs.start(profile_id, query_id) {
+        let started = if keeps_rows {
+            self.tabs.continue_run(profile_id, query_id)
+        } else {
+            self.tabs.start(profile_id, query_id)
+        };
+        if started {
             self.paused.remove(&profile_id);
             self.start_allowance(profile_id);
             return Some(query_id);
@@ -407,7 +414,7 @@ impl App {
             link.override_on = false;
         }
         self.run_error = None;
-        let Some(query_id) = self.start_query_in_tab(profile_id) else {
+        let Some(query_id) = self.start_query_in_tab(profile_id, false) else {
             return;
         };
         if !refresh {
@@ -445,7 +452,7 @@ impl App {
             link.override_on = false;
         }
         self.run_error = None;
-        let Some(query_id) = self.start_query_in_tab(profile_id) else {
+        let Some(query_id) = self.start_query_in_tab(profile_id, false) else {
             return;
         };
         self.clear_results();
@@ -472,7 +479,7 @@ impl App {
         {
             return;
         }
-        let Some(query_id) = self.start_query_in_tab(profile_id) else {
+        let Some(query_id) = self.start_query_in_tab(profile_id, false) else {
             return;
         };
         self.clear_results();
@@ -487,7 +494,7 @@ impl App {
     }
     /// Retires what the results area showed of the query before: the next one starts at its first
     /// tab, with its own widths and its own cell open. The tab keeps what it pinned.
-    fn clear_results(&mut self) {
+    pub(super) fn clear_results(&mut self) {
         self.tab = ResultsTab::Set(0);
         self.widths.clear();
         self.cell.clear();

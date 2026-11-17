@@ -5,6 +5,7 @@ use super::App;
 use crate::conn::config::DbKey;
 use crate::db::catalog::CatalogObject;
 use crate::db::protocol::Command;
+use crate::kv::protocol::{KeyCursor, KvCommand};
 use crate::kv::reply::view_command;
 use crate::sql::script_as::{ScriptAs, ScriptSubject, script};
 use crate::sql::table_query::TableQuery;
@@ -270,19 +271,53 @@ impl App {
         self.run_index_query();
     }
     /// A click on a key: its value gets a tab of its own, bound to the connection the tree hangs
-    /// under, running the command that shows a key of the kind the server reported for it.
+    /// under, reading a page of the kind the server reported for it.
     pub(super) fn open_key_tab(&mut self, profile_id: i64, key: &str) {
         let kind = self
             .link_mut(profile_id)
             .and_then(|link| link.tree.keys_mut())
             .and_then(|keys| keys.kind_of(key))
-            .unwrap_or("");
-        let command = view_command(key, kind);
-        self.tabs.open_key(profile_id, key);
-        self.tabs.active().editor.set_text(command.clone());
+            .unwrap_or("")
+            .to_owned();
+        let command = view_command(key, &kind, &KeyCursor::Start);
+        self.tabs.open_key(profile_id, key, &kind);
         // written by the app, not typed: the tab keeps its key
         self.editor_text.clone_from(&command);
-        self.run(command);
+        self.tabs.active().editor.set_text(command);
+        self.read_key(profile_id, false);
+    }
+    /// Reads a page of the key tab on screen: its first page, or the page after the cursor the last
+    /// one left. The worker ships every page after the first into the set the tab already shows, so
+    /// the rows on screen stay where they are.
+    pub(super) fn read_key(&mut self, profile_id: i64, more: bool) {
+        if self.blocked(profile_id) || self.refused_while_running(profile_id) {
+            return;
+        }
+        let Some(tab) = self.tabs.active().key_tab() else {
+            return;
+        };
+        let (key, kind) = (tab.key.clone(), tab.kind.clone());
+        let from = if more {
+            tab.next.clone().unwrap_or(KeyCursor::Start)
+        } else {
+            KeyCursor::Start
+        };
+        let Some(query_id) = self.start_query_in_tab(profile_id, more) else {
+            return;
+        };
+        if !more {
+            self.clear_results();
+        }
+        self.query_sql = Some(view_command(&key, &kind, &from));
+        self.send_kv(
+            profile_id,
+            KvCommand::ReadKey {
+                query_id,
+                key,
+                kind,
+                from,
+            },
+        );
     }
     /// Stars or un-stars `table` in `database` of the server `profile_id` is connected to, then reads
     /// the stars back so the tree shows what the store now holds; the tree names the database, which

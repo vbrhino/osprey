@@ -1,6 +1,9 @@
 use super::*;
+use crate::kv::protocol::KeyCursor;
+use crate::kv::reply::MAX_VALUE_BYTES;
 use crate::ui::app::ai::NO_AI_FOR_REDIS;
 use crate::ui::app::run::NO_PLAN_FOR_REDIS;
+use crate::ui::app::view::LOAD_MORE;
 
 /// What the quick search box hints, drawn only while the search is open.
 const PALETTE_HINT: &str = "table, view, procedure… · Alt+Enter shows it in the tree";
@@ -95,12 +98,109 @@ fn command_kind(command: &KvCommand) -> &'static str {
     match command {
         KvCommand::Connect(_) => "Connect",
         KvCommand::Execute { .. } => "Execute",
+        KvCommand::ReadKey { .. } => "ReadKey",
         KvCommand::Scan { .. } => "Scan",
         KvCommand::Analyse { .. } => "Analyse",
         KvCommand::Health => "Health",
         KvCommand::Disconnect => "Disconnect",
         KvCommand::Shutdown => "Shutdown",
     }
+}
+
+/// The `ReadKey` the app sent to its Redis thread: its key, its type and where the page starts.
+fn sent_kv_read(sent: &Receiver<KvCommand>) -> (String, String, KeyCursor) {
+    sent.try_iter()
+        .find_map(|command| match command {
+            KvCommand::ReadKey {
+                key, kind, from, ..
+            } => Some((key, kind, from)),
+            _ => None,
+        })
+        .expect("the app sent no key read")
+}
+
+/// Ships one page of a key read the way the Redis thread does: `opens` is false for a page that
+/// continues a set already on screen, which the thread does not open again. `rows` is what the grid
+/// gets, `entries` what the page counted of the key.
+fn ship_page(
+    events: &Sender<Event>,
+    query_id: u64,
+    rows: usize,
+    entries: u64,
+    total: Option<u64>,
+    next: Option<KeyCursor>,
+) {
+    ship_page_opening(events, query_id, rows, entries, total, next, true);
+}
+
+/// The page of a key read, with the set it belongs to opened only when `opens` says so.
+fn ship_page_opening(
+    events: &Sender<Event>,
+    query_id: u64,
+    rows: usize,
+    entries: u64,
+    total: Option<u64>,
+    next: Option<KeyCursor>,
+    opens: bool,
+) {
+    let set = chunk(1, rows, "v");
+    if opens {
+        events
+            .send(Event::ResultStarted {
+                query_id,
+                set_index: 0,
+                columns: set.columns().to_vec(),
+            })
+            .expect("the set opens");
+    }
+    events
+        .send(Event::Rows {
+            query_id,
+            set_index: 0,
+            rows: set,
+        })
+        .expect("the page arrives");
+    events
+        .send(Event::KeyPage {
+            query_id,
+            entries,
+            total,
+            next,
+        })
+        .expect("the paging arrives");
+    events
+        .send(Event::QueryDone {
+            query_id,
+            elapsed: Duration::ZERO,
+            total_rows: rows as u64,
+        })
+        .expect("the read ends");
+}
+
+/// Clicks the button drawn as `wanted` in the results area.
+fn click(app: &mut App, wanted: &str) {
+    let ctx = egui::Context::default();
+    frame_of(|ui| app.show_results(ui), &ctx, Vec::new());
+    let at = text_center(&ctx, |ui| app.show_results(ui), wanted);
+    frame_of(|ui| app.show_results(ui), &ctx, press_and_release(at));
+}
+
+/// Opens the key tab of `key`, of the kind the scan reported for it, on the Redis connection of
+/// `profile_id`; returns the id the read of that key runs under.
+fn open_key(
+    app: &mut App,
+    profile_id: i64,
+    sent: &Receiver<KvCommand>,
+    events: &Sender<Event>,
+    key: &str,
+    kind: &str,
+) -> u64 {
+    answer_first_scan(app, sent, events, key, kind);
+    app.apply_tree_action(TreeAction::Tree {
+        profile_id,
+        ask: TreeAsk::Keys(KeyTreeAction::Open(key.to_owned())),
+    });
+    link(app).session.query_id
 }
 
 /// Draws one frame so the key tree asks for its first scan, answers that scan with a single key
@@ -335,10 +435,206 @@ fn the_key_tree_lists_keys_and_a_click_opens_one_with_its_command() {
         Some("config"),
         "the key got a tab of its own"
     );
-    let (script, _) = sent_kv_execute(&sent);
+    let (key, kind, from) = sent_kv_read(&sent);
     assert_eq!(
-        script, "HGETALL config",
-        "a hash key is opened with the command that shows a hash"
+        (key.as_str(), kind.as_str(), from),
+        ("config", "hash", KeyCursor::Start),
+        "a hash key is read in pages, not whole"
+    );
+}
+
+// A key tab says how much of the key is on screen and offers the next page only while there is
+// one: a grid that quietly stops at its first thousand rows reads as the whole value, and an offer
+// that outlives the last page is a button that does nothing.
+#[test]
+fn a_key_tab_offers_the_next_page_until_the_cursor_runs_out() {
+    let (mut app, workers) = app_on_kv_workers();
+    let (sent, events, _cancel) = open_redis(&mut app, &workers, redis_profile(7, true, "0"));
+    let query_id = open_key(&mut app, 7, &sent, &events, "big", "hash");
+    let (key, kind, from) = sent_kv_read(&sent);
+    assert_eq!(
+        (key.as_str(), kind.as_str(), from),
+        ("big", "hash", KeyCursor::Start),
+        "the tab opens on the first page"
+    );
+    ship_page(
+        &events,
+        query_id,
+        3,
+        1_000,
+        Some(2_500),
+        Some(KeyCursor::Scan(42)),
+    );
+    app.drain_events();
+
+    assert!(
+        status_says(&mut app, "1000 of 2500"),
+        "the status line says how far the key is read"
+    );
+    let drawn = texts(|ui| app.show_results(ui));
+    assert!(
+        drawn.iter().any(|text| text == LOAD_MORE),
+        "the grid offers the rest of the key: {drawn:?}"
+    );
+
+    click(&mut app, LOAD_MORE);
+    let (key, kind, from) = sent_kv_read(&sent);
+    assert_eq!(
+        (key.as_str(), kind.as_str(), from),
+        ("big", "hash", KeyCursor::Scan(42)),
+        "the next page continues from the cursor the first left"
+    );
+    ship_page_opening(
+        &events,
+        link(&app).session.query_id,
+        2,
+        1_500,
+        Some(2_500),
+        None,
+        false,
+    );
+    app.drain_events();
+
+    assert_eq!(
+        app.tabs.active().sets.len(),
+        1,
+        "a page lands in the set that is already on screen"
+    );
+    assert_eq!(
+        app.tabs.active().sets[0].row_count(),
+        5,
+        "the next page appends to the rows of the first"
+    );
+    assert!(status_says(&mut app, "2500 of 2500"), "the pages add up");
+    let drawn = texts(|ui| app.show_results(ui));
+    assert!(
+        !drawn.iter().any(|text| text == LOAD_MORE),
+        "the cursor came back 0, there is nothing left to offer: {drawn:?}"
+    );
+}
+
+// A value cut to its first megabyte has to say so: shown without a word about the rest, a 3 MiB
+// blob reads as the whole of what the key holds.
+#[test]
+fn a_string_longer_than_a_mebyte_says_what_is_not_shown() {
+    let (mut app, workers) = app_on_kv_workers();
+    let (sent, events, _cancel) = open_redis(&mut app, &workers, redis_profile(7, true, "0"));
+    let query_id = open_key(&mut app, 7, &sent, &events, "blob", "string");
+    ship_page(&events, query_id, 1, 1 << 20, Some(3 * 1024 * 1024), None);
+    app.drain_events();
+
+    assert!(
+        status_says(&mut app, "first 1 MiB of 3145728"),
+        "the status line names the size of the value"
+    );
+}
+
+// A value that fits whole is not announced as cut: a `>` that should be a `>=` labels a 1 MiB string
+// "first 1 MiB of 1048576" and the user looks for a rest that is already on screen.
+#[test]
+fn a_string_of_exactly_a_mebyte_is_not_announced_as_cut() {
+    let (mut app, workers) = app_on_kv_workers();
+    let (sent, events, _cancel) = open_redis(&mut app, &workers, redis_profile(7, true, "0"));
+    let query_id = open_key(&mut app, 7, &sent, &events, "blob", "string");
+    ship_page(
+        &events,
+        query_id,
+        1,
+        MAX_VALUE_BYTES,
+        Some(MAX_VALUE_BYTES),
+        None,
+    );
+    app.drain_events();
+
+    assert!(
+        status_says(&mut app, "1 rows in"),
+        "the whole value is on screen, so the status line says nothing about a cut: {:?}",
+        texts(|ui| app.show_status(ui))
+    );
+}
+
+// A key the server would not count has no total to divide by: a status line of "3 of " or a paging
+// state that drops the rows is what a `total: None` reply must never produce.
+#[test]
+fn a_key_page_without_a_total_says_nothing_about_it() {
+    let (mut app, workers) = app_on_kv_workers();
+    let (sent, events, _cancel) = open_redis(&mut app, &workers, redis_profile(7, true, "0"));
+    let query_id = open_key(&mut app, 7, &sent, &events, "mystery", "");
+    let no_total: Option<u64> = None;
+    ship_page(&events, query_id, 3, 3, no_total, None);
+    app.drain_events();
+
+    assert_eq!(
+        app.tabs.active().sets[0].row_count(),
+        3,
+        "the rows arrive anyway"
+    );
+    assert!(
+        status_says(&mut app, "3 rows in"),
+        "no total means the ordinary status line: {:?}",
+        texts(|ui| app.show_status(ui))
+    );
+}
+
+// A page that fails leaves the pages already on screen where they are: a grid wiped by a transient
+// error throws away what the user was reading, and a cursor lost with it starts the key over.
+#[test]
+fn a_page_that_fails_leaves_its_rows_and_its_cursor_on_screen() {
+    let (mut app, workers) = app_on_kv_workers();
+    let (sent, events, _cancel) = open_redis(&mut app, &workers, redis_profile(7, true, "0"));
+    let query_id = open_key(&mut app, 7, &sent, &events, "big", "hash");
+    let (_key, _kind, from) = sent_kv_read(&sent);
+    assert_eq!(from, KeyCursor::Start, "the tab opens on the first page");
+    ship_page(
+        &events,
+        query_id,
+        3,
+        1_000,
+        Some(2_500),
+        Some(KeyCursor::Scan(42)),
+    );
+    app.drain_events();
+
+    click(&mut app, LOAD_MORE);
+    let (_key, _kind, from) = sent_kv_read(&sent);
+    assert_eq!(
+        from,
+        KeyCursor::Scan(42),
+        "the page was asked for by cursor"
+    );
+    events
+        .send(Event::QueryFailed {
+            query_id: link(&app).session.query_id,
+            message: "connection lost".to_owned(),
+        })
+        .expect("the page fails");
+    app.drain_events();
+
+    assert_eq!(
+        app.tabs.active().sets[0].row_count(),
+        3,
+        "the page already on screen stays"
+    );
+    let drawn = texts(|ui| app.show_results(ui));
+    assert!(
+        drawn.iter().any(|text| text == LOAD_MORE),
+        "the cursor outlives the failed page: {drawn:?}"
+    );
+}
+
+// A key the tree has no type for is still opened: the tab asks for a page of kind "" and the worker
+// answers with `TYPE`, so an unknown key says what it is instead of showing an empty grid.
+#[test]
+fn a_key_of_an_unknown_kind_is_read_as_its_type() {
+    let (mut app, workers) = app_on_kv_workers();
+    let (sent, events, _cancel) = open_redis(&mut app, &workers, redis_profile(7, true, "0"));
+    open_key(&mut app, 7, &sent, &events, "mystery", "");
+
+    let (key, kind, from) = sent_kv_read(&sent);
+    assert_eq!(
+        (key.as_str(), kind.as_str(), from),
+        ("mystery", "", KeyCursor::Start),
+        "an unknown kind is sent as it is, not guessed into a read"
     );
 }
 
@@ -522,26 +818,6 @@ fn cancelling_a_redis_query_raises_the_redis_threads_flag() {
     assert!(
         cancel.load(Ordering::Relaxed),
         "the Redis thread is asked to stop its query"
-    );
-}
-
-// A key the tree never reported a kind for is opened with TYPE: guessing a command for an unknown
-// kind gets a WRONGTYPE error and an empty grid, and the kinds are cleared when a connection
-// closes, so this is what a key of a reopened connection looks like before its next scan.
-#[test]
-fn a_key_of_unknown_kind_is_opened_with_type() {
-    let (mut app, workers) = app_on_kv_workers();
-    let (sent, _events, _cancel) = open_redis(&mut app, &workers, redis_profile(7, true, "0"));
-
-    app.apply_tree_action(TreeAction::Tree {
-        profile_id: 7,
-        ask: TreeAsk::Keys(KeyTreeAction::Open("mystery".to_owned())),
-    });
-
-    let (script, _) = sent_kv_execute(&sent);
-    assert_eq!(
-        script, "TYPE mystery",
-        "an unknown kind is asked for by TYPE"
     );
 }
 

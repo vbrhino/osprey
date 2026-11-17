@@ -6,6 +6,7 @@ use egui::RichText;
 
 use crate::db::protocol::Command;
 use crate::engine::Kind;
+use crate::kv::reply::{MAX_VALUE_BYTES, MAX_VALUE_LABEL};
 use crate::model::format::{DateFormat, NullDisplay, NumberFormat};
 use crate::store::profiles::{Environment, Profile};
 use crate::store::settings::{EditorFontSize, Preferences, TabWidth, TextSize, TreeView};
@@ -35,6 +36,9 @@ use super::schema_compare::COMPARE_SCHEMAS;
 use super::sort::{local_sort, order_of};
 use super::transfer::{EXPORT_PROFILES, IMPORT_PROFILES};
 use super::{App, Asked, ResultsTab, Side, link_id, set_of, slot_count, slot_index};
+
+/// Button under the grid of a key tab that reads the next page of its value.
+pub(super) const LOAD_MORE: &str = "Load more";
 
 /// Rows of a result set sampled once for its column widths.
 const SAMPLE_ROWS: usize = 200;
@@ -1120,7 +1124,31 @@ impl App {
                     ui.spinner();
                 }
             },
-            ResultsTab::Set(_) | ResultsTab::Pinned(_) => self.show_slot(ui, self.tab),
+            ResultsTab::Set(_) | ResultsTab::Pinned(_) => {
+                self.show_slot(ui, self.tab);
+                if matches!(self.tab, ResultsTab::Set(_)) {
+                    self.show_key_paging(ui);
+                }
+            }
+        }
+    }
+    /// `Load more` under the grid of a key tab whose value is not read to its end yet; it is gone
+    /// when the last page came in, and while a page is on its way.
+    fn show_key_paging(&mut self, ui: &mut egui::Ui) {
+        let Some(profile_id) = self.tabs.active().profile_id else {
+            return;
+        };
+        let more = self
+            .tabs
+            .active()
+            .key_tab()
+            .is_some_and(|key| key.next.is_some());
+        let running = matches!(self.tabs.active().status, Status::Running { .. });
+        if !more || running {
+            return;
+        }
+        if ui.button(LOAD_MORE).clicked() {
+            self.read_key(profile_id, true);
         }
     }
     /// The chips above the grid of a table or index tab (an index tab with its search box first),
@@ -1373,7 +1401,7 @@ impl App {
         let text = if cancelling {
             Some(CANCELLING.to_owned())
         } else {
-            status_text(&status)
+            key_status(self.tabs.active()).or_else(|| status_text(&status))
         };
         match text {
             Some(text) if failed => {
@@ -1430,6 +1458,17 @@ fn profile_label(profile: &Profile) -> String {
     } else {
         format!("{} / {}", profile.folder, profile.name)
     }
+}
+
+/// What the status line says about the key tab on screen: how much of the key is on screen. None
+/// when the tab shows no key, or the server would not say how large it is.
+fn key_status(tab: &Tab) -> Option<String> {
+    let key = tab.key_tab()?;
+    let total = key.total?;
+    if key.kind == "string" {
+        return (total > MAX_VALUE_BYTES).then(|| format!("first {MAX_VALUE_LABEL} of {total}"));
+    }
+    Some(format!("{} of {total}", key.shown))
 }
 
 /// What the status line says about `status`: nothing while no query has run yet.
