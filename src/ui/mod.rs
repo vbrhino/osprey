@@ -16,6 +16,7 @@ pub mod health_widget;
 pub mod history;
 pub mod icons;
 pub mod index_tree;
+pub mod key_header;
 pub mod key_tree;
 pub mod link;
 pub mod palette;

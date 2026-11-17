@@ -1,11 +1,12 @@
 //! Redis replies as result sets: the table a command's reply becomes in the grid.
 
 use std::fmt::Write as _;
+use std::time::Instant;
 
 use redis::Value;
 
 use crate::kv::command::quote_escaped;
-use crate::kv::protocol::KeyCursor;
+use crate::kv::protocol::{KeyCursor, KeyHeader, Ttl};
 use crate::model::result::{ColumnMeta, ResultSet};
 
 /// Columns of a flat field/value reply: `HGETALL`, `HSCAN`, `CONFIG GET`, a map.
@@ -102,6 +103,63 @@ pub fn length_command(key: &str, kind: &str) -> Option<String> {
         _ => return None,
     };
     Some(format!("{count} {}", quote_escaped(key)))
+}
+
+/// The commands that read the header of `key` as one pipeline, in the order [`key_header`] reads
+/// them back: the count of its value when its type has one, then `PTTL`, `MEMORY USAGE` and
+/// `OBJECT ENCODING`.
+pub fn header_commands(key: &str, kind: &str) -> Vec<String> {
+    let quoted = quote_escaped(key);
+    let mut lines = length_command(key, kind).into_iter().collect::<Vec<_>>();
+    lines.extend([
+        format!("PTTL {quoted}"),
+        format!("MEMORY USAGE {quoted}"),
+        format!("OBJECT ENCODING {quoted}"),
+    ]);
+    lines
+}
+
+/// The header of `key` of `kind` from the replies to [`header_commands`], in that order, stamped
+/// with the moment they were read — the clock the TTL countdown runs on. A reply the server refused
+/// leaves its figure out, which shows that one pill as `n/a` and leaves the others as the server
+/// answered them.
+pub fn key_header(key: &str, kind: &str, replies: &[Value]) -> KeyHeader {
+    // The count leads the replies only for a type that has one; the three other reads follow it.
+    let (length, rest) = match (length_command(key, kind).is_some(), replies.split_first()) {
+        (true, Some((count, rest))) => (count_of(count), rest),
+        _ => (None, replies),
+    };
+    KeyHeader {
+        key: key.to_owned(),
+        kind: kind.to_owned(),
+        length,
+        ttl: ttl_of(rest.first()),
+        memory: rest.get(1).and_then(count_of),
+        encoding: encoding_of(rest.get(2)),
+        read_at: Instant::now(),
+    }
+}
+
+/// How long a key has left as its `PTTL` reply says it: milliseconds, `-1` for no expiry, and
+/// anything else — a refusal, a key that is gone — as no answer.
+fn ttl_of(reply: Option<&Value>) -> Ttl {
+    match reply {
+        Some(Value::Int(ms)) => match u64::try_from(*ms) {
+            Ok(left) => Ttl::Left(left),
+            Err(_) if *ms == -1 => Ttl::Never,
+            Err(_) => Ttl::Unknown,
+        },
+        _ => Ttl::Unknown,
+    }
+}
+
+/// The name of the encoding from an `OBJECT ENCODING` reply; None for a refusal or a gone key.
+fn encoding_of(reply: Option<&Value>) -> Option<String> {
+    match reply? {
+        Value::BulkString(bytes) => std::str::from_utf8(bytes).ok().map(str::to_owned),
+        Value::SimpleString(text) | Value::VerbatimString { text, .. } => Some(text.clone()),
+        _ => None,
+    }
 }
 
 /// The cursor a scan of `from` continues from; 0 for a first page.
@@ -621,9 +679,11 @@ fn has_arg(args: &[String], word: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{MAX_VALUE_BYTES, PAGE_ENTRIES, next_page, shape, string_read, view_command};
-    use super::{length_command, page_end_id, page_entries, scan_cursor};
+    use super::{
+        header_commands, key_header, length_command, page_end_id, page_entries, scan_cursor,
+    };
     use crate::kv::command::parse_line;
-    use crate::kv::protocol::KeyCursor;
+    use crate::kv::protocol::{KeyCursor, Ttl};
     use crate::model::result::ResultSet;
     use redis::Value;
 
@@ -635,6 +695,11 @@ mod tests {
     /// A bulk string, the form Redis sends most values in.
     fn bulk(text: &str) -> Value {
         Value::BulkString(text.as_bytes().to_vec())
+    }
+
+    /// A server error reply: what a pipeline hands back for one command the login may not run.
+    fn refused(reason: &str) -> Value {
+        redis::parse_redis_value(format!("-NOPERM {reason}\r\n").as_bytes()).unwrap()
     }
 
     /// Every cell of `set`, row by row; `None` is a NULL cell.
@@ -1061,6 +1126,76 @@ mod tests {
             assert_eq!(length_command("k", kind).as_deref(), Some(*expected));
         }
         assert_eq!(length_command("k", "unknown"), None);
+    }
+
+    // The header commands and the read that parses their replies have to agree on the order: for a
+    // type with no count to give there is no count command, so replies read at a fixed offset put
+    // the expiry in the length and the weight in the TTL.
+    #[test]
+    fn the_header_replies_are_read_in_the_order_they_are_asked_for() {
+        assert_eq!(
+            header_commands("k", "hash"),
+            ["HLEN k", "PTTL k", "MEMORY USAGE k", "OBJECT ENCODING k"]
+        );
+        assert_eq!(
+            header_commands("k", ""),
+            ["PTTL k", "MEMORY USAGE k", "OBJECT ENCODING k"],
+            "a type with no count asks for no count"
+        );
+
+        let header = key_header("k", "", &[Value::Int(-1), Value::Int(64), bulk("embstr")]);
+        assert_eq!(header.length, None, "an unknown kind has no count");
+        assert_eq!(header.ttl, Ttl::Never, "-1 is no expiry, not a countdown");
+        assert_eq!(header.memory, Some(64));
+        assert_eq!(header.encoding.as_deref(), Some("embstr"));
+    }
+
+    // A header read the login may not run answers an error, not a number: weighing that error as a
+    // figure, or letting it fail the whole header, shows a size the server never gave or hides the
+    // ones it did. A key that expired between the scan and the read (`PTTL` -2) is such a reply too.
+    #[test]
+    fn a_refused_header_read_costs_only_its_own_figure() {
+        let header = key_header(
+            "k",
+            "hash",
+            &[
+                Value::Int(2),
+                Value::Int(-1),
+                refused("no permissions to run MEMORY"),
+                bulk("listpack"),
+            ],
+        );
+        assert_eq!(header.key, "k", "the header says which key it is about");
+        assert_eq!(header.kind, "hash");
+        assert_eq!(header.length, Some(2));
+        assert_eq!(header.ttl, Ttl::Never);
+        assert_eq!(header.memory, None, "MEMORY USAGE was refused");
+        assert_eq!(header.encoding.as_deref(), Some("listpack"));
+
+        // The slots on either side of a refused TTL still answer, so a refusal is not read as the
+        // count or the weight of the key.
+        let other = key_header(
+            "k",
+            "hash",
+            &[
+                Value::Int(2),
+                refused("no permissions to run PTTL"),
+                Value::Int(9),
+                refused("no permissions to run OBJECT"),
+            ],
+        );
+        assert_eq!(other.length, Some(2), "HLEN was answered");
+        assert_eq!(other.ttl, Ttl::Unknown, "PTTL was refused");
+        assert_eq!(other.memory, Some(9), "MEMORY USAGE was answered");
+        assert_eq!(other.encoding, None, "OBJECT ENCODING was refused");
+
+        let gone = key_header(
+            "k",
+            "hash",
+            &[Value::Nil, Value::Int(-2), Value::Int(9), bulk("listpack")],
+        );
+        assert_eq!(gone.length, None, "HLEN of a gone key answers nil");
+        assert_eq!(gone.ttl, Ttl::Unknown, "-2 is a key that is not there");
     }
 
     // A scan reply nests its entries behind the cursor: read flat, the cursor becomes a row and the

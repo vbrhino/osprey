@@ -17,10 +17,11 @@ use crate::engine::{Handle, Uplink};
 use crate::kv::command::{escape_bytes, is_comment, parse_line, unescape, words};
 use crate::kv::health;
 use crate::kv::memory::{self, KeyUsage};
-use crate::kv::protocol::{KeyCursor, KvCommand, KvConfig};
+use crate::kv::protocol::{KeyCursor, KeyHeader, KvCommand, KvConfig};
 use crate::kv::readonly::check_read_only;
 use crate::kv::reply::{
-    count_of, length_command, next_page, page_entries, shape, string_read, view_command,
+    count_of, header_commands, key_header, length_command, next_page, page_entries, shape,
+    string_read, view_command,
 };
 use crate::model::result::ResultSet;
 
@@ -607,12 +608,13 @@ enum Ended {
 }
 
 /// One page of a key's value: its rows, how many entries of the key they are, what the key holds,
-/// and where the next page starts.
+/// where the next page starts, and what the server says about the key when this page opened it.
 struct Page {
     set: ResultSet,
     entries: u64,
     total: Option<u64>,
     next: Option<KeyCursor>,
+    header: Option<KeyHeader>,
 }
 
 /// Reads page `from` of `key` and ships it as one result set under `query_id`: the set opens with
@@ -654,6 +656,13 @@ fn read_key(
             return Ended::Gone;
         }
     }
+    // What the key is goes above what it holds: the header arrives with the read that asked for
+    // it, so the row is drawn as the first rows are, and never asked for again.
+    if let Some(header) = page.header
+        && !uplink.send(Event::KeyHeader { query_id, header })
+    {
+        return Ended::Gone;
+    }
     let total_rows = page.set.row_count() as u64;
     if !uplink.send(Event::Rows {
         query_id,
@@ -677,8 +686,8 @@ fn read_key(
     Ended::Reported
 }
 
-/// Reads page `from` of `key`: how large the key is first, so the status line has a total and a
-/// long string has a length to cut at, then the page itself.
+/// Reads page `from` of `key`: what the server says about the key first, so the header row has its
+/// figures and a long string has a length to cut at, then the page itself.
 fn read_page(
     open: &mut Connection,
     key: &str,
@@ -686,9 +695,17 @@ fn read_page(
     from: KeyCursor,
 ) -> Result<Page, Failure> {
     let kind = kind.to_ascii_lowercase();
-    let size = match length_command(key, &kind) {
-        None => None,
-        Some(line) => count_of(&run_line(open, &line)?.1),
+    // The header is read by the read that opens the key, in one pipeline. A later page re-asks
+    // only the count of the key, which is the total its status line divides by.
+    let header = matches!(from, KeyCursor::Start)
+        .then(|| read_header(open, key, &kind))
+        .transpose()?;
+    let size = match &header {
+        Some(header) => header.length,
+        None => match length_command(key, &kind) {
+            None => None,
+            Some(line) => count_of(&run_line(open, &line)?.1),
+        },
     };
     // A string is one value, not a collection: its length decides whether the whole of it or its
     // first megabyte is read.
@@ -706,6 +723,7 @@ fn read_page(
             entries,
             total: Some(size),
             next: None,
+            header,
         });
     }
     let (words, reply) = run_line(open, &view_command(key, &kind, &from))?;
@@ -716,21 +734,49 @@ fn read_page(
         entries,
         total: size,
         next,
+        header,
     })
+}
+
+/// What the server says about `key`, read in one round trip.
+fn read_header(open: &mut Connection, key: &str, kind: &str) -> Result<KeyHeader, Failure> {
+    let replies: Vec<Value> = header_pipeline(key, kind)?
+        .query(&mut open.con)
+        .map_err(|error| Failure::of(&open.con, &error))?;
+    Ok(key_header(key, kind, &replies))
+}
+
+/// The header reads of `key` as one pipeline: the count of its value when its type has one, then
+/// `PTTL`, `MEMORY USAGE` and `OBJECT ENCODING`. Errors stay replies in their own slot, so one
+/// command the login may not run costs only its own figure instead of the whole header.
+fn header_pipeline(key: &str, kind: &str) -> Result<redis::Pipeline, Failure> {
+    let mut pipeline = redis::pipe();
+    pipeline.ignore_errors();
+    for line in header_commands(key, kind) {
+        let args = parse_line(&line).map_err(Failure::kept)?;
+        pipeline.add_command(command_of(&args));
+    }
+    Ok(pipeline)
 }
 
 /// Runs one command line the app built itself; the words are what [`shape`] classifies the reply by.
 fn run_line(open: &mut Connection, line: &str) -> Result<(Vec<String>, Value), Failure> {
     let args = parse_line(line).map_err(Failure::kept)?;
-    let words = words(&args);
-    let mut command = redis::cmd(&words[0]);
+    let reply = command_of(&args)
+        .query::<Value>(&mut open.con)
+        .map_err(|error| Failure::of(&open.con, &error))?;
+    Ok((words(&args), reply))
+}
+
+/// The redis command for arguments the app built itself: the command name as text, the arguments as
+/// the bytes `parse_line` read, so a key with bytes that are not UTF-8 in its name still addresses
+/// itself.
+fn command_of(args: &[Vec<u8>]) -> redis::Cmd {
+    let mut command = redis::cmd(&words(args)[0]);
     for arg in &args[1..] {
         command.arg(arg);
     }
-    let reply = command
-        .query::<Value>(&mut open.con)
-        .map_err(|error| Failure::of(&open.con, &error))?;
-    Ok((words, reply))
+    command
 }
 
 /// The keys under `prefix`, each with its type: `SCAN` rounds until the cursor comes back to 0 or
@@ -1043,6 +1089,46 @@ mod tests {
         let event = worker.events.recv_timeout(ANSWER_WITHIN).unwrap();
         assert!(
             matches!(event, Event::QueryFailed { query_id: 9, message } if message == NOT_CONNECTED)
+        );
+    }
+
+    // The header goes out as one pipeline, in the order `key_header` reads the replies back: sent
+    // one by one, a key pays four waits on the server, another client can answer between them, and
+    // the replies no longer line up with the slots the figures are taken from.
+    #[test]
+    fn the_header_reads_go_out_as_one_pipeline_in_the_order_they_are_parsed() {
+        let packed = |key: &str, kind: &str| {
+            let pipeline = header_pipeline(key, kind)
+                .unwrap_or_else(|failure| panic!("a {kind} header: {}", failure.message));
+            String::from_utf8(pipeline.get_packed_pipeline()).unwrap()
+        };
+
+        // One buffer is one request. Its commands start at a `*` line and their arguments go
+        // between those lines as `$len` bulk strings; none of these keys holds a newline.
+        let hash = packed("cache:user:1", "hash");
+        assert_eq!(
+            hash.lines()
+                .filter(|line| line.starts_with('*'))
+                .collect::<Vec<_>>(),
+            ["*2", "*2", "*3", "*3"],
+            "four commands in one request: {hash}"
+        );
+        let mut at = 0;
+        for word in ["HLEN", "PTTL", "MEMORY", "USAGE", "OBJECT", "ENCODING"] {
+            let found = hash[at..].find(word).unwrap_or_else(|| {
+                panic!("{word} is missing from the header pipeline, or out of order: {hash}");
+            });
+            at += found + word.len();
+        }
+
+        let uncounted = packed("k", "");
+        assert_eq!(
+            uncounted
+                .lines()
+                .filter(|line| line.starts_with('*'))
+                .count(),
+            3,
+            "a type with no count to give asks for three: {uncounted}"
         );
     }
 

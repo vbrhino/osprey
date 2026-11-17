@@ -5,7 +5,7 @@ use std::time::Duration;
 use crate::conn::config::DbKey;
 use crate::db::catalog::{CatalogObject, DbObject, Node, SchemaObject, SearchHit, TableDetails};
 use crate::engine::health::Health;
-use crate::kv::protocol::KeyCursor;
+use crate::kv::protocol::{KeyCursor, KeyHeader};
 use crate::model::result::{ColumnMeta, ResultSet};
 use crate::pulsar::tree::{TopicAnswer, TopicNode};
 use crate::sql::script_as::ScriptSubject;
@@ -64,6 +64,13 @@ pub enum Event {
         total: Option<u64>,
         /// Where the next page starts; None when the value is read to its end.
         next: Option<KeyCursor>,
+    },
+    /// What the server says about a key, read with the page that opened it: the row above its value.
+    KeyHeader {
+        /// Query the header belongs to.
+        query_id: u64,
+        /// The figures that row shows.
+        header: KeyHeader,
     },
     /// The query reached its row allowance and stops reading until the allowance grows or it is cancelled.
     Paused {

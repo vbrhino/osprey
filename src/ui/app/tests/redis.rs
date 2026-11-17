@@ -1,9 +1,10 @@
 use super::*;
-use crate::kv::protocol::KeyCursor;
+use crate::kv::protocol::{KeyCursor, KeyHeader, Ttl};
 use crate::kv::reply::MAX_VALUE_BYTES;
 use crate::ui::app::ai::NO_AI_FOR_REDIS;
 use crate::ui::app::run::NO_PLAN_FOR_REDIS;
 use crate::ui::app::view::LOAD_MORE;
+use crate::ui::key_header::NOT_SHOWN;
 
 /// What the quick search box hints, drawn only while the search is open.
 const PALETTE_HINT: &str = "table, view, procedure… · Alt+Enter shows it in the tree";
@@ -175,6 +176,32 @@ fn ship_page_opening(
             total_rows: rows as u64,
         })
         .expect("the read ends");
+}
+
+/// Ships the header of a key read the way the Redis thread does: ahead of the rows, with the read
+/// that opened the key.
+fn ship_header(
+    events: &Sender<Event>,
+    query_id: u64,
+    length: Option<u64>,
+    ttl: Ttl,
+    memory: Option<u64>,
+    encoding: Option<&str>,
+) {
+    events
+        .send(Event::KeyHeader {
+            query_id,
+            header: KeyHeader {
+                key: "big".to_owned(),
+                kind: "hash".to_owned(),
+                length,
+                ttl,
+                memory,
+                encoding: encoding.map(str::to_owned),
+                read_at: std::time::Instant::now(),
+            },
+        })
+        .expect("the header arrives");
 }
 
 /// Clicks the button drawn as `wanted` in the results area.
@@ -636,6 +663,182 @@ fn a_key_of_an_unknown_kind_is_read_as_its_type() {
         ("mystery", "", KeyCursor::Start),
         "an unknown kind is sent as it is, not guessed into a read"
     );
+}
+
+// The row above the value is the first thing a user reads about a key, so every figure the server
+// gave has to be in it, and a figure the login may not read has to say so on its own pill instead
+// of taking the answered ones with it.
+#[test]
+fn the_key_header_shows_every_figure_and_n_a_for_the_one_that_was_refused() {
+    let (mut app, workers) = app_on_kv_workers();
+    let (sent, events, _cancel) = open_redis(&mut app, &workers, redis_profile(7, true, "0"));
+    let query_id = open_key(&mut app, 7, &sent, &events, "big", "hash");
+    ship_header(
+        &events,
+        query_id,
+        Some(2),
+        Ttl::Never,
+        None,
+        Some("listpack"),
+    );
+    ship_page(&events, query_id, 2, 2, Some(2), None);
+    app.drain_events();
+
+    let drawn = texts(|ui| app.show_results(ui));
+    for wanted in ["big", "hash", "2 fields", "no TTL", NOT_SHOWN, "listpack"] {
+        assert!(
+            drawn.iter().any(|text| text == wanted),
+            "{wanted} is not in the header row: {drawn:?}"
+        );
+    }
+}
+
+// A countdown that is still running is the one figure the row redraws by itself: an app that kept
+// it fresh by asking the server again would send a pipeline per frame, and one that drew the read
+// value as it stands would freeze the pill at the moment the key was opened.
+#[test]
+fn a_running_countdown_is_drawn_from_the_one_read_and_never_asks_again() {
+    let (mut app, workers) = app_on_kv_workers();
+    let (sent, events, _cancel) = open_redis(&mut app, &workers, redis_profile(7, true, "0"));
+    let query_id = open_key(&mut app, 7, &sent, &events, "big", "hash");
+    assert_eq!(
+        sent.try_iter()
+            .filter(|command| matches!(command, KvCommand::ReadKey { .. }))
+            .count(),
+        1,
+        "opening the key asks for one read"
+    );
+    ship_header(
+        &events,
+        query_id,
+        Some(2),
+        Ttl::Left(300_000),
+        Some(64),
+        Some("listpack"),
+    );
+    ship_page(&events, query_id, 2, 2, Some(2), None);
+    app.drain_events();
+
+    let ctx = egui::Context::default();
+    for _ in 0..3 {
+        frame_of(|ui| app.show_results(ui), &ctx, Vec::new());
+    }
+    assert!(
+        sent.try_iter()
+            .all(|command| !matches!(command, KvCommand::ReadKey { .. })),
+        "a frame asked the server about the key again"
+    );
+    let drawn = texts(|ui| app.show_results(ui));
+    for wanted in ["expires in 5m 00s", "64 B", "listpack"] {
+        assert!(
+            drawn.iter().any(|text| text == wanted),
+            "{wanted} is not in the header row after the frames: {drawn:?}"
+        );
+    }
+}
+
+// Refreshing a key reads it again: a row that kept the figures of the read before shows a TTL that
+// has run down since, and a size the key no longer has.
+#[test]
+fn refreshing_a_key_reads_its_header_again_and_replaces_the_row() {
+    let (mut app, workers) = app_on_kv_workers();
+    let (sent, events, _cancel) = open_redis(&mut app, &workers, redis_profile(7, true, "0"));
+    let query_id = open_key(&mut app, 7, &sent, &events, "big", "hash");
+    ship_header(
+        &events,
+        query_id,
+        Some(2),
+        Ttl::Never,
+        Some(64),
+        Some("listpack"),
+    );
+    ship_page(&events, query_id, 2, 2, Some(2), None);
+    app.drain_events();
+    assert!(
+        texts(|ui| app.show_results(ui))
+            .iter()
+            .any(|text| text == "64 B"),
+        "the first read has its row"
+    );
+
+    app.apply_tree_action(TreeAction::Tree {
+        profile_id: 7,
+        ask: TreeAsk::Keys(KeyTreeAction::Open("big".to_owned())),
+    });
+    assert_eq!(
+        app.tabs.active().key_tab().unwrap().header,
+        None,
+        "the read that starts over drops the row of the one before"
+    );
+    let (key, _, from) = sent_kv_read(&sent);
+    assert_eq!(
+        (key.as_str(), from),
+        ("big", KeyCursor::Start),
+        "refreshing the key reads it from its first page again"
+    );
+
+    ship_header(
+        &events,
+        link(&app).session.query_id,
+        Some(9),
+        Ttl::Never,
+        Some(128),
+        Some("hashtable"),
+    );
+    ship_page(&events, link(&app).session.query_id, 2, 2, Some(9), None);
+    app.drain_events();
+
+    let drawn = texts(|ui| app.show_results(ui));
+    for wanted in ["9 fields", "128 B", "hashtable"] {
+        assert!(
+            drawn.iter().any(|text| text == wanted),
+            "{wanted} is not in the refreshed row: {drawn:?}"
+        );
+    }
+    for gone in ["2 fields", "64 B", "listpack"] {
+        assert!(
+            !drawn.iter().any(|text| text == gone),
+            "the refreshed row still shows {gone}: {drawn:?}"
+        );
+    }
+}
+
+// A header is filed in the tab that ran the read it came from: one that arrives for a read the tab
+// has replaced would put the old key's figures above the new key's value.
+#[test]
+fn a_header_of_a_read_the_tab_replaced_does_not_replace_the_row() {
+    let (mut app, workers) = app_on_kv_workers();
+    let (_sent, events, _cancel) = open_redis(&mut app, &workers, redis_profile(7, true, "0"));
+    let stale = open_key(&mut app, 7, &_sent, &events, "big", "hash");
+    ship_page(&events, stale, 2, 2, Some(2), None);
+    app.drain_events();
+
+    app.apply_tree_action(TreeAction::Tree {
+        profile_id: 7,
+        ask: TreeAsk::Keys(KeyTreeAction::Open("big".to_owned())),
+    });
+    ship_header(
+        &events,
+        stale,
+        Some(2),
+        Ttl::Never,
+        Some(64),
+        Some("listpack"),
+    );
+    app.drain_events();
+
+    assert_eq!(
+        app.tabs.active().key_tab().unwrap().header,
+        None,
+        "the header of the replaced read is not filed"
+    );
+    let drawn = texts(|ui| app.show_results(ui));
+    for unwanted in ["2 fields", "64 B", "listpack"] {
+        assert!(
+            !drawn.iter().any(|text| text == unwanted),
+            "the row of the replaced read is drawn: {unwanted} in {drawn:?}"
+        );
+    }
 }
 
 // A lost Redis connection reopens with `Connected` on the same link: a key tree that kept its scans
