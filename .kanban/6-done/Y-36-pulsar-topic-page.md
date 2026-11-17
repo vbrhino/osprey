@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [Y-34, Y-40]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -30,9 +30,9 @@ As a CE developer, I want a topic to open as one page with its partitions, rates
 
 ## Acceptance criteria
 
-- [ ] live: a local topic with subscriptions `s1` (1 consumer-less, backlog 5 after the test publishes 5) shows `s1 · Exclusive/Shared · 0 · 5` with a warning
-- [ ] live: a 3-partition topic shows `3 partitions` and sums rates across partitions
-- [ ] test: open sends exactly one stats GET, without query parameters; Refresh one more
+- [x] live: a local topic with subscriptions `s1` (1 consumer-less, backlog 5 after the test publishes 5) shows `s1 · Exclusive/Shared · 0 · 5` with a warning
+- [x] live: a 3-partition topic shows `3 partitions` and sums rates across partitions
+- [x] test: open sends exactly one stats GET, without query parameters; Refresh one more
 
 ## Artifacts
 
@@ -48,3 +48,4 @@ As a CE developer, I want a topic to open as one page with its partitions, rates
 - 2026-11-16 `3-review-plan` — accept.
 - 2026-11-17 07:58 kanban-flow: implement on local
 - 2026-11-17 08:22 kanban-flow: facets accept after 1 round(s) on local; merged; functional review: overseer
+- 2026-11-17 08:41 overseer: functional accept — functional accept: topic tab with header (partitions, rates, storage, schema type), sub-tabs Overview/Messages/Schema, subscriptions with backlog bar and an unread-backlog warning, one stats GET per open/refresh, partitioned sums; live Pulsar 10 green, 1882 unit green. → 6-done
