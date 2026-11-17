@@ -443,7 +443,10 @@ fn show_node(
             // a string, a list or a key that went away between scan and click offers nothing.
             if only_hashes(scans, prefix) {
                 response.header_response.context_menu(|ui| {
-                    if ui.button(format!("{} {OPEN_AS_TABLE}", icons::TABLE)).clicked() {
+                    if ui
+                        .button(format!("{} {OPEN_AS_TABLE}", icons::TABLE))
+                        .clicked()
+                    {
                         frame.actions.push(KeyTreeAction::OpenTable(prefix.clone()));
                         ui.close();
                     }
@@ -1033,7 +1036,11 @@ mod tests {
         let listed = frame(&mut tree, &ctx, Vec::new());
         assert!(listed.texts().contains(&"shop 3"), "{:?}", listed.texts());
         let listed = frame(&mut tree, &ctx, click_at(listed.center("shop 3")));
-        assert!(listed.texts().contains(&"customer 2"), "{:?}", listed.texts());
+        assert!(
+            listed.texts().contains(&"customer 2"),
+            "{:?}",
+            listed.texts()
+        );
 
         frame(&mut tree, &ctx, right_click_at(listed.center("customer 2")));
         let menu = frame(&mut tree, &ctx, Vec::new());
@@ -1048,7 +1055,10 @@ mod tests {
         frame(&mut tree, &ctx, right_click_at(listed.center("config 1")));
         let menu = frame(&mut tree, &ctx, Vec::new());
         assert!(
-            !menu.texts().iter().any(|text| text.ends_with(OPEN_AS_TABLE)),
+            !menu
+                .texts()
+                .iter()
+                .any(|text| text.ends_with(OPEN_AS_TABLE)),
             "a folder holding a string has no fields to lay out as columns: {:?}",
             menu.texts()
         );

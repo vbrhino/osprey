@@ -92,12 +92,7 @@ fn open_folder(
 }
 
 /// Ships the one set of a folder read the way the Redis thread does, under `query_id`.
-fn ship_table(
-    events: &Sender<Event>,
-    query_id: u64,
-    columns: &[&str],
-    cells: &[&str],
-) {
+fn ship_table(events: &Sender<Event>, query_id: u64, columns: &[&str], cells: &[&str]) {
     let mut set = ResultSet::new(
         columns
             .iter()
@@ -179,7 +174,10 @@ fn open_as_table_reads_the_folder_keys_in_key_order_under_a_tab_of_its_own() {
         "the folder's own keys, in key order"
     );
     let tab = app.tabs.active();
-    assert_eq!(tab.title, "shop:customer", "the tab is named for its folder");
+    assert_eq!(
+        tab.title, "shop:customer",
+        "the tab is named for its folder"
+    );
     assert_eq!(tab.folder_tab().unwrap().prefix, "shop:customer:");
     assert!(
         status_says(&mut app, "3 of 3 keys"),

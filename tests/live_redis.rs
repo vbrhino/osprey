@@ -19,6 +19,7 @@ use osprey::engine::health::Level;
 use osprey::kv::protocol::{
     KeyCursor, KeyHeader, KvCommand, KvConfig, StreamConsumer, StreamGroup, Ttl,
 };
+use osprey::kv::reply::FOLDER_KEYS;
 use osprey::kv::worker::{KvHandle, spawn};
 
 /// How long the server may take for one command.
@@ -322,6 +323,59 @@ fn through(proxy: &KillableProxy) -> KvHandle {
         cfg.host = "127.0.0.1".to_owned();
         cfg.port = port;
     })
+}
+
+/// Reads the folder table of `keys` as one query and returns its events, which end in `QueryDone`
+/// or `QueryFailed`.
+fn read_folder(worker: &KvHandle, keys: &[String]) -> Vec<Event> {
+    worker
+        .commands
+        .send(KvCommand::FolderTable {
+            query_id: QUERY_ID.fetch_add(1, Ordering::Relaxed),
+            keys: keys.to_vec(),
+        })
+        .unwrap();
+
+    let mut events = Vec::new();
+    loop {
+        let event = match worker.events.recv_timeout(QUERY_WITHIN) {
+            Ok(event) => event,
+            Err(RecvTimeoutError::Timeout) => panic!("the folder table never answered"),
+            Err(RecvTimeoutError::Disconnected) => panic!("the Redis thread went away"),
+        };
+        let ended = matches!(event, Event::QueryDone { .. } | Event::QueryFailed { .. });
+        events.push(event);
+        if ended {
+            break;
+        }
+    }
+    events
+}
+
+/// Puts `count` hashes of two fields under `prefix`, in lines of [`SEED_BATCH`] keys.
+fn seed_hashes(worker: &KvHandle, prefix: &str, count: usize) {
+    for start in (0..count).step_by(SEED_BATCH) {
+        let script: String = (start..(start + SEED_BATCH).min(count))
+            .map(|n| format!("HSET {prefix}{n} name \"Klant {n}\" city Antwerpen\n"))
+            .collect();
+        assert!(
+            matches!(
+                run(worker, &script, true).last(),
+                Some(Event::QueryDone { .. })
+            ),
+            "{count} hashes did not go in"
+        );
+    }
+}
+
+/// Deletes `count` hashes under `prefix`.
+fn unseed_hashes(worker: &KvHandle, prefix: &str, count: usize) {
+    for start in (0..count).step_by(SEED_BATCH) {
+        let script: String = (start..(start + SEED_BATCH).min(count))
+            .map(|n| format!("UNLINK {prefix}{n}\n"))
+            .collect();
+        run(worker, &script, true);
+    }
 }
 
 /// A proxy on a free local port that copies every command to the scratch server and writes down the
@@ -2528,4 +2582,83 @@ fn a_later_page_of_a_key_brings_no_header() {
     );
 
     clear(&worker, &[key]);
+}
+
+// The folder of hashes the key tree lists opens as one table: a row per key and every field the
+// folder shares in a column of its own. A table built from `HGETALL` per key reads fields no row of
+// the folder shows, and one set per key buries the table under fifty result tabs.
+#[test]
+#[ignore]
+fn a_folder_of_hashes_opens_as_one_table() {
+    let worker = connected(|_| {});
+    let (found, complete) = scan(&worker, "shop:customer:");
+    assert!(complete, "the fixture folder is scanned whole");
+    let keys: Vec<String> = found.iter().map(|item| item.name.clone()).collect();
+    assert_eq!(keys.len(), 50, "the fixture folder holds 50 customers");
+
+    let events = read_folder(&worker, &keys);
+
+    assert_eq!(columns_of(&events), ["key", "name", "city"]);
+    assert_eq!(set_opens(&events), 1, "the folder is one table");
+    let rows = page_cells(&events, 0);
+    assert_eq!(rows, keys, "one row per key, in key order");
+    let at = rows
+        .iter()
+        .position(|key| key == "shop:customer:1")
+        .expect("customer 1 is a row of the folder");
+    assert_eq!(page_cells(&events, 1)[at], "Klant 1");
+    assert_eq!(page_cells(&events, 2)[at], "Antwerpen");
+}
+
+// A folder larger than the table is read to its limit and no further: 450 hashes cost 200 bounded
+// `HSCAN`s and nothing else. Reading every key of the folder, or asking a hash for all of its
+// fields, is the unbounded read the key tree exists to keep out of a menu entry.
+#[test]
+#[ignore]
+fn a_folder_of_four_hundred_and_fifty_hashes_is_read_as_two_hundred_bounded_scans() {
+    const FOLDER: usize = 450;
+    let prefix = "osprey-test:folder-table:customer:";
+    let seeder = connected(|_| {});
+    unseed_hashes(&seeder, prefix, FOLDER);
+    seed_hashes(&seeder, prefix, FOLDER);
+    drop(seeder);
+
+    let proxy = RecordingProxy::start();
+    let port = proxy.port;
+    let worker = connected(|cfg| {
+        cfg.host = "127.0.0.1".to_owned();
+        cfg.port = port;
+    });
+    let keys: Vec<String> = (0..FOLDER).map(|n| format!("{prefix}{n}")).collect();
+
+    let events = read_folder(&worker, &keys);
+
+    assert_eq!(
+        page_cells(&events, 0).len(),
+        FOLDER_KEYS,
+        "the table holds its limit of the folder"
+    );
+    // what the connection costs to open is not part of the read: the login, the version the worker
+    // asks for and the client library's own handshake
+    let sent: Vec<String> = proxy
+        .commands()
+        .into_iter()
+        .filter(|command| {
+            !(command.starts_with("AUTH")
+                || command.starts_with("INFO")
+                || command.starts_with("CLIENT"))
+        })
+        .collect();
+    assert_eq!(
+        sent.len(),
+        FOLDER_KEYS,
+        "one read per key the table shows, and no other command"
+    );
+    assert!(
+        sent.iter().all(|command| command.starts_with("HSCAN ")),
+        "the folder read sends nothing but bounded scans: {} of them",
+        sent.len()
+    );
+
+    unseed_hashes(&worker, prefix, FOLDER);
 }

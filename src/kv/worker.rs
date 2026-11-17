@@ -815,12 +815,7 @@ fn read_page(
 /// Reads the hashes `keys` as one table under `query_id`: at most [`FOLDER_KEYS`] of them, each
 /// with one `HSCAN k 0 COUNT 100` of its own, [`FOLDER_BATCH`] of those reads per pipeline. Nothing
 /// here reads a whole hash with `HGETALL`, and the cancel flag is read before every pipeline.
-fn read_folder(
-    open: &mut Connection,
-    query_id: u64,
-    keys: &[String],
-    uplink: Uplink<'_>,
-) -> Ended {
+fn read_folder(open: &mut Connection, query_id: u64, keys: &[String], uplink: Uplink<'_>) -> Ended {
     let started = Instant::now();
     let keys = &keys[..keys.len().min(FOLDER_KEYS)];
     let mut replies: Vec<Value> = Vec::with_capacity(keys.len());

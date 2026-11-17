@@ -147,10 +147,7 @@ pub fn length_command(key: &str, kind: &str) -> Option<String> {
 /// The command that reads the fields of the hash `key` for a folder table: its first page, `COUNT`
 /// the number of field columns that table holds.
 pub fn folder_read_command(key: &str) -> String {
-    format!(
-        "HSCAN {} 0 COUNT {FOLDER_FIELDS}",
-        quote_escaped(key)
-    )
+    format!("HSCAN {} 0 COUNT {FOLDER_FIELDS}", quote_escaped(key))
 }
 
 /// The commands that read the header of `key` as one pipeline, in the order [`key_header`] reads
@@ -718,8 +715,7 @@ pub fn timeline(reply: &Value) -> ResultSet {
 /// cut there and gets the [`FOLDER_CUT`] cell, as does one whose scan says more fields follow; a key
 /// that answered nothing keeps its row with empty cells.
 pub fn folder_table(keys: &[String], replies: &[Value]) -> ResultSet {
-    let held: Vec<(Vec<(String, Option<&Value>)>, bool)> =
-        replies.iter().map(folder_fields).collect();
+    let held: Vec<HashPage<'_>> = replies.iter().map(folder_fields).collect();
     let mut names: Vec<String> = Vec::new();
     for (fields, _) in &held {
         for (name, _) in fields.iter().take(FOLDER_FIELDS) {
@@ -764,9 +760,12 @@ pub fn folder_table(keys: &[String], replies: &[Value]) -> ResultSet {
     set
 }
 
-/// The fields one `HSCAN` page of a folder table carries: their names in the order the reply holds
-/// them with their values beside them, and whether its cursor says more fields follow.
-fn folder_fields(reply: &Value) -> (Vec<(String, Option<&Value>)>, bool) {
+/// One hash page of a folder table: the field names in the order the reply holds them with their
+/// values beside them, and whether the scan says more fields follow.
+type HashPage<'a> = (Vec<(String, Option<&'a Value>)>, bool);
+
+/// The fields of one `HSCAN` reply, as a [`HashPage`] reads them.
+fn folder_fields(reply: &Value) -> HashPage<'_> {
     let Value::Array(items) = reply else {
         return (Vec::new(), false);
     };
@@ -949,12 +948,12 @@ fn has_arg(args: &[String], word: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_VALUE_BYTES, PAGE_ENTRIES, next_page, page_command, shape, string_read, view_command,
-    };
-    use super::{
         FOLDER_CUT, FOLDER_FIELDS, consumers_command, folder_read_command, folder_table,
         groups_command, header_commands, key_header, length_command, page_end_id, page_entries,
         scan_cursor, stream_consumers, stream_groups, timeline,
+    };
+    use super::{
+        MAX_VALUE_BYTES, PAGE_ENTRIES, next_page, page_command, shape, string_read, view_command,
     };
     use crate::kv::command::{escape_bytes, parse_line};
     use crate::kv::protocol::{KeyCursor, StreamConsumer, StreamGroup, Ttl};
@@ -2024,7 +2023,10 @@ mod tests {
     fn a_folder_of_hashes_lands_one_row_per_key_with_every_field_in_its_column() {
         let keys = ["shop:customer:1".to_owned(), "shop:customer:2".to_owned()];
         let replies = [
-            scan_page(0, hash_entries(&[("name", "Klant 1"), ("city", "Antwerpen")])),
+            scan_page(
+                0,
+                hash_entries(&[("name", "Klant 1"), ("city", "Antwerpen")]),
+            ),
             scan_page(0, hash_entries(&[("city", "Gent"), ("vip", "1")])),
         ];
         let set = folder_table(&keys, &replies);
@@ -2038,12 +2040,7 @@ mod tests {
                     Some("Antwerpen"),
                     None,
                 ],
-                vec![
-                    Some("shop:customer:2"),
-                    None,
-                    Some("Gent"),
-                    Some("1"),
-                ],
+                vec![Some("shop:customer:2"), None, Some("Gent"), Some("1"),],
             ]
         );
     }
@@ -2097,10 +2094,19 @@ mod tests {
     // keyspace through one menu entry.
     #[test]
     fn a_folder_read_asks_one_hash_for_its_first_page_of_fields() {
-        assert_eq!(folder_read_command("shop:customer:1"), "HSCAN shop:customer:1 0 COUNT 100");
+        assert_eq!(
+            folder_read_command("shop:customer:1"),
+            "HSCAN shop:customer:1 0 COUNT 100"
+        );
         assert_eq!(
             parse_line(&folder_read_command(&escape_bytes(b"shop:carts 7"))).unwrap(),
-            [b"HSCAN".to_vec(), b"shop:carts 7".to_vec(), b"0".to_vec(), b"COUNT".to_vec(), b"100".to_vec()],
+            [
+                b"HSCAN".to_vec(),
+                b"shop:carts 7".to_vec(),
+                b"0".to_vec(),
+                b"COUNT".to_vec(),
+                b"100".to_vec()
+            ],
             "a key that needs quoting is one argument"
         );
     }

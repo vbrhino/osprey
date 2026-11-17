@@ -2013,7 +2013,10 @@ mod tests {
             &view,
             &click_in(drawn.center("Klant 2")),
         );
-        assert_eq!(asked.asked, None, "a column that leads nowhere stays a cell");
+        assert_eq!(
+            asked.asked, None,
+            "a column that leads nowhere stays a cell"
+        );
     }
 
     // a grid whose caller cannot filter must not offer it: the chip its menu adds goes nowhere, so

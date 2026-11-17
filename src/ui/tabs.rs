@@ -653,14 +653,20 @@ impl Tabs {
     ) -> usize {
         if let Some(index) = self.tabs.iter().position(|tab| {
             tab.profile_id == Some(profile_id)
-                && tab.folder_tab().is_some_and(|folder| folder.prefix == prefix)
+                && tab
+                    .folder_tab()
+                    .is_some_and(|folder| folder.prefix == prefix)
         }) {
             self.select(index);
             return index;
         }
         let index = self.tabs.len();
         let name = prefix.strip_suffix(':').unwrap_or(prefix);
-        let mut tab = self.fresh_tab(name.to_owned(), folder_line(name, keys.len(), total), Some(profile_id));
+        let mut tab = self.fresh_tab(
+            name.to_owned(),
+            folder_line(name, keys.len(), total),
+            Some(profile_id),
+        );
         tab.source = TabSource::Folder(FolderTab {
             prefix: prefix.to_owned(),
             keys,

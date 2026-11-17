@@ -392,10 +392,7 @@ impl App {
         };
         self.clear_results();
         self.query_sql = Some(self.tabs.active().editor.text.clone());
-        self.send_kv(
-            profile_id,
-            KvCommand::FolderTable { query_id, keys },
-        );
+        self.send_kv(profile_id, KvCommand::FolderTable { query_id, keys });
     }
     /// A click on a topic, or its `Stats` menu item: its page gets a tab of its own, bound to the
     /// connection the tree hangs under, reading the figures the broker sums for it.
