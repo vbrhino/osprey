@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [Y-50]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -27,9 +27,9 @@ As a user with hundreds of saved connections, I want the left panel to cost noth
 
 ## Acceptance criteria
 
-- [ ] perf: idle frame with 1 000 profiles p95 ≤ 1 ms (today 3.85 ms)
-- [ ] test: the list is rebuilt once after an edit and zero times over 10 idle frames (counter)
-- [ ] kittest: a profile scrolled into view, the filter, folders and the Y-16 tests behave as before
+- [x] perf: idle frame with 1 000 profiles p95 ≤ 1 ms (today 3.85 ms)
+- [x] test: the list is rebuilt once after an edit and zero times over 10 idle frames (counter)
+- [x] kittest: a profile scrolled into view, the filter, folders and the Y-16 tests behave as before
 
 ## Artifacts
 
@@ -45,3 +45,4 @@ As a user with hundreds of saved connections, I want the left panel to cost noth
 - 2026-11-17 `3-review-plan` — accept.
 - 2026-11-17 16:07 kanban-flow: implement on local
 - 2026-11-17 16:43 kanban-flow: facets accept after 2 round(s) on local; merged; functional review: overseer
+- 2026-11-17 17:01 overseer: functional accept — functional accept: profile list built on change (not per frame), rows outside the viewport not laid out; measured by the overseer: idle frame with 1 000 profiles p95 0.19 ms (was 3.85 ms), first frame 0.19 ms; 2010 unit green. → 6-done
