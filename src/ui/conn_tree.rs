@@ -915,12 +915,14 @@ mod tests {
     }
 
     /// How one frame of the panel is drawn: the window it is drawn in, how far the clock moved
-    /// since the frame before, and the switches the tree draws with.
+    /// since the frame before, the switches the tree draws with, and the revision of the saved
+    /// profiles the frame lists.
     #[derive(Clone, Copy)]
     struct At {
         size: egui::Vec2,
         dt: f32,
         switches: Switches,
+        revision: u64,
     }
 
     /// One frame of the panel in `at`, with `events` as its only input; `panel` is the panel the
@@ -934,7 +936,12 @@ mod tests {
         ctx: &egui::Context,
         events: Vec<egui::Event>,
     ) -> Drawn {
-        let At { size, dt, switches } = at;
+        let At {
+            size,
+            dt,
+            switches,
+            revision,
+        } = at;
         let mut actions = Vec::new();
         let output = ctx.run_ui(
             egui::RawInput {
@@ -959,7 +966,7 @@ mod tests {
                     ui,
                     Ctx {
                         profiles,
-                        revision: 0,
+                        revision,
                         links,
                         filter,
                         failed: &HashMap::new(),
@@ -1097,6 +1104,7 @@ mod tests {
                 size,
                 dt,
                 switches: Switches::ON,
+                revision: 0,
             },
             &mut Panel::default(),
             profiles,
@@ -1596,6 +1604,139 @@ mod tests {
         assert!(!drawn.texts().contains(&"alpha"), "{:?}", drawn.texts());
     }
 
+    // a frame that changes nothing may not sort the saved profiles and group them by folder again:
+    // with a thousand of them that is what makes every frame of the window heavy.
+    #[test]
+    fn the_listing_is_built_again_only_when_the_filter_or_the_profiles_change() {
+        let ctx = ctx_without_animation();
+        let profiles = [profile(1, "clients", "alpha", Environment::Test)];
+        let edited = [profile(1, "clients", "alpha two", Environment::Test)];
+        let mut links: [Link; 0] = [];
+        let mut filter = String::new();
+        let mut panel = Panel::default();
+        let at = At {
+            size: egui::vec2(400.0, 600.0),
+            dt: 1.0 / 60.0,
+            switches: Switches::ON,
+            revision: 0,
+        };
+
+        for _ in 0..10 {
+            frame_switched(
+                at,
+                &mut panel,
+                &profiles,
+                &mut links,
+                &mut filter,
+                &ctx,
+                Vec::new(),
+            );
+        }
+        assert_eq!(panel.listing.builds, 1, "ten idle frames build it once");
+
+        filter = "alpha".to_owned();
+        for _ in 0..4 {
+            frame_switched(
+                at,
+                &mut panel,
+                &profiles,
+                &mut links,
+                &mut filter,
+                &ctx,
+                Vec::new(),
+            );
+        }
+        assert_eq!(
+            panel.listing.builds, 2,
+            "a filter typed in builds it once more"
+        );
+
+        // the app read the profiles back after an edit, so it lists them on a revision of its own
+        let at = At { revision: 1, ..at };
+        let drawn = frame_switched(
+            at,
+            &mut panel,
+            &edited,
+            &mut links,
+            &mut filter,
+            &ctx,
+            Vec::new(),
+        );
+        assert_eq!(
+            panel.listing.builds, 3,
+            "an edit to the profiles builds it again"
+        );
+        assert!(
+            drawn.texts().contains(&"alpha two"),
+            "and the frame lists what the profiles are now: {:?}",
+            drawn.texts()
+        );
+    }
+
+    // a folder longer than the panel: a frame lays out the rows its viewport shows, and the rows it
+    // skips still take the space they would take, so scrolling reaches the last profile.
+    #[test]
+    fn a_folder_longer_than_the_panel_draws_its_viewport_and_scrolls_to_its_last_profile() {
+        let ctx = ctx_without_animation();
+        let profiles: Vec<Profile> = (0..1_000)
+            .map(|at| {
+                profile(
+                    i64::from(at),
+                    "clients",
+                    &format!("Seed {at:04}"),
+                    Environment::Test,
+                )
+            })
+            .collect();
+        let mut links: [Link; 0] = [];
+        let mut filter = String::new();
+
+        let drawn = frame(&profiles, &mut links, &mut filter, &ctx, Vec::new());
+        let rows = |drawn: &Drawn| {
+            drawn
+                .painted
+                .iter()
+                .filter(|(text, _)| text.starts_with("Seed "))
+                .count()
+        };
+        assert!(
+            drawn.texts().contains(&"Seed 0000") && !drawn.texts().contains(&"Seed 0999"),
+            "the panel opens on the top of the folder: {:?}",
+            drawn.texts()
+        );
+        let laid_out = ctx.viewport(|state| {
+            state
+                .prev_pass
+                .widgets
+                .layers()
+                .map(|(_, rects)| rects.len())
+                .sum::<usize>()
+        });
+        assert!(
+            drawn.texts().contains(&"Seed 0000") && !drawn.texts().contains(&"Seed 0999"),
+            "the panel opens on the top of the folder: {:?}",
+            drawn.texts()
+        );
+        assert!(
+            rows(&drawn) < 40 && laid_out < 400,
+            "a frame lays out and paints the screenful it shows, not a thousand rows: {} rows \
+             painted in {laid_out} widgets",
+            rows(&drawn)
+        );
+
+        let drawn = scroll_down(&ctx, &profiles, &mut links, 20, Switches::ON);
+        assert!(
+            drawn.texts().contains(&"Seed 0999"),
+            "the last profile sits at the end of a list as long as the space made for it: {:?}",
+            drawn.texts()
+        );
+        assert!(
+            rows(&drawn) < 40,
+            "and only a screenful of it is drawn: {}",
+            rows(&drawn)
+        );
+    }
+
     // the row says what it is before anything is clicked: plugs that stay closed on an open
     // connection, a missing lock on a read-only one, a row that never names its environment, a kind
     // glyph missing or drawn over the name instead of beside it, or a dot in the environment colour
@@ -1808,6 +1949,7 @@ mod tests {
             size: egui::vec2(400.0, 800.0),
             dt: 1.0 / 60.0,
             switches,
+            revision: 0,
         };
         let mut drawn = frame_switched(
             at,
@@ -1976,6 +2118,7 @@ mod tests {
             size: egui::vec2(400.0, 800.0),
             dt: 0.1,
             switches,
+            revision: 0,
         };
         let mut filter = String::new();
         let mut panel = Panel::default();
