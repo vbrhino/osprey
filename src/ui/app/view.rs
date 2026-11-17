@@ -1202,7 +1202,7 @@ impl App {
         let reading = matches!(self.tabs.active().status, Status::Running { .. });
         let asked = match self.tabs.active().topic_tab_mut() {
             Some(topic) => topic_view::show(ui, topic, reading),
-            None => Vec::new(),
+            None => return,
         };
         for action in asked {
             match action {

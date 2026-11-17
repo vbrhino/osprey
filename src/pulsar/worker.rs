@@ -466,11 +466,10 @@ fn success_json(answer: &Answer) -> Result<Value, String> {
 /// the start of the body.
 fn failure(answer: &Answer) -> String {
     let text = answer.text();
-    if let Some(reason) = serde_json::from_str::<Value>(&text)
-        .ok()
-        .and_then(|body| body["reason"].as_str().map(str::to_owned))
-    {
-        return format!("{}: {reason}", answer.status);
+    if let Ok(body) = serde_json::from_str::<Value>(&text) {
+        if let Some(reason) = body["reason"].as_str() {
+            return format!("{}: {reason}", answer.status);
+        }
     }
     format!("{}: {}", answer.status, excerpt(&text))
 }
@@ -511,9 +510,9 @@ fn walk(
     uplink: &Uplink<'_>,
 ) -> Result<u64, String> {
     match ask {
-        Ask::Latest(count) => walk_back(open, topic, count, query_id, uplink),
-        Ask::Earliest(count) => walk_front(open, topic, count, query_id, uplink),
-        Ask::From { at, count } => walk_from(open, topic, at, count, query_id, uplink),
+        Ask::Latest(_) => walk_back(open, topic, ask.count(), query_id, uplink),
+        Ask::Earliest(_) => walk_front(open, topic, ask.count(), query_id, uplink),
+        Ask::From { at, .. } => walk_from(open, topic, at, ask.count(), query_id, uplink),
     }
 }
 
@@ -549,7 +548,7 @@ fn walk_front(
     uplink: &Uplink<'_>,
 ) -> Result<u64, String> {
     let mut read = 0;
-    let mut last: Option<String> = None;
+    let mut last: Option<Position> = None;
     for position in 1..=count {
         stopped(uplink)?;
         let Some(message) = step(open, &messages::earliest_request(topic, position))? else {
@@ -557,10 +556,11 @@ fn walk_front(
         };
         // Past its last message the broker keeps answering the same one: the walk is over when a
         // request brings the message the one before it brought.
-        if last.as_ref() == Some(&message.id) {
+        let at = messages::header_position(&message.id);
+        if at.is_some() && at == last {
             break;
         }
-        last = Some(message.id.clone());
+        last = at;
         if !ship(message, query_id, uplink) {
             return Ok(read);
         }
@@ -599,17 +599,26 @@ fn walk_from(
             }
             continue;
         }
-        // A refused entry is not in this ledger. Asked in the ledger that holds the topic's last
-        // message, that is the end of the topic; asked in an earlier one, the topic rolls on to the
-        // next ledger, whose first message at or after the last one read is where the walk goes on.
-        if at.ledger >= end.ledger {
+        // A refused entry is not in this ledger. Asked at or after the topic's last message, that is
+        // the end of the topic; asked in an earlier one, the topic rolls on to the next ledger, whose
+        // first message at or after the last one read is where the walk goes on.
+        if at.at_or_after(end) {
             break;
         }
-        let next = body(open, &messages::start_request(topic, published + 1))
+        let hop = request(open, &messages::start_request(topic, published + 1))?;
+        if !hop.ok() {
+            if ended(&hop) {
+                break;
+            }
+            return Err(failure(&hop));
+        }
+        match success_json(&hop)
             .ok()
-            .and_then(|answer| messages::answer_position(&answer));
-        match next {
+            .and_then(|next| messages::answer_position(&next))
+        {
             Some(next) if Some(next) != last && next.ledger > at.ledger => at = next,
+            // A hop that names the ledger the walk just left, or one behind it, would walk the same
+            // entries again: the read ends where it is.
             _ => break,
         }
     }

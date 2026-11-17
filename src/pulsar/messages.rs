@@ -41,8 +41,9 @@ impl Ask {
     /// How many messages the read asks for: at least one, at most [`MAX_MESSAGES`].
     pub fn count(self) -> u32 {
         match self {
-            Ask::Latest(count) | Ask::Earliest(count) => count.clamp(1, MAX_MESSAGES),
-            Ask::From { count, .. } => count.clamp(1, MAX_MESSAGES),
+            Ask::Latest(count) | Ask::Earliest(count) | Ask::From { count, .. } => {
+                count.clamp(1, MAX_MESSAGES)
+            }
         }
     }
 
@@ -187,7 +188,7 @@ pub fn message(headers: &[(String, String)], body: &[u8]) -> Message {
             .unwrap_or_default()
             .to_owned(),
         size: body.len() as u64,
-        payload: body.iter().take(MAX_PAYLOAD_BYTES).copied().collect(),
+        payload: body[..body.len().min(MAX_PAYLOAD_BYTES)].to_vec(),
         properties,
     }
 }
@@ -214,12 +215,43 @@ pub fn file(kept: &mut Vec<Message>, message: Message, ask: Ask) {
 }
 
 /// Whether the payload of `message` holds `grep`, ignoring case; an empty grep holds every message.
+/// The payload is searched where it lies: a window of a thousand messages, each up to a megabyte,
+/// is grepped on every frame the list is drawn.
 pub fn matches(message: &Message, grep: &str) -> bool {
     if grep.is_empty() {
         return true;
     }
-    let payload = String::from_utf8_lossy(&message.payload).to_lowercase();
-    payload.contains(&grep.to_lowercase())
+    holds(String::from_utf8_lossy(&message.payload).as_ref(), grep)
+}
+
+/// Whether `text` holds `needle` anywhere, ignoring case, without copying either of them.
+fn holds(text: &str, needle: &str) -> bool {
+    let first = match needle.chars().next() {
+        Some(first) => first,
+        None => return true,
+    };
+    let mut rest = text;
+    while let Some(at) = rest.find(|one: char| same_ignore_case(one, first)) {
+        let candidate = &rest[at..];
+        if begins(candidate, needle) {
+            return true;
+        }
+        rest = &candidate[first.len_utf8()..];
+    }
+    false
+}
+
+/// Whether `text` starts with `needle`, ignoring case.
+fn begins(text: &str, needle: &str) -> bool {
+    let mut text = text.chars();
+    needle
+        .chars()
+        .all(|needle| text.next().is_some_and(|one| same_ignore_case(one, needle)))
+}
+
+/// Whether two characters are the same letter, whatever their case.
+fn same_ignore_case(one: char, other: char) -> bool {
+    one == other || one.to_lowercase().eq(other.to_lowercase())
 }
 
 /// One GET on `path`: a walk reads nothing else of a broker.

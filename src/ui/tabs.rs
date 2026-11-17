@@ -18,7 +18,7 @@ use crate::ui::icons;
 use crate::ui::profiles::{NO_FOLDER, environment_color, environment_name};
 use crate::ui::session::Status;
 use crate::ui::theme;
-use crate::ui::topic_view::TopicPage;
+use crate::ui::topic_view::{MOMENT, TopicPage};
 
 /// Start of the name of a tab the user has not renamed.
 const QUERY: &str = "Query";
@@ -173,7 +173,7 @@ impl TopicTab {
 /// time has a time in it the moment the page opens.
 fn an_hour_ago() -> String {
     (chrono::Local::now() - chrono::Duration::hours(1))
-        .format("%Y-%m-%d %H:%M:%S")
+        .format(MOMENT)
         .to_string()
 }
 

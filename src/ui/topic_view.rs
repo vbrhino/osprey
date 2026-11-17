@@ -59,7 +59,8 @@ const TIME_FIELD_WIDTH: f32 = 150.0;
 const GREP_FIELD_WIDTH: f32 = 150.0;
 
 /// The shape the Messages tab's `From` field takes, and the shorter one that still names a minute.
-const MOMENT: &str = "%Y-%m-%d %H:%M:%S";
+/// How the page writes a moment: the message list, the `From` field and the tab's default time.
+pub const MOMENT: &str = "%Y-%m-%d %H:%M:%S";
 const MINUTE: &str = "%Y-%m-%d %H:%M";
 
 /// The sub-tabs of a topic page, in the order they are drawn.
@@ -307,13 +308,11 @@ fn show_messages(ui: &mut Ui, tab: &mut TopicTab, reading: bool, actions: &mut V
 fn show_controls(ui: &mut Ui, tab: &mut TopicTab, reading: bool, actions: &mut Vec<TopicAction>) {
     let mut refused = None;
     ui.horizontal(|ui| {
-        let mut count = tab.count;
         ui.add(
-            egui::DragValue::new(&mut count)
+            egui::DragValue::new(&mut tab.count)
                 .range(1..=MAX_MESSAGES)
                 .suffix(" messages"),
         );
-        tab.count = count;
         if ui.button(LATEST).clicked() {
             actions.push(TopicAction::Read(Ask::Latest(tab.count)));
         }
@@ -380,11 +379,13 @@ fn show_row(ui: &mut Ui, message: &Message, index: usize, selected: bool, height
         );
     }
     ui.horizontal(|ui| {
+        let when = publish_text(message.published_at);
+        let size = bytes(message.size);
         for (text, width, weak) in [
-            (publish_text(message.published_at), TIME_WIDTH, false),
-            (message.key.clone(), KEY_WIDTH, false),
-            (bytes(message.size), SIZE_WIDTH, false),
-            (message.id.clone(), ID_WIDTH, true),
+            (when.as_str(), TIME_WIDTH, false),
+            (message.key.as_str(), KEY_WIDTH, false),
+            (size.as_str(), SIZE_WIDTH, false),
+            (message.id.as_str(), ID_WIDTH, true),
         ] {
             let text = if weak {
                 RichText::new(text).weak()
@@ -411,7 +412,14 @@ fn show_payload(ui: &mut Ui, messages: &[Message], picked: Option<usize>) {
         return;
     };
     let message = &messages[index];
-    let value = value_view::cached(ui, (0, index, 0), &message.payload);
+    // The pane's value is kept under where the broker keeps the message, not under its row in the
+    // list: a read streams its messages in, rows shift, and two payloads of the same length are not
+    // the same message.
+    let (ledger, entry) = match messages::header_position(&message.id) {
+        Some(at) => (at.ledger as usize, at.entry as usize),
+        None => (index, 0),
+    };
+    let value = value_view::cached(ui, (ledger, entry, 0), &message.payload);
     ui.label(RichText::new(value.label()).strong());
     if (message.size as usize) > message.payload.len() {
         ui.weak(format!(
@@ -433,11 +441,7 @@ fn show_payload(ui: &mut Ui, messages: &[Message], picked: Option<usize>) {
 pub fn publish_text(at: i64) -> String {
     chrono::DateTime::from_timestamp_millis(at).map_or_else(
         || NOT_SHOWN.to_owned(),
-        |at| {
-            at.with_timezone(&chrono::Local)
-                .format("%Y-%m-%d %H:%M:%S")
-                .to_string()
-        },
+        |at| at.with_timezone(&chrono::Local).format(MOMENT).to_string(),
     )
 }
 
