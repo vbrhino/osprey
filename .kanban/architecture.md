@@ -455,7 +455,7 @@ impl Store {
 
 // ui/grid.rs
 pub fn column_widths(rs: &ResultSet, sample_rows: usize, char_width: f32, min: f32, max: f32,
-                     formats: CellFormat) -> Vec<f32>;
+                     formats: CellFormat, documents: bool) -> Vec<f32>;
 
 // ui/editor.rs
 /// The SQL to run: the selected text if the selection is non-empty, else the whole buffer.
@@ -914,11 +914,13 @@ impl TableQuery {
 
 // ui/grid.rs (show_grid changes)
 pub struct GridView<'a> { pub order: Option<&'a [u32]>, pub sorted: Option<(usize, bool)>, pub filterable: bool,
-                         pub formats: CellFormat }
+                         pub extent: Option<Selection>, pub open: Option<usize>, pub links: &'a [GridLink],
+                         pub changed: &'a [(usize, usize)], pub formats: CellFormat, pub weak: Option<usize>,
+                         pub documents: bool }
 pub enum GridAction { Sort(usize), FilterColumn(usize), FilterValue { col: usize, row: usize, exclude: bool } } // row = source row
 /// `Selection.row` is a display row; the caller maps it through `order`.
-pub fn show_grid(ui: &mut egui::Ui, rs: &ResultSet, widths: &[f32], selected: Option<Selection>,
-                 view: &GridView<'_>) -> (Option<Selection>, Option<GridAction>);
+pub fn show_grid(ui: &mut egui::Ui, rs: &ResultSet, widths: &mut [f32], selected: Option<Selection>,
+                 view: &GridView<'_>, forms: &mut Forms) -> (Option<Selection>, Option<GridAction>);
 // model/export.rs: export gains `order: Option<&[u32]>` after `rows`; `rows` counts display rows
 
 // ui/filter_bar.rs
