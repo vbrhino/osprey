@@ -49,3 +49,4 @@ As a user reading a stored value (a Redis field, an ES field, a Pulsar payload),
 - 2026-11-16 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-16 `3-review-plan` — accept.
 - 2026-11-17 01:51 kanban-flow: implement on local
+- 2026-11-17 03:53 kanban-flow: STOPPED for the overseer: rework round 3 ended without a report
