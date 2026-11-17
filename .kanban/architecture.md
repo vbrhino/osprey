@@ -1586,7 +1586,7 @@ typing makes a free console tab. SQL tabs keep the editor. Renders: claude.ai/ar
   pipeline per open/refresh), then a body per type: string = value; hash `field|value`; list `index|value`;
   set `member` (filter = `SSCAN MATCH`); zset `#|member|score` with score bar; stream = timeline (id time,
   union of fields) + `XINFO GROUPS`. Reads are paged, never unbounded: `HSCAN`/`SSCAN` `COUNT 1000`,
-  `ZRANGE`/`LRANGE`/`XREVRANGE` windows of 1 000, `STRLEN` then `GET` ≤ 1 MiB else `GETRANGE` of 1 MiB; `Load
+  `ZRANGE … REV`/`LRANGE`/`XREVRANGE` windows of 1 000 (zset highest score first), `STRLEN` then `GET` ≤ 1 MiB else `GETRANGE` of 1 MiB; `Load
   more` appends. A folder of hashes opens as one table on demand (≤ 200 keys, `HSCAN … COUNT 100` each).
 - **Value view** (`ui::value_view`): bytes/text → JSON tree, epoch (s or ms) with date, hex dump for
   non-UTF-8, else text; ≤ 1 MiB parsed; formatted once per selected cell. Shown in the value pane right of the
