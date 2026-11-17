@@ -6,7 +6,7 @@ use crate::conn::config::DbKey;
 use crate::db::catalog::CatalogObject;
 use crate::db::protocol::Command;
 use crate::kv::protocol::{KeyCursor, KvCommand};
-use crate::kv::reply::{page_command, view_command};
+use crate::kv::reply::{FOLDER_KEYS, page_command, view_command};
 use crate::pulsar::messages::Ask;
 use crate::pulsar::protocol::PulsarCommand;
 use crate::sql::script_as::{ScriptAs, ScriptSubject, script};
@@ -357,6 +357,44 @@ impl App {
                 from,
                 filter,
             },
+        );
+    }
+    /// `Open as table` in the menu of a folder: its hashes as one table, a row per key, read once
+    /// when the menu is used and never before. The keys come from what the tree already listed.
+    pub(super) fn open_folder_tab(&mut self, profile_id: i64, prefix: &str) {
+        let keys = self
+            .link_mut(profile_id)
+            .and_then(|link| link.tree.keys_mut())
+            .map(|keys| keys.folder_keys(prefix))
+            .unwrap_or_default();
+        if keys.is_empty() {
+            return;
+        }
+        let total = keys.len();
+        let read: Vec<String> = keys.into_iter().take(FOLDER_KEYS).collect();
+        self.tabs.open_folder(profile_id, prefix, read, total);
+        // written by the app, not typed: the tab keeps its folder
+        self.editor_text.clone_from(&self.tabs.active().editor.text);
+        self.read_folder(profile_id);
+    }
+    /// Reads the folder table on screen: one bounded `HSCAN` per key, pipelined by the Redis thread,
+    /// shipped as the one set the tab shows.
+    pub(super) fn read_folder(&mut self, profile_id: i64) {
+        if self.blocked(profile_id) || self.refused_while_running(profile_id) {
+            return;
+        }
+        let Some(folder) = self.tabs.active().folder_tab() else {
+            return;
+        };
+        let keys = folder.keys.clone();
+        let Some(query_id) = self.start_query_in_tab(profile_id, false) else {
+            return;
+        };
+        self.clear_results();
+        self.query_sql = Some(self.tabs.active().editor.text.clone());
+        self.send_kv(
+            profile_id,
+            KvCommand::FolderTable { query_id, keys },
         );
     }
     /// A click on a topic, or its `Stats` menu item: its page gets a tab of its own, bound to the

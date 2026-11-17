@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use crate::db::catalog::Item;
 use crate::db::protocol::Event;
 use crate::kv::protocol::KvCommand;
+use crate::ui::icons;
 
 /// Hint in the box that narrows the tree to one prefix.
 const NARROW: &str = "narrow the prefix";
@@ -17,6 +18,13 @@ const INCOMPLETE: &str = "more keys exist — narrow the prefix";
 
 /// Shown where a scan this frame asked for has not come back yet.
 const LOADING: &str = "loading…";
+
+/// What a folder whose loaded keys are all hashes offers in its context menu: those keys as one
+/// table, a row per key.
+const OPEN_AS_TABLE: &str = "Open as table";
+
+/// The `TYPE` a folder has to hold under every key for `Open as table` to be an offer.
+const HASH: &str = "hash";
 
 /// The width the type of a key keeps at the right of its row, so the name is cut at a width that
 /// always leaves room for it.
@@ -78,6 +86,9 @@ pub enum KeyTreeAction {
     Send(KvCommand),
     /// Open a tab for this key.
     Open(String),
+    /// Open a tab with the keys of this folder as one table: `prefix` is the folder as the tree
+    /// names it, and its loaded keys are all hashes.
+    OpenTable(String),
 }
 
 /// What one prefix of the tree knows.
@@ -179,6 +190,21 @@ impl KeyTree {
             .flatten()
             .find(|item| item.name == key)
             .map(|item| item.detail.as_str())
+    }
+
+    /// The keys the tree lists under `prefix`, sorted by name: empty while no scan listed that
+    /// folder. These are the keys `Open as table` reads.
+    pub fn folder_keys(&self, prefix: &str) -> Vec<String> {
+        let mut names: Vec<String> = match source(&self.scans, prefix) {
+            Some(Loaded::Ready { keys, .. }) => keys
+                .iter()
+                .filter(|item| item.name.starts_with(prefix))
+                .map(|item| item.name.clone())
+                .collect(),
+            _ => Vec::new(),
+        };
+        names.sort();
+        names
     }
 
     /// Forgets every scan, every pending request and the narrowed prefix: the tree starts over with
@@ -413,6 +439,16 @@ fn show_node(
             {
                 frame.wanted.push(prefix.clone());
             }
+            // Only a folder of hashes has fields the table can lay out as columns; a folder holding
+            // a string, a list or a key that went away between scan and click offers nothing.
+            if only_hashes(scans, prefix) {
+                response.header_response.context_menu(|ui| {
+                    if ui.button(format!("{} {OPEN_AS_TABLE}", icons::TABLE)).clicked() {
+                        frame.actions.push(KeyTreeAction::OpenTable(prefix.clone()));
+                        ui.close();
+                    }
+                });
+            }
         }
         KeyNode::Key { name, key, kind } => {
             // One row per key, never a second one: the rows a frame skips take the height of the
@@ -446,6 +482,18 @@ fn show_node(
             });
         }
     }
+}
+
+/// True when the tree has keys loaded under `prefix` and every one of them is a hash.
+fn only_hashes(scans: &HashMap<String, Loaded>, prefix: &str) -> bool {
+    let Some(Loaded::Ready { keys, .. }) = source(scans, prefix) else {
+        return false;
+    };
+    let mut under = keys
+        .iter()
+        .filter(|item| item.name.starts_with(prefix))
+        .peekable();
+    under.peek().is_some() && under.all(|item| item.detail == HASH)
 }
 
 /// The header of a folder: its name, and how many keys hang under it in weak text.
@@ -547,7 +595,18 @@ mod tests {
                 .iter()
                 .filter_map(|action| match action {
                     KeyTreeAction::Open(key) => Some(key.as_str()),
-                    KeyTreeAction::Send(_) => None,
+                    KeyTreeAction::Send(_) | KeyTreeAction::OpenTable(_) => None,
+                })
+                .collect()
+        }
+
+        /// The folders this frame asked the app to open as one table.
+        fn tables(&self) -> Vec<&str> {
+            self.actions
+                .iter()
+                .filter_map(|action| match action {
+                    KeyTreeAction::OpenTable(prefix) => Some(prefix.as_str()),
+                    _ => None,
                 })
                 .collect()
         }
@@ -612,6 +671,17 @@ mod tests {
             pos,
             pressed,
             button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        vec![pressed(true), pressed(false)]
+    }
+
+    /// A press and a release of the secondary button at `pos`: how a context menu opens.
+    fn right_click_at(pos: egui::Pos2) -> Vec<egui::Event> {
+        let pressed = |pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Secondary,
             modifiers: egui::Modifiers::NONE,
         };
         vec![pressed(true), pressed(false)]
@@ -940,6 +1010,53 @@ mod tests {
 
         let drawn = frame(&mut tree, &ctx, click_at(drawn.center("healthbeat")));
         assert_eq!(drawn.opened(), ["healthbeat"]);
+    }
+
+    // a folder of hashes is the one whose fields make columns: offered for a folder that holds a
+    // string as well, the table is a column of empty cells, and offered nowhere, it is unreachable.
+    #[test]
+    fn a_folder_of_hashes_offers_the_table_and_a_folder_with_a_string_in_it_does_not() {
+        let ctx = ctx_without_animation();
+        let mut tree = KeyTree::new();
+        let asked = frame(&mut tree, &ctx, Vec::new());
+        answer(
+            &mut tree,
+            &asked,
+            &[
+                key("shop:customer:1", "hash"),
+                key("shop:customer:2", "hash"),
+                key("shop:config:dark", "string"),
+            ],
+            true,
+        );
+
+        let listed = frame(&mut tree, &ctx, Vec::new());
+        assert!(listed.texts().contains(&"shop 3"), "{:?}", listed.texts());
+        let listed = frame(&mut tree, &ctx, click_at(listed.center("shop 3")));
+        assert!(listed.texts().contains(&"customer 2"), "{:?}", listed.texts());
+
+        frame(&mut tree, &ctx, right_click_at(listed.center("customer 2")));
+        let menu = frame(&mut tree, &ctx, Vec::new());
+        assert!(
+            menu.texts().contains(&table_entry().as_str()),
+            "{:?}",
+            menu.texts()
+        );
+        let chosen = frame(&mut tree, &ctx, click_at(menu.center(&table_entry())));
+        assert_eq!(chosen.tables(), ["shop:customer:"]);
+
+        frame(&mut tree, &ctx, right_click_at(listed.center("config 1")));
+        let menu = frame(&mut tree, &ctx, Vec::new());
+        assert!(
+            !menu.texts().iter().any(|text| text.ends_with(OPEN_AS_TABLE)),
+            "a folder holding a string has no fields to lay out as columns: {:?}",
+            menu.texts()
+        );
+    }
+
+    /// The `Open as table` entry as the folder's menu draws it.
+    fn table_entry() -> String {
+        format!("{} {OPEN_AS_TABLE}", icons::TABLE)
     }
 
     // Enter in the box has to scan what was typed and move the tree to it: without it a user with

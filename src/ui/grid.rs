@@ -98,6 +98,9 @@ pub struct GridView<'a> {
     pub filterable: bool,
     /// The far corner of a block selected from the selected cell; `None` while one cell is selected.
     pub extent: Option<Selection>,
+    /// The column whose cells lead somewhere else: clicking one selects the cell and asks the caller
+    /// to open the row it is in. `None` while no column does.
+    pub open: Option<usize>,
     /// Entries the cell menus add; one shows only on a row where none of its cells is NULL.
     pub links: &'a [GridLink],
     /// Cells to tint as changed since the last run, as (source row, column).
@@ -124,6 +127,8 @@ pub enum GridAction {
     },
     /// The menu entry `links[link]` was clicked on source row `row`.
     Follow { link: usize, row: usize },
+    /// A cell of [`GridView::open`] was clicked on source row `row`.
+    Open { row: usize },
     /// An entry of the `Copy as` menu of a cell in column `col`.
     CopyAs { kind: CopyAs, col: usize },
     /// Shift-click or Shift+arrow moved the far corner of the selected block to this cell; `None`
@@ -640,6 +645,12 @@ pub fn show_grid(
                                 }
                             }
                         });
+                        // a cell that leads somewhere else says so with the cursor that waits on it
+                        let response = if Some(col) == view.open {
+                            response.on_hover_cursor(egui::CursorIcon::PointingHand)
+                        } else {
+                            response
+                        };
                         if response.clicked() {
                             pick.rows.clear();
                             if shift_held && selection.is_some() {
@@ -649,6 +660,11 @@ pub fn show_grid(
                                 if extent.is_some() {
                                     asked = Some(GridAction::Extend(None));
                                 }
+                            }
+                            // a cell that leads somewhere else: the click that selects it also asks
+                            // for its row, unless that click ended a selected block
+                            if Some(col) == view.open && asked.is_none() {
+                                asked = Some(GridAction::Open { row: source });
                             }
                         }
                         response.context_menu(|ui| {
@@ -1951,6 +1967,53 @@ mod tests {
         )
         .asked;
         assert_eq!(asked, Some(GridAction::FilterColumn(1)));
+    }
+
+    // a column that leads to another tab: the click that selects its cell asks for the row behind it
+    // too, and a click in another column asks for nothing the selection did not already say.
+    #[test]
+    fn clicking_a_cell_of_the_open_column_asks_for_its_row() {
+        let rs = table(
+            &["key", "name"],
+            &[
+                Some("shop:customer:1"),
+                Some("Klant 1"),
+                Some("shop:customer:2"),
+                Some("Klant 2"),
+            ],
+        );
+        let mut widths = vec![120.0, 80.0];
+        let view = GridView {
+            open: Some(0),
+            ..GridView::default()
+        };
+
+        let ctx = egui::Context::default();
+        let drawn = frame_of(&ctx, &rs, &mut widths, None, &view, &[]);
+        let asked = frame_of(
+            &ctx,
+            &rs,
+            &mut widths,
+            None,
+            &view,
+            &click_in(drawn.center("shop:customer:2")),
+        );
+        assert_eq!(asked.asked, Some(GridAction::Open { row: 1 }));
+        assert_eq!(
+            asked.selected,
+            Some(Selection { row: 1, col: 0 }),
+            "the cell is selected as every other cell is"
+        );
+
+        let asked = frame_of(
+            &ctx,
+            &rs,
+            &mut widths,
+            None,
+            &view,
+            &click_in(drawn.center("Klant 2")),
+        );
+        assert_eq!(asked.asked, None, "a column that leads nowhere stays a cell");
     }
 
     // a grid whose caller cannot filter must not offer it: the chip its menu adds goes nowhere, so

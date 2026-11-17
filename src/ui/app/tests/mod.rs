@@ -1008,6 +1008,7 @@ mod es;
 mod export;
 mod filter;
 mod follow;
+mod folder_tabs;
 mod gate;
 mod health;
 mod index_tabs;

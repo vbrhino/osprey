@@ -109,6 +109,9 @@ pub enum TabSource {
     Table(TableQuery),
     /// One key of a key-value store, and how far its value has been read.
     Key(KeyTab),
+    /// One folder of a key-value store as one table: a row per key, the fields of its hashes as
+    /// columns.
+    Folder(FolderTab),
     /// A search on an index whose console text has not been typed over.
     Index(IndexQuery),
     /// One topic of a Pulsar broker and the page it opens as.
@@ -174,6 +177,19 @@ impl GroupReaders {
             _ => None,
         }
     }
+}
+
+/// One folder of a key-value store as its tab shows it: the folder the key tree named, the keys its
+/// rows come from, and how many keys the folder holds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FolderTab {
+    /// The folder as the key tree names it: its prefix, ending in ':'.
+    pub prefix: String,
+    /// The keys the table reads, in key order; the Redis thread reads at most [`FOLDER_KEYS`] of
+    /// them.
+    pub keys: Vec<String>,
+    /// Keys the folder holds, as the key tree listed them.
+    pub total: usize,
 }
 
 /// One topic of a Pulsar broker as its page shows it: the name the broker answers it by, whether it
@@ -263,6 +279,14 @@ impl Tab {
         }
     }
 
+    /// The folder this tab shows as one table; None for any other kind of tab.
+    pub fn folder_tab(&self) -> Option<&FolderTab> {
+        match &self.source {
+            TabSource::Folder(folder) => Some(folder),
+            _ => None,
+        }
+    }
+
     /// The index search this tab runs; None for any other kind of tab.
     pub fn index(&self) -> Option<&IndexQuery> {
         match &self.source {
@@ -325,7 +349,7 @@ impl Tab {
         {
             self.free_console();
         }
-        if matches!(self.source, TabSource::Key(_)) {
+        if matches!(self.source, TabSource::Key(_) | TabSource::Folder(_)) {
             self.free_console();
         }
         let topic_edited = self
@@ -357,6 +381,12 @@ pub struct TabOwner {
     pub kind: Kind,
     /// Name of the profile, which the band under the bar names.
     pub name: String,
+}
+
+/// What a folder tab's console says the read is: a comment, because no single Redis command reads a
+/// folder as one table.
+fn folder_line(name: &str, read: usize, total: usize) -> String {
+    format!("# {read} of {total} hashes of {name}")
 }
 
 /// The group the bar's rows choose tabs by: the folder of a tab's profile and the environment it
@@ -604,6 +634,37 @@ impl Tabs {
             next: None,
             header: None,
             readers: None,
+        });
+        tab.console_folded = true;
+        self.tabs.push(tab);
+        self.active = index;
+        index
+    }
+
+    /// Shows the tab of `profile_id` for the folder `prefix` as one table, adding one titled with
+    /// the folder when no tab of that connection shows it yet; returns the index of the tab shown. A
+    /// tab that already shows the folder keeps the rows it read.
+    pub fn open_folder(
+        &mut self,
+        profile_id: i64,
+        prefix: &str,
+        keys: Vec<String>,
+        total: usize,
+    ) -> usize {
+        if let Some(index) = self.tabs.iter().position(|tab| {
+            tab.profile_id == Some(profile_id)
+                && tab.folder_tab().is_some_and(|folder| folder.prefix == prefix)
+        }) {
+            self.select(index);
+            return index;
+        }
+        let index = self.tabs.len();
+        let name = prefix.strip_suffix(':').unwrap_or(prefix);
+        let mut tab = self.fresh_tab(name.to_owned(), folder_line(name, keys.len(), total), Some(profile_id));
+        tab.source = TabSource::Folder(FolderTab {
+            prefix: prefix.to_owned(),
+            keys,
+            total,
         });
         tab.console_folded = true;
         self.tabs.push(tab);
