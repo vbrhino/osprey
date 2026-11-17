@@ -867,10 +867,11 @@ mod tests {
         MAX_VALUE_BYTES, PAGE_ENTRIES, next_page, page_command, shape, string_read, view_command,
     };
     use super::{
-        header_commands, key_header, length_command, page_end_id, page_entries, scan_cursor,
+        consumers_command, groups_command, header_commands, key_header, length_command,
+        page_end_id, page_entries, scan_cursor, stream_consumers, stream_groups, timeline,
     };
-    use crate::kv::command::parse_line;
-    use crate::kv::protocol::{KeyCursor, Ttl};
+    use crate::kv::command::{escape_bytes, parse_line};
+    use crate::kv::protocol::{KeyCursor, StreamConsumer, StreamGroup, Ttl};
     use crate::model::result::ResultSet;
     use redis::Value;
 
@@ -1746,5 +1747,187 @@ mod tests {
                 [b"STRLEN".to_vec(), key.to_vec()]
             );
         }
+    }
+
+    /// One stream entry `[id, [field, value, …]]` as a range reply carries it.
+    fn entry(id: &str, fields: &[(&str, &str)]) -> Value {
+        let mut flat = Vec::new();
+        for (name, value) in fields {
+            flat.push(bulk(name));
+            flat.push(bulk(value));
+        }
+        Value::Array(vec![bulk(id), Value::Array(flat)])
+    }
+
+    /// The local time the milliseconds of an entry id render as: what the time column shows them.
+    fn shown(ms: i64) -> String {
+        chrono::DateTime::from_timestamp(
+            ms.div_euclid(1_000),
+            u32::try_from(ms.rem_euclid(1_000) * 1_000_000).unwrap(),
+        )
+        .expect("a stamp the calendar holds")
+        .with_timezone(&chrono::Local)
+        .format("%Y-%m-%d %H:%M:%S%.3f")
+        .to_string()
+    }
+
+    // A stream page is a timeline of its entries, not of their fields: read field by row, an entry
+    // of two fields takes two rows and the paging counts entries against rows. An entry missing one
+    // of the fields the page holds has to leave that cell empty — leaving it out shifts every field
+    // behind it one column to the left, so the order number reads as the type.
+    #[test]
+    fn a_stream_page_is_a_timeline_whose_entries_keep_their_fields_in_their_columns() {
+        let page = Value::Array(vec![
+            entry(
+                "1700000000300-1",
+                &[("type", "order.shipped"), ("order", "ORD-1003")],
+            ),
+            entry(
+                "1700000000200-1",
+                &[("order", "ORD-1002"), ("type", "order.paid")],
+            ),
+            entry("1700000000100-1", &[("type", "order.created")]),
+        ]);
+        let set = timeline(&page);
+        assert_eq!(
+            names(&set),
+            ["time", "id", "type", "order"],
+            "the fields of the page follow time and id, each named once"
+        );
+        assert_eq!(
+            rows(&set),
+            [
+                vec![
+                    Some(shown(1_700_000_000_300).as_str()),
+                    Some("1700000000300-1"),
+                    Some("order.shipped"),
+                    Some("ORD-1003"),
+                ],
+                vec![
+                    Some(shown(1_700_000_000_200).as_str()),
+                    Some("1700000000200-1"),
+                    Some("order.paid"),
+                    Some("ORD-1002"),
+                ],
+                vec![
+                    Some(shown(1_700_000_000_100).as_str()),
+                    Some("1700000000100-1"),
+                    Some("order.created"),
+                    None,
+                ],
+            ],
+            "one row per entry, its fields under their own columns"
+        );
+
+        // an id that carries no milliseconds has no time to show, and its entry is still there
+        let odd = timeline(&Value::Array(vec![entry("no-such-id", &[("f", "v")])]));
+        assert_eq!(rows(&odd), [vec![None, Some("no-such-id"), Some("v")]]);
+    }
+
+    // `XINFO` answers RESP2 as a flat array of `name value` pairs and RESP3 as a map, and a server
+    // older than 7 says nothing about lag: read at a fixed offset, or with lag as a number that is
+    // not there, a group reports another group's figures or a lag of nothing.
+    #[test]
+    fn the_groups_and_the_readers_of_a_stream_are_read_by_name() {
+        let groups = Value::Array(vec![
+            Value::Array(vec![
+                bulk("name"),
+                bulk("billing"),
+                bulk("consumers"),
+                Value::Int(2),
+                bulk("pending"),
+                Value::Int(1),
+                bulk("last-delivered-id"),
+                bulk("1700000000200-1"),
+                bulk("entries-read"),
+                Value::Int(2),
+                bulk("lag"),
+                Value::Int(1),
+            ]),
+            Value::Map(vec![
+                (bulk("name"), bulk("shipping")),
+                (bulk("consumers"), Value::Int(1)),
+                (bulk("pending"), Value::Int(0)),
+                (bulk("entries-read"), Value::Nil),
+                (bulk("lag"), Value::Nil),
+            ]),
+        ]);
+        assert_eq!(
+            stream_groups(&groups),
+            [
+                StreamGroup {
+                    name: "billing".to_owned(),
+                    pending: 1,
+                    consumers: 2,
+                    lag: Some(1),
+                },
+                StreamGroup {
+                    name: "shipping".to_owned(),
+                    pending: 0,
+                    consumers: 1,
+                    lag: None,
+                },
+            ],
+            "a group without lag says so, and takes no lag from the group before it"
+        );
+
+        assert_eq!(
+            stream_consumers(&Value::Array(vec![Value::Array(vec![
+                bulk("name"),
+                bulk("worker-1"),
+                bulk("pending"),
+                Value::Int(1),
+                bulk("idle"),
+                Value::Int(92_400),
+            ])])),
+            [StreamConsumer {
+                name: "worker-1".to_owned(),
+                pending: 1,
+                idle_ms: 92_400,
+            }]
+        );
+
+        // the groups reply is the last of the header pipeline: read the four figure slots flat, the
+        // encoding pill shows what the groups reply holds
+        let header = key_header(
+            "k",
+            "stream",
+            &[
+                Value::Int(3),
+                Value::Int(-1),
+                Value::Int(120),
+                bulk("stream"),
+                groups.clone(),
+            ],
+        );
+        assert_eq!(header.length, Some(3), "XLEN counts the entries");
+        assert_eq!(header.encoding.as_deref(), Some("stream"));
+        assert_eq!(header.groups.len(), 2, "the groups came with the header");
+        assert_eq!(header.groups[0].pending, 1);
+    }
+
+    // Only a stream has groups to ask for, and a group name is an argument like any other: a group
+    // named with a space, sent unquoted, asks for a group that does not exist.
+    #[test]
+    fn the_reads_of_a_stream_group_name_the_key_and_the_group_as_redis_takes_them() {
+        assert_eq!(
+            groups_command("shop:events", "stream").as_deref(),
+            Some("XINFO GROUPS shop:events")
+        );
+        assert_eq!(groups_command("shop:cart:7", "list"), None);
+        assert_eq!(
+            consumers_command("shop:events", "billing team"),
+            "XINFO CONSUMERS shop:events \"billing team\""
+        );
+        assert_eq!(
+            parse_line(&consumers_command(&escape_bytes(b"a b"), "billing team")).unwrap(),
+            [
+                b"XINFO".to_vec(),
+                b"CONSUMERS".to_vec(),
+                b"a b".to_vec(),
+                b"billing team".to_vec(),
+            ],
+            "a key and a group that need quoting come back as one argument each"
+        );
     }
 }

@@ -2,7 +2,7 @@
 //! a sorted set, and the members of a set narrowed where they are.
 
 use super::*;
-use crate::kv::protocol::KeyCursor;
+use crate::kv::protocol::{KeyCursor, KeyHeader, StreamConsumer, StreamGroup, Ttl};
 use crate::ui::app::view::{HIDE_VALUE, LOAD_MORE};
 use crate::ui::key_view;
 use crate::ui::key_view::NARROW;
@@ -108,6 +108,19 @@ fn ship(
             columns: set.columns().to_vec(),
         })
         .expect("the set opens");
+    ship_more(events, query_id, set, entries, total, next);
+}
+
+/// Ships a page that continues the set on screen: only the read that starts a key opens a set, so a
+/// later page brings its rows and its paging and no columns of its own.
+fn ship_more(
+    events: &Sender<Event>,
+    query_id: u64,
+    set: ResultSet,
+    entries: u64,
+    total: Option<u64>,
+    next: Option<KeyCursor>,
+) {
     let rows = set.row_count() as u64;
     events
         .send(Event::Rows {
@@ -594,6 +607,228 @@ fn a_pinned_set_offers_no_member_box() {
     );
 }
 
+/// The `KeyConsumers` the app sent to its Redis thread: the key and the group it asked about.
+fn sent_consumers(sent: &Receiver<KvCommand>) -> (u64, String, String) {
+    sent.try_iter()
+        .find_map(|command| match command {
+            KvCommand::KeyConsumers {
+                request_id,
+                key,
+                group,
+            } => Some((request_id, key, group)),
+            _ => None,
+        })
+        .expect("the app asked for no group's readers")
+}
+
+/// What the Redis thread says about a stream key: its header, with the groups that read it.
+fn stream_header(events: &Sender<Event>, query_id: u64, groups: &[StreamGroup]) {
+    events
+        .send(Event::KeyHeader {
+            query_id,
+            header: KeyHeader {
+                key: "shop:events".to_owned(),
+                kind: "stream".to_owned(),
+                length: Some(3),
+                ttl: Ttl::Never,
+                memory: Some(180),
+                encoding: Some("stream".to_owned()),
+                groups: groups.to_vec(),
+                read_at: Instant::now(),
+            },
+        })
+        .expect("the header arrives");
+}
+
+// A stream is its entries and the groups that read them: the entries alone say what happened, not
+// whether the readers keep up, and a group holding entries nobody acknowledged is a backlog the
+// user cannot look into without a way to ask who reads it.
+#[test]
+fn a_stream_key_draws_its_timeline_and_asks_for_the_readers_of_a_group() {
+    let (mut app, workers) = app_on_kv_workers();
+    let (sent, events, _cancel) = open_redis(&mut app, &workers, redis_profile(7, true, "0"));
+    let query_id = open_key(&mut app, 7, &sent, &events, "shop:events", "stream");
+    stream_header(
+        &events,
+        query_id,
+        &[StreamGroup {
+            name: "billing".to_owned(),
+            pending: 1,
+            consumers: 2,
+            lag: Some(1),
+        }],
+    );
+    ship(
+        &events,
+        query_id,
+        table(
+            &[("time", ""), ("id", ""), ("type", ""), ("order", "")],
+            &[
+                "2023-11-14 22:13:20.300",
+                "1700000000300-1",
+                "order.shipped",
+                "ORD-1003",
+                "2023-11-14 22:13:20.100",
+                "1700000000100-1",
+                "order.created",
+                "",
+            ],
+        ),
+        2,
+        Some(2),
+        None::<KeyCursor>,
+    );
+    app.drain_events();
+
+    let drawn = texts(|ui| app.show_results(ui));
+    for wanted in [
+        "time",
+        "id",
+        "type",
+        "order",
+        "1700000000300-1",
+        "order.shipped",
+        "billing · 1 pending · 2 consumers · 1 lag",
+    ] {
+        assert!(
+            drawn.iter().any(|text| text == wanted),
+            "{wanted}: {drawn:?}"
+        );
+    }
+    let newest = drawn
+        .iter()
+        .position(|text| text == "order.shipped")
+        .expect("the newest entry");
+    let oldest = drawn
+        .iter()
+        .position(|text| text == "order.created")
+        .expect("the oldest entry");
+    assert!(newest < oldest, "a timeline reads newest first: {drawn:?}");
+
+    let ctx = egui::Context::default();
+    frame_of(|ui| app.show_results(ui), &ctx, Vec::new());
+    let pill = text_center(
+        &ctx,
+        |ui| app.show_results(ui),
+        "billing · 1 pending · 2 consumers · 1 lag",
+    );
+    frame_of(|ui| app.show_results(ui), &ctx, press_and_release(pill));
+    let (request_id, key, group) = sent_consumers(&sent);
+    assert_eq!(
+        (key.as_str(), group.as_str()),
+        ("shop:events", "billing"),
+        "the pill asks who reads the group it names"
+    );
+
+    events
+        .send(Event::KeyConsumers {
+            request_id,
+            group: "billing".to_owned(),
+            consumers: vec![StreamConsumer {
+                name: "worker-1".to_owned(),
+                pending: 1,
+                idle_ms: 92_400,
+            }],
+        })
+        .expect("the readers arrive");
+    app.drain_events();
+    let drawn = texts(|ui| app.show_results(ui));
+    for wanted in ["worker-1", "1m 32s"] {
+        assert!(
+            drawn.iter().any(|text| text == wanted),
+            "{wanted}: {drawn:?}"
+        );
+    }
+}
+
+// A later page of a stream can hold a field the page that opened the set never had: appended under
+// the columns already on screen, every cell of that page sits in the wrong column, and a row shows
+// another field's value as its own.
+#[test]
+fn a_later_stream_page_holding_a_new_field_keeps_its_fields_in_their_columns() {
+    let (mut app, workers) = app_on_kv_workers();
+    let (sent, events, _cancel) = open_redis(&mut app, &workers, redis_profile(7, true, "0"));
+    let query_id = open_key(&mut app, 7, &sent, &events, "shop:events", "stream");
+    ship(
+        &events,
+        query_id,
+        table(
+            &[("time", ""), ("id", ""), ("type", "")],
+            &[
+                "2023-11-14 22:13:20.300",
+                "1700000000300-1",
+                "order.shipped",
+                "2023-11-14 22:13:20.200",
+                "1700000000200-1",
+                "order.paid",
+            ],
+        ),
+        2,
+        Some(4),
+        Some(KeyCursor::Stream("1700000000200-1".to_owned())),
+    );
+    app.drain_events();
+
+    click(&mut app, LOAD_MORE);
+    ship_more(
+        &events,
+        link(&app).session.query_id,
+        table(
+            &[("time", ""), ("id", ""), ("order", ""), ("type", "")],
+            &[
+                "2023-11-14 22:13:20.100",
+                "1700000000100-1",
+                "ORD-1001",
+                "order.created",
+            ],
+        ),
+        1,
+        Some(4),
+        None::<KeyCursor>,
+    );
+    app.drain_events();
+
+    let set = app.tabs.active().sets[0].clone();
+    let shown: Vec<Vec<Option<String>>> = (0..set.row_count())
+        .map(|row| {
+            (0..set.columns().len())
+                .map(|col| set.cell(row, col).map(str::to_owned))
+                .collect()
+        })
+        .collect();
+    assert_eq!(
+        set.columns()
+            .iter()
+            .map(|column| column.name.as_str())
+            .collect::<Vec<_>>(),
+        ["time", "id", "type", "order"],
+        "the set grows to the fields of both pages"
+    );
+    assert_eq!(
+        shown,
+        [
+            vec![
+                Some("2023-11-14 22:13:20.300".to_owned()),
+                Some("1700000000300-1".to_owned()),
+                Some("order.shipped".to_owned()),
+                None,
+            ],
+            vec![
+                Some("2023-11-14 22:13:20.200".to_owned()),
+                Some("1700000000200-1".to_owned()),
+                Some("order.paid".to_owned()),
+                None,
+            ],
+            vec![
+                Some("2023-11-14 22:13:20.100".to_owned()),
+                Some("1700000000100-1".to_owned()),
+                Some("order.created".to_owned()),
+                Some("ORD-1001".to_owned()),
+            ],
+        ],
+        "every page keeps its fields in the column they were named in"
+    );
+}
 // A list reads head to tail, and its places are not its elements: an index counted from 1 hides
 // that the first element has place 0, and an index as loud as the element makes a row read as two
 // values.
