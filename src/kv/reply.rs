@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use redis::Value;
 
-use crate::kv::command::quote_escaped;
+use crate::kv::command::{escape_bytes, quote_escaped};
 use crate::kv::protocol::{KeyCursor, KeyHeader, Ttl};
 use crate::model::result::{ColumnMeta, ResultSet};
 
@@ -15,6 +15,8 @@ const FIELD_VALUE: [(&str, &str); 2] = [("field", ""), ("value", "")];
 const MEMBER_SCORE: [(&str, &str); 2] = [("member", ""), ("score", "float")];
 /// Columns of the members of a set.
 const MEMBER: [(&str, &str); 1] = [("member", "")];
+/// Columns of an `LRANGE` window: the place an element has in the list, then the element.
+const INDEX_VALUE: [(&str, &str); 2] = [("index", "int"), ("value", "")];
 
 /// Entries one page of a collection holds: the `COUNT` of a scan, the width of an index window.
 pub const PAGE_ENTRIES: usize = 1_000;
@@ -26,7 +28,7 @@ pub const MAX_VALUE_LABEL: &str = "1 MiB";
 /// The reply of `args` as a table: `SLOWLOG GET` one row per entry (`id`, `time`, `duration_us`,
 /// `command`, `client`); `CLIENT LIST` one row per client with its `key=value` fields as columns;
 /// `INFO commandstats` `command`, `calls`, `usec`, `usec_per_call`; scalars one cell `value`;
-/// HGETALL/CONFIG GET pairs `field`,`value`; a `WITHSCORES` reply `member`,`score`; XRANGE `id`,`field`,`value`; other arrays `#`,`value`;
+/// HGETALL/CONFIG GET pairs `field`,`value`; a `WITHSCORES` reply `member`,`score`; XRANGE `id`,`field`,`value`; an `LRANGE` window `index`,`value`; other arrays `#`,`value`;
 /// nested collections as one line of text; nil as a NULL cell. A server error is not shaped here.
 pub fn shape(args: &[String], reply: &Value) -> ResultSet {
     match reply {
@@ -55,12 +57,29 @@ pub fn shape(args: &[String], reply: &Value) -> ResultSet {
 /// carries its cursor, an index read its window, a stream its last id. A string reads its length
 /// first, its value follows in [`string_read`].
 pub fn view_command(key: &str, kind: &str, from: &KeyCursor) -> String {
+    page_command(key, kind, from, "")
+}
+
+/// The command that reads page `from` of `key`, asking the server to keep only the entries matching
+/// `filter` — a glob as Redis reads a `MATCH`, empty for every entry. Only a scan can ask: a window
+/// of a list or a zset and a stream range read what they read.
+pub fn page_command(key: &str, kind: &str, from: &KeyCursor, filter: &str) -> String {
     let key = quote_escaped(key);
     let last = PAGE_ENTRIES as u64 - 1;
+    let matched = match filter {
+        "" => String::new(),
+        filter => format!(" MATCH {}", quote_escaped(&escape_bytes(filter.as_bytes()))),
+    };
     match kind.to_ascii_lowercase().as_str() {
         "string" => format!("STRLEN {key}"),
-        "hash" => format!("HSCAN {key} {} COUNT {PAGE_ENTRIES}", scan_from(from)),
-        "set" => format!("SSCAN {key} {} COUNT {PAGE_ENTRIES}", scan_from(from)),
+        "hash" => format!(
+            "HSCAN {key} {}{matched} COUNT {PAGE_ENTRIES}",
+            scan_from(from)
+        ),
+        "set" => format!(
+            "SSCAN {key} {}{matched} COUNT {PAGE_ENTRIES}",
+            scan_from(from)
+        ),
         "list" => format!(
             "LRANGE {key} {} {}",
             index_from(from),
@@ -373,19 +392,26 @@ fn map_set(args: &[String], pairs: &[(Value, Value)]) -> ResultSet {
     set
 }
 
-/// A plain list: a 1-based `#` and the value. An `LRANGE` window numbers from its own start, so the
-/// second page of a list continues it instead of counting from 1 again.
+/// A plain list: a 1-based `#` and the value. An `LRANGE` window is the list itself: its first
+/// column names the place an element has in the list, counted from 0 as Redis counts it, and a
+/// second page continues the first instead of counting from 0 again.
 fn list_set(args: &[String], items: &[Value]) -> ResultSet {
-    let start = if arg_is(args, 0, "LRANGE") {
+    let range = arg_is(args, 0, "LRANGE");
+    let start = if range {
         args.get(2)
             .and_then(|arg| arg.parse::<u64>().ok())
             .unwrap_or(0)
     } else {
         0
     };
-    let mut set = ResultSet::new(columns(&[("#", "int"), ("value", "")]));
+    let spec = if range {
+        INDEX_VALUE
+    } else {
+        [("#", "int"), ("value", "")]
+    };
+    let mut set = ResultSet::new(columns(&spec));
     for (index, item) in items.iter().enumerate() {
-        let number = start + index as u64 + 1;
+        let number = start + index as u64 + u64::from(!range);
         let _ = set.push_cell(|out| {
             let _ = write!(out, "{number}");
             true
@@ -678,7 +704,9 @@ fn has_arg(args: &[String], word: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_VALUE_BYTES, PAGE_ENTRIES, next_page, shape, string_read, view_command};
+    use super::{
+        MAX_VALUE_BYTES, PAGE_ENTRIES, next_page, page_command, shape, string_read, view_command,
+    };
     use super::{
         header_commands, key_header, length_command, page_end_id, page_entries, scan_cursor,
     };
@@ -835,7 +863,7 @@ mod tests {
     fn a_key_named_withscores_keeps_a_list_a_list() {
         let reply = Value::Array(vec![bulk("a"), bulk("b")]);
         let set = shape(&args("LRANGE WITHSCORES 0 10"), &reply);
-        assert_eq!(names(&set), ["#", "value"]);
+        assert_eq!(names(&set), ["index", "value"]);
     }
 
     // XRANGE nests `[id, [field, value, …]]`: every field gets its own row, carrying the id.
@@ -878,7 +906,7 @@ mod tests {
     #[test]
     fn other_arrays_and_sets_are_numbered_from_one() {
         let set = shape(
-            &args("LRANGE l 0 10"),
+            &args("SINTER a b"),
             &Value::Array(vec![bulk("x"), Value::Int(2)]),
         );
         assert_eq!(names(&set), ["#", "value"]);
@@ -897,7 +925,7 @@ mod tests {
             Value::Array(vec![bulk("a"), Value::Int(2)]),
             Value::Array(vec![bulk("a"), Value::Nil]),
         ]);
-        let set = shape(&args("LRANGE l 0 10"), &reply);
+        let set = shape(&args("SINTER a b"), &reply);
         assert_eq!(
             rows(&set),
             [
@@ -1098,6 +1126,34 @@ mod tests {
         );
     }
 
+    // A filter narrows the key where the entries are: filtering the members of the page on screen
+    // locally misses the ones the scan only reaches two pages later, and a pattern with a space in
+    // it has to stay one argument, as does a key with a space in its name.
+    #[test]
+    fn a_filtered_page_asks_the_server_to_match_it() {
+        assert_eq!(
+            page_command("k", "set", &KeyCursor::Start, "sess-a*"),
+            "SSCAN k 0 MATCH \"sess-a*\" COUNT 1000"
+        );
+        assert_eq!(
+            page_command("k", "hash", &KeyCursor::Scan(17), "city:*"),
+            "HSCAN k 17 MATCH \"city:*\" COUNT 1000"
+        );
+        assert_eq!(
+            page_command("a b", "set", &KeyCursor::Start, "two words"),
+            "SSCAN \"a b\" 0 MATCH \"two words\" COUNT 1000"
+        );
+        // a window has nothing to match against, so a filter never turns it into another command
+        assert_eq!(
+            page_command("k", "list", &KeyCursor::Start, "x*"),
+            "LRANGE k 0 999"
+        );
+        assert_eq!(
+            page_command("k", "set", &KeyCursor::Start, ""),
+            "SSCAN k 0 COUNT 1000"
+        );
+    }
+
     // A gigabyte string read whole blocks the server and the UI with it: the value is read up to
     // 1 MiB, and only a value that fits is asked for whole.
     #[test]
@@ -1224,21 +1280,28 @@ mod tests {
         assert_eq!(scan_cursor(&Value::Array(vec![bulk("a")])), None);
     }
 
-    // The `#` of an LRANGE window is the element's place in the list: numbering every page from 1
-    // shows the same row numbers twice once `Load more` appended.
+    // The `index` of an LRANGE window is the element's place in the list, counted as Redis counts
+    // it: numbering every page from 1 shows the same row twice over once `Load more` appended, and
+    // numbering from 1 hides that the first element has place 0.
     #[test]
     fn a_list_page_numbers_from_its_own_start() {
         let reply = Value::Array(vec![bulk("x"), bulk("y")]);
+        let shaped = shape(&args("LRANGE k 0 999"), &reply);
+        assert_eq!(names(&shaped), ["index", "value"]);
+        assert_eq!(
+            rows(&shaped),
+            [vec![Some("0"), Some("x")], vec![Some("1"), Some("y")]]
+        );
         let shaped = shape(&args("LRANGE k 2000 2999"), &reply);
         assert_eq!(
             rows(&shaped),
-            [vec![Some("2001"), Some("x")], vec![Some("2002"), Some("y")]]
+            [vec![Some("2000"), Some("x")], vec![Some("2001"), Some("y")]]
         );
         // A window counted from the end has no first index to continue from.
         let shaped = shape(&args("LRANGE k -2 -1"), &reply);
         assert_eq!(
             rows(&shaped),
-            [vec![Some("1"), Some("x")], vec![Some("2"), Some("y")]]
+            [vec![Some("0"), Some("x")], vec![Some("1"), Some("y")]]
         );
     }
 

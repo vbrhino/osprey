@@ -20,8 +20,8 @@ use crate::kv::memory::{self, KeyUsage};
 use crate::kv::protocol::{KeyCursor, KeyHeader, KvCommand, KvConfig};
 use crate::kv::readonly::check_read_only;
 use crate::kv::reply::{
-    count_of, header_commands, key_header, length_command, next_page, page_entries, shape,
-    string_read, view_command,
+    count_of, header_commands, key_header, length_command, next_page, page_command, page_entries,
+    shape, string_read,
 };
 use crate::model::result::ResultSet;
 
@@ -317,6 +317,7 @@ fn handle(cmd: KvCommand, slot: &mut Slot, uplink: Uplink<'_>) -> bool {
             key,
             kind,
             from,
+            filter,
         } => {
             // A cancel flag left over from the query before it may not stop this one before its
             // first command goes out.
@@ -328,7 +329,7 @@ fn handle(cmd: KvCommand, slot: &mut Slot, uplink: Uplink<'_>) -> bool {
                         message: NOT_CONNECTED.to_owned(),
                     });
                 }
-                Some(open) => read_key(open, query_id, &key, &kind, from, uplink),
+                Some(open) => read_key(open, query_id, &key, &kind, from, &filter, uplink),
             };
             match ended {
                 Ended::Reported => true,
@@ -626,13 +627,14 @@ fn read_key(
     key: &str,
     kind: &str,
     from: KeyCursor,
+    filter: &str,
     uplink: Uplink<'_>,
 ) -> Ended {
     let started = Instant::now();
     // A page the user asked for by cursor continues the set that is already on screen; only the
     // read that starts one opens it, so a page that fails midway leaves what came before it.
     let opens = matches!(from, KeyCursor::Start);
-    let page = match read_page(open, key, kind, from) {
+    let page = match read_page(open, key, kind, from, filter) {
         Ok(page) => page,
         Err(failure) => {
             let reported = uplink.send(Event::QueryFailed {
@@ -693,6 +695,7 @@ fn read_page(
     key: &str,
     kind: &str,
     from: KeyCursor,
+    filter: &str,
 ) -> Result<Page, Failure> {
     let kind = kind.to_ascii_lowercase();
     // The header is read by the read that opens the key, in one pipeline. A later page re-asks
@@ -726,7 +729,7 @@ fn read_page(
             header,
         });
     }
-    let (words, reply) = run_line(open, &view_command(key, &kind, &from))?;
+    let (words, reply) = run_line(open, &page_command(key, &kind, &from, filter))?;
     let entries = page_entries(&kind, &reply);
     let next = next_page(&kind, &from, &reply, size, entries);
     Ok(Page {
@@ -1083,6 +1086,7 @@ mod tests {
                 key: "cache:user:1".to_owned(),
                 kind: "hash".to_owned(),
                 from: KeyCursor::Scan(42),
+                filter: String::new(),
             })
             .unwrap();
 

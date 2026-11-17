@@ -164,6 +164,9 @@ pub enum KvCommand {
         kind: String,
         /// Where this page starts.
         from: KeyCursor,
+        /// Entries the scan of this key must match, as Redis reads a `MATCH`; empty reads every
+        /// entry, and a type read in a window has nothing to match against.
+        filter: String,
     },
     /// Run `script` as one query, one command per non-empty line, reported under `query_id`.
     Execute {

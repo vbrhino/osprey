@@ -1278,6 +1278,18 @@ fn tables(events: Vec<Event>) -> Vec<(usize, osprey::model::result::ResultSet)> 
 /// Reads page `from` of `key` as one query and returns its events, which end in `QueryDone` or
 /// `QueryFailed`.
 fn read_key(worker: &KvHandle, key: &str, kind: &str, from: KeyCursor) -> Vec<Event> {
+    read_filtered(worker, key, kind, from, "")
+}
+
+/// A page of `key` the server narrows to the entries matching `filter`, a glob as Redis reads a
+/// `MATCH`; empty asks for every entry.
+fn read_filtered(
+    worker: &KvHandle,
+    key: &str,
+    kind: &str,
+    from: KeyCursor,
+    filter: &str,
+) -> Vec<Event> {
     worker
         .commands
         .send(KvCommand::ReadKey {
@@ -1285,6 +1297,7 @@ fn read_key(worker: &KvHandle, key: &str, kind: &str, from: KeyCursor) -> Vec<Ev
             key: key.to_owned(),
             kind: kind.to_owned(),
             from,
+            filter: filter.to_owned(),
         })
         .unwrap();
 
