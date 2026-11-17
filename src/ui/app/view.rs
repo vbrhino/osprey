@@ -1401,7 +1401,7 @@ impl App {
         let text = if cancelling {
             Some(CANCELLING.to_owned())
         } else {
-            key_status(&self.tabs.active()).or_else(|| status_text(&status))
+            key_status(self.tabs.active()).or_else(|| status_text(&status))
         };
         match text {
             Some(text) if failed => {

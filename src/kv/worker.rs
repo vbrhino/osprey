@@ -17,7 +17,7 @@ use crate::engine::{Handle, Uplink};
 use crate::kv::command::{escape_bytes, is_comment, parse_line, unescape, words};
 use crate::kv::health;
 use crate::kv::memory::{self, KeyUsage};
-use crate::kv::protocol::{KvCommand, KvConfig, KeyCursor};
+use crate::kv::protocol::{KeyCursor, KvCommand, KvConfig};
 use crate::kv::readonly::check_read_only;
 use crate::kv::reply::{
     PAGE_ENTRIES, count_of, length_command, page_end_id, page_entries, scan_cursor, shape,
@@ -1053,6 +1053,27 @@ mod tests {
         assert!(
             matches!(event, Event::ScanFailed { request_id: 4, prefix, message }
                 if prefix == "osprey:" && message == NOT_CONNECTED)
+        );
+    }
+
+    // A key tab opens with a read of its own; without a connection it still answers under the query
+    // it was asked under, or the tab waits on "running" for ever.
+    #[test]
+    fn read_key_without_a_connection_answers_its_own_query() {
+        let worker = spawn(|| {});
+        worker
+            .commands
+            .send(KvCommand::ReadKey {
+                query_id: 9,
+                key: "cache:user:1".to_owned(),
+                kind: "hash".to_owned(),
+                from: KeyCursor::Scan(42),
+            })
+            .unwrap();
+
+        let event = worker.events.recv_timeout(ANSWER_WITHIN).unwrap();
+        assert!(
+            matches!(event, Event::QueryFailed { query_id: 9, message } if message == NOT_CONNECTED)
         );
     }
 

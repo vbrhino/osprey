@@ -58,13 +58,20 @@ pub fn view_command(key: &str, kind: &str, from: &KeyCursor) -> String {
         "string" => format!("STRLEN {key}"),
         "hash" => format!("HSCAN {key} {} COUNT {PAGE_ENTRIES}", scan_from(from)),
         "set" => format!("SSCAN {key} {} COUNT {PAGE_ENTRIES}", scan_from(from)),
-        "list" => format!("LRANGE {key} {} {}", index_from(from), index_from(from) + last),
+        "list" => format!(
+            "LRANGE {key} {} {}",
+            index_from(from),
+            index_from(from) + last
+        ),
         "zset" => format!(
             "ZRANGE {key} {} {} WITHSCORES",
             index_from(from),
             index_from(from) + last
         ),
-        "stream" => format!("XREVRANGE {key} {} - COUNT {PAGE_ENTRIES}", stream_from(from)),
+        "stream" => format!(
+            "XREVRANGE {key} {} - COUNT {PAGE_ENTRIES}",
+            stream_from(from)
+        ),
         _ => format!("TYPE {key}"),
     }
 }
@@ -275,7 +282,9 @@ fn map_set(args: &[String], pairs: &[(Value, Value)]) -> ResultSet {
 /// second page of a list continues it instead of counting from 1 again.
 fn list_set(args: &[String], items: &[Value]) -> ResultSet {
     let start = if arg_is(args, 0, "LRANGE") {
-        args.get(2).and_then(|arg| arg.parse::<u64>().ok()).unwrap_or(0)
+        args.get(2)
+            .and_then(|arg| arg.parse::<u64>().ok())
+            .unwrap_or(0)
     } else {
         0
     };
@@ -574,9 +583,7 @@ fn has_arg(args: &[String], word: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        MAX_VALUE_BYTES, shape, string_read, view_command,
-    };
+    use super::{MAX_VALUE_BYTES, shape, string_read, view_command};
     use super::{length_command, page_end_id, page_entries, scan_cursor};
     use crate::kv::command::parse_line;
     use crate::kv::protocol::KeyCursor;
@@ -1076,9 +1083,17 @@ mod tests {
                 bulk("1-0"),
                 Value::Array(vec![bulk("f1"), bulk("v1"), bulk("f2"), bulk("v2")]),
             ]),
-            Value::Array(vec![bulk("2-0"), Value::Array(vec![bulk("f1"), bulk("v1")])]),
+            Value::Array(vec![
+                bulk("2-0"),
+                Value::Array(vec![bulk("f1"), bulk("v1")]),
+            ]),
         ]);
-        let zset = Value::Array(vec![bulk("one"), Value::Double(1.0), bulk("two"), Value::Double(2.0)]);
+        let zset = Value::Array(vec![
+            bulk("one"),
+            Value::Double(1.0),
+            bulk("two"),
+            Value::Double(2.0),
+        ]);
         assert_eq!(page_entries("hash", &hash), 2);
         assert_eq!(page_entries("stream", &stream), 2);
         assert_eq!(page_entries("zset", &zset), 2);
@@ -1105,7 +1120,10 @@ mod tests {
                 assert!(gate.is_ok(), "{line}: {gate:?}");
             }
             let line = length_command("k", kind).unwrap();
-            assert!(check_read_only(&words(&parse_line(&line).unwrap())).is_ok(), "{line}");
+            assert!(
+                check_read_only(&words(&parse_line(&line).unwrap())).is_ok(),
+                "{line}"
+            );
         }
         for size in [0, MAX_VALUE_BYTES, MAX_VALUE_BYTES + 1] {
             let line = string_read("k", size);

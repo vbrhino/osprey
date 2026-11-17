@@ -110,7 +110,9 @@ fn command_kind(command: &KvCommand) -> &'static str {
 fn sent_kv_read(sent: &Receiver<KvCommand>) -> (String, String, KeyCursor) {
     sent.try_iter()
         .find_map(|command| match command {
-            KvCommand::ReadKey { key, kind, from, .. } => Some((key, kind, from)),
+            KvCommand::ReadKey {
+                key, kind, from, ..
+            } => Some((key, kind, from)),
             _ => None,
         })
         .expect("the app sent no key read")
@@ -439,7 +441,14 @@ fn a_key_tab_offers_the_next_page_until_the_cursor_runs_out() {
         ("big", "hash", KeyCursor::Start),
         "the tab opens on the first page"
     );
-    ship_page(&events, query_id, 3, 1_000, 2_500, Some(KeyCursor::Scan(42)));
+    ship_page(
+        &events,
+        query_id,
+        3,
+        1_000,
+        2_500,
+        Some(KeyCursor::Scan(42)),
+    );
     app.drain_events();
 
     assert!(
@@ -459,14 +468,7 @@ fn a_key_tab_offers_the_next_page_until_the_cursor_runs_out() {
         ("big", "hash", KeyCursor::Scan(42)),
         "the next page continues from the cursor the first left"
     );
-    ship_page(
-        &events,
-        link(&app).session.query_id,
-        2,
-        1_500,
-        2_500,
-        None,
-    );
+    ship_page(&events, link(&app).session.query_id, 2, 1_500, 2_500, None);
     app.drain_events();
 
     assert!(status_says(&mut app, "2500 of 2500"), "the pages add up");

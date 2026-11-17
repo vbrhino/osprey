@@ -116,10 +116,7 @@ fn a_key_tab_draws_one_strip_and_no_editor() {
     let mut harness = window(on_key_tab_with_rows());
     harness.run_steps(2);
 
-    assert_eq!(
-        strip_line(&harness),
-        "HSCAN shop:customer:1 0 COUNT 1000"
-    );
+    assert_eq!(strip_line(&harness), "HSCAN shop:customer:1 0 COUNT 1000");
     assert!(
         harness.query_by_label(CONSOLE).is_some(),
         "the strip is one button named {CONSOLE}"

@@ -1728,10 +1728,16 @@ mod tests {
 
         assert!(tabs.continue_run(PROFILE, 2));
         assert_eq!(tabs.tabs[index].sets.len(), 1, "the page on screen stays");
-        assert_eq!(tabs.tabs[index].key_tab().unwrap().next, Some(KeyCursor::Scan(42)));
+        assert_eq!(
+            tabs.tabs[index].key_tab().unwrap().next,
+            Some(KeyCursor::Scan(42))
+        );
 
         assert!(tabs.start(PROFILE, 3));
-        assert!(tabs.tabs[index].sets.is_empty(), "a fresh run starts a new result");
+        assert!(
+            tabs.tabs[index].sets.is_empty(),
+            "a fresh run starts a new result"
+        );
         assert_eq!(tabs.tabs[index].key_tab().unwrap().next, None);
     }
 

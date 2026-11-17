@@ -5,7 +5,7 @@ use super::App;
 use crate::conn::config::DbKey;
 use crate::db::catalog::CatalogObject;
 use crate::db::protocol::Command;
-use crate::kv::protocol::{KvCommand, KeyCursor};
+use crate::kv::protocol::{KeyCursor, KvCommand};
 use crate::kv::reply::view_command;
 use crate::sql::script_as::{ScriptAs, ScriptSubject, script};
 use crate::sql::table_query::TableQuery;
