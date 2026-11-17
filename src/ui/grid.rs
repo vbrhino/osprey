@@ -235,12 +235,15 @@ fn document_summary(text: &str, column: &str) -> Option<String> {
 /// anything else.
 fn array_summary(items: &[serde_json::Value], column: &str) -> String {
     if items.iter().all(serde_json::Value::is_object) {
-        return format!(
-            "{} {}{}",
-            items.len(),
-            column.rsplit('.').next().unwrap_or(column),
-            if items.len() == 1 { "" } else { "s" }
-        );
+        let field = column.rsplit('.').next().unwrap_or(column);
+        let name = if items.len() == 1 {
+            field.strip_suffix('s').unwrap_or(field).to_owned()
+        } else if field.ends_with('s') {
+            field.to_owned()
+        } else {
+            format!("{field}s")
+        };
+        return format!("{} {name}", items.len());
     }
     let mut joined = String::new();
     for item in items {
@@ -1471,6 +1474,8 @@ mod tests {
         rules: Vec<f32>,
         /// The filled rectangles drawn, with their colour.
         fills: Vec<(egui::Rect, egui::Color32)>,
+        /// The texts drawn, with the colour of their first section.
+        colored: Vec<(String, egui::Color32)>,
     }
 
     impl Drawn {
@@ -1484,6 +1489,14 @@ mod tests {
             self.painted
                 .iter()
                 .find_map(|(text, center)| (text == wanted).then_some(*center))
+                .unwrap_or_else(|| panic!("{wanted} is drawn"))
+        }
+
+        /// The colour this frame drew `wanted` in.
+        fn color(&self, wanted: &str) -> egui::Color32 {
+            self.colored
+                .iter()
+                .find_map(|(text, color)| (text == wanted).then_some(*color))
                 .unwrap_or_else(|| panic!("{wanted} is drawn"))
         }
     }
@@ -1563,6 +1576,18 @@ mod tests {
                 _ => None,
             })
             .unwrap_or_default();
+        let colored = out
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => {
+                    let job = &text.galley.job;
+                    let color = job.sections.first()?.format.color;
+                    (!job.text.is_empty()).then(|| (job.text.clone(), color))
+                }
+                _ => None,
+            })
+            .collect();
         out.drop_without_applying_deltas();
         Drawn {
             selected: shown,
@@ -1572,6 +1597,7 @@ mod tests {
             cut,
             rules,
             fills,
+            colored,
         }
     }
 
@@ -3156,5 +3182,163 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// A set of one hit: a nested array of objects, an array of scalars, a `date` field and the hit's
+    /// id, the columns an index tab draws.
+    fn hit(columns: &[(&str, &str)], cells: &[&str]) -> ResultSet {
+        let mut rs = ResultSet::new(
+            columns
+                .iter()
+                .map(|(name, type_name)| ColumnMeta {
+                    name: (*name).to_owned(),
+                    type_name: (*type_name).to_owned(),
+                })
+                .collect(),
+        );
+        for cell in cells {
+            rs.push_cell(|text| {
+                text.push_str(cell);
+                true
+            })
+            .expect("a cell inside the arena");
+        }
+        rs
+    }
+
+    /// A grid of an index tab: document cells are summarised and the hit's id column is drawn weak.
+    fn documents(id: usize) -> GridView<'static> {
+        GridView {
+            documents: true,
+            weak: Some(id),
+            ..GridView::default()
+        }
+    }
+
+    // a nested array of objects shows as a count of the field it is, singular for one, and the hit's
+    // id reads weak as the row numbers do: a grid of 20 000 orders that shows every `lines` array in
+    // full is unreadable, and a summary written into the set would export documents nobody stored.
+    #[test]
+    fn a_nested_array_shows_its_count_and_copies_its_json() {
+        let raw = r#"[{"sku":"A-1","qty":2},{"sku":"B-2","qty":1}]"#;
+        let rs = hit(&[("lines", "keyword"), ("_id", "keyword")], &[raw, "o-1"]);
+        let ctx = egui::Context::default();
+        let mut widths = vec![200.0; 2];
+        let drawn = frame_of(&ctx, &rs, &mut widths, None, &documents(1), &[]);
+        assert!(drawn.texts().contains(&"2 lines"), "{:?}", drawn.texts());
+        assert_eq!(
+            drawn.color("2 lines"),
+            drawn.color("1"),
+            "the count reads as the row numbers beside the grid"
+        );
+        assert_eq!(
+            drawn.color("o-1"),
+            drawn.color("1"),
+            "the hit's id names a document, it is not a value"
+        );
+        assert!(
+            !drawn.texts().iter().any(|text| text.contains("sku")),
+            "the JSON is not drawn: {:?}",
+            drawn.texts()
+        );
+        assert_eq!(rs.cell(0, 0), Some(raw), "the set keeps the raw JSON");
+        assert_eq!(
+            row_tsv(&rs, 0, CellFormat::default()),
+            format!("{raw}\to-1"),
+            "the copy stays canonical"
+        );
+
+        let one = hit(
+            &[("lines", "keyword"), ("_id", "keyword")],
+            &[r#"[{"sku":"A-1","qty":2}]"#, "o-2"],
+        );
+        let mut widths = vec![200.0; 2];
+        let drawn = frame_of(&ctx, &one, &mut widths, None, &documents(1), &[]);
+        assert!(drawn.texts().contains(&"1 line"), "{:?}", drawn.texts());
+    }
+
+    // an array of scalars shows its values and an object its number of fields, cut short: a cell of a
+    // hundred tags would otherwise push every other column out of the window.
+    #[test]
+    fn an_array_of_scalars_and_an_object_show_what_they_hold() {
+        let tags: Vec<String> = (0..30).map(|tag| format!("\"tag{tag:02}\"",)).collect();
+        let rs = hit(
+            &[("tags", "keyword"), ("settings", "keyword")],
+            &[&format!("[{}]", tags.join(",")), r#"{"a":1,"b":2,"c":3}"#],
+        );
+        let ctx = egui::Context::default();
+        let mut widths = vec![200.0; 2];
+        let drawn = frame_of(&ctx, &rs, &mut widths, None, &documents(1), &[]);
+        let texts = drawn.texts();
+        assert!(
+            texts.iter().any(|t| t.starts_with("tag00, tag01")),
+            "{texts:?}"
+        );
+        let shown = texts
+            .iter()
+            .find(|text| text.starts_with("tag00"))
+            .expect("the tags are drawn");
+        assert_eq!(shown.chars().count(), SUMMARY_CHARS + 1, "{shown}");
+        assert!(shown.ends_with('…'), "{shown}");
+        assert!(texts.contains(&"{3 fields}"), "{texts:?}");
+    }
+
+    // an Elasticsearch `date` cell holds an ISO instant with seconds and a zone: the grid shows the
+    // minute the user reads, and a `date` field holding a plain day or free text is drawn as it came.
+    #[test]
+    fn a_date_column_shows_an_instant_without_its_seconds_or_zone() {
+        let rs = hit(
+            &[("created", "date")],
+            &["2026-01-15T08:30:00Z", "2026-02-03", "gisteren"],
+        );
+        let ctx = egui::Context::default();
+        let mut widths = vec![200.0];
+        let drawn = frame_of(&ctx, &rs, &mut widths, None, &GridView::default(), &[]);
+        let texts = drawn.texts();
+        assert!(texts.contains(&"2026-01-15 08:30"), "{texts:?}");
+        assert!(texts.contains(&"2026-02-03"), "{texts:?}");
+        assert!(texts.contains(&"gisteren"), "{texts:?}");
+        assert_eq!(rs.cell(0, 0), Some("2026-01-15T08:30:00Z"));
+    }
+
+    // a grid that shows no documents keeps its JSON cells as JSON: a `varchar` holding an array is
+    // the text of that array, and nothing was ever counted for it.
+    #[test]
+    fn a_grid_without_documents_keeps_its_json_cells_as_json() {
+        let rs = hit(
+            &[("payload", "nvarchar")],
+            &[r#"[{"sku":"A-1"},{"sku":"B-2"}]"#],
+        );
+        let ctx = egui::Context::default();
+        let mut widths = vec![400.0];
+        let drawn = frame_of(&ctx, &rs, &mut widths, None, &GridView::default(), &[]);
+        assert!(
+            drawn
+                .texts()
+                .iter()
+                .any(|text| text.starts_with(r#"[{"sku":"A-1"}"#)),
+            "{:?}",
+            drawn.texts()
+        );
+    }
+
+    // a column width is measured on the summary, not on the JSON behind it: a `lines` column sampled
+    // at its raw text takes the whole window for three characters of count.
+    #[test]
+    fn a_document_column_is_as_wide_as_its_summary() {
+        let rs = hit(
+            &[("lines", "keyword")],
+            &[r#"[{"sku":"A-1","qty":2},{"sku":"B-2","qty":1}]"#],
+        );
+        assert_eq!(
+            column_widths(&rs, 10, 1.0, 0.0, 1_000.0, CellFormat::default(), true),
+            vec![7.0],
+            "`2 lines` is seven characters, the header is five"
+        );
+        assert_eq!(
+            column_widths(&rs, 10, 1.0, 0.0, 1_000.0, CellFormat::default(), false)[0],
+            45.0,
+            "without documents the JSON itself is measured"
+        );
     }
 }
