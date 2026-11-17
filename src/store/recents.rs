@@ -1,10 +1,10 @@
 //! The objects the user opened last, kept per database.
 
 use std::collections::BTreeMap;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Row, params};
 
+use crate::clock::now_ms;
 use crate::conn::config::DbKey;
 use crate::store::db::{Store, StoreError};
 
@@ -81,13 +81,6 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
-}
-
-/// The moment an object was opened, in unix milliseconds.
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_millis() as i64)
 }
 
 /// One recent object together with the database it belongs to.

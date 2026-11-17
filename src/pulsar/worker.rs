@@ -5,13 +5,14 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use ureq::Agent;
 use ureq::http::{self, Response};
 use ureq::tls::TlsConfig;
 
+use crate::clock::now_ms;
 use crate::conn::config::{ConnConfig, DbKey};
 use crate::engine::event::Event;
 use crate::engine::http::{encode_non_ascii, excerpt};
@@ -378,13 +379,6 @@ fn read_schema(open: &mut Broker, topic: &str) -> Result<Option<TopicSchema>, St
         return Ok(None);
     }
     Ok(schema::answer(topic, &success_json(&answer)?))
-}
-
-/// Milliseconds since the unix epoch: the clock the page says its figures are of.
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_millis() as i64)
 }
 
 /// Sends one request to the broker: the gate judges it first, refusing every method that is not a

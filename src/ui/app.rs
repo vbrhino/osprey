@@ -3,11 +3,12 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use eframe::CreationContext;
 
 use crate::ai::runner::{self, AiCommand, AiHandle};
+use crate::clock::now_ms;
 use crate::conn::config::DbKey;
 use crate::db::catalog::{CatalogObject, Node};
 use crate::db::protocol::Event;
@@ -952,13 +953,6 @@ fn open_store(open: impl FnOnce() -> Result<Store, StoreError>) -> (Option<Store
             Some(format!("history and profiles are not saved: {error}")),
         ),
     }
-}
-
-/// Milliseconds since the unix epoch, the clock the history timestamps run on.
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_millis() as i64)
 }
 
 impl eframe::App for App {
