@@ -88,11 +88,7 @@ fn show_header(ui: &mut Ui, topic: &str, stats: Option<&TopicStats>) {
         pill(ui, &rate_text(stats.rate_in, "in"), edge);
         pill(ui, &rate_text(stats.rate_out, "out"), edge);
         pill(ui, &storage_text(stats.storage), edge);
-        pill(
-            ui,
-            stats.schema.as_deref().unwrap_or(NOT_SHOWN),
-            edge,
-        );
+        pill(ui, stats.schema.as_deref().unwrap_or(NOT_SHOWN), edge);
     });
 }
 
@@ -151,7 +147,14 @@ fn show_overview(ui: &mut Ui, stats: &TopicStats) {
     egui::Grid::new("topic subscriptions")
         .striped(true)
         .show(ui, |ui| {
-            for header in ["subscription", "type", "consumers", "backlog", "", "rate out"] {
+            for header in [
+                "subscription",
+                "type",
+                "consumers",
+                "backlog",
+                "",
+                "rate out",
+            ] {
                 ui.weak(header);
             }
             ui.end_row();
@@ -209,7 +212,10 @@ fn backlog_bar(ui: &mut Ui, backlog: u64, largest: u64, warning: bool) {
         theme::tone_color(theme::Tone::Number)
     };
     ui.painter().rect_filled(
-        Rect::from_min_size(rect.min, egui::vec2(rect.width() * share.min(1.0), rect.height())),
+        Rect::from_min_size(
+            rect.min,
+            egui::vec2(rect.width() * share.min(1.0), rect.height()),
+        ),
         0.0,
         fill,
     );
@@ -363,13 +369,18 @@ mod tests {
             subscription("idle", "Shared", 1, 0),
         ]);
         let bars = bars(&tab);
-        assert_eq!(bars.len(), 2, "a backlog of nothing fills nothing: {bars:?}");
+        assert_eq!(
+            bars.len(),
+            2,
+            "a backlog of nothing fills nothing: {bars:?}"
+        );
         assert!(
             bars.iter().any(|width| (*width - BAR_WIDTH).abs() < 0.5),
             "the largest backlog fills the bar: {bars:?}"
         );
         assert!(
-            bars.iter().any(|width| (*width - BAR_WIDTH / 2.0).abs() < 0.5),
+            bars.iter()
+                .any(|width| (*width - BAR_WIDTH / 2.0).abs() < 0.5),
             "half the largest backlog fills half the bar: {bars:?}"
         );
     }
@@ -448,7 +459,9 @@ mod tests {
         let text = stats_time(&stats);
         assert!(text.starts_with("stats at "), "{text}");
         assert!(
-            text[9..].chars().all(|digit| digit.is_ascii_digit() || digit == ':'),
+            text[9..]
+                .chars()
+                .all(|digit| digit.is_ascii_digit() || digit == ':'),
             "{text}: a clock time"
         );
         assert_eq!(

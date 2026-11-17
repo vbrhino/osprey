@@ -329,8 +329,7 @@ impl App {
             .is_some_and(|tree| tree.partitioned(topic));
         self.tabs.open_topic(profile_id, topic, partitioned);
         // written by the app, not typed: the tab keeps its topic
-        self.editor_text
-            .clone_from(&self.tabs.active().editor.text);
+        self.editor_text.clone_from(&self.tabs.active().editor.text);
         self.read_topic_stats(profile_id);
     }
     /// Reads the figures of the topic page on screen: the one stats request whose answer the broker

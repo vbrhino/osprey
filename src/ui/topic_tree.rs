@@ -999,7 +999,11 @@ mod tests {
         );
 
         let idle = frame(&mut tree, &ctx, Vec::new());
-        assert!(idle.opened().is_empty(), "a frame without a click: {:?}", idle.texts());
+        assert!(
+            idle.opened().is_empty(),
+            "a frame without a click: {:?}",
+            idle.texts()
+        );
 
         let caret = frame(&mut tree, &ctx, click_at(drawn.center(icons::CARET_RIGHT)));
         assert!(

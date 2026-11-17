@@ -43,7 +43,15 @@ const READS: &[Rule] = &[
         query: &[],
     },
     Rule {
-        segments: &["admin", "v2", "persistent", "*", "*", "*", "partitioned-stats"],
+        segments: &[
+            "admin",
+            "v2",
+            "persistent",
+            "*",
+            "*",
+            "*",
+            "partitioned-stats",
+        ],
         query: &[],
     },
     Rule {

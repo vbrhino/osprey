@@ -569,11 +569,10 @@ impl Tabs {
     /// tab already showing the topic keeps its sub-tab and its figures, and the same topic on
     /// another connection gets a tab of its own.
     pub fn open_topic(&mut self, profile_id: i64, topic: &str, partitioned: bool) -> usize {
-        if let Some(index) = self
-            .tabs
-            .iter()
-            .position(|tab| tab.profile_id == Some(profile_id) && tab.topic_tab().is_some_and(|held| held.topic == topic))
-        {
+        if let Some(index) = self.tabs.iter().position(|tab| {
+            tab.profile_id == Some(profile_id)
+                && tab.topic_tab().is_some_and(|held| held.topic == topic)
+        }) {
             self.select(index);
             return index;
         }

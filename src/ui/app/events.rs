@@ -494,12 +494,7 @@ impl App {
 
     /// Files the figures of a topic read in the tab that ran it, so the page above its sub-tabs
     /// shows what the broker said about the topic.
-    pub(super) fn file_topic_stats(
-        &mut self,
-        profile_id: i64,
-        query_id: u64,
-        stats: TopicStats,
-    ) {
+    pub(super) fn file_topic_stats(&mut self, profile_id: i64, query_id: u64, stats: TopicStats) {
         if let Some(topic) = self
             .tabs
             .running(profile_id, query_id)

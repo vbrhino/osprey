@@ -1230,7 +1230,8 @@ mod tests {
 
         let request = seen.recv_timeout(ANSWER_WITHIN).expect("request");
         assert!(
-            request.starts_with("GET /admin/v2/persistent/public/default/orders/partitioned-stats "),
+            request
+                .starts_with("GET /admin/v2/persistent/public/default/orders/partitioned-stats "),
             "{request}"
         );
         assert!(
