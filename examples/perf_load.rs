@@ -2,11 +2,12 @@
 //! back when they close, and what a big store costs to start on.
 //!
 //! `cargo run --release --example perf_load` runs the default scenarios in well under a minute.
-//! `grid_forms_1m` (minutes of scrolling) and `threads_real_links` (the local scratch servers) run
-//! only when `PERF_ONLY=<name>` names them. `PERF_RUNS` sets the frames of the frame scenarios and
-//! `PERF_LINKS` / `PERF_TABS` / `PERF_PROFILES` the load; every one of those a positive number, or
-//! the run says so instead of measuring nothing. Each scenario prints one JSON line to
-//! stdout, in the shape `perf_frames` prints, and a row to stderr; it reports and never gates.
+//! `grid_forms_1m`, `grid_forms_1m_warm` (minutes of scrolling) and `threads_real_links` (the local
+//! scratch servers) run only when `PERF_ONLY=<name>` names them. `PERF_RUNS` sets the frames of the
+//! frame scenarios, `PERF_LINKS` / `PERF_TABS` / `PERF_PROFILES` the load; every one of those a
+//! positive number, or the run says so instead of measuring nothing. Each scenario prints one JSON
+//! line to stdout, in the shape `perf_frames` prints, and a row to stderr; it reports and never
+//! gates.
 //! The memory scenario runs first: it measures this process's own RSS, so a scenario before it
 //! would be counted as part of what the load costs.
 //!
@@ -108,7 +109,7 @@ struct Scenario {
 
 /// Every scenario, in run order. `rss_open_close` comes first: its baseline is this process's own
 /// RSS, so a scenario before it would be counted as part of what the load costs.
-const SCENARIOS: [Scenario; 8] = [
+const SCENARIOS: [Scenario; 9] = [
     Scenario {
         name: "rss_open_close",
         frames: 0,
@@ -143,7 +144,13 @@ const SCENARIOS: [Scenario; 8] = [
         name: "grid_forms_1m",
         frames: GRID_FRAMES,
         in_default_run: false,
-        run: grid_forms,
+        run: |frames| grid_forms(frames, false),
+    },
+    Scenario {
+        name: "grid_forms_1m_warm",
+        frames: GRID_FRAMES,
+        in_default_run: false,
+        run: |frames| grid_forms(frames, true),
     },
     Scenario {
         name: "startup_1k_100k",
@@ -818,7 +825,12 @@ fn number_set(rows: usize, columns: usize) -> Result<ResultSet, Box<dyn Error>> 
 ///
 /// The format goes into the [`GridView`] as well as the widths: it is the grid drawing with a
 /// non-default format that builds a display form per cell, which is what the scenario measures.
-fn grid_forms(frames: usize) -> Result<serde_json::Value, Box<dyn Error>> {
+///
+/// `warm` reads every cell of the set before the count starts. A set of a million rows is built in
+/// blocks the allocator hands out lazily, so the scroll itself faults the pages of the store in:
+/// that is the set becoming resident, and not anything the frames keep. `grid_forms_1m` counts it,
+/// `grid_forms_1m_warm` leaves it out and measures only what a scroll of the grid holds on to.
+fn grid_forms(frames: usize, warm: bool) -> Result<serde_json::Value, Box<dyn Error>> {
     let formats = CellFormat {
         numbers: NumberFormat::Comma,
         ..CellFormat::default()
@@ -836,6 +848,13 @@ fn grid_forms(frames: usize) -> Result<serde_json::Value, Box<dyn Error>> {
         false,
     );
     let mut forms = Forms::default();
+    if warm {
+        for row in 0..GRID_ROWS {
+            for col in 0..GRID_COLUMNS {
+                rs.cell(row, col);
+            }
+        }
+    }
     let view = GridView {
         formats,
         ..GridView::default()
@@ -881,9 +900,10 @@ fn grid_forms(frames: usize) -> Result<serde_json::Value, Box<dyn Error>> {
     let drawn = timings.len();
     let (median, p95, max) = summarize(timings);
     Ok(serde_json::json!({
-        "scenario": "grid_forms_1m",
+        "scenario": if warm { "grid_forms_1m_warm" } else { "grid_forms_1m" },
         "rows": GRID_ROWS,
         "columns": GRID_COLUMNS,
+        "warm": warm,
         "format": "comma",
         "n": drawn,
         "build_ms": round(build_ms),

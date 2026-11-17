@@ -1123,6 +1123,50 @@ mod tests {
         assert_ne!(retry[0].0, request_id);
     }
 
+    // egui keeps a rect for every focus-interested id it has ever seen, and only prunes that map
+    // while the user walks the ui with Tab or the arrows: a tree that names a row by the topic it
+    // holds leaves one behind for every topic it scrolls past, and two hundred screens of these
+    // rows would be thousands of ids.
+    #[test]
+    fn scrolling_a_long_namespace_asks_egui_for_no_new_focus_ids() {
+        let topics: Vec<Item> = (0..10_000)
+            .map(|number| item(&format!("calendar-timespend-{number:04}"), ""))
+            .collect();
+        let (mut tree, ctx, _) = open_namespace(&topics);
+        ctx.enable_accesskit();
+
+        let first: HashSet<egui::accesskit::NodeId> =
+            crate::ui::asked_focus(&ctx, Vec::new(), |ui| {
+                tree.show(ui);
+            })
+            .into_iter()
+            .collect();
+        let mut seen = first.clone();
+        for _ in 0..200 {
+            seen.extend(crate::ui::asked_focus(
+                &ctx,
+                wheel(egui::vec2(0.0, -400.0)),
+                |ui| {
+                    tree.show(ui);
+                },
+            ));
+            seen.extend(crate::ui::asked_focus(&ctx, Vec::new(), |ui| {
+                tree.show(ui);
+            }));
+        }
+        assert!(
+            first.len() > 10,
+            "the tree draws topics egui can focus: {} ids on the first screen",
+            first.len(),
+        );
+        assert!(
+            seen.len() <= first.len() + 16,
+            "two hundred screens of a 10 000-topic namespace handed egui {} ids, more than the {} of one screen of them",
+            seen.len(),
+            first.len(),
+        );
+    }
+
     // A namespace of two thousand topics draws its viewport and still reaches its last topic: rows
     // outside the viewport have to keep their fixed height.
     #[test]
