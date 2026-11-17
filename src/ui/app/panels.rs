@@ -360,9 +360,10 @@ impl App {
         );
     }
     /// `Open as table` in the menu of a folder: its hashes as one table, a row per key, read once
-    /// when the menu is used and never before. The keys come from what the tree already listed.
+    /// when the menu is used and never before. The keys come from what the tree already listed, and
+    /// a folder larger than the table is cut to its limit here.
     pub(super) fn open_folder_tab(&mut self, profile_id: i64, prefix: &str) {
-        let keys = self
+        let mut keys = self
             .link_mut(profile_id)
             .and_then(|link| link.tree.keys_mut())
             .map(|keys| keys.folder_keys(prefix))
@@ -371,8 +372,8 @@ impl App {
             return;
         }
         let total = keys.len();
-        let read: Vec<String> = keys.into_iter().take(FOLDER_KEYS).collect();
-        self.tabs.open_folder(profile_id, prefix, read, total);
+        keys.truncate(FOLDER_KEYS);
+        self.tabs.open_folder(profile_id, prefix, keys, total);
         // written by the app, not typed: the tab keeps its folder
         self.editor_text.clone_from(&self.tabs.active().editor.text);
         self.read_folder(profile_id);

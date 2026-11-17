@@ -287,6 +287,15 @@ impl Tab {
         }
     }
 
+    /// The folder this tab shows as one table, to be put over with new keys; None for any other kind
+    /// of tab.
+    pub fn folder_tab_mut(&mut self) -> Option<&mut FolderTab> {
+        match &mut self.source {
+            TabSource::Folder(folder) => Some(folder),
+            _ => None,
+        }
+    }
+
     /// The index search this tab runs; None for any other kind of tab.
     pub fn index(&self) -> Option<&IndexQuery> {
         match &self.source {
@@ -643,7 +652,8 @@ impl Tabs {
 
     /// Shows the tab of `profile_id` for the folder `prefix` as one table, adding one titled with
     /// the folder when no tab of that connection shows it yet; returns the index of the tab shown. A
-    /// tab that already shows the folder keeps the rows it read.
+    /// tab that already shows the folder is put over with the keys and the count it is given: the
+    /// tree may have listed more keys, or fewer, since it was opened.
     pub fn open_folder(
         &mut self,
         profile_id: i64,
@@ -651,6 +661,7 @@ impl Tabs {
         keys: Vec<String>,
         total: usize,
     ) -> usize {
+        let name = prefix.strip_suffix(':').unwrap_or(prefix);
         if let Some(index) = self.tabs.iter().position(|tab| {
             tab.profile_id == Some(profile_id)
                 && tab
@@ -658,10 +669,16 @@ impl Tabs {
                     .is_some_and(|folder| folder.prefix == prefix)
         }) {
             self.select(index);
+            let line = folder_line(name, keys.len(), total);
+            let tab = &mut self.tabs[index];
+            tab.editor.text = line;
+            if let Some(folder) = tab.folder_tab_mut() {
+                folder.keys = keys;
+                folder.total = total;
+            }
             return index;
         }
         let index = self.tabs.len();
-        let name = prefix.strip_suffix(':').unwrap_or(prefix);
         let mut tab = self.fresh_tab(
             name.to_owned(),
             folder_line(name, keys.len(), total),
@@ -1960,6 +1977,44 @@ mod tests {
         assert_eq!(tabs.active().title, "cache:user:1");
         assert_eq!(tabs.active().key(), Some("cache:user:1"));
         assert_eq!(tabs.active().profile_id, Some(OTHER));
+    }
+
+    // a folder tab is its folder's tab: one per connection, and a second open puts it over with the
+    // keys the tree lists now. Left on the first click's keys, the table keeps rows for keys the
+    // folder no longer holds and misses the ones it gained.
+    #[test]
+    fn open_folder_reuses_its_tab_and_puts_it_over_with_the_keys_it_is_given() {
+        let mut tabs = Tabs::new(Vec::new());
+        let first = tabs.open_folder(
+            PROFILE,
+            "shop:customer:",
+            vec!["shop:customer:1".to_owned()],
+            1,
+        );
+        let other = tabs.open_folder(OTHER, "shop:customer:", Vec::new(), 0);
+
+        let again = tabs.open_folder(
+            PROFILE,
+            "shop:customer:",
+            vec!["shop:customer:1".to_owned(), "shop:customer:2".to_owned()],
+            2,
+        );
+
+        assert_eq!(again, first, "the folder keeps its one tab");
+        assert_ne!(other, first, "of its connection only");
+        assert_eq!(
+            tabs.tabs.len(),
+            3,
+            "one tab for each connection, and the tab it started with"
+        );
+        let folder = tabs.active().folder_tab().unwrap();
+        assert_eq!(folder.keys.len(), 2, "the keys of the second open");
+        assert_eq!(folder.total, 2, "and the count of it");
+        assert_eq!(
+            tabs.active().editor.text,
+            "# 2 of 2 hashes of shop:customer",
+            "and the line that says what was read"
+        );
     }
 
     // `Load more` runs on top of the rows the tab shows; a run that starts the query over throws

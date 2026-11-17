@@ -198,6 +198,31 @@ fn a_folder_larger_than_the_table_is_read_to_its_limit_and_says_so() {
     );
 }
 
+// the column that leads to a key belongs to the folder table: a run whose reply happens to carry a
+// column named `key` is a column of text, and a click in it selects a cell as in any other grid.
+#[test]
+fn a_key_column_in_a_run_that_is_not_a_folder_table_leads_nowhere() {
+    let (mut app, workers) = app_on_kv_workers();
+    let (sent, events, _cancel) = open_redis(&mut app, &workers, redis_profile(7, true, "0"));
+    app.run("HGETALL shop:customer:1".to_owned());
+    let query_id = link(&app).session.query_id;
+    ship_table(
+        &events,
+        query_id,
+        &["key", "name"],
+        &["shop:customer:1", "Klant 1"],
+    );
+    app.drain_events();
+
+    click(&mut app, "shop:customer:1");
+
+    assert!(
+        sent.try_iter()
+            .all(|command| !matches!(command, KvCommand::ReadKey { .. })),
+        "a column named key in a run is not a column of links"
+    );
+}
+
 // A row of the folder table names a key: clicking its key cell opens that key's own tab, or the
 // table is a dead end and every value in it has to be read off the grid.
 #[test]
