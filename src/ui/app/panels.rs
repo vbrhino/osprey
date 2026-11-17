@@ -15,13 +15,11 @@ use crate::sql::table_query::TableQuery;
 use crate::store::db::StoreError;
 use crate::store::favorites::{SchemaMark, TableRef};
 use crate::store::history::HistoryEntry;
-use crate::store::profiles::Profile;
 use crate::ui::console_strip;
 use crate::ui::editor::EditorAction;
 use crate::ui::explorer::{ExplorerAction, new_query_sql};
 use crate::ui::history::HistoryAction;
-use crate::ui::profiles::profile_color;
-use crate::ui::tabs::{GroupReaders, TabOwner};
+use crate::ui::tabs::{GroupReaders, Owners};
 
 use super::{byte_at, cached_objects, editor_caret, named};
 
@@ -661,22 +659,19 @@ impl App {
         if close {
             self.tabs.close_active();
         }
-        let Self { tabs, profiles, .. } = self;
-        let profiles: &[Profile] = profiles;
-        tabs.show_bar(ui, |profile_id| {
-            profile_id.and_then(|profile_id| {
-                profiles
-                    .iter()
-                    .find(|profile| profile.id == Some(profile_id))
-                    .map(|profile| TabOwner {
-                        folder: profile.folder.clone(),
-                        environment: profile.environment,
-                        color: profile_color(profile),
-                        kind: profile.kind,
-                        name: profile.name.clone(),
-                    })
-            })
-        });
+        let Self {
+            tabs,
+            profiles,
+            profiles_revision,
+            ..
+        } = self;
+        tabs.show_bar(
+            ui,
+            Owners {
+                profiles: profiles.as_slice(),
+                revision: *profiles_revision,
+            },
+        );
         self.sync_active_tab();
         self.show_editor_bar(ui);
         // A generated tab spends one line on the command it runs; the value gets the height.
