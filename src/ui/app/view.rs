@@ -1,5 +1,7 @@
 //! What a frame draws: the bars, the panels, the dialog, the result sets and the status line.
 
+use std::borrow::Cow;
+
 use egui::RichText;
 
 use crate::db::protocol::Command;
@@ -695,7 +697,7 @@ impl App {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     theme::pill(ui, environment, color);
-                    ui.label(RichText::new(name).strong());
+                    ui.label(RichText::new(name.as_ref()).strong());
                     if read_only {
                         read_only_chip(ui, color);
                     }
@@ -1802,13 +1804,14 @@ fn read_only_chip(ui: &mut egui::Ui, color: egui::Color32) {
         });
 }
 
-/// How the bar names the connected profile: its folder when it has one, then its name. The
-/// environment is not part of the name: the pill beside it says that.
-fn profile_label(profile: &Profile) -> String {
+/// How the bar names the connected profile: its name, or `folder / name` when it has a folder —
+/// borrowed from the profile unless the two have to be put together. The environment is not part of
+/// the name: the pill beside it says that.
+fn profile_label(profile: &Profile) -> Cow<'_, str> {
     if profile.folder.is_empty() {
-        profile.name.clone()
+        Cow::Borrowed(&profile.name)
     } else {
-        format!("{} / {}", profile.folder, profile.name)
+        Cow::Owned(format!("{} / {}", profile.folder, profile.name))
     }
 }
 
