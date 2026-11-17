@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [Y-54]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -26,9 +26,9 @@ As a long-time user, I want the local store to stay small, so that recent object
 
 ## Acceptance criteria
 
-- [ ] store test: 600 touches on one server leave 500 rows, the newest; another server's rows are untouched
-- [ ] store test: a view older than 180 days is gone after startup pruning, a fresh one stays
-- [ ] a pruning failure is logged and does not stop startup
+- [x] store test: 600 touches on one server leave 500 rows, the newest; another server's rows are untouched
+- [x] store test: a view older than 180 days is gone after startup pruning, a fresh one stays
+- [x] a pruning failure is logged and does not stop startup
 
 ## Artifacts
 
@@ -44,3 +44,4 @@ As a long-time user, I want the local store to stay small, so that recent object
 - 2026-11-17 `3-review-plan` — accept.
 - 2026-11-17 18:01 kanban-flow: implement on local
 - 2026-11-17 18:18 kanban-flow: facets accept after 2 round(s) on local; merged; functional review: overseer
+- 2026-11-17 18:20 overseer: functional accept — functional accept: recent_objects capped at 500 per server (oldest out, other servers untouched); index_views pruned after 180 days at startup; a failing prune does not stop startup; 2027 unit green. → 6-done
