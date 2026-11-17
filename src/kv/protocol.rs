@@ -1,6 +1,7 @@
 //! Commands sent to the Redis thread and the settings one Redis profile carries.
 
 use std::fmt::Write as _;
+use std::time::Instant;
 
 use crate::conn::config::ConnConfig;
 
@@ -134,7 +135,7 @@ pub struct KeyHeader {
     /// The `OBJECT ENCODING` the server reports; None when the login may not ask.
     pub encoding: Option<String>,
     /// The moment the header was read: the TTL countdown runs from here.
-    pub read_at: std::time::Instant,
+    pub read_at: Instant,
 }
 
 /// How long a key has left, as the `PTTL` reply says it.

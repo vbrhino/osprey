@@ -693,11 +693,11 @@ fn the_key_header_shows_every_figure_and_n_a_for_the_one_that_was_refused() {
     }
 }
 
-// The header is read by the read that opens the key: an app that asked again per frame would send
-// a pipeline per frame for a row that is already on screen, and one that asked per page would pay
-// four commands for figures that do not change between pages.
+// A countdown that is still running is the one figure the row redraws by itself: an app that kept
+// it fresh by asking the server again would send a pipeline per frame, and one that drew the read
+// value as it stands would freeze the pill at the moment the key was opened.
 #[test]
-fn the_header_of_a_key_is_asked_once_when_it_opens_and_drawn_every_frame() {
+fn a_running_countdown_is_drawn_from_the_one_read_and_never_asks_again() {
     let (mut app, workers) = app_on_kv_workers();
     let (sent, events, _cancel) = open_redis(&mut app, &workers, redis_profile(7, true, "0"));
     let query_id = open_key(&mut app, 7, &sent, &events, "big", "hash");
@@ -712,7 +712,7 @@ fn the_header_of_a_key_is_asked_once_when_it_opens_and_drawn_every_frame() {
         &events,
         query_id,
         Some(2),
-        Ttl::Never,
+        Ttl::Left(300_000),
         Some(64),
         Some("listpack"),
     );
@@ -729,10 +729,116 @@ fn the_header_of_a_key_is_asked_once_when_it_opens_and_drawn_every_frame() {
         "a frame asked the server about the key again"
     );
     let drawn = texts(|ui| app.show_results(ui));
-    assert!(
-        drawn.iter().any(|text| text == "64 B"),
-        "the row is still drawn after the frames: {drawn:?}"
+    for wanted in ["expires in 5m 00s", "64 B", "listpack"] {
+        assert!(
+            drawn.iter().any(|text| text == wanted),
+            "{wanted} is not in the header row after the frames: {drawn:?}"
+        );
+    }
+}
+
+// Refreshing a key reads it again: a row that kept the figures of the read before shows a TTL that
+// has run down since, and a size the key no longer has.
+#[test]
+fn refreshing_a_key_reads_its_header_again_and_replaces_the_row() {
+    let (mut app, workers) = app_on_kv_workers();
+    let (sent, events, _cancel) = open_redis(&mut app, &workers, redis_profile(7, true, "0"));
+    let query_id = open_key(&mut app, 7, &sent, &events, "big", "hash");
+    ship_header(
+        &events,
+        query_id,
+        Some(2),
+        Ttl::Never,
+        Some(64),
+        Some("listpack"),
     );
+    ship_page(&events, query_id, 2, 2, Some(2), None);
+    app.drain_events();
+    assert!(
+        texts(|ui| app.show_results(ui))
+            .iter()
+            .any(|text| text == "64 B"),
+        "the first read has its row"
+    );
+
+    app.apply_tree_action(TreeAction::Tree {
+        profile_id: 7,
+        ask: TreeAsk::Keys(KeyTreeAction::Open("big".to_owned())),
+    });
+    assert_eq!(
+        app.tabs.active().key_tab().unwrap().header,
+        None,
+        "the read that starts over drops the row of the one before"
+    );
+    let (key, _, from) = sent_kv_read(&sent);
+    assert_eq!(
+        (key.as_str(), from),
+        ("big", KeyCursor::Start),
+        "refreshing the key reads it from its first page again"
+    );
+
+    ship_header(
+        &events,
+        link(&app).session.query_id,
+        Some(9),
+        Ttl::Never,
+        Some(128),
+        Some("hashtable"),
+    );
+    ship_page(&events, link(&app).session.query_id, 2, 2, Some(9), None);
+    app.drain_events();
+
+    let drawn = texts(|ui| app.show_results(ui));
+    for wanted in ["9 fields", "128 B", "hashtable"] {
+        assert!(
+            drawn.iter().any(|text| text == wanted),
+            "{wanted} is not in the refreshed row: {drawn:?}"
+        );
+    }
+    for gone in ["2 fields", "64 B", "listpack"] {
+        assert!(
+            !drawn.iter().any(|text| text == gone),
+            "the refreshed row still shows {gone}: {drawn:?}"
+        );
+    }
+}
+
+// A header is filed in the tab that ran the read it came from: one that arrives for a read the tab
+// has replaced would put the old key's figures above the new key's value.
+#[test]
+fn a_header_of_a_read_the_tab_replaced_does_not_replace_the_row() {
+    let (mut app, workers) = app_on_kv_workers();
+    let (_sent, events, _cancel) = open_redis(&mut app, &workers, redis_profile(7, true, "0"));
+    let stale = open_key(&mut app, 7, &_sent, &events, "big", "hash");
+    ship_page(&events, stale, 2, 2, Some(2), None);
+    app.drain_events();
+
+    app.apply_tree_action(TreeAction::Tree {
+        profile_id: 7,
+        ask: TreeAsk::Keys(KeyTreeAction::Open("big".to_owned())),
+    });
+    ship_header(
+        &events,
+        stale,
+        Some(2),
+        Ttl::Never,
+        Some(64),
+        Some("listpack"),
+    );
+    app.drain_events();
+
+    assert_eq!(
+        app.tabs.active().key_tab().unwrap().header,
+        None,
+        "the header of the replaced read is not filed"
+    );
+    let drawn = texts(|ui| app.show_results(ui));
+    for unwanted in ["2 fields", "64 B", "listpack"] {
+        assert!(
+            !drawn.iter().any(|text| text == unwanted),
+            "the row of the replaced read is drawn: {unwanted} in {drawn:?}"
+        );
+    }
 }
 
 // A lost Redis connection reopens with `Connected` on the same link: a key tree that kept its scans

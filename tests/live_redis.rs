@@ -1986,6 +1986,58 @@ fn a_key_set_to_expire_in_a_minute_shows_its_time_left() {
     clear(&worker, &[key]);
 }
 
+// A login that may not weigh a key still gets the rest of its header: the pipeline keeps an error
+// reply in the slot of the command that got it instead of failing the read, which is what the `n/a`
+// pill rests on. A pipeline that turned one refusal into a failed query would leave the tab with no
+// row at all, and every test over hand-built replies would stay green.
+#[test]
+#[ignore]
+fn a_login_that_may_not_weigh_a_key_still_gets_the_rest_of_its_header() {
+    let admin = connected(|_| {});
+    let key = "osprey-test:acl-header:row";
+    let user = "osprey-test-noperm";
+    let password = live_server().password;
+    clear(&admin, &[key]);
+
+    let grant = format!(
+        "ACL SETUSER {user} on >{password} ~* -@all +HSCAN +HLEN +PTTL +TYPE +INFO +CLIENT"
+    );
+    assert!(
+        matches!(
+            run(&admin, &grant, true).last(),
+            Some(Event::QueryDone { .. })
+        ),
+        "{user} was not made: a scratch server without ACL cannot run this test"
+    );
+    run(&admin, &format!("HSET {key} name ada"), true);
+
+    let worker = connected(|cfg| {
+        cfg.user = user.to_owned();
+        cfg.password.clone_from(&password);
+    });
+    let events = read_key(&worker, key, "hash", KeyCursor::Start);
+    let header = header_of(&events).expect("opening a key reads its header");
+
+    assert_eq!(header.length, Some(1), "HLEN is allowed for this login");
+    assert_eq!(header.ttl, Ttl::Never, "PTTL is allowed for this login");
+    assert_eq!(
+        header.memory, None,
+        "MEMORY USAGE is refused for this login"
+    );
+    assert_eq!(
+        header.encoding, None,
+        "OBJECT ENCODING is refused for this login"
+    );
+    assert_eq!(
+        (page_cells(&events, 0), page_cells(&events, 1)),
+        (vec!["name".to_owned()], vec!["ada".to_owned()]),
+        "the value is read anyway"
+    );
+
+    run(&admin, &format!("ACL DELUSER {user}"), true);
+    clear(&admin, &[key]);
+}
+
 // The header belongs to the read that opens the key: a page that asked for it again would send four
 // commands per page for a row that is already on screen, and a page that shipped one would replace
 // the row above the value halfway through a read.

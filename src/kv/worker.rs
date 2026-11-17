@@ -738,20 +738,25 @@ fn read_page(
     })
 }
 
-/// What the server says about `key`: the count of its value, `PTTL`, `MEMORY USAGE` and
-/// `OBJECT ENCODING` in one pipeline. A command the login may not run answers an error the header
-/// leaves out, so one refused read costs only its own figure.
+/// What the server says about `key`, read in one round trip.
 fn read_header(open: &mut Connection, key: &str, kind: &str) -> Result<KeyHeader, Failure> {
+    let replies: Vec<Value> = header_pipeline(key, kind)?
+        .query(&mut open.con)
+        .map_err(|error| Failure::of(&open.con, &error))?;
+    Ok(key_header(key, kind, &replies))
+}
+
+/// The header reads of `key` as one pipeline: the count of its value when its type has one, then
+/// `PTTL`, `MEMORY USAGE` and `OBJECT ENCODING`. Errors stay replies in their own slot, so one
+/// command the login may not run costs only its own figure instead of the whole header.
+fn header_pipeline(key: &str, kind: &str) -> Result<redis::Pipeline, Failure> {
     let mut pipeline = redis::pipe();
+    pipeline.ignore_errors();
     for line in header_commands(key, kind) {
         let args = parse_line(&line).map_err(Failure::kept)?;
         pipeline.add_command(command_of(&args));
     }
-    let replies: Vec<Value> = pipeline
-        .ignore_errors()
-        .query(&mut open.con)
-        .map_err(|error| Failure::of(&open.con, &error))?;
-    Ok(key_header(key, kind, &replies))
+    Ok(pipeline)
 }
 
 /// Runs one command line the app built itself; the words are what [`shape`] classifies the reply by.
@@ -1084,6 +1089,46 @@ mod tests {
         let event = worker.events.recv_timeout(ANSWER_WITHIN).unwrap();
         assert!(
             matches!(event, Event::QueryFailed { query_id: 9, message } if message == NOT_CONNECTED)
+        );
+    }
+
+    // The header goes out as one pipeline, in the order `key_header` reads the replies back: sent
+    // one by one, a key pays four waits on the server, another client can answer between them, and
+    // the replies no longer line up with the slots the figures are taken from.
+    #[test]
+    fn the_header_reads_go_out_as_one_pipeline_in_the_order_they_are_parsed() {
+        let packed = |key: &str, kind: &str| {
+            let pipeline = header_pipeline(key, kind)
+                .unwrap_or_else(|failure| panic!("a {kind} header: {}", failure.message));
+            String::from_utf8(pipeline.get_packed_pipeline()).unwrap()
+        };
+
+        // One buffer is one request. Its commands start at a `*` line and their arguments go
+        // between those lines as `$len` bulk strings; none of these keys holds a newline.
+        let hash = packed("cache:user:1", "hash");
+        assert_eq!(
+            hash.lines()
+                .filter(|line| line.starts_with('*'))
+                .collect::<Vec<_>>(),
+            ["*2", "*2", "*3", "*3"],
+            "four commands in one request: {hash}"
+        );
+        let mut at = 0;
+        for word in ["HLEN", "PTTL", "MEMORY", "USAGE", "OBJECT", "ENCODING"] {
+            let found = hash[at..].find(word).unwrap_or_else(|| {
+                panic!("{word} is missing from the header pipeline, or out of order: {hash}");
+            });
+            at += found + word.len();
+        }
+
+        let uncounted = packed("k", "");
+        assert_eq!(
+            uncounted
+                .lines()
+                .filter(|line| line.starts_with('*'))
+                .count(),
+            3,
+            "a type with no count to give asks for three: {uncounted}"
         );
     }
 

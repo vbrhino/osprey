@@ -1,6 +1,7 @@
 //! Redis replies as result sets: the table a command's reply becomes in the grid.
 
 use std::fmt::Write as _;
+use std::time::Instant;
 
 use redis::Value;
 
@@ -124,18 +125,18 @@ pub fn header_commands(key: &str, kind: &str) -> Vec<String> {
 /// answered them.
 pub fn key_header(key: &str, kind: &str, replies: &[Value]) -> KeyHeader {
     // The count leads the replies only for a type that has one; the three other reads follow it.
-    let at = usize::from(length_command(key, kind).is_some());
+    let (length, rest) = match (length_command(key, kind).is_some(), replies.split_first()) {
+        (true, Some((count, rest))) => (count_of(count), rest),
+        _ => (None, replies),
+    };
     KeyHeader {
         key: key.to_owned(),
         kind: kind.to_owned(),
-        length: (at > 0)
-            .then(|| replies.first())
-            .flatten()
-            .and_then(count_of),
-        ttl: ttl_of(replies.get(at)),
-        memory: replies.get(at + 1).and_then(count_of),
-        encoding: encoding_of(replies.get(at + 2)),
-        read_at: std::time::Instant::now(),
+        length,
+        ttl: ttl_of(rest.first()),
+        memory: rest.get(1).and_then(count_of),
+        encoding: encoding_of(rest.get(2)),
+        read_at: Instant::now(),
     }
 }
 
@@ -143,9 +144,9 @@ pub fn key_header(key: &str, kind: &str, replies: &[Value]) -> KeyHeader {
 /// anything else — a refusal, a key that is gone — as no answer.
 fn ttl_of(reply: Option<&Value>) -> Ttl {
     match reply {
-        Some(Value::Int(seconds)) => match u64::try_from(*seconds) {
+        Some(Value::Int(ms)) => match u64::try_from(*ms) {
             Ok(left) => Ttl::Left(left),
-            Err(_) if *seconds == -1 => Ttl::Never,
+            Err(_) if *ms == -1 => Ttl::Never,
             Err(_) => Ttl::Unknown,
         },
         _ => Ttl::Unknown,
@@ -155,7 +156,7 @@ fn ttl_of(reply: Option<&Value>) -> Ttl {
 /// The name of the encoding from an `OBJECT ENCODING` reply; None for a refusal or a gone key.
 fn encoding_of(reply: Option<&Value>) -> Option<String> {
     match reply? {
-        Value::BulkString(bytes) => String::from_utf8(bytes.clone()).ok(),
+        Value::BulkString(bytes) => std::str::from_utf8(bytes).ok().map(str::to_owned),
         Value::SimpleString(text) | Value::VerbatimString { text, .. } => Some(text.clone()),
         _ => None,
     }
@@ -696,6 +697,11 @@ mod tests {
         Value::BulkString(text.as_bytes().to_vec())
     }
 
+    /// A server error reply: what a pipeline hands back for one command the login may not run.
+    fn refused(reason: &str) -> Value {
+        redis::parse_redis_value(format!("-NOPERM {reason}\r\n").as_bytes()).unwrap()
+    }
+
     /// Every cell of `set`, row by row; `None` is a NULL cell.
     fn rows(set: &ResultSet) -> Vec<Vec<Option<&str>>> {
         (0..set.row_count())
@@ -1149,12 +1155,15 @@ mod tests {
     // ones it did. A key that expired between the scan and the read (`PTTL` -2) is such a reply too.
     #[test]
     fn a_refused_header_read_costs_only_its_own_figure() {
-        let refused =
-            redis::parse_redis_value(b"-NOPERM this user has no permissions\r\n").unwrap();
         let header = key_header(
             "k",
             "hash",
-            &[Value::Int(2), Value::Int(-1), refused, bulk("listpack")],
+            &[
+                Value::Int(2),
+                Value::Int(-1),
+                refused("no permissions to run MEMORY"),
+                bulk("listpack"),
+            ],
         );
         assert_eq!(header.key, "k", "the header says which key it is about");
         assert_eq!(header.kind, "hash");
@@ -1162,6 +1171,23 @@ mod tests {
         assert_eq!(header.ttl, Ttl::Never);
         assert_eq!(header.memory, None, "MEMORY USAGE was refused");
         assert_eq!(header.encoding.as_deref(), Some("listpack"));
+
+        // The slots on either side of a refused TTL still answer, so a refusal is not read as the
+        // count or the weight of the key.
+        let other = key_header(
+            "k",
+            "hash",
+            &[
+                Value::Int(2),
+                refused("no permissions to run PTTL"),
+                Value::Int(9),
+                refused("no permissions to run OBJECT"),
+            ],
+        );
+        assert_eq!(other.length, Some(2), "HLEN was answered");
+        assert_eq!(other.ttl, Ttl::Unknown, "PTTL was refused");
+        assert_eq!(other.memory, Some(9), "MEMORY USAGE was answered");
+        assert_eq!(other.encoding, None, "OBJECT ENCODING was refused");
 
         let gone = key_header(
             "k",
