@@ -143,13 +143,7 @@ fn selected(only: Option<&str>) -> Result<Vec<&'static str>, String> {
 /// Runs the selected scenarios, printing a JSON line per scenario to stdout and a row to stderr.
 fn main() -> Result<(), Box<dyn Error>> {
     let names = selected(env::var("PERF_ONLY").ok().as_deref())?;
-    let frames = match env::var("PERF_RUNS") {
-        Ok(runs) => Some(
-            runs.parse::<usize>()
-                .map_err(|_| format!("PERF_RUNS: `{runs}` is not a positive number"))?,
-        ),
-        Err(_) => None,
-    };
+    let frames = parse_runs(env::var("PERF_RUNS").ok().as_deref())?;
     let mut out = match env::var("PERF_OUT") {
         Ok(path) => Some(
             std::fs::OpenOptions::new()
@@ -169,6 +163,17 @@ fn main() -> Result<(), Box<dyn Error>> {
         eprintln!("{name}: {}", summary(&value));
     }
     Ok(())
+}
+
+/// The frames per scenario `PERF_RUNS` asks for; fails when it is not a positive number.
+fn parse_runs(value: Option<&str>) -> Result<Option<usize>, String> {
+    match value {
+        None => Ok(None),
+        Some(runs) => match runs.parse::<usize>() {
+            Ok(frames) if frames > 0 => Ok(Some(frames)),
+            _ => Err(format!("PERF_RUNS: `{runs}` is not a positive number")),
+        },
+    }
 }
 
 /// The scenario `name` over `frames` frames, as its JSON line.
@@ -977,6 +982,15 @@ mod tests {
             ["threads_real_links"]
         );
         assert!(selected(Some("nope")).is_err());
+    }
+
+    // PERF_RUNS=0 times no frames at all, and the median of an empty sample underflows.
+    #[test]
+    fn perf_runs_is_a_positive_number_or_absent() {
+        assert_eq!(parse_runs(None), Ok(None));
+        assert_eq!(parse_runs(Some("7")), Ok(Some(7)));
+        assert!(parse_runs(Some("0")).is_err());
+        assert!(parse_runs(Some("x")).is_err());
     }
 
     // the report reads these keys off every frame line; a rename in one scenario breaks the table.
