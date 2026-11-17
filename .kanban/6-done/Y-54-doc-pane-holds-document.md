@@ -5,10 +5,10 @@ type: build
 complexity: mechanical
 depends_on: [Y-53]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -26,8 +26,8 @@ As a user who browses large ES results, I want closing a tab to free its rows, s
 
 ## Acceptance criteria
 
-- [ ] test: after the tab with a 100 000-row set closes, the set's `Arc::strong_count` drops to zero (a `Weak` kept by the test upgrades to None)
-- [ ] test: the document of a row is still read once over 10 frames
+- [x] test: after the tab with a 100 000-row set closes, the set's `Arc::strong_count` drops to zero (a `Weak` kept by the test upgrades to None)
+- [x] test: the document of a row is still read once over 10 frames
 
 ## Artifacts
 
@@ -43,3 +43,4 @@ As a user who browses large ES results, I want closing a tab to free its rows, s
 - 2026-11-17 `3-review-plan` — accept.
 - 2026-11-17 17:54 kanban-flow: implement on local
 - 2026-11-17 18:01 kanban-flow: facets accept after 1 round(s) on local; merged; functional review: overseer
+- 2026-11-17 18:20 overseer: functional accept — functional accept: doc pane holds a Weak to the set plus the document; a closed tab frees its rows (Weak upgrade None test); document still read once over 10 frames; 2027 unit green. → 6-done
