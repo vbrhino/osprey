@@ -192,9 +192,10 @@ fn no_keeps_the_pause() {
 }
 
 // A count runs on a connection of its own: closing the link has to raise the cancel flag it watches
-// and drop the total it answers with, or the bar keeps naming rows for a server the user left.
+// and let go of the run it was counting, or a reconnect hands out the same query ids again and the
+// bar shows the rows and the total of a connection the user already left.
 #[test]
-fn closing_the_link_cancels_its_count_and_drops_its_late_answer() {
+fn closing_the_link_cancels_its_count_and_lets_go_of_the_run_it_counted() {
     let (mut app, _events, _id) = paused_app();
     app.count_rows = Box::new(|_cfg, _query, cancel, _ctx| {
         let (answer, receiver) = mpsc::channel();
@@ -210,18 +211,16 @@ fn closing_the_link_cancels_its_count_and_drops_its_late_answer() {
     HELD_COUNT.with(|held| {
         let (answer, cancel) = held.borrow_mut().take().expect("Load all started a count");
         assert!(cancel.load(Ordering::Relaxed), "the count was left running");
-        answer.send(Ok(150_000)).unwrap();
+        assert!(
+            answer.send(Ok(150_000)).is_err(),
+            "a closed link still holds a place for the count's answer"
+        );
     });
-    app.drain_events();
 
-    let drawn = texts(|ui| app.show_results(ui));
     assert!(
-        !drawn.iter().any(|text| text.contains("150 000")),
-        "the late count is shown: {drawn:?}"
-    );
-    assert!(
-        !drawn.iter().any(|text| text.starts_with("Paused at")),
-        "the bar of a closed connection stays: {drawn:?}"
+        app.paused.is_empty(),
+        "the pause of a closed connection is kept: {:?}",
+        app.paused
     );
 }
 

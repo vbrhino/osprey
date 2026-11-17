@@ -274,8 +274,9 @@ impl App {
     }
 
     /// Closes the connection of `profile_id`: its tabs stay with the results they have, a query it
-    /// was still running ends as disconnected, and its thread is not asked anything else. A count
-    /// running on a connection of its own is raised the cancel flag too, so it goes the same way.
+    /// was still running ends as disconnected, a run it held at its allowance is no longer paused,
+    /// and its thread is not asked anything else. A count running on a connection of its own is
+    /// raised the cancel flag too, so it goes the same way.
     pub(super) fn close_link(&mut self, profile_id: i64) {
         if let Some(index) = self.link_index(profile_id) {
             self.links[index]
@@ -285,6 +286,9 @@ impl App {
         }
         self.save_when_open.remove(&profile_id);
         self.tabs.disconnected(profile_id);
+        // A paused run belongs to a query id of this connection: a reconnect hands the same ids
+        // out again, so its rows and its counted total must not follow it.
+        self.paused.remove(&profile_id);
         self.drop_question_of(profile_id);
         // What the window says about this connection describes a server the user is no longer on.
         self.use_error = None;

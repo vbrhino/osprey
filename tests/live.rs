@@ -1713,6 +1713,41 @@ fn closing_the_link_ends_a_running_count_and_its_session() {
     drop_scratch_login(&keeper, COUNT_LOGIN);
 }
 
+// A cancel that lands while the count is still opening its connection has to end it too: without
+// it the count sits out its ten-second connect budget on a half-open socket nobody asked for.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn a_count_cancelled_while_it_connects_ends_within_a_second() {
+    // A proxy that accepts and never answers: the login reaches it, the server never sees it.
+    let stall = Arc::new(AtomicBool::new(true));
+    let port = half_open_proxy(Arc::clone(&stall), None);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (thread_over, over) = std::sync::mpsc::channel();
+    let answer = count_rows(
+        ConnConfig {
+            host: "127.0.0.1".to_owned(),
+            port,
+            ..live_server()
+        },
+        SLOW_COUNT.to_owned(),
+        Arc::clone(&cancel),
+        move || {
+            let _ = thread_over.send(());
+        },
+    );
+
+    std::thread::sleep(STARTED);
+    cancel.store(true, Ordering::Relaxed);
+
+    over.recv_timeout(COUNT_GONE_WITHIN)
+        .expect("the count was still opening its connection a second after the cancel");
+    assert_eq!(
+        answer.recv_timeout(SILENCE),
+        Ok(Err(COUNT_CANCELLED.to_owned())),
+        "the count waited for the connect instead of stopping"
+    );
+}
+
 // Stop on a paused run must end it like any cancel and leave a connection that runs the next query:
 // a pause that ignored the flag, or a socket left half-read, leaves the link busy for good.
 #[test]

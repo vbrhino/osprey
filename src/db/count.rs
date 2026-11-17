@@ -69,12 +69,10 @@ fn count(cfg: &ConnConfig, query: &str, cancel: &AtomicBool) -> Result<u64, Stri
                 .try_get::<i64, _>(0)
                 .map_err(|error| error.to_string())?
                 .ok_or_else(|| "the count was NULL".to_owned())?;
-            Ok::<i64, String>(rows)
+            u64::try_from(rows).map_err(|error| error.to_string())
         };
         match cancellable(read, cancel).await {
-            Some(answer) => {
-                answer.and_then(|rows| u64::try_from(rows).map_err(|error| error.to_string()))
-            }
+            Some(answer) => answer,
             None => Err(CANCELLED.to_owned()),
         }
     })
@@ -91,5 +89,47 @@ async fn cancellable<T>(work: impl Future<Output = T>, cancel: &AtomicBool) -> O
             Err(_) if cancel.load(Ordering::Relaxed) => return None,
             Err(_) => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A wait that only watches for its work to finish hangs on a server that never answers: a set
+    // flag has to end a wait on work that is never ready.
+    #[test]
+    fn a_set_cancel_flag_ends_a_wait_on_work_that_never_finishes() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let cancel = AtomicBool::new(true);
+        assert!(
+            runtime
+                .block_on(cancellable(std::future::pending::<()>(), &cancel))
+                .is_none()
+        );
+    }
+
+    // A wait that reads its flag the wrong way round stops a count on a server that answers: work
+    // that takes longer than one look comes back while the flag is down.
+    #[test]
+    fn an_unset_cancel_flag_lets_work_that_takes_a_while_through() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let idle = AtomicBool::new(false);
+        assert_eq!(
+            runtime.block_on(cancellable(
+                async {
+                    tokio::time::sleep(CANCEL_POLL * 2).await;
+                    5_u64
+                },
+                &idle
+            )),
+            Some(5)
+        );
     }
 }
