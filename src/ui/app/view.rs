@@ -13,7 +13,7 @@ use crate::store::settings::{EditorFontSize, Preferences, TabWidth, TextSize, Tr
 use crate::ui::conn_tree;
 use crate::ui::details_view::{Details, show_details};
 use crate::ui::filter_bar::{FilterBarAction, show_filter_bar};
-use crate::ui::grid::{GridAction, GridView, column_widths, show_grid};
+use crate::ui::grid::{Forms, GridAction, GridView, column_widths, show_grid};
 use crate::ui::health_widget::show_health;
 use crate::ui::icons;
 use crate::ui::key_header;
@@ -24,6 +24,7 @@ use crate::ui::session::Status;
 use crate::ui::tabs::{Tab, TabSource};
 use crate::ui::theme;
 use crate::ui::tree::TreeLook;
+use crate::ui::value_view;
 
 use super::kill::grid_links;
 use super::messages::show_messages;
@@ -34,7 +35,7 @@ use super::refresh::Refresh;
 use super::run::TAB_GONE;
 use super::run_on::RUN_ON;
 use super::schema_compare::COMPARE_SCHEMAS;
-use super::sort::{local_sort, order_of};
+use super::sort::{local_sort, order_of, source_row};
 use super::transfer::{EXPORT_PROFILES, IMPORT_PROFILES};
 use super::{App, Asked, ResultsTab, Side, link_id, set_of, slot_count, slot_index};
 
@@ -73,6 +74,25 @@ pub(super) const HIDE_SIDE: &str = "Hide history and AI";
 
 /// What the button on the strip that brings the side panel back is called.
 pub(super) const SHOW_SIDE: &str = "Show history and AI";
+
+/// The panel salt, and the name the store keeps its folded state under, of the value pane beside
+/// the grid.
+pub(super) const VALUE_PANEL: &str = "value";
+
+/// The panel of the strip a folded value pane leaves.
+const VALUE_STRIP: &str = "value strip";
+
+/// What the button that folds the value pane away is called.
+pub(super) const HIDE_VALUE: &str = "Hide value";
+
+/// What the button on the strip that brings the value pane back is called.
+pub(super) const SHOW_VALUE: &str = "Show value";
+
+/// What the value pane says while the grid holds no picked cell.
+pub(super) const NO_CELL: &str = "no cell picked";
+
+/// The button in the value pane that puts the picked cell on the clipboard.
+pub(super) const COPY: &str = "Copy";
 
 /// Width of the strip a folded panel leaves.
 const STRIP_WIDTH: f32 = 28.0;
@@ -299,6 +319,7 @@ impl App {
         self.results_of = tab;
         self.tab = ResultsTab::Set(0);
         self.widths.clear();
+        self.forms.clear();
         self.cell.clear();
         self.extent.clear();
         self.query_sql = None;
@@ -960,10 +981,10 @@ impl App {
     }
     /// Folds or unfolds the panel `name` and keeps the choice for the next start.
     fn set_folded(&mut self, name: &str, folded: bool) {
-        if name == CONNECTIONS_PANEL {
-            self.connections_folded = folded;
-        } else {
-            self.side_folded = folded;
+        match name {
+            CONNECTIONS_PANEL => self.connections_folded = folded,
+            VALUE_PANEL => self.value_folded = folded,
+            _ => self.side_folded = folded,
         }
         if let Some(Err(error)) = self
             .store
@@ -1083,6 +1104,7 @@ impl App {
             self.tab = ResultsTab::Set(0);
             let sets = self.tabs.active().sets.len();
             self.widths.truncate(sets);
+            self.forms.clear();
             self.cell.truncate(sets);
             self.extent.truncate(sets);
         }
@@ -1222,7 +1244,10 @@ impl App {
         let slots = slot_count(self.tabs.active());
         self.cell.resize(slots, None);
         self.extent.resize(slots, None);
-
+        self.forms.resize(slots, Forms::default());
+        // the pane takes its width off the results area before the grid is laid out, so the grid
+        // gets what is left of it and the two never fight over the same points
+        self.show_value_pane(ui, slot, index);
         let tab: &Tab = self.tabs.active();
         let Some(set) = set_of(tab, slot) else {
             return;
@@ -1274,12 +1299,104 @@ impl App {
                 },
                 formats: self.preferences.cell_format(),
             },
+            &mut self.forms[index],
         );
         self.cell[index] = cell;
         if let Some(asked) = asked {
             self.apply_grid_action(ui.ctx(), slot, asked);
         }
         self.track_aggregate(ui.ctx(), slot);
+    }
+    /// The pane right of the grid of a key tab: the cell the grid holds picked, in the shape the
+    /// value view reads it. It folds away to a strip and keeps the width the user dragged it to.
+    fn show_value_pane(&mut self, ui: &mut egui::Ui, slot: ResultsTab, index: usize) {
+        if self.tabs.active().key_tab().is_none() {
+            return;
+        }
+        if self.value_folded {
+            if show_strip(
+                ui,
+                egui::Panel::right(VALUE_STRIP),
+                icons::EYE,
+                icons::CARET_LEFT,
+                SHOW_VALUE,
+            ) {
+                self.set_folded(VALUE_PANEL, false);
+            }
+            return;
+        }
+        let shown = egui::Panel::right(VALUE_PANEL)
+            .resizable(true)
+            .default_size(self.value_width)
+            .show(ui, |ui| self.show_value_body(ui, slot, index));
+        if shown.inner {
+            self.set_folded(VALUE_PANEL, true);
+        }
+        self.remember_value_width(ui, shown.response.rect.width());
+    }
+    /// What the value pane draws: what the picked cell is and how large it is, a button that copies
+    /// it, and the value itself; says whether the button that folds the pane away was clicked.
+    fn show_value_body(&mut self, ui: &mut egui::Ui, slot: ResultsTab, index: usize) -> bool {
+        // the set is held by an `Arc` of its own: the cell text outlives the look at the tabs, so
+        // the pane can draw it while the rest of the app moves on
+        let set = set_of(self.tabs.active(), slot).cloned();
+        let picked = self.cell.get(index).copied().flatten();
+        // the grid picks a row of the order it draws in: the pane reads the row of the set behind it,
+        // the same row the cell viewer under it reads
+        let order = order_of(
+            self.tabs.active(),
+            self.sorted_slot,
+            self.filtered.as_ref(),
+            slot,
+        );
+        let shown = picked.zip(set.as_ref()).and_then(|(cell, set)| {
+            source_row(order, cell.row)
+                .and_then(|row| set.cell(row, cell.col))
+                .map(|text| {
+                    // the value is read once for the cell, and every frame that shows that cell
+                    // draws the same one
+                    (
+                        text,
+                        value_view::cached(ui, (index, cell.row, cell.col), text.as_bytes()),
+                    )
+                })
+        });
+        let mut fold = false;
+        ui.horizontal(|ui| {
+            match &shown {
+                Some((text, value)) => {
+                    ui.label(RichText::new(value.label()).strong());
+                    if ui.button(format!("{} {COPY}", icons::COPY)).clicked() {
+                        ui.ctx().copy_text((*text).to_owned());
+                    }
+                }
+                None => {
+                    ui.weak(NO_CELL);
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                fold = theme::icon_button(ui, icons::CARET_RIGHT, HIDE_VALUE).clicked();
+            });
+        });
+        if let Some((_, value)) = &shown {
+            value_view::show(ui, value);
+        }
+        fold
+    }
+    /// Keeps the width the user dragged the value pane to and saves it for the next start. While a
+    /// drag is going the store is left alone: the width is written once, when the pointer is up.
+    fn remember_value_width(&mut self, ui: &egui::Ui, shown: f32) {
+        if ui.input(|input| input.pointer.primary_down())
+            || (shown - self.value_width).abs() <= PANEL_TOLERANCE
+        {
+            return;
+        }
+        self.value_width = shown;
+        if let Some(store) = self.store.as_ref()
+            && let Err(error) = store.set_value_pane_width(shown)
+        {
+            self.settings_error = Some(format!("the value pane width is not saved: {error}"));
+        }
     }
     /// What a click in the grid asks for: on a table or index tab a header cycles its query's order
     /// and runs it again, on a tab whose text is typed by hand a header sorts the rows the tab

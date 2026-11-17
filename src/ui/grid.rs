@@ -1,7 +1,7 @@
 //! The result grid: column widths, a table that draws only visible rows and columns, and the selected cell.
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use egui::RichText;
 
@@ -11,6 +11,7 @@ use crate::model::format::{CellFormat, ColumnType};
 use crate::model::result::{MATCH_TYPE, MatchLine, ResultSet, match_lines, unmarked};
 use crate::ui::icons;
 use crate::ui::text_fit::{elide_middle, text_width};
+use crate::ui::value_view::{compact_json, moment_text};
 
 /// Narrowest column the grid accepts, for a column whose sampled content is empty.
 const MIN_COLUMN_WIDTH: f32 = 32.0;
@@ -26,6 +27,9 @@ const MATCH_TINT: f32 = 0.35;
 
 /// How many rows a double-clicked column edge measures to fit its column.
 const FIT_SAMPLE_ROWS: usize = 200;
+
+/// Air between the number of a cell and the date that stands beside it.
+const SPACING: f32 = 8.0;
 
 /// What a caller that passes `None` keeps its selection in between frames.
 const SELECTION_ID: &str = "result grid selection";
@@ -144,15 +148,144 @@ pub fn column_widths(
             for row in 0..rows {
                 let cell = rs.cell(row, col);
                 chars = chars.max(cell.map_or(null_chars, |text| {
-                    formats
-                        .display(text, column_type(&types, col))
-                        .chars()
-                        .count()
+                    let ty = column_type(&types, col);
+                    // the date beside an epoch cell is drawn as a second label: the column has to
+                    // hold it too, or the suffix the user reads the cell for is elided away
+                    shown_text(text, formats, ty).chars().count()
+                        + moment_text(text).map_or(0, |moment| moment.chars().count() + 1)
                 }));
             }
             (chars as f32 * char_width).clamp(min, max)
         })
         .collect()
+}
+
+/// What a cell of a column shows: the text in the format the user picked, a JSON document on one
+/// line. Neither is rebuilt when the cell is already drawn as the server sent it.
+fn shown_text<'a>(text: &'a str, formats: CellFormat, ty: ColumnType) -> Cow<'a, str> {
+    let formatted = formats.display(text, ty);
+    if multi_line(&formatted)
+        && let Some(compact) = compact_json(&formatted)
+    {
+        return Cow::Owned(compact);
+    }
+    formatted
+}
+
+/// The display forms of the cells a grid draws: a cell whose text needs a display transform gets one
+/// once, and every frame that draws that cell reads the form it was given. A cell the formats and
+/// the value view leave alone is drawn from the set's own bytes and never comes in here.
+#[derive(Clone, Default)]
+pub struct Forms {
+    /// The cell format the forms were built for: another format starts over.
+    formats: Option<CellFormat>,
+    /// Source row and column → the form built there.
+    cells: HashMap<(u32, u32), Form>,
+    /// Forms built so far; a test reads it to see a cell is built once, not per frame.
+    #[cfg(test)]
+    built: usize,
+}
+
+/// What one cell shows, built from the cell text it holds.
+#[derive(Clone)]
+struct Form {
+    /// Address and length of the text the form was built from: a cell read again with other text
+    /// is built again.
+    from: (usize, usize),
+    /// The text drawn in the cell.
+    shown: String,
+    /// The date the text stands for; empty when it is no moment.
+    moment: String,
+}
+
+impl Forms {
+    /// Retires every form: the next frame builds the ones it draws.
+    pub fn clear(&mut self) {
+        self.cells.clear();
+    }
+
+    /// What the cell at source row `row`, column `col` shows, and the date beside it when its text
+    /// stands for a moment: the set's own bytes when nothing is done to them, and the form built for
+    /// that cell once, read back every frame after.
+    fn of<'a>(
+        &'a mut self,
+        (row, col): (usize, usize),
+        text: &'a str,
+        formats: CellFormat,
+        ty: ColumnType,
+    ) -> (Cow<'a, str>, Option<&'a str>) {
+        if !needs_form(text, formats) {
+            return (Cow::Borrowed(text), None);
+        }
+        if self.formats != Some(formats) {
+            self.cells.clear();
+            self.formats = Some(formats);
+        }
+        let from = (text.as_ptr() as usize, text.len());
+        let key = (row as u32, col as u32);
+        if self.cells.get(&key).is_none_or(|form| form.from != from) {
+            #[cfg(test)]
+            {
+                self.built += 1;
+            }
+            let (shown, moment) = build(text, formats, ty);
+            self.cells.insert(
+                key,
+                Form {
+                    from,
+                    shown,
+                    moment,
+                },
+            );
+        }
+        let form = &self.cells[&key];
+        (
+            Cow::Borrowed(&form.shown),
+            (!form.moment.is_empty()).then_some(form.moment.as_str()),
+        )
+    }
+}
+
+/// Whether a cell's text needs anything done to it: a format that changes it, digits of the length a
+/// moment has, or a JSON document over more than one line. All three are read off the text without
+/// building anything, so a plain cell costs nothing it did not cost before.
+fn needs_form(text: &str, formats: CellFormat) -> bool {
+    !formats.is_canonical() || moment_like(text) || (opens_document(text) && multi_line(text))
+}
+
+/// Whether `text` can stand for a moment at all: digits only, of the length a count of seconds or of
+/// milliseconds has. The cheap look before [`moment_text`] parses one and writes the date.
+fn moment_like(text: &str) -> bool {
+    let text = text.trim();
+    (text.len() == 10 || text.len() == 13) && text.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Whether `text` opens like a JSON object or array.
+fn opens_document(text: &str) -> bool {
+    text.trim_start().starts_with(['{', '['])
+}
+
+/// Whether the cell holds text over more than one line: the look stops where the drawn text stops,
+/// so a megabyte cell is never scanned whole for a line break it would never show.
+fn multi_line(text: &str) -> bool {
+    let head = head_end(text);
+    text[..head].contains('\n')
+}
+
+/// The byte just past the characters a cell draws.
+fn head_end(text: &str) -> usize {
+    text.char_indices()
+        .nth(DISPLAY_CHARS)
+        .map_or(text.len(), |(end, _)| end)
+}
+
+/// The form of a cell that needs one, built once per cell: the text in the format the user picked,
+/// a JSON document on one line, and the date its text stands for when it is a moment.
+fn build(text: &str, formats: CellFormat, ty: ColumnType) -> (String, String) {
+    (
+        shown_text(text, formats, ty).into_owned(),
+        moment_text(text).unwrap_or_default(),
+    )
 }
 
 /// The server type of every column, for the display transform; empty while the formats draw what
@@ -246,6 +379,7 @@ pub fn show_grid(
     widths: &mut [f32],
     selected: Option<Selection>,
     view: &GridView<'_>,
+    forms: &mut Forms,
 ) -> (Option<Selection>, Option<GridAction>) {
     debug_assert_eq!(
         widths.len(),
@@ -479,15 +613,16 @@ pub fn show_grid(
                                     show_match(ui, &font, &lines);
                                 }
                                 Some(text) => {
-                                    // the default format draws the arena's own bytes: no cell is
-                                    // rebuilt and no `Cow` stands between the arena and the label
-                                    if view.formats.is_canonical() {
-                                        draw_cell_text(ui, &font, &display_text(text));
-                                    } else {
-                                        let formatted =
-                                            view.formats.display(text, column_type(&types, col));
-                                        draw_cell_text(ui, &font, &display_text(&formatted));
-                                    }
+                                    // a plain cell is drawn from the set's own bytes; only a cell the
+                                    // formats or the value view change is looked at, and then once,
+                                    // so no cell is parsed, rebuilt or copied per frame
+                                    let (shown, moment) = forms.of(
+                                        (source, col),
+                                        text,
+                                        view.formats,
+                                        column_type(&types, col),
+                                    );
+                                    draw_cell_text(ui, &font, &display_text(&shown), moment);
                                 }
                                 None => {
                                     if !null_text.is_empty() {
@@ -614,21 +749,35 @@ pub fn show_grid(
 }
 
 /// Draws one cell's text: cut to the width the column has, and the whole of it on hover.
-fn draw_cell_text(ui: &mut egui::Ui, font: &egui::FontId, shown: &str) {
-    let fitted = elide_middle(shown, ui.available_width(), |text| {
-        text_width(ui, font, text)
-    });
-    ui.add(egui::Label::new(fitted.as_ref()).truncate())
+fn draw_cell_text(ui: &mut egui::Ui, font: &egui::FontId, shown: &str, moment: Option<&str>) {
+    // the date keeps the room it needs and the number gives way: the date is what the user reads
+    // the cell for, and a number cut in half is still the number it was
+    let room = ui.available_width() - moment.map_or(0.0, |at| text_width(ui, font, at) + SPACING);
+    let fitted = elide_middle(shown, room, |text| text_width(ui, font, text));
+    let visuals = ui.visuals();
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        fitted.as_ref(),
+        0.0,
+        egui::TextFormat::simple(font.clone(), visuals.text_color()),
+    );
+    if let Some(moment) = moment {
+        job.append(
+            moment,
+            SPACING,
+            egui::TextFormat::simple(font.clone(), visuals.weak_text_color()),
+        );
+    }
+    // the hover text is the cell as the set holds it, borrowed: nothing is built for a cell the
+    // user is only looking at
+    ui.add(egui::Label::new(job).truncate())
         .on_hover_text(shown);
 }
 
 /// What a cell shows: its first line, cut to [`DISPLAY_CHARS`] characters, with `…` where it was cut.
 fn display_text(text: &str) -> std::borrow::Cow<'_, str> {
     // look for a line break only inside the first characters: a megabyte cell is never scanned whole.
-    let head_end = text
-        .char_indices()
-        .nth(DISPLAY_CHARS)
-        .map_or(text.len(), |(end, _)| end);
+    let head_end = head_end(text);
     let cut = text[..head_end].find(['\n', '\r']).unwrap_or(head_end);
     if cut == text.len() {
         std::borrow::Cow::Borrowed(text)
@@ -1167,7 +1316,7 @@ mod tests {
                 events: events.to_vec(),
                 ..Default::default()
             },
-            |ui| (shown, asked) = show_grid(ui, rs, widths, selected, view),
+            |ui| (shown, asked) = show_grid(ui, rs, widths, selected, view, &mut Forms::default()),
         );
         let painted = out
             .shapes
@@ -1344,6 +1493,65 @@ mod tests {
         assert!(drawn.texts().contains(&"short…"));
         assert_eq!(drawn.copied, long);
         assert!(row_tsv(&rs, 0, CellFormat::default()).starts_with(&"é".repeat(300)));
+    }
+
+    // a JSON value the server sent over several lines is one cell of one row: drawn from its first
+    // line it shows a lone brace, and the row the user clicked says nothing about what is in it.
+    #[test]
+    fn a_json_cell_draws_its_document_on_one_line() {
+        let ctx = egui::Context::default();
+        let stored = "{\n  \"city\": \"Antwerpen\",\n  \"id\": 7\n}";
+        let rs = table(&["payload"], &[Some(stored)]);
+        let drawn = frame(&ctx, &rs, &mut [300.0], None, &[]);
+        assert!(
+            drawn.texts().contains(&r#"{"city":"Antwerpen","id":7}"#),
+            "{:?}",
+            drawn.texts()
+        );
+    }
+
+    // a cell holding a moment in milliseconds reads as the moment it stands for, and only such a
+    // cell does: a count or an identifier gets no date it never was.
+    #[test]
+    fn an_epoch_cell_carries_its_date_beside_the_number() {
+        use chrono::{Local, TimeZone};
+
+        let ctx = egui::Context::default();
+        let rs = table(&["since"], &[Some("1763290000000"), Some("7")]);
+        let drawn = frame(&ctx, &rs, &mut [300.0], None, &[]);
+        let at = Local
+            .timestamp_millis_opt(1_763_290_000_000)
+            .single()
+            .expect("a moment in range")
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        assert!(
+            drawn.texts().iter().any(|text| text.ends_with(at.as_str())),
+            "the date beside the number: {:?}",
+            drawn.texts()
+        );
+        assert_eq!(
+            drawn
+                .texts()
+                .iter()
+                .filter(|text| text.contains(':'))
+                .count(),
+            1,
+            "only the epoch row carries a date: {:?}",
+            drawn.texts()
+        );
+    }
+
+    // the column is sampled for what its rows show, which is the number and the date beside it: a
+    // width measured on the number alone elides the date the user reads the cell for.
+    #[test]
+    fn an_epoch_column_is_sampled_wide_enough_for_its_dates() {
+        let rs = table(&["since"], &[Some("1763290000000")]);
+        assert_eq!(
+            column_widths(&rs, 10, 1.0, 0.0, 1_000.0, CellFormat::default()),
+            vec![13.0 + 20.0],
+            "thirteen digits, a date of nineteen characters and the air between them"
+        );
     }
 
     // a column scrolled out of the view is not laid out: drawing all 200 columns of a wide set is
@@ -2393,6 +2601,7 @@ mod tests {
                         &mut widths,
                         Some(Selection { row: 0, col: 0 }),
                         &GridView::default(),
+                        &mut Forms::default(),
                     );
                 },
             );
@@ -2627,5 +2836,59 @@ mod tests {
             ]}}),
         )
         .remove(0)
+    }
+
+    // a JSON cell drawn on one line is parsed when the grid first draws it and never again: a grid
+    // that re-detects every visible cell on every frame parses a hundred documents sixty times a
+    // second.
+    #[test]
+    fn a_json_cell_is_detected_once_over_ten_frames() {
+        let mut rs = ResultSet::new(vec![ColumnMeta {
+            name: "doc".to_owned(),
+            type_name: String::new(),
+        }]);
+        for index in 0..100 {
+            rs.push_cell(|text| {
+                text.push_str(&format!("{{\n  \"n\": {index}\n}}"));
+                true
+            })
+            .expect("a cell inside the arena");
+        }
+        let ctx = egui::Context::default();
+        let mut widths = vec![200.0];
+        let mut forms = Forms::default();
+        let mut seen = Vec::new();
+        for _ in 0..10 {
+            let out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_max(
+                        egui::Pos2::ZERO,
+                        egui::pos2(1_200.0, 4_000.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    show_grid(ui, &rs, &mut widths, None, &GridView::default(), &mut forms);
+                },
+            );
+            seen = text_of_shapes(&out.shapes);
+            out.drop_without_applying_deltas();
+        }
+        assert!(
+            seen.iter().any(|text| text == "{\"n\":99}"),
+            "the cells are drawn on one line: {seen:?}"
+        );
+        assert_eq!(forms.built, 100, "one detection per visible cell");
+    }
+
+    /// The text drawn in `shapes`.
+    fn text_of_shapes(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect()
     }
 }

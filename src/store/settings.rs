@@ -64,6 +64,12 @@ const RECONNECT_AT_START_SETTING: &str = "reconnect_at_start";
 /// The `app_settings` name of the profiles whose connections the app had open when it last closed.
 const OPEN_PROFILES_SETTING: &str = "open_profiles";
 
+/// The `app_settings` name of the width of the value pane beside the grid.
+const VALUE_PANE_WIDTH_SETTING: &str = "value_pane_width";
+
+/// Width of the value pane before the user ever dragged it.
+pub const DEFAULT_VALUE_PANE_WIDTH: f32 = 320.0;
+
 /// How every object tree in the app shows the kinds of object a schema holds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TreeView {
@@ -376,6 +382,25 @@ impl Store {
     /// Stores whether the panel `name` is folded away.
     pub fn set_panel_collapsed(&self, name: &str, collapsed: bool) -> Result<(), StoreError> {
         self.set_confirm_writes(PANEL_ROWS, name, collapsed)
+    }
+
+    /// Width of the value pane in points: the one the user dragged it to, or
+    /// [`DEFAULT_VALUE_PANE_WIDTH`] while nobody dragged it, or when the stored text is no width.
+    pub fn value_pane_width(&self) -> Result<f32, StoreError> {
+        Ok(setting(self.conn(), VALUE_PANE_WIDTH_SETTING)?
+            .and_then(|text| text.parse().ok())
+            .filter(|width: &f32| width.is_finite() && *width > 0.0)
+            .unwrap_or(DEFAULT_VALUE_PANE_WIDTH))
+    }
+
+    /// Stores the width the user dragged the value pane to, for the next start; a width narrower
+    /// than the pane can be drawn at is stored as the narrowest it takes.
+    pub fn set_value_pane_width(&self, width: f32) -> Result<(), StoreError> {
+        put_setting(
+            self.conn(),
+            VALUE_PANE_WIDTH_SETTING,
+            &width.max(1.0).to_string(),
+        )
     }
 
     /// Every preference of the Preferences menu; one the user never set, or a text this build does
@@ -1000,6 +1025,32 @@ mod tests {
             .set_panel_collapsed("connections", false)
             .expect("open");
         assert!(!store.panel_collapsed("connections").expect("open"));
+    }
+
+    // A pane the user dragged comes back at the width they left it, and a text this build cannot
+    // read as a width leaves it at the width a first start draws.
+    #[test]
+    fn the_value_pane_width_is_stored_and_an_unreadable_one_falls_back() {
+        let store = Store::open_in_memory().expect("in memory");
+        assert_eq!(
+            store.value_pane_width().expect("never set"),
+            DEFAULT_VALUE_PANE_WIDTH
+        );
+
+        store.set_value_pane_width(480.5).expect("drag");
+        assert_eq!(store.value_pane_width().expect("dragged"), 480.5);
+
+        store
+            .conn()
+            .execute(
+                "UPDATE app_settings SET value = 'wide' WHERE name = 'value_pane_width'",
+                [],
+            )
+            .expect("unknown width");
+        assert_eq!(
+            store.value_pane_width().expect("unreadable"),
+            DEFAULT_VALUE_PANE_WIDTH
+        );
     }
 
     // A snippet that is lost on reopen is no snippet: the file store must hand back what was saved,
