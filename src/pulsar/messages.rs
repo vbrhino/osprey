@@ -464,6 +464,44 @@ mod tests {
         );
     }
 
+    // Messages published in the same millisecond — one batch, one publish time — still keep the
+    // order the read walked them in: a tie that sorts by insertion puts the newest of a batch first
+    // in a newest-first window, and one that drops the last of them cuts a message off the window.
+    #[test]
+    fn messages_of_one_millisecond_keep_the_order_the_walk_brought_them() {
+        let mut newest = Vec::new();
+        for entry in [3, 2, 1] {
+            let mut held = message_at(7, "m");
+            held.id = format!("247:{entry}");
+            file(&mut newest, held, Ask::Latest(3));
+        }
+        assert_eq!(
+            newest
+                .iter()
+                .map(|held| held.id.as_str())
+                .collect::<Vec<_>>(),
+            ["247:3", "247:2", "247:1"],
+            "newest first, and the walk's own order inside the millisecond"
+        );
+
+        // The parts of a split topic are walked one after another and share the window: a merge that
+        // keeps one part's messages drops the other part's newest.
+        let mut parts = Vec::new();
+        for (ledger, entry) in [(247, 0), (247, 1), (248, 0), (248, 1)] {
+            let mut held = message_at(10 + entry, "m");
+            held.id = format!("{ledger}:{entry}");
+            file(&mut parts, held, Ask::Latest(3));
+        }
+        assert_eq!(
+            parts
+                .iter()
+                .map(|held| held.id.as_str())
+                .collect::<Vec<_>>(),
+            ["247:1", "248:1", "247:0"],
+            "both parts in one window, newest first, ties in the order the walk brought them, cut at what was asked for"
+        );
+    }
+
     // Grep is what finds the one message of an agreement in a window of five hundred: it looks in
     // the payload, ignores case, and an empty grep is no filter at all.
     #[test]
@@ -500,51 +538,6 @@ mod tests {
         assert_eq!(
             readable("public/default/orders", 10_000).len(),
             MAX_PARTITIONS as usize
-        );
-    }
-
-    // A walk forward stops at the topic's last message: one that walks past it asks the broker for
-    // entries that are not there, and one that stops too early leaves the newest messages unread.
-    #[test]
-    fn a_walk_forward_stops_at_the_topics_last_message() {
-        let last = Position {
-            ledger: 247,
-            entry: 4,
-        };
-        assert!(
-            Position {
-                ledger: 247,
-                entry: 4
-            }
-            .at_or_after(last)
-        );
-        assert!(
-            Position {
-                ledger: 247,
-                entry: 5
-            }
-            .at_or_after(last)
-        );
-        assert!(
-            Position {
-                ledger: 248,
-                entry: 0
-            }
-            .at_or_after(last)
-        );
-        assert!(
-            !Position {
-                ledger: 247,
-                entry: 3
-            }
-            .at_or_after(last)
-        );
-        assert!(
-            !Position {
-                ledger: 246,
-                entry: 99
-            }
-            .at_or_after(last)
         );
     }
 }

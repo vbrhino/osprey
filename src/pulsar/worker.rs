@@ -669,6 +669,7 @@ mod tests {
     use super::*;
     use crate::engine::event::Item;
     use crate::engine::http::base64;
+    use crate::pulsar::messages::MAX_PAYLOAD_BYTES;
     use crate::pulsar::tree::TopicDetail;
     use std::io::{Read as _, Write as _};
     use std::net::TcpListener;
@@ -1854,6 +1855,202 @@ mod tests {
                 "/admin/v2/persistent/public/default/orders/ledger/248/entry/1",
             ]
         );
+    }
+
+    // Past its last message the broker keeps answering the same one: a walk from the start that
+    // counted only its requests lists that last message again and again in the page.
+    #[test]
+    fn a_walk_from_the_start_stops_when_the_broker_repeats_its_last_message() {
+        let (worker, seen) = connected_with(vec![
+            message("247:0", "2026-11-17T07:24:58.001Z", "a"),
+            message("247:1", "2026-11-17T07:24:58.002Z", "b"),
+            message("247:1", "2026-11-17T07:24:58.002Z", "b"),
+        ]);
+        worker
+            .commands
+            .send(PulsarCommand::Messages {
+                query_id: 1,
+                topic: "public/default/orders".to_owned(),
+                partitioned: false,
+                ask: Ask::Earliest(5),
+            })
+            .unwrap();
+
+        let events = events_until(&worker, ended);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, Event::PulsarMessage { .. }))
+                .count(),
+            2,
+            "{events:?}"
+        );
+        assert!(
+            matches!(
+                events.last().unwrap(),
+                Event::QueryDone { total_rows: 2, .. }
+            ),
+            "{events:?}"
+        );
+        assert_eq!(paths(&seen, 3).len(), 3);
+    }
+
+    // A walk forward stops where the topic's last message is: a refused entry in the ledger that
+    // holds it is the end of the topic, and a walk that asked the broker for one more entry would
+    // never end on a topic that is still being written to.
+    #[test]
+    fn a_walk_from_a_time_stops_at_the_entry_the_topic_ends_with() {
+        let (worker, seen) = connected_with(vec![
+            (
+                200,
+                r#"{"ledgerId":247,"entryId":2}"#.to_owned(),
+                Vec::new(),
+            ),
+            (
+                200,
+                r#"{"ledgerId":247,"entryId":3}"#.to_owned(),
+                Vec::new(),
+            ),
+            message("247:2", "2026-11-17T07:24:58.002Z", "c"),
+            (
+                500,
+                r#"{"reason":"Incorrect parameter input error code: -14"}"#.to_owned(),
+                Vec::new(),
+            ),
+        ]);
+        worker
+            .commands
+            .send(PulsarCommand::Messages {
+                query_id: 1,
+                topic: "public/default/orders".to_owned(),
+                partitioned: false,
+                ask: Ask::From {
+                    at: 1_794_900_298_002,
+                    count: 5,
+                },
+            })
+            .unwrap();
+
+        let events = events_until(&worker, ended);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, Event::PulsarMessage { .. }))
+                .count(),
+            1,
+            "{events:?}"
+        );
+        assert!(
+            matches!(
+                events.last().unwrap(),
+                Event::QueryDone { total_rows: 1, .. }
+            ),
+            "{events:?}"
+        );
+        assert_eq!(
+            paths(&seen, 4),
+            [
+                "/admin/v2/persistent/public/default/orders/messageid/1794900298002",
+                "/admin/v2/persistent/public/default/orders/lastMessageId",
+                "/admin/v2/persistent/public/default/orders/ledger/247/entry/2",
+                "/admin/v2/persistent/public/default/orders/ledger/247/entry/3",
+            ],
+            "the walk stops at the topic's last message and asks for no ledger after it"
+        );
+    }
+
+    // A hop to the next ledger that names the ledger the walk just left would walk the same entries
+    // again: the broker's `messageid` answer for the moment after the last message read can be that
+    // very message, and a walk that followed it would never end.
+    #[test]
+    fn a_walk_from_a_time_stops_when_the_next_ledger_never_comes() {
+        let (worker, seen) = connected_with(vec![
+            (
+                200,
+                r#"{"ledgerId":247,"entryId":2}"#.to_owned(),
+                Vec::new(),
+            ),
+            (
+                200,
+                r#"{"ledgerId":249,"entryId":0}"#.to_owned(),
+                Vec::new(),
+            ),
+            message("247:2", "2026-11-17T07:24:58.002Z", "c"),
+            (
+                404,
+                r#"{"reason":"Topic persistent://public/default/orders not found"}"#.to_owned(),
+                Vec::new(),
+            ),
+            (
+                200,
+                r#"{"ledgerId":247,"entryId":3}"#.to_owned(),
+                Vec::new(),
+            ),
+        ]);
+        worker
+            .commands
+            .send(PulsarCommand::Messages {
+                query_id: 1,
+                topic: "public/default/orders".to_owned(),
+                partitioned: false,
+                ask: Ask::From {
+                    at: 1_794_900_298_002,
+                    count: 5,
+                },
+            })
+            .unwrap();
+
+        let events = events_until(&worker, ended);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, Event::PulsarMessage { .. }))
+                .count(),
+            1,
+            "{events:?}"
+        );
+        assert!(
+            matches!(
+                events.last().unwrap(),
+                Event::QueryDone { total_rows: 1, .. }
+            ),
+            "{events:?}"
+        );
+        assert_eq!(paths(&seen, 5).len(), 5);
+        assert!(
+            seen.recv_timeout(Duration::from_millis(200)).is_err(),
+            "the walk ends rather than walking the same ledger again"
+        );
+    }
+
+    // A payload bigger than the walk keeps has to reach the page as what it is: the broker answers
+    // the whole body, the walk cuts it at its own limit and names the size it read — a walk that cut
+    // the body before measuring it shows a megabyte of a three-megabyte message as a whole one.
+    #[test]
+    fn a_walk_cuts_a_payload_the_broker_handed_whole() {
+        let body = "x".repeat(2 * MAX_PAYLOAD_BYTES);
+        let (worker, _seen) =
+            connected_with(vec![message("247:0", "2026-11-17T07:24:58.001Z", &body)]);
+        worker
+            .commands
+            .send(PulsarCommand::Messages {
+                query_id: 1,
+                topic: "public/default/orders".to_owned(),
+                partitioned: false,
+                ask: Ask::Earliest(1),
+            })
+            .unwrap();
+
+        let events = events_until(&worker, ended);
+        let held = events.iter().find_map(|event| match event {
+            Event::PulsarMessage { message, .. } => Some(message),
+            _ => None,
+        });
+        let Some(held) = held else {
+            panic!("the message reaches the page: {events:?}")
+        };
+        assert_eq!(held.payload.len(), MAX_PAYLOAD_BYTES);
+        assert_eq!(held.size, body.len() as u64, "the broker's whole body");
     }
 
     // A topic split over partitions holds no messages of its own: a walk of its name reads a topic
