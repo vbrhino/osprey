@@ -29,6 +29,23 @@ const TICK: Duration = Duration::from_millis(20);
 /// How far one sideways scroll moves the content, in points.
 const STEP: f32 = 100.0;
 
+/// Whether `text` names the tree's row for `name`: the name alone, or the name behind the marks the
+/// tree draws in front of it. A row is drawn as its kind glyph, and sometimes a star, glued to its
+/// name (`src/ui/explorer.rs` `labelled`), so a scenario that names a row keeps working when the
+/// glyph for that kind changes. Phosphor's codepoints are in the private-use area of the BMP
+/// (`src/ui/icons.rs`).
+fn row_name(text: Option<String>, name: &str) -> bool {
+    text.is_some_and(|text| {
+        match text.strip_suffix(name) {
+            // the name alone, or the name behind nothing but glyphs and the gap between them
+            Some(marks) => marks
+                .chars()
+                .all(|mark| mark == ' ' || ('\u{e000}'..='\u{f8ff}').contains(&mark)),
+            None => false,
+        }
+    })
+}
+
 /// Passwords of the profiles of the running scenario, by profile id: what the keychain stand-in reads.
 static PASSWORDS: Mutex<Option<HashMap<i64, String>>> = Mutex::new(None);
 
@@ -210,6 +227,50 @@ impl Uat {
     pub fn click(&mut self, label: &str) {
         self.until_labelled(label);
         self.harness.get_by_label(label).click();
+        self.harness.run_steps(2);
+    }
+
+    /// Clicks the tree row named `name`, once it is drawn and has stopped moving. The tree draws a
+    /// row as its kind glyph followed by its name, and carries that name as the label of a branch
+    /// (a database) or the value of a label (a schema, a table), so the scenario names the row and
+    /// not the glyph in front of it. A label wins over a value: the database picker of the
+    /// connection bar shows the open database as a value.
+    pub fn click_row(&mut self, name: &str) {
+        let deadline = Instant::now() + FIND;
+        let mut at: Option<egui::Pos2> = None;
+        loop {
+            let labelled = self
+                .harness
+                .root()
+                .children_recursive()
+                .find(|node| row_name(node.accesskit_node().label(), name));
+            let found = labelled.or_else(|| {
+                self.harness
+                    .root()
+                    .children_recursive()
+                    .find(|node| row_name(node.accesskit_node().value(), name))
+            });
+            if let Some(node) = found {
+                // while the catalog answers arrive the tree is still drawing: a row only takes the
+                // click aimed at it once it has stopped moving
+                let center = node.rect().center();
+                if at == Some(center) {
+                    node.click();
+                    break;
+                }
+                at = Some(center);
+            } else {
+                at = None;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{}: no tree row `{name}` within {FIND:?}; visible: {:#?}",
+                self.scenario,
+                self.texts()
+            );
+            self.harness.step();
+            std::thread::sleep(TICK);
+        }
         self.harness.run_steps(2);
     }
 
@@ -541,6 +602,34 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str(line).expect("a JSON line"))
             .collect()
+    }
+
+    // The tree glues the glyph of a row's kind in front of its name, and a star in front of that, so
+    // a scenario that names a row has to look through whatever marks precede it, and must not take a
+    // row of another name that merely ends in it.
+    #[test]
+    fn a_tree_row_is_found_by_its_name_behind_its_glyphs() {
+        assert!(
+            row_name(Some("demo_shop".into()), "demo_shop"),
+            "a row without a glyph"
+        );
+        assert!(
+            row_name(Some("\u{e1de}demo_shop".into()), "demo_shop"),
+            "a database row behind its glyph"
+        );
+        assert!(
+            row_name(Some("\u{e46a}\u{e476}orders".into()), "orders"),
+            "a starred table row behind its star and its glyph"
+        );
+        assert!(
+            !row_name(Some("\u{e476}sales_orders".into()), "orders"),
+            "a row of another name"
+        );
+        assert!(
+            !row_name(Some("Recent orders".into()), "orders"),
+            "a word in a longer name"
+        );
+        assert!(!row_name(None, "orders"), "a row without a name");
     }
 
     // An absolute path in the log would break the report opened from file://.

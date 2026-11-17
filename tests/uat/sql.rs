@@ -27,14 +27,14 @@ fn demo_profile(name: &str, environment: Environment, read_only: bool) -> Option
 }
 
 /// Opens `demo_shop` down to its `orders` table and waits for the tab that table runs in.
+/// The grouped view lists the tables of a schema directly under it, and every row is labelled with
+/// its kind glyph, so the scenario reaches them by name through `click_row`.
 fn open_orders(uat: &mut Uat) {
-    uat.click("demo_shop");
+    uat.click_row("demo_shop");
     uat.wait_for("sales", ANSWER);
-    uat.click("sales");
-    uat.wait_for("Tables", ANSWER);
-    uat.click("Tables");
+    uat.click_row("sales");
     uat.wait_for("orders", ANSWER);
-    uat.click("orders");
+    uat.click_row("orders");
     uat.wait_for("1000 rows in", ANSWER);
     uat.wait_for_health(ANSWER);
 }
@@ -54,17 +54,15 @@ fn browsing_a_table_shows_its_first_thousand_rows() {
     uat.wait_for_health(ANSWER);
     uat.shot("connected");
 
-    uat.click("demo_shop");
+    uat.click_row("demo_shop");
     uat.wait_for("sales", ANSWER);
     uat.shot("database-open");
 
-    uat.click("sales");
-    uat.wait_for("Tables", ANSWER);
-    uat.click("Tables");
+    uat.click_row("sales");
     uat.wait_for("orders", ANSWER);
     uat.shot("schema-open");
 
-    uat.click("orders");
+    uat.click_row("orders");
     uat.wait_for("1000 rows in", ANSWER);
     assert!(uat.sees_exactly("status"), "the grid has a status column");
     assert!(
