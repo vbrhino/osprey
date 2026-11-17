@@ -1,7 +1,7 @@
 //! The result grid: column widths, a table that draws only visible rows and columns, and the selected cell.
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use egui::RichText;
 use serde_json::Value;
@@ -31,6 +31,10 @@ const MATCH_TINT: f32 = 0.35;
 
 /// How many rows a double-clicked column edge measures to fit its column.
 const FIT_SAMPLE_ROWS: usize = 200;
+
+/// Screens of visible cells whose display forms the grid keeps: the forms of cells the scroll left
+/// behind those screens are dropped.
+const FORM_SCREENS: usize = 4;
 
 /// Air between the number of a cell and the date that stands beside it.
 const SPACING: f32 = 8.0;
@@ -361,13 +365,17 @@ fn digits(bytes: &[u8]) -> bool {
 
 /// The display forms of the cells a grid draws: a cell whose text needs a display transform gets one
 /// once, and every frame that draws that cell reads the form it was given. A cell the formats and
-/// the value view leave alone is drawn from the set's own bytes and never comes in here.
+/// the value view leave alone is drawn from the set's own bytes and never comes in here. The set
+/// holds [`FORM_SCREENS`] screens of visible cells: a form for a cell the scroll left behind them is
+/// dropped, so scrolling a big set costs a window of forms and not one entry per cell ever drawn.
 #[derive(Clone, Default)]
 pub struct Forms {
     /// The cell format the forms were built for: another format starts over.
     formats: Option<CellFormat>,
     /// Source row and column → the form built there.
     cells: HashMap<(u32, u32), Form>,
+    /// The cells of `cells`, oldest form first: the window closes by dropping from the front.
+    order: VecDeque<(u32, u32)>,
     /// Forms built so far; a test reads it to see a cell is built once, not per frame.
     #[cfg(test)]
     built: usize,
@@ -405,6 +413,19 @@ impl Forms {
     /// Retires every form: the next frame builds the ones it draws.
     pub fn clear(&mut self) {
         self.cells.clear();
+        self.order.clear();
+    }
+
+    /// Closes the window on the `cells` cells the grid laid out last frame: the forms of the cells
+    /// before them go, oldest first, so a scroll keeps [`FORM_SCREENS`] screens of forms instead of
+    /// one entry per cell it ever passed.
+    fn keep_window(&mut self, cells: usize) {
+        let retire = self.order.len().saturating_sub(cells);
+        for _ in 0..retire {
+            if let Some(oldest) = self.order.pop_front() {
+                self.cells.remove(&oldest);
+            }
+        }
     }
 
     /// What the cell at source row `row`, column `col` shows, and the date beside it when its text
@@ -428,7 +449,7 @@ impl Forms {
             };
         }
         if self.formats != Some(formats) {
-            self.cells.clear();
+            self.clear();
             self.formats = Some(formats);
         }
         let from = (text.as_ptr() as usize, text.len());
@@ -438,8 +459,13 @@ impl Forms {
             {
                 self.built += 1;
             }
-            self.cells
-                .insert(key, build(from, text, formats, ty, documents, column));
+            let fresh = self
+                .cells
+                .insert(key, build(from, text, formats, ty, documents, column))
+                .is_none();
+            if fresh {
+                self.order.push_back(key);
+            }
         }
         let form = &self.cells[&key];
         Shown {
@@ -712,6 +738,8 @@ pub fn show_grid(
     let font = egui::TextStyle::Body.resolve(ui.style());
     let mut drag = None;
     let mut fitted = None;
+    // the cells this frame lays out: the rows the table draws times the columns it draws
+    let mut drawn_cells = 0_usize;
     egui::ScrollArea::horizontal().show(ui, |ui| {
         let spacing = ui.spacing().item_spacing.x;
         let lefts = column_lefts(&given, spacing);
@@ -808,6 +836,7 @@ pub fn show_grid(
             })
             .body(|body| {
                 body.rows(row_height, rows, |mut row| {
+                    drawn_cells += shown.len();
                     let display = row.index();
                     let source = source_row(view.order, display);
                     row.set_selected(pick.rows.contains(&display));
@@ -958,6 +987,9 @@ pub fn show_grid(
                     }
                 });
             });
+        // the window closes on what this frame laid out: the forms of the rows the scroll left
+        // behind it go, so a big set costs a window of forms rather than one entry per cell drawn
+        forms.keep_window(FORM_SCREENS * drawn_cells);
 
         for (at, rect) in header_rects {
             let (delta, double_clicked) = resize_handle(ui, at, rect, spacing);
@@ -3488,6 +3520,71 @@ mod tests {
             "the cells are drawn on one line: {seen:?}"
         );
         assert_eq!(forms.built, 100, "one detection per visible cell");
+    }
+
+    // a grid scrolled through a dozen screens keeps forms for the window of screens it draws: a
+    // cache that never lets go holds one entry per cell ever drawn, which grows the app by half a
+    // gigabyte on a million rows and stutters while it rehashes.
+    #[test]
+    fn scrolling_keeps_forms_for_a_window_of_screens() {
+        let mut rs = ResultSet::new(vec![ColumnMeta {
+            name: "n".to_owned(),
+            type_name: "int".to_owned(),
+        }]);
+        for row in 0..20_000 {
+            rs.push_cell(|text| {
+                text.push_str(&format!("{}", 1_234_567 - row));
+                true
+            })
+            .expect("a cell inside the arena");
+        }
+        let view = GridView {
+            formats: CellFormat {
+                numbers: NumberFormat::Comma,
+                ..CellFormat::default()
+            },
+            ..GridView::default()
+        };
+        let ctx = egui::Context::default();
+        let mut widths = vec![200.0];
+        let mut forms = Forms::default();
+        let mut screen = 0;
+        for frame in 0..12 {
+            let out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_max(
+                        egui::Pos2::ZERO,
+                        egui::pos2(1_200.0, 800.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    if frame > 0 {
+                        ui.scroll_with_delta_animation(
+                            egui::vec2(0.0, -800.0),
+                            egui::style::ScrollAnimation::none(),
+                        );
+                    }
+                    show_grid(ui, &rs, &mut widths, None, &view, &mut forms);
+                },
+            );
+            out.drop_without_applying_deltas();
+            if frame == 0 {
+                screen = forms.cells.len();
+            }
+        }
+        assert!(screen > 0, "the first frame draws a screen of cells");
+        assert!(
+            forms.built > screen,
+            "the scroll reached new cells: {} forms built against a screen of {screen}",
+            forms.built,
+        );
+        assert!(
+            forms.cells.len() <= FORM_SCREENS * screen,
+            "a dozen screens of scrolling kept {} forms, more than the {} of {FORM_SCREENS} screens",
+            forms.cells.len(),
+            FORM_SCREENS * screen,
+        );
     }
 
     /// The text drawn in `shapes`.
