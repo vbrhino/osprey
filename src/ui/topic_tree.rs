@@ -1123,6 +1123,66 @@ mod tests {
         assert_ne!(retry[0].0, request_id);
     }
 
+    /// The ids of the widgets a frame of the tree asked egui for focus with.
+    fn asked_focus(
+        tree: &mut TopicTree,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> Vec<egui::accesskit::NodeId> {
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 400.0),
+                )),
+                focused: true,
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                in_panel_scroll(ui, |ui| {
+                    tree.show(ui);
+                });
+            },
+        );
+        let ids = crate::ui::focus_ids(&output);
+        output.drop_without_applying_deltas();
+        ids
+    }
+
+    // egui keeps a rect for every focus-interested id it has ever seen, and only prunes that map
+    // while the user walks the ui with Tab or the arrows: a tree that names a row by the topic it
+    // holds leaves one behind for every topic it scrolls past, and two hundred screens of these
+    // rows would be thousands of ids.
+    #[test]
+    fn scrolling_a_long_namespace_asks_egui_for_no_new_focus_ids() {
+        let topics: Vec<Item> = (0..10_000)
+            .map(|number| item(&format!("calendar-timespend-{number:04}"), ""))
+            .collect();
+        let (mut tree, ctx, _) = open_namespace(&topics);
+        ctx.enable_accesskit();
+
+        let first: HashSet<egui::accesskit::NodeId> = asked_focus(&mut tree, &ctx, Vec::new())
+            .into_iter()
+            .collect();
+        let mut seen = first.clone();
+        for _ in 0..200 {
+            seen.extend(asked_focus(&mut tree, &ctx, wheel(egui::vec2(0.0, -400.0))));
+            seen.extend(asked_focus(&mut tree, &ctx, Vec::new()));
+        }
+        assert!(
+            first.len() > 10,
+            "the tree draws topics egui can focus: {} ids on the first screen",
+            first.len(),
+        );
+        assert!(
+            seen.len() <= first.len() + 16,
+            "two hundred screens of a 10 000-topic namespace handed egui {} ids, more than the {} of one screen of them",
+            seen.len(),
+            first.len(),
+        );
+    }
+
     // A namespace of two thousand topics draws its viewport and still reaches its last topic: rows
     // outside the viewport have to keep their fixed height.
     #[test]

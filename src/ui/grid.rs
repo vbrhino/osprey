@@ -54,6 +54,10 @@ const COPY_WITH_HEADER: &str = "Copy with header";
 /// What the fit of a grid's column widths to its window is kept under between frames.
 const FIT_ID: &str = "result grid fit";
 
+/// The ids of the grid's click targets hang off this: they name a place on screen, of which a
+/// frame holds only the visible ones, and never a row of the set.
+const PLACE_ID: &str = "result grid place";
+
 /// The arrow keys that move the selection, with the step each one moves it by.
 const ARROW_KEYS: [(egui::Key, isize, isize); 4] = [
     (egui::Key::ArrowUp, -1, 0),
@@ -715,6 +719,8 @@ pub fn show_grid(
     let shift_held = modifiers.shift;
     // columns nobody dragged fill the window: they are widened with it and given their width again.
     let fit_id = ui.make_persistent_id(FIT_ID);
+    // the base of the ids the grid's click targets carry: they name a place on the screen
+    let place = ui.make_persistent_id(PLACE_ID);
     let mut fit = ui
         .ctx()
         .data(|data| data.get_temp::<GridFit>(fit_id))
@@ -740,6 +746,9 @@ pub fn show_grid(
     let mut fitted = None;
     // the cells this frame lays out: the rows the table draws times the columns it draws
     let mut drawn_cells = 0_usize;
+    // which row slot of the window the table is drawing: the click targets below are named by it,
+    // and a frame only ever draws as many slots as fit on screen
+    let mut slots = 0_usize;
     egui::ScrollArea::horizontal().show(ui, |ui| {
         let spacing = ui.spacing().item_spacing.x;
         let lefts = column_lefts(&given, spacing);
@@ -753,9 +762,13 @@ pub fn show_grid(
         let trailing =
             (shown.end < layout.len()).then(|| lefts[layout.len()] - lefts[shown.end] - spacing);
 
+        // the cells still sense clicks, so the row under the pointer is painted as hovered, but
+        // they no longer ask for focus: egui keeps a rect for every focus-interested id it has
+        // ever seen, and the id a table gives a cell names its row. The grid's own click targets
+        // below carry an id per place on screen, of which there are only as many as the window.
         let mut table = egui_extras::TableBuilder::new(ui)
             .striped(true)
-            .sense(egui::Sense::click());
+            .sense(egui::Sense::CLICK);
         if let Some(cell) = moved {
             table = table.scroll_to_row(cell.row, None);
         }
@@ -837,19 +850,27 @@ pub fn show_grid(
             .body(|body| {
                 body.rows(row_height, rows, |mut row| {
                     drawn_cells += shown.len();
+                    let slot = slots;
+                    slots += 1;
                     let display = row.index();
                     let source = source_row(view.order, display);
                     row.set_selected(pick.rows.contains(&display));
-                    let (_, number) = row.col(|ui| {
+                    row.col(|ui| {
+                        // the row number's click target, named by the slot it is drawn in
+                        let number = ui.interact(
+                            ui.max_rect(),
+                            place.with(("row", slot)),
+                            egui::Sense::click(),
+                        );
                         ui.weak((display + 1).to_string());
-                    });
-                    if number.clicked() {
-                        pick.click(display, modifiers);
-                    }
-                    number.context_menu(|ui| {
-                        if pick.rows.contains(&display) {
-                            copy_menu(ui, rs, view, &pick, selection, extent);
+                        if number.clicked() {
+                            pick.click(display, modifiers);
                         }
+                        number.context_menu(|ui| {
+                            if pick.rows.contains(&display) {
+                                copy_menu(ui, rs, view, &pick, selection, extent);
+                            }
+                        });
                     });
                     if leading.is_some() {
                         row.col(|_| {});
@@ -869,7 +890,17 @@ pub fn show_grid(
                         );
                         let is_changed = view.changed.contains(&(source, col));
                         let is_matched = matched.contains(&col);
-                        let (_, response) = row.col(|ui| {
+                        row.col(|ui| {
+                            // the cell's own click target, named by the place it is drawn at: the
+                            // row slot of the window and the column laid out, never by the row of
+                            // the set, so a scroll reuses these ids instead of leaving one behind
+                            // for every row it passes. It comes before the text: the text stays on
+                            // top of it, as the table's own cell was, so a hover still reads it.
+                            let response = ui.interact(
+                                ui.max_rect(),
+                                place.with(("cell", slot, at)),
+                                egui::Sense::click(),
+                            );
                             if is_changed {
                                 ui.painter().rect_filled(
                                     ui.max_rect(),
@@ -916,68 +947,69 @@ pub fn show_grid(
                                     }
                                 }
                             }
-                        });
-                        // a cell that leads somewhere else says so with the cursor that waits on it
-                        let response = if Some(col) == view.open {
-                            response.on_hover_cursor(egui::CursorIcon::PointingHand)
-                        } else {
-                            response
-                        };
-                        if response.clicked() {
-                            pick.rows.clear();
-                            if shift_held && selection.is_some() {
-                                asked = Some(GridAction::Extend(Some(cell)));
+                            // a cell that leads somewhere else says so with the cursor that waits on it
+                            let response = if Some(col) == view.open {
+                                response.on_hover_cursor(egui::CursorIcon::PointingHand)
                             } else {
-                                selection = Some(cell);
-                                if extent.is_some() {
-                                    asked = Some(GridAction::Extend(None));
+                                response
+                            };
+                            if response.clicked() {
+                                pick.rows.clear();
+                                if shift_held && selection.is_some() {
+                                    asked = Some(GridAction::Extend(Some(cell)));
+                                } else {
+                                    selection = Some(cell);
+                                    if extent.is_some() {
+                                        asked = Some(GridAction::Extend(None));
+                                    }
+                                }
+                                // a cell that leads somewhere else: the click that selects it also
+                                // asks for its row, unless that click ended a selected block
+                                if Some(col) == view.open && asked.is_none() {
+                                    asked = Some(GridAction::Open { row: source });
                                 }
                             }
-                            // a cell that leads somewhere else: the click that selects it also asks
-                            // for its row, unless that click ended a selected block
-                            if Some(col) == view.open && asked.is_none() {
-                                asked = Some(GridAction::Open { row: source });
-                            }
-                        }
-                        response.context_menu(|ui| {
-                            if pick.rows.contains(&display) || in_block(selection, extent, cell) {
-                                copy_menu(ui, rs, view, &pick, selection, extent);
-                            }
-                            if view.filterable && Some(col) != match_col {
-                                if ui.button(FILTER_ON_VALUE).clicked() {
-                                    asked = Some(GridAction::FilterValue {
-                                        col,
-                                        row: source,
-                                        exclude: false,
-                                    });
-                                    ui.close();
-                                }
-                                if ui.button(EXCLUDE_VALUE).clicked() {
-                                    asked = Some(GridAction::FilterValue {
-                                        col,
-                                        row: source,
-                                        exclude: true,
-                                    });
-                                    ui.close();
-                                }
-                            }
-                            for (link, entry) in view.links.iter().enumerate() {
-                                if entry.cols.contains(&col)
-                                    && !entry.skip.contains(&source)
-                                    && entry.cols.iter().all(|&c| rs.cell(source, c).is_some())
-                                    && ui.button(&entry.label).clicked()
+                            response.context_menu(|ui| {
+                                if pick.rows.contains(&display) || in_block(selection, extent, cell)
                                 {
-                                    asked = Some(GridAction::Follow { link, row: source });
-                                    ui.close();
+                                    copy_menu(ui, rs, view, &pick, selection, extent);
                                 }
-                            }
-                            ui.menu_button(COPY_AS, |ui| {
-                                for kind in CopyAs::ALL {
-                                    if ui.button(kind.label()).clicked() {
-                                        asked = Some(GridAction::CopyAs { kind, col });
+                                if view.filterable && Some(col) != match_col {
+                                    if ui.button(FILTER_ON_VALUE).clicked() {
+                                        asked = Some(GridAction::FilterValue {
+                                            col,
+                                            row: source,
+                                            exclude: false,
+                                        });
+                                        ui.close();
+                                    }
+                                    if ui.button(EXCLUDE_VALUE).clicked() {
+                                        asked = Some(GridAction::FilterValue {
+                                            col,
+                                            row: source,
+                                            exclude: true,
+                                        });
                                         ui.close();
                                     }
                                 }
+                                for (link, entry) in view.links.iter().enumerate() {
+                                    if entry.cols.contains(&col)
+                                        && !entry.skip.contains(&source)
+                                        && entry.cols.iter().all(|&c| rs.cell(source, c).is_some())
+                                        && ui.button(&entry.label).clicked()
+                                    {
+                                        asked = Some(GridAction::Follow { link, row: source });
+                                        ui.close();
+                                    }
+                                }
+                                ui.menu_button(COPY_AS, |ui| {
+                                    for kind in CopyAs::ALL {
+                                        if ui.button(kind.label()).clicked() {
+                                            asked = Some(GridAction::CopyAs { kind, col });
+                                            ui.close();
+                                        }
+                                    }
+                                });
                             });
                         });
                     }
@@ -1523,6 +1555,8 @@ mod tests {
     use crate::model::export::{Format, export};
     use crate::model::format::{DateFormat, NullDisplay, NumberFormat};
     use crate::model::result::ColumnMeta;
+    use crate::ui::focus_ids;
+    use std::collections::HashSet;
 
     fn table(columns: &[&str], cells: &[Option<&str>]) -> ResultSet {
         let meta = columns
@@ -3584,6 +3618,69 @@ mod tests {
             "a dozen screens of scrolling kept {} forms, more than the {} of {FORM_SCREENS} screens",
             forms.cells.len(),
             FORM_SCREENS * screen,
+        );
+    }
+
+    // egui keeps a rect for every focus-interested id it has ever seen, and only prunes that map
+    // when the user walks the ui with Tab or the arrows: a grid that names a cell by its row leaves
+    // one behind for every row it scrolls past, which costs hundreds of megabytes over a million
+    // rows and a hundred-millisecond frame whenever the map rehashes.
+    #[test]
+    fn scrolling_a_million_rows_asks_egui_for_no_new_focus_ids() {
+        let mut rs = ResultSet::new(vec![ColumnMeta {
+            name: "n".to_owned(),
+            type_name: "int".to_owned(),
+        }]);
+        for row in 0..1_000_000 {
+            rs.push_cell(|text| {
+                text.push_str(&row.to_string());
+                true
+            })
+            .expect("a cell inside the arena");
+        }
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut widths = vec![200.0];
+        let mut forms = Forms::default();
+        let mut first: HashSet<egui::accesskit::NodeId> = HashSet::new();
+        let mut seen: HashSet<egui::accesskit::NodeId> = HashSet::new();
+        for frame in 0..200 {
+            let out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_max(
+                        egui::Pos2::ZERO,
+                        egui::pos2(1_200.0, 800.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    if frame > 0 {
+                        ui.scroll_with_delta_animation(
+                            egui::vec2(0.0, -800.0),
+                            egui::style::ScrollAnimation::none(),
+                        );
+                    }
+                    show_grid(ui, &rs, &mut widths, None, &GridView::default(), &mut forms);
+                },
+            );
+            let ids = focus_ids(&out);
+            if frame == 0 {
+                first = ids.iter().copied().collect();
+            }
+            seen.extend(ids.iter().copied());
+            out.drop_without_applying_deltas();
+        }
+        assert!(
+            first.len() > 20,
+            "the grid draws cells egui can focus: {} ids on the first screen",
+            first.len(),
+        );
+        assert!(
+            seen.len() <= first.len() + 8,
+            "two hundred screens of a million rows handed egui {} ids, more than the {} of the \
+             first screen plus the handful egui keeps for its own chrome",
+            seen.len(),
+            first.len(),
         );
     }
 

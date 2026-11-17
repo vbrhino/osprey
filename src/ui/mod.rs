@@ -1,5 +1,25 @@
 //! The egui interface.
 
+/// The ids of the widgets a frame asked egui for focus with. egui gives a node in the
+/// accessibility tree to every focus-interested widget, and names that node after the widget's id,
+/// which is how a test counts the ids a long list hands egui: egui keeps a rect for every
+/// focus-interested id it has ever seen, and only prunes that map while the user walks the ui with
+/// Tab or the arrow keys.
+#[cfg(test)]
+pub(crate) fn focus_ids(out: &egui::FullOutput) -> Vec<egui::accesskit::NodeId> {
+    out.platform_output
+        .accesskit_update
+        .as_ref()
+        .map_or_else(Vec::new, |update| {
+            update
+                .nodes
+                .iter()
+                .filter(|(_, node)| node.supports_action(egui::accesskit::Action::Focus))
+                .map(|(node, _)| *node)
+                .collect()
+        })
+}
+
 pub mod ai_panel;
 pub mod app;
 pub mod cell_view;

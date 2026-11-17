@@ -5,6 +5,8 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use egui::collapsing_header::CollapsingState;
+
 use crate::db::catalog::Item;
 use crate::db::protocol::Event;
 use crate::kv::protocol::KvCommand;
@@ -389,6 +391,9 @@ fn show_children(
     frame: &mut Frame<'_>,
 ) {
     let spacing = ui.spacing().item_spacing.y;
+    // which slot of the window a drawn row takes: a folder's header is named by that, never by
+    // its prefix, so a scroll reuses the ids instead of leaving one per folder
+    let mut drawn = 0_usize;
     let mut kept = 0.0;
     let mut next = 0;
     while next < nodes.len() {
@@ -415,7 +420,8 @@ fn show_children(
             kept = 0.0;
         }
         let before = ui.cursor().top();
-        show_node(ui, scans, &nodes[next], frame);
+        show_node(ui, scans, &nodes[next], drawn, frame);
+        drawn += 1;
         match &nodes[next] {
             KeyNode::Key { .. } => frame.row = Some(ui.cursor().top() - before),
             KeyNode::Folder { .. } => frame.header = Some(ui.cursor().top() - before),
@@ -433,6 +439,7 @@ fn show_node(
     ui: &mut egui::Ui,
     scans: &HashMap<String, Loaded>,
     node: &KeyNode,
+    slot: usize,
     frame: &mut Frame<'_>,
 ) {
     match node {
@@ -441,16 +448,33 @@ fn show_node(
             prefix,
             count,
         } => {
-            let response = egui::CollapsingHeader::new(folder_label(ui, name, *count))
-                .id_salt(("keys", prefix))
-                .show(ui, |ui| show_level(ui, scans, prefix, frame));
-            if response.fully_closed() {
-                frame.open.remove(prefix);
-            } else if !frame.open.contains(prefix.as_str()) {
-                frame.open.insert(prefix.clone());
+            // which folder is open is the tree's own `open` set: the state behind the arrow is
+            // named by the slot the row is drawn in and not by the prefix, so a scroll reuses the
+            // ids instead of leaving one behind for every folder it passes.
+            let id = ui.make_persistent_id(("keys", slot));
+            let mut state = CollapsingState::load_with_default_open(ui.ctx(), id, false);
+            state.set_open(frame.open.contains(prefix.as_str()));
+            let mut clicked = false;
+            let mut header = state.show_header(ui, |ui| {
+                let label = ui.add(
+                    egui::Label::new(folder_label(ui, name, *count))
+                        .truncate()
+                        .sense(egui::Sense::click()),
+                );
+                clicked = label.clicked();
+                label
+            });
+            if clicked {
+                header.toggle();
             }
-            if response.header_response.changed()
-                && matches!(scans.get(prefix), Some(Loaded::Failed(_)))
+            let open = header.is_open();
+            let (arrow, header_row, _body) = header.body(|ui| show_level(ui, scans, prefix, frame));
+            if open {
+                frame.open.insert(prefix.clone());
+            } else {
+                frame.open.remove(prefix);
+            }
+            if (clicked || arrow.clicked()) && matches!(scans.get(prefix), Some(Loaded::Failed(_)))
             {
                 frame.wanted.push(prefix.clone());
             }
@@ -458,7 +482,7 @@ fn show_node(
             // a string, a list or a key that went away between scan and click offers nothing. Which
             // folders those are was settled when this level was cut, so a frame reads a set here.
             if frame.hash_folders.contains(prefix) {
-                response.header_response.context_menu(|ui| {
+                header_row.response.container_context_menu(|ui| {
                     if ui
                         .button(format!("{} {OPEN_AS_TABLE}", icons::TABLE))
                         .clicked()
@@ -1232,6 +1256,69 @@ mod tests {
             .filter_map(|text| text.strip_prefix("key"))
             .filter_map(|digits| digits.parse().ok())
             .collect()
+    }
+
+    /// The ids of the widgets a frame of the tree asked egui for focus with.
+    fn asked_focus(
+        tree: &mut KeyTree,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> Vec<egui::accesskit::NodeId> {
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 400.0),
+                )),
+                focused: true,
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                in_panel_scroll(ui, |ui| {
+                    tree.show(ui);
+                });
+            },
+        );
+        let ids = crate::ui::focus_ids(&output);
+        output.drop_without_applying_deltas();
+        ids
+    }
+
+    // egui keeps a rect for every focus-interested id it has ever seen, and only prunes that map
+    // while the user walks the ui with Tab or the arrows: a tree that names a row by the key it
+    // holds leaves one behind for every key it scrolls past, and two hundred screens of these rows
+    // would be thousands of ids.
+    #[test]
+    fn scrolling_a_long_key_list_asks_egui_for_no_new_focus_ids() {
+        let ctx = ctx_without_animation();
+        ctx.enable_accesskit();
+        let keys: Vec<Item> = (0..10_000)
+            .map(|number| key(&format!("key{number:04}"), "string"))
+            .collect();
+        let mut tree = KeyTree::new();
+        let asked = frame(&mut tree, &ctx, Vec::new());
+        answer(&mut tree, &asked, &keys, true);
+
+        let first: HashSet<egui::accesskit::NodeId> = asked_focus(&mut tree, &ctx, Vec::new())
+            .into_iter()
+            .collect();
+        let mut seen = first.clone();
+        for _ in 0..200 {
+            seen.extend(asked_focus(&mut tree, &ctx, wheel(egui::vec2(0.0, -400.0))));
+            seen.extend(asked_focus(&mut tree, &ctx, Vec::new()));
+        }
+        assert!(
+            first.len() > 10,
+            "the tree draws keys egui can focus: {} ids on the first screen",
+            first.len(),
+        );
+        assert!(
+            seen.len() <= first.len() + 16,
+            "two hundred screens of a 10 000-key list handed egui {} ids, more than the {} of one screen of them",
+            seen.len(),
+            first.len(),
+        );
     }
 
     // the card's cache: a frame that lists a prefix again takes its children from the map instead

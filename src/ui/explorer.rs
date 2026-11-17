@@ -1277,7 +1277,12 @@ impl Explorer {
             return;
         }
         let lit = self.lit_of(frame.now_ms);
+        // which slot of the window the list draws a row in: the arrow of a table row is named by
+        // that, never by the table, so a scroll reuses the ids instead of leaving one per table
+        let mut slot = 0_usize;
         show_rows(ui, height, rows.len(), spans.as_deref(), |ui, row| {
+            let at = slot;
+            slot += 1;
             let object = &contents.objects[rows.index_of(contents, row)];
             let top = ui.cursor().min.y;
             if let Some(lit) = lit
@@ -1292,7 +1297,7 @@ impl Explorer {
                 );
                 lit_row(ui, band, lit);
             }
-            self.show_object(ui, database, &schema.name, object, frame);
+            self.show_object(ui, database, &schema.name, object, at, frame);
         });
     }
 
@@ -1346,6 +1351,7 @@ impl Explorer {
         database: &str,
         schema: &str,
         object: &DbObject,
+        slot: usize,
         frame: &mut Frame<'_>,
     ) {
         let kind = object.kind;
@@ -1354,33 +1360,32 @@ impl Explorer {
             ObjectKind::Table | ObjectKind::View => {
                 let starred = is_favorite(frame.favorites, database, schema, name);
                 let columns = columns_node(database, schema, name);
-                let id = ui.make_persistent_id(("columns", database, schema, name));
-                let (arrow, header, body) =
-                    CollapsingState::load_with_default_open(ui.ctx(), id, false)
-                        .show_header(ui, |ui| {
-                            let label = ui.add(
-                                egui::Label::new(object_label(
-                                    ui,
-                                    kind,
-                                    name,
-                                    starred,
-                                    &self.filter,
-                                ))
+                // which table is open is the tree's own `open` set, so the state behind the arrow
+                // is named by the slot the row is drawn in and not by the table: egui keeps a
+                // rect for every focus-interested id it has ever seen, and a schema of thousands
+                // of tables scrolls past every one of them.
+                let id = ui.make_persistent_id(("columns", slot));
+                let mut state = CollapsingState::load_with_default_open(ui.ctx(), id, false);
+                state.set_open(self.open.contains(&columns));
+                let (arrow, header, body) = state
+                    .show_header(ui, |ui| {
+                        let label = ui.add(
+                            egui::Label::new(object_label(ui, kind, name, starred, &self.filter))
                                 .sense(egui::Sense::click()),
-                            );
-                            // the count is the rows of the table itself; a view has no rows of its
-                            // own to count, whatever the metadata brought back for it.
-                            if frame.row_counts
-                                && kind == ObjectKind::Table
-                                && let Some(rows) = object.rows
-                            {
-                                show_row_count(ui, rows);
-                            }
-                            label
-                        })
-                        .body(|ui| {
-                            self.show_children(ui, &columns, frame);
-                        });
+                        );
+                        // the count is the rows of the table itself; a view has no rows of its
+                        // own to count, whatever the metadata brought back for it.
+                        if frame.row_counts
+                            && kind == ObjectKind::Table
+                            && let Some(rows) = object.rows
+                        {
+                            show_row_count(ui, rows);
+                        }
+                        label
+                    })
+                    .body(|ui| {
+                        self.show_children(ui, &columns, frame);
+                    });
                 if arrow.clicked() {
                     if body.is_some() {
                         self.open.insert(columns.clone());
@@ -2260,6 +2265,8 @@ mod tests {
         painted: Vec<Painted>,
         /// The filled rectangles this frame painted, among them the band a revealed row is lit in.
         rects: Vec<egui::epaint::RectShape>,
+        /// The ids of the widgets this frame asked egui for focus with.
+        focus: Vec<egui::accesskit::NodeId>,
     }
 
     impl Drawn {
@@ -2466,11 +2473,13 @@ mod tests {
                 _ => None,
             })
             .collect();
+        let focus = crate::ui::focus_ids(&output);
         output.drop_without_applying_deltas();
         Drawn {
             actions,
             painted,
             rects,
+            focus,
         }
     }
 
@@ -2602,6 +2611,20 @@ mod tests {
             answer_with(explorer, &drawn, rows, columns);
         }
         frame_look(explorer, ctx, look, favorites, Vec::new())
+    }
+
+    /// The events that scroll the tree down one screen with the wheel over `over`.
+    fn wheel_down(over: egui::Pos2) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(over),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -400.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
     }
 
     /// The events that scroll the tree to its end with the wheel over `over`.
@@ -3044,6 +3067,48 @@ mod tests {
         assert!(
             !explorer.apply(&late),
             "a request that never got reset is gone"
+        );
+    }
+
+    // egui keeps a rect for every focus-interested id it has ever seen, and only prunes that map
+    // while the user walks the ui with Tab or the arrows: a tree that names a row by the table it
+    // holds leaves one behind for every table it scrolls past, and two hundred screens of these
+    // rows would be thousands of ids.
+    #[test]
+    fn scrolling_a_long_object_list_asks_egui_for_no_new_focus_ids() {
+        let ctx = ctx_without_animation();
+        ctx.enable_accesskit();
+        let favorites = BTreeMap::new();
+        let mut explorer = Explorer::new();
+        let tables: Vec<DbObject> = (0..10_000)
+            .map(|n| object("dbo", &format!("table {n}"), ObjectKind::Table, None))
+            .collect();
+        let drawn = tree_at_rows(
+            &ctx,
+            &mut explorer,
+            &favorites,
+            &["Sales", "dbo"],
+            &tables,
+            &[],
+        );
+        let first: HashSet<egui::accesskit::NodeId> = drawn.focus.iter().copied().collect();
+        let mut seen = first.clone();
+        let over_tree = drawn.center("table 0");
+        for _ in 0..200 {
+            frame(&mut explorer, &ctx, &favorites, wheel_down(over_tree));
+            let drawn = frame(&mut explorer, &ctx, &favorites, Vec::new());
+            seen.extend(drawn.focus.iter().copied());
+        }
+        assert!(
+            first.len() > 10,
+            "the tree draws rows egui can focus: {} ids on the first screen",
+            first.len(),
+        );
+        assert!(
+            seen.len() <= first.len() + 16,
+            "two hundred screens of a 10 000-table list handed egui {} ids, more than the {} of one screen of them",
+            seen.len(),
+            first.len(),
         );
     }
 
