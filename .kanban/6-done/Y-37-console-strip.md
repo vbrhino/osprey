@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [Y-32]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -29,10 +29,10 @@ As a user browsing a Redis key or an Elasticsearch index, I want the generated c
 
 ## Acceptance criteria
 
-- [ ] kittest: opening `shop:customer:1` shows one strip `HGETALL shop:customer:1` (or its successor command) and no multiline editor; the grid starts directly below it
-- [ ] kittest: clicking the strip shows the editor with the full text; typing a character turns the tab into a free tab whose editor stays open
-- [ ] kittest: an index tab shows `GET /shop-orders-2026/_search` in the strip; the search bar and filters stay visible
-- [ ] kittest: a table tab and a free SQL tab still show the editor
+- [x] kittest: opening `shop:customer:1` shows one strip `HGETALL shop:customer:1` (or its successor command) and no multiline editor; the grid starts directly below it
+- [x] kittest: clicking the strip shows the editor with the full text; typing a character turns the tab into a free tab whose editor stays open
+- [x] kittest: an index tab shows `GET /shop-orders-2026/_search` in the strip; the search bar and filters stay visible
+- [x] kittest: a table tab and a free SQL tab still show the editor
 
 ## Artifacts
 
@@ -48,3 +48,4 @@ As a user browsing a Redis key or an Elasticsearch index, I want the generated c
 - 2026-11-16 `3-review-plan` — accept.
 - 2026-11-17 00:20 kanban-flow: implement on local
 - 2026-11-17 00:48 kanban-flow: facets accept after 2 round(s) on local; merged; functional review: overseer
+- 2026-11-17 01:00 overseer: functional accept — functional accept: key and index tabs fold the console to one middle-elided strip, click unfolds, typing turns it free and keeps it open, SQL tabs keep the editor, fold per tab; 1818 unit green. → 6-done
