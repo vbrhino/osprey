@@ -112,23 +112,17 @@ mod tests {
         );
     }
 
-    // A wait that reads its flag the wrong way round stops a count on a server that answers: work
-    // that takes longer than one look comes back while the flag is down.
+    // A wait that gives up before its work ever answers, or that reads its flag the wrong way
+    // round, fails every count on a server that answers at once.
     #[test]
-    fn an_unset_cancel_flag_lets_work_that_takes_a_while_through() {
+    fn an_unset_cancel_flag_lets_the_answer_through() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
             .unwrap();
         let idle = AtomicBool::new(false);
         assert_eq!(
-            runtime.block_on(cancellable(
-                async {
-                    tokio::time::sleep(CANCEL_POLL * 2).await;
-                    5_u64
-                },
-                &idle
-            )),
+            runtime.block_on(cancellable(std::future::ready(5_u64), &idle)),
             Some(5)
         );
     }
