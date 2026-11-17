@@ -1,7 +1,9 @@
 use super::*;
+use crate::pulsar::messages::{Ask, Message};
 use crate::pulsar::protocol::PulsarCommand;
 use crate::pulsar::tree::{Subscription, TopicAnswer, TopicNode, TopicStats};
 use crate::ui::topic_tree::TopicTreeAction;
+use crate::ui::topic_view::TopicPage;
 
 /// The Pulsar profile a test connects: a service account on a plain-HTTP proxy, browsing one tenant.
 fn pulsar_profile(id: i64) -> Profile {
@@ -343,6 +345,52 @@ fn stats_reads(sent: &Receiver<PulsarCommand>) -> Vec<(u64, String, bool)> {
         .collect()
 }
 
+/// The message reads that went out to the broker since the last look, each with what it asked for.
+fn message_reads(sent: &Receiver<PulsarCommand>) -> Vec<(u64, String, Ask)> {
+    sent.try_iter()
+        .filter_map(|command| match command {
+            PulsarCommand::Messages {
+                query_id,
+                topic,
+                ask,
+                ..
+            } => Some((query_id, topic, ask)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Ends the read that opened the page of a topic, on the broker's figures for it.
+fn finish_the_opening_read(app: &mut App, events: &Sender<Event>, topic: &str) {
+    let query_id = link(app).session.query_id;
+    events
+        .send(Event::PulsarStats {
+            query_id,
+            stats: figures(topic),
+        })
+        .expect("the topic's figures");
+    events
+        .send(Event::QueryDone {
+            query_id,
+            elapsed: Duration::from_millis(20),
+            total_rows: 0,
+        })
+        .expect("the end of the read");
+    app.drain_events();
+}
+
+/// One message as the broker answered it: where it is kept, when it was published, and its payload.
+fn message(id: &str, published_at: i64, payload: &str) -> Message {
+    Message {
+        id: id.to_owned(),
+        published_at,
+        key: String::new(),
+        size: payload.len() as u64,
+        payload: payload.as_bytes().to_owned(),
+        properties: Vec::new(),
+    }
+}
+
 /// The figures of a topic split over three partitions, one subscription of which reads nothing.
 fn figures(topic: &str) -> TopicStats {
     TopicStats {
@@ -602,5 +650,119 @@ fn running_a_topic_page_again_reads_its_figures_and_nothing_else() {
         (reads, queries),
         (1, 0),
         "the page's line re-reads the page, once, and sends no query"
+    );
+}
+
+// A message read shows its messages as they are read and the grep box keeps the ones whose payload
+// holds the text: a page that waits for the last message before it shows any makes the user watch a
+// page that does not move for a minute, and a page that shows every message hides the one line they
+// are after.
+#[test]
+fn a_message_read_shows_its_messages_as_they_are_read_and_grep_keeps_the_ones_holding_it() {
+    let (mut app, workers) = app_on_pulsar_workers();
+    let (sent, events, _cancel) = open_pulsar(&mut app, &workers, 61);
+    list_topics(&mut app, &sent, &events, &[("calendar-timespend", "")]);
+    open_topic(&mut app, 61, "acerta/ce-calendar/calendar-timespend");
+    finish_the_opening_read(&mut app, &events, "acerta/ce-calendar/calendar-timespend");
+    app.tabs.active().topic_tab_mut().unwrap().page = TopicPage::Messages;
+
+    app.read_topic_messages(61, Ask::Latest(3));
+    let reads = message_reads(&sent);
+    assert_eq!(
+        reads
+            .iter()
+            .map(|(_, topic, ask)| (topic.as_str(), *ask))
+            .collect::<Vec<_>>(),
+        [("acerta/ce-calendar/calendar-timespend", Ask::Latest(3))],
+        "the page's read goes to the broker of its connection, with what the page asked for"
+    );
+    let query_id = reads[0].0;
+
+    events
+        .send(Event::PulsarMessage {
+            query_id,
+            message: message("247:2", 1_794_900_298_103, "agreement-42"),
+        })
+        .expect("the first message of the walk");
+    app.drain_events();
+    assert_eq!(
+        app.tabs.active().topic_tab().unwrap().messages.len(),
+        1,
+        "the message already read is on the page while the read is still running"
+    );
+
+    events
+        .send(Event::PulsarMessage {
+            query_id,
+            message: message("247:1", 1_794_900_298_102, "agreement-7"),
+        })
+        .expect("the second message of the walk");
+    events
+        .send(Event::QueryDone {
+            query_id,
+            elapsed: Duration::from_millis(20),
+            total_rows: 2,
+        })
+        .expect("the end of the read");
+    app.drain_events();
+
+    app.tabs.active().topic_tab_mut().unwrap().grep = "agreement-42".to_owned();
+    let drawn = texts(|ui| app.show_results(ui));
+    assert!(
+        drawn.iter().any(|shown| shown == "247:2"),
+        "the message whose payload holds it stays: {drawn:?}"
+    );
+    assert!(
+        !drawn.iter().any(|shown| shown == "247:1"),
+        "the one that does not hold it is gone: {drawn:?}"
+    );
+
+    app.read_topic_messages(61, Ask::Earliest(3));
+    assert!(
+        app.tabs.active().topic_tab().unwrap().messages.is_empty(),
+        "the read that starts over drops the messages of the one before"
+    );
+}
+
+// A message answer belongs to the read that asked for it: one that arrives for a read the tab has
+// replaced puts the messages of another topic on the page the user is looking at.
+#[test]
+fn the_messages_of_a_read_the_tab_replaced_do_not_reach_the_page() {
+    let (mut app, workers) = app_on_pulsar_workers();
+    let (sent, events, _cancel) = open_pulsar(&mut app, &workers, 62);
+    list_topics(&mut app, &sent, &events, &[("audit", "")]);
+    open_topic(&mut app, 62, "acerta/ce-calendar/audit");
+    finish_the_opening_read(&mut app, &events, "acerta/ce-calendar/audit");
+    let replaced = link(&app).session.query_id;
+    app.read_topic_messages(62, Ask::Latest(3));
+    let current = link(&app).session.query_id;
+    assert_ne!(
+        replaced, current,
+        "the page reads again under a new query id"
+    );
+
+    events
+        .send(Event::PulsarMessage {
+            query_id: replaced,
+            message: message("247:9", 1_794_900_298_109, "agreement-42"),
+        })
+        .expect("the answer of a read the tab replaced");
+    app.drain_events();
+    assert!(
+        app.tabs.active().topic_tab().unwrap().messages.is_empty(),
+        "the message of the replaced read is not filed on this page"
+    );
+
+    events
+        .send(Event::PulsarMessage {
+            query_id: current,
+            message: message("247:1", 1_794_900_298_101, "agreement-42"),
+        })
+        .expect("the answer of the read still running");
+    app.drain_events();
+    assert_eq!(
+        app.tabs.active().topic_tab().unwrap().messages.len(),
+        1,
+        "the read still running is filed"
     );
 }
