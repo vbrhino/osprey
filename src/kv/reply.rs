@@ -1,5 +1,6 @@
 //! Redis replies as result sets: the table a command's reply becomes in the grid.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::time::Instant;
 
@@ -710,29 +711,38 @@ pub fn timeline(reply: &Value) -> ResultSet {
     set
 }
 
+/// The keys a folder table reads: at most [`FOLDER_KEYS`] of them in the order they are given, cut
+/// into the batches of at most [`FOLDER_BATCH`] that each go out as one pipeline.
+pub fn folder_batches(keys: &[String]) -> Vec<&[String]> {
+    keys[..keys.len().min(FOLDER_KEYS)]
+        .chunks(FOLDER_BATCH)
+        .collect()
+}
+
 /// The hashes `keys` as one table: one row per key, the column [`KEY_COLUMN`] and every field name
 /// the keys hold in the order they first appear. A hash with more fields than [`FOLDER_FIELDS`] is
 /// cut there and gets the [`FOLDER_CUT`] cell, as does one whose scan says more fields follow; a key
 /// that answered nothing keeps its row with empty cells.
 pub fn folder_table(keys: &[String], replies: &[Value]) -> ResultSet {
     let held: Vec<HashPage<'_>> = replies.iter().map(folder_fields).collect();
-    let mut names: Vec<String> = Vec::new();
+    let mut names: Vec<&str> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
     for (fields, _) in &held {
         for (name, _) in fields.iter().take(FOLDER_FIELDS) {
-            if !names.contains(name) {
-                names.push(name.clone());
+            if seen.insert(name.as_str()) {
+                names.push(name.as_str());
             }
         }
     }
-    let cut: Vec<bool> = held
+    let row_cut: Vec<bool> = held
         .iter()
         .map(|(fields, more)| *more || fields.len() > FOLDER_FIELDS)
         .collect();
-    let truncated = cut.iter().any(|cut| *cut);
+    let truncated = row_cut.iter().any(|cut| *cut);
 
     let mut spec: Vec<(&str, &str)> = Vec::with_capacity(names.len() + 2);
     spec.push((KEY_COLUMN, ""));
-    spec.extend(names.iter().map(|name| (name.as_str(), "")));
+    spec.extend(names.iter().copied().map(|name| (name, "")));
     if truncated {
         spec.push((FOLDER_CUT, ""));
     }
@@ -742,15 +752,17 @@ pub fn folder_table(keys: &[String], replies: &[Value]) -> ResultSet {
             out.push_str(key);
             true
         });
+        // one lookup per cell: at its caps the table is 200 rows of 100 columns, and looking every
+        // cell up in the fields of its own hash walks two million names
+        let by_name: HashMap<&str, Option<&Value>> = fields
+            .iter()
+            .map(|(name, value)| (name.as_str(), *value))
+            .collect();
         for name in &names {
-            let value = fields
-                .iter()
-                .find(|(held, _)| held == name)
-                .and_then(|(_, value)| *value);
-            push_cell(&mut set, value);
+            push_cell(&mut set, by_name.get(name).copied().flatten());
         }
         if truncated {
-            let cut = cut[row];
+            let cut = row_cut[row];
             let _ = set.push_cell(|out| {
                 out.push_str(FOLDER_CUT);
                 cut
@@ -948,12 +960,11 @@ fn has_arg(args: &[String], word: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        FOLDER_CUT, FOLDER_FIELDS, consumers_command, folder_read_command, folder_table,
-        groups_command, header_commands, key_header, length_command, page_end_id, page_entries,
-        scan_cursor, stream_consumers, stream_groups, timeline,
-    };
-    use super::{
-        MAX_VALUE_BYTES, PAGE_ENTRIES, next_page, page_command, shape, string_read, view_command,
+        FOLDER_BATCH, FOLDER_CUT, FOLDER_FIELDS, FOLDER_KEYS, MAX_VALUE_BYTES, PAGE_ENTRIES,
+        consumers_command, folder_batches, folder_read_command, folder_table, groups_command,
+        header_commands, key_header, length_command, next_page, page_command, page_end_id,
+        page_entries, scan_cursor, shape, stream_consumers, stream_groups, string_read, timeline,
+        view_command,
     };
     use crate::kv::command::{escape_bytes, parse_line};
     use crate::kv::protocol::{KeyCursor, StreamConsumer, StreamGroup, Ttl};
@@ -2016,6 +2027,35 @@ mod tests {
         );
     }
 
+    // a folder is read to the table's limit and in batches: 450 keys read whole is the unbounded
+    // read the limit exists for, and one pipeline per fifty keys is what keeps another client's
+    // reply from landing between two hashes of the same folder.
+    #[test]
+    fn a_folder_of_four_hundred_and_fifty_keys_is_read_in_four_batches_of_fifty() {
+        let keys: Vec<String> = (0..450).map(|n| format!("shop:customer:{n}")).collect();
+
+        let batches = folder_batches(&keys);
+
+        assert_eq!(
+            batches.iter().map(|batch| batch.len()).collect::<Vec<_>>(),
+            [FOLDER_BATCH; 4],
+            "four pipelines of fifty keys, and the rest of the folder never read"
+        );
+        assert_eq!(
+            batches.concat().len(),
+            FOLDER_KEYS,
+            "the table reads its limit of the folder"
+        );
+        assert_eq!(
+            batches[0].first().map(String::as_str),
+            Some("shop:customer:0"),
+            "and reads the keys it was given, in that order"
+        );
+
+        let one = folder_batches(&keys[..FOLDER_BATCH - 1]);
+        assert_eq!(one.len(), 1, "a folder smaller than a batch is one read");
+    }
+
     // a folder of hashes is one row per key, every field in the column of its name: a key holding
     // fewer fields than the table would otherwise slide its values into the columns of the fields it
     // has not got.
@@ -2047,17 +2087,23 @@ mod tests {
 
     // a hash with more fields than the table shows keeps its first ones and says the rest are not
     // there: without the mark a customer with a hidden phone number reads as one without it, and a
-    // scan that stopped at its count hides fields the same way.
+    // scan that stopped at its count hides fields the same way. A hash of exactly as many fields as
+    // the table shows hides nothing and gets no mark.
     #[test]
     fn a_hash_with_more_fields_than_the_table_holds_shows_the_first_hundred_and_a_mark() {
         let wide: Vec<(String, String)> = (0..FOLDER_FIELDS + 30)
             .map(|n| (format!("f{n}"), format!("v{n}")))
             .collect();
         let pairs: Vec<(&str, &str)> = wide.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
-        let keys = ["shop:wide".to_owned(), "shop:plain".to_owned()];
+        let keys = [
+            "shop:wide".to_owned(),
+            "shop:plain".to_owned(),
+            "shop:exact".to_owned(),
+        ];
         let replies = [
             scan_page(0, hash_entries(&pairs)),
             scan_page(17, hash_entries(&[("name", "Klant 1")])),
+            scan_page(0, hash_entries(&pairs[..FOLDER_FIELDS])),
         ];
         let set = folder_table(&keys, &replies);
         assert_eq!(
@@ -2077,6 +2123,11 @@ mod tests {
             set.cell(1, FOLDER_FIELDS + 1),
             Some("Klant 1"),
             "and what it did show stays in its own column"
+        );
+        assert_eq!(
+            set.cell(2, FOLDER_FIELDS + 2),
+            None,
+            "a hash of exactly the fields the table shows hides nothing"
         );
     }
 

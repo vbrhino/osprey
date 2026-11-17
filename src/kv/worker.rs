@@ -20,7 +20,7 @@ use crate::kv::memory::{self, KeyUsage};
 use crate::kv::protocol::{KeyCursor, KeyHeader, KvCommand, KvConfig, StreamConsumer};
 use crate::kv::readonly::check_read_only;
 use crate::kv::reply::{
-    FOLDER_BATCH, FOLDER_KEYS, consumers_command, count_of, folder_read_command, folder_table,
+    FOLDER_BATCH, consumers_command, count_of, folder_batches, folder_read_command, folder_table,
     groups_command, header_commands, key_header, length_command, next_page, page_command,
     page_entries, shape, stream_consumers, string_read, timeline,
 };
@@ -817,9 +817,8 @@ fn read_page(
 /// here reads a whole hash with `HGETALL`, and the cancel flag is read before every pipeline.
 fn read_folder(open: &mut Connection, query_id: u64, keys: &[String], uplink: Uplink<'_>) -> Ended {
     let started = Instant::now();
-    let keys = &keys[..keys.len().min(FOLDER_KEYS)];
-    let mut replies: Vec<Value> = Vec::with_capacity(keys.len());
-    for batch in keys.chunks(FOLDER_BATCH) {
+    let mut replies: Vec<Value> = Vec::new();
+    for batch in folder_batches(keys) {
         if uplink.cancel.load(Ordering::Relaxed) {
             return end_folder(query_id, Failure::kept(CANCELLED.to_owned()), uplink);
         }
@@ -834,7 +833,8 @@ fn read_folder(open: &mut Connection, query_id: u64, keys: &[String], uplink: Up
             Err(error) => return end_folder(query_id, Failure::of(&open.con, &error), uplink),
         }
     }
-    let set = folder_table(keys, &replies);
+    // one reply per key the read covered, in the order it asked for them
+    let set = folder_table(&keys[..replies.len()], &replies);
     let total_rows = set.row_count() as u64;
     let columns = set.columns().to_vec();
     if !uplink.send(Event::ResultStarted {
