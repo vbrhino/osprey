@@ -85,8 +85,10 @@ pub fn page_command(key: &str, kind: &str, from: &KeyCursor, filter: &str) -> St
             index_from(from),
             index_from(from) + last
         ),
+        // a ranking reads top down: `REV` takes the highest score first, and its window indices
+        // count from that end, so the first page holds the top of the ranking.
         "zset" => format!(
-            "ZRANGE {key} {} {} WITHSCORES",
+            "ZRANGE {key} {} {} REV WITHSCORES",
             index_from(from),
             index_from(from) + last
         ),
@@ -1090,7 +1092,7 @@ mod tests {
             ("hash", "HSCAN k 0 COUNT 1000"),
             ("list", "LRANGE k 0 999"),
             ("set", "SSCAN k 0 COUNT 1000"),
-            ("zset", "ZRANGE k 0 999 WITHSCORES"),
+            ("zset", "ZRANGE k 0 999 REV WITHSCORES"),
             ("stream", "XREVRANGE k + - COUNT 1000"),
             ("none", "TYPE k"),
             ("unknown", "TYPE k"),
@@ -1118,7 +1120,7 @@ mod tests {
         );
         assert_eq!(
             view_command("k", "zset", &KeyCursor::Index(2_000)),
-            "ZRANGE k 2000 2999 WITHSCORES"
+            "ZRANGE k 2000 2999 REV WITHSCORES"
         );
         assert_eq!(
             view_command("k", "stream", &KeyCursor::Stream("5-2".to_owned())),

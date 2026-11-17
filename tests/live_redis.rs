@@ -1629,8 +1629,8 @@ fn a_three_mebyte_string_shows_its_first_megabyte_and_its_size() {
 }
 
 // A list of 2 500 elements shows a thousand of them, and two more windows reach its end: a window
-// that starts over reads the same thousand again, and a `#` that counts from 1 per page numbers two
-// different elements the same.
+// that starts over reads the same thousand again, and an `index` that counts from 1 per page numbers
+// two different elements the same.
 #[test]
 #[ignore]
 fn a_big_list_pages_its_windows_to_the_end() {
@@ -1695,8 +1695,8 @@ fn a_big_list_pages_its_windows_to_the_end() {
     );
     assert_eq!(
         numbers,
-        (1..=KEY_ENTRIES).collect::<Vec<_>>(),
-        "the index of a window continues where the page before left off"
+        (0..KEY_ENTRIES).collect::<Vec<_>>(),
+        "the index of a window is the element's place in the list, counted from 0"
     );
     assert_eq!(
         values.len(),
@@ -1785,6 +1785,87 @@ fn a_big_set_is_read_in_pages_that_together_hold_every_member_once() {
         "the pages showed a member twice"
     );
     assert_eq!(once.len(), KEY_ENTRIES, "a member of the set never came");
+
+    clear(&worker, &[key]);
+}
+
+// A set of 5 000 members narrowed to `sess-a*`: the server picks which members the read carries,
+// so the ones a scan only reaches on a later round still come — filtering the members of the first
+// page locally answers with the matches that happen to sit in its first thousand.
+#[test]
+#[ignore]
+fn a_filtered_set_reads_only_the_members_the_server_matches() {
+    const MEMBERS: usize = 5_000;
+    /// One member in ten starts with `sess-a`, spread over the whole keyspace of the set.
+    const MATCHES: usize = MEMBERS / 10;
+
+    let worker = connected(|_| {});
+    let key = "osprey-test:filtered-set:members";
+    clear(&worker, &[key]);
+
+    let mut seed = format!("SADD {key}");
+    for n in 0..MEMBERS {
+        let member = if n % 10 == 0 {
+            format!("sess-a{n}")
+        } else {
+            format!("sess-b{n}")
+        };
+        let _ = write!(seed, " {member}");
+    }
+    assert!(
+        matches!(
+            run(&worker, &seed, true).last(),
+            Some(Event::QueryDone { .. })
+        ),
+        "{MEMBERS} members did not go in"
+    );
+
+    let mut members = Vec::new();
+    let mut from = KeyCursor::Start;
+    let mut pages = 0;
+    loop {
+        let events = read_filtered(&worker, key, "set", from, "sess-a*");
+        let (entries, total, next) = page_state(&events);
+        let page = page_cells(&events, 0);
+        assert_eq!(
+            total,
+            Some(MEMBERS as u64),
+            "SCARD still counts the whole set, not the filter"
+        );
+        assert_eq!(
+            entries as usize,
+            page.len(),
+            "a filtered page counts members"
+        );
+        assert!(
+            page.len() < MATCHES,
+            "the filter came back with the whole of itself in one page: {} members",
+            page.len()
+        );
+        members.extend(page);
+        pages += 1;
+        match next {
+            None => break,
+            Some(KeyCursor::Scan(cursor)) => from = KeyCursor::Scan(cursor),
+            Some(other) => panic!("a set pages on a scan cursor, not {other:?}"),
+        }
+    }
+    assert!(pages > 1, "one page held every match: {pages} pages");
+    assert!(
+        members.iter().all(|member| member.starts_with("sess-a")),
+        "a member the filter does not match came back: {members:?}"
+    );
+
+    let mut once = members.clone();
+    once.sort();
+    once.dedup();
+    assert_eq!(
+        once.len(),
+        MATCHES,
+        "{} of the {} matching members came back",
+        once.len(),
+        MATCHES
+    );
 
     clear(&worker, &[key]);
 }

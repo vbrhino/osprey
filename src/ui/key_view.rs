@@ -9,7 +9,7 @@ use crate::ui::theme;
 use crate::ui::value_view;
 
 /// What the box above the members of a set hints while it is empty.
-const NARROW: &str = "narrow the members";
+pub const NARROW: &str = "narrow the members";
 
 /// The column a string value is read into.
 const VALUE: &str = "value";
@@ -131,34 +131,53 @@ pub fn show_ranking(
         .body(|body| {
             body.rows(row_height, rows, |mut row| {
                 let display = row.index();
-                let source = order.map_or(display, |order| {
-                    usize::try_from(order[display]).unwrap_or(display)
-                });
+                let source = order.map_or(display, |order| order[display] as usize);
                 row.set_selected(picked.is_some_and(|cell| cell.row == display));
                 row.col(|ui| {
                     ui.weak((source + 1).to_string());
                 });
-                for (col, column) in [(member, MEMBER), (score, SCORE)] {
-                    let (_, response) = row.col(|ui| match set.cell(source, col) {
-                        Some(text) => {
-                            ui.label(RichText::new(text).color(if column == SCORE {
-                                theme::tone_color(theme::Tone::Number)
-                            } else {
-                                ui.visuals().strong_text_color()
-                            }));
-                        }
-                        None => {
-                            ui.weak("");
-                        }
+                let (_, response) = row.col(|ui| member_cell(ui, set.cell(source, member)));
+                if response.clicked() {
+                    picked = Some(Selection {
+                        row: display,
+                        col: member,
                     });
-                    if response.clicked() {
-                        picked = Some(Selection { row: display, col });
-                    }
+                }
+                let (_, response) = row.col(|ui| score_cell(ui, set.cell(source, score)));
+                if response.clicked() {
+                    picked = Some(Selection {
+                        row: display,
+                        col: score,
+                    });
                 }
                 row.col(|ui| score_bar(ui, set.cell(source, score), highest));
             });
         });
     picked
+}
+
+/// A member of the ranking, in the colour a value is drawn in.
+fn member_cell(ui: &mut Ui, text: Option<&str>) {
+    match text {
+        Some(text) => {
+            ui.label(RichText::new(text).color(ui.visuals().strong_text_color()));
+        }
+        None => {
+            ui.weak("");
+        }
+    }
+}
+
+/// The score of a member, in the colour a number is drawn in.
+fn score_cell(ui: &mut Ui, text: Option<&str>) {
+    match text {
+        Some(text) => {
+            ui.label(RichText::new(text).color(theme::tone_color(theme::Tone::Number)));
+        }
+        None => {
+            ui.weak("");
+        }
+    }
 }
 
 /// The bar of a ranking row: filled to the share its score takes of the highest score the page
