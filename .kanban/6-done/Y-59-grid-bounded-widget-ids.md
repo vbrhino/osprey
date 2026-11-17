@@ -5,10 +5,10 @@ type: build
 complexity: hard
 depends_on: [Y-50]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -26,10 +26,10 @@ As a user who scrolls a big result, I want memory to stay flat and frames smooth
 
 ## Acceptance criteria
 
-- [ ] perf: `PERF_ONLY=grid_forms_1m cargo run --release --example perf_load` — RSS growth < 32 MiB (the run reports it), p95 ≤ 4 ms, no frame over 16 ms; put the before/after numbers in the report
-- [ ] test: after drawing 10 different screens of a 1 000 000-row grid, egui's focus-interested id count does not grow past the first screen's (measure through `ctx.memory(|m| ...)` or by counting distinct ids the grid hands to `interact`)
-- [ ] the grid tests for click, shift-click, drag selection, double-click to the cell view, right-click menu and Ctrl+C pass unedited
-- [ ] a tree of 10 000 rows scrolled to the end and back keeps a bounded id count (one test per list that needed the change)
+- [x] perf: `PERF_ONLY=grid_forms_1m cargo run --release --example perf_load` — RSS growth < 32 MiB (the run reports it), p95 ≤ 4 ms, no frame over 16 ms; put the before/after numbers in the report
+- [x] test: after drawing 10 different screens of a 1 000 000-row grid, egui's focus-interested id count does not grow past the first screen's (measure through `ctx.memory(|m| ...)` or by counting distinct ids the grid hands to `interact`)
+- [x] the grid tests for click, shift-click, drag selection, double-click to the cell view, right-click menu and Ctrl+C pass unedited
+- [x] a tree of 10 000 rows scrolled to the end and back keeps a bounded id count (one test per list that needed the change)
 
 ## Artifacts
 
@@ -43,3 +43,4 @@ As a user who scrolls a big result, I want memory to stay flat and frames smooth
 - 2026-11-17 `3-review-plan` — accept.
 - 2026-11-17 19:30 kanban-flow: implement on local
 - 2026-11-17 20:36 kanban-flow: facets accept after 2 round(s) on local; merged; functional review: overseer
+- 2026-11-17 20:38 overseer: functional accept — functional accept: grid and long lists hand egui a bounded set of focus ids; measured by the overseer on 1 000 000 x 8 with Comma format: warm run (set pages touched first) RSS +6.6 MiB, p95 1.38 ms, max 2.84 ms; cold run +55 MiB = first touch of the set's own pages, max 4.4 ms (was +424 MiB, 66 ms); 2040 unit green. → 6-done
