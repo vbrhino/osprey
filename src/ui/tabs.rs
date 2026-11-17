@@ -424,6 +424,8 @@ struct Bar {
     folders: Vec<usize>,
     /// Whether a tab bound to no saved connection is open.
     unbound: bool,
+    /// How often the lookups were built: the frames that changed nothing did not build them.
+    builds: u64,
 }
 
 impl Bar {
@@ -440,6 +442,7 @@ impl Bar {
         if !profiles_are_new && !tabs_are_new {
             return;
         }
+        self.builds += 1;
         if profiles_are_new {
             self.by_id = profiles
                 .iter()
@@ -2952,20 +2955,20 @@ mod tests {
         let mut tabs = Tabs::new(vec![saved_on("orders", PROFILE), saved_on("cache", REDIS)]);
         let ctx = egui::Context::default();
         strip(&mut tabs, &ctx, Vec::new());
-        assert!(
-            !tabs.bar.by_id.is_empty() && !tabs.bar.folders.is_empty(),
-            "the frame that starts the bar builds its lookups"
+        assert_eq!(
+            tabs.bar.builds, 1,
+            "the frame that starts the bar builds them"
         );
 
-        tabs.bar.by_id.clear();
-        tabs.bar.folders.clear();
+        strip(&mut tabs, &ctx, Vec::new());
         strip(&mut tabs, &ctx, Vec::new());
 
-        assert!(
-            tabs.bar.by_id.is_empty() && tabs.bar.folders.is_empty(),
-            "an idle frame builds them again: {:?}",
-            tabs.bar.by_id
-        );
+        assert_eq!(tabs.bar.builds, 1, "two idle frames build them again");
+
+        tabs.add_for(None);
+        strip(&mut tabs, &ctx, Vec::new());
+
+        assert_eq!(tabs.bar.builds, 2, "a tab opened builds them once more");
     }
 
     // A bar that colours nothing, or a band naming the environment of another tab, lets the user
