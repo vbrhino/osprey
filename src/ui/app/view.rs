@@ -1337,32 +1337,35 @@ impl App {
         // the pane can draw it while the rest of the app moves on
         let set = set_of(self.tabs.active(), slot).cloned();
         let picked = self.cell.get(index).copied().flatten();
-        let text = picked
-            .zip(set.as_ref())
-            .and_then(|(cell, set)| set.cell(cell.row, cell.col));
+        let shown = picked.zip(set.as_ref()).and_then(|(cell, set)| {
+            set.cell(cell.row, cell.col).map(|text| {
+                // the value is read once for the cell, and every frame that shows that cell
+                // draws the same one
+                (
+                    text,
+                    value_view::cached(ui, (index, cell.row, cell.col), text.as_bytes()),
+                )
+            })
+        });
         let mut fold = false;
-        match (picked, text) {
-            (Some(cell), Some(text)) => {
-                let value = value_view::cached(ui, (index, cell.row, cell.col), text.as_bytes());
-                ui.horizontal(|ui| {
+        ui.horizontal(|ui| {
+            match &shown {
+                Some((text, value)) => {
                     ui.label(RichText::new(value.label()).strong());
                     if ui.button(format!("{} {COPY}", icons::COPY)).clicked() {
-                        ui.ctx().copy_text(text.to_owned());
+                        ui.ctx().copy_text((*text).to_owned());
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                        fold = theme::icon_button(ui, icons::CARET_RIGHT, HIDE_VALUE).clicked();
-                    });
-                });
-                value_view::show(ui, &value);
-            }
-            _ => {
-                ui.horizontal(|ui| {
+                }
+                None => {
                     ui.weak(NO_CELL);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                        fold = theme::icon_button(ui, icons::CARET_RIGHT, HIDE_VALUE).clicked();
-                    });
-                });
+                }
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                fold = theme::icon_button(ui, icons::CARET_RIGHT, HIDE_VALUE).clicked();
+            });
+        });
+        if let Some((_, value)) = &shown {
+            value_view::show(ui, value);
         }
         fold
     }
