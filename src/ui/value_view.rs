@@ -347,33 +347,40 @@ fn line(ui: &mut egui::Ui, name: &str, tone: Tone, value: &serde_json::Value) {
         if !name.is_empty() {
             ui.colored_label(theme::tone_color(tone), name);
         }
-        match value {
-            serde_json::Value::String(text) => {
-                ui.colored_label(theme::tone_color(Tone::Str), format!("\"{text}\""));
-            }
-            number @ serde_json::Value::Number(_) => {
-                let text = number.to_string();
-                ui.colored_label(theme::tone_color(Tone::Number), &text);
-                if let Some(moment) = moment_text(&text) {
-                    ui.weak(moment);
-                }
-            }
-            flag @ (serde_json::Value::Bool(_) | serde_json::Value::Null) => {
-                ui.colored_label(theme::tone_color(Tone::Keyword), flag.to_string());
-            }
-            empty => {
-                // an empty object or array is a leaf: the user reads that the field is there and
-                // holds nothing, rather than a row that shows nothing at all
-                ui.colored_label(
-                    theme::tone_color(Tone::Comment),
-                    match empty {
-                        serde_json::Value::Object(_) => "{}",
-                        _ => "[]",
-                    },
-                );
+        show_scalar(ui, value);
+    });
+}
+
+/// Draws one scalar of a JSON document: a string quoted, a number beside the moment it stands for,
+/// a flag or a null as a keyword, an empty object or array as itself. The document pane draws its
+/// fields through here, so a value reads the same in the tree as it does beside its field name.
+pub fn show_scalar(ui: &mut egui::Ui, value: &serde_json::Value) {
+    match value {
+        serde_json::Value::String(text) => {
+            ui.colored_label(theme::tone_color(Tone::Str), format!("\"{text}\""));
+        }
+        number @ serde_json::Value::Number(_) => {
+            let text = number.to_string();
+            ui.colored_label(theme::tone_color(Tone::Number), &text);
+            if let Some(moment) = moment_text(&text) {
+                ui.weak(moment);
             }
         }
-    });
+        flag @ (serde_json::Value::Bool(_) | serde_json::Value::Null) => {
+            ui.colored_label(theme::tone_color(Tone::Keyword), flag.to_string());
+        }
+        empty => {
+            // an empty object or array is a leaf: the user reads that the field is there and
+            // holds nothing, rather than a row that shows nothing at all
+            ui.colored_label(
+                theme::tone_color(Tone::Comment),
+                match empty {
+                    serde_json::Value::Object(_) => "{}",
+                    _ => "[]",
+                },
+            );
+        }
+    }
 }
 
 /// The bytes as a hex dump: the offset, the bytes, and what of them is printable; only the lines on

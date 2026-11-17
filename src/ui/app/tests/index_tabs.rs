@@ -1,9 +1,12 @@
 use super::es::{answer_listing, es_profile, open_es};
 use super::sort::rows_of;
 use super::table_tabs::{click_in_results, results_at, right_click_in, typed, typed_set};
+use super::view::{COPY_AS_JSON, NO_HIT};
 use super::*;
 use crate::es::index_query::IndexQuery;
 use crate::sql::table_query::{Filter, FilterOp};
+use egui_kittest::kittest::Queryable;
+use serde_json::{Value, json};
 
 /// The connection the index tab runs on.
 const PROFILE: i64 = 31;
@@ -599,5 +602,137 @@ fn failed_index_details_are_asked_again_by_a_click_and_forgotten_on_reconnect() 
         details_asked(&sent).len(),
         1,
         "details of the old cluster are asked again"
+    );
+}
+
+/// Clicks the grid cell that shows `wanted`, which is how a hit gets picked.
+fn pick_hit(app: &mut App, wanted: &str) {
+    let ctx = egui::Context::default();
+    frame_of(|ui| app.show_results(ui), &ctx, Vec::new());
+    let at = text_center(&ctx, |ui| app.show_results(ui), wanted);
+    frame_of(|ui| app.show_results(ui), &ctx, press_and_release(at));
+}
+
+/// `app` in a window of its own, three frames in.
+fn window(app: App) -> egui_kittest::Harness<'static, App> {
+    let mut harness = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(1200.0, 800.0))
+        .with_accessibility_check(false)
+        .with_context_setup(crate::ui::theme::install)
+        .build_eframe(|_| app);
+    harness.run_steps(3);
+    harness
+}
+
+/// An arrow key pressed while the pointer is over the grid.
+fn arrow(key: egui::Key, over: egui::Pos2) -> Vec<egui::Event> {
+    vec![
+        egui::Event::PointerMoved(over),
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]
+}
+
+// a picked hit is read as a document, not as the cell that was clicked: every field of it on a
+// line of its own, in the order the search answered them, and the nested `lines` array as a table
+// of its items rather than the JSON of the cell.
+#[test]
+fn the_pane_shows_the_picked_hit_as_a_document() {
+    let (mut app, _sent, _events) = on_index_tab();
+    pick_hit(&mut app, "Klant 42");
+
+    let shown = texts(|ui| app.show_results(ui));
+    for wanted in [
+        "created:",
+        "customer_id:",
+        "name:",
+        "status:",
+        "total:",
+        "lines [2 items]",
+        "sku",
+        "qty",
+        "\"BK-001\"",
+        "\"Klant 42\"",
+    ] {
+        assert!(
+            shown.iter().any(|text| text == wanted),
+            "`{wanted}`: {shown:?}"
+        );
+    }
+    assert!(
+        !shown.iter().any(|text| text == NO_HIT),
+        "the pane has a hit to show: {shown:?}"
+    );
+}
+
+// the pane follows the hit the grid moves to: a pane that keeps the document it first read answers
+// a question the user stopped asking.
+#[test]
+fn the_pane_follows_the_hit_the_arrow_key_moves_to() {
+    let (mut app, _sent, _events) = on_index_tab();
+    let ctx = egui::Context::default();
+    frame_of(|ui| app.show_results(ui), &ctx, Vec::new());
+    let at = text_center(&ctx, |ui| app.show_results(ui), "Klant 42");
+    frame_of(|ui| app.show_results(ui), &ctx, press_and_release(at));
+    frame_of(
+        |ui| app.show_results(ui),
+        &ctx,
+        arrow(egui::Key::ArrowDown, at),
+    );
+
+    let shown = texts(|ui| app.show_results(ui));
+    assert!(
+        shown.iter().any(|text| text == "\"Klant 7\""),
+        "the pane moved to the next hit: {shown:?}"
+    );
+    assert!(
+        !shown.iter().any(|text| text == "\"Klant 42\""),
+        "and left the one it was on: {shown:?}"
+    );
+}
+
+// `Copy as JSON` is the way out of the pane: the clipboard has to hold the whole `_source` of the
+// picked hit, with its nested lines, not the text of the cell that was clicked.
+#[test]
+fn copy_as_json_puts_the_source_of_the_hit_on_the_clipboard() {
+    let (mut app, _sent, _events) = on_index_tab();
+    pick_hit(&mut app, "Klant 42");
+
+    let mut harness = window(app);
+    harness.run_steps(2);
+    harness
+        .get_by_label(&format!("{} {COPY_AS_JSON}", icons::COPY))
+        .click();
+    let mut copied = None;
+    for _ in 0..4 {
+        harness.step();
+        copied = copied.or_else(|| {
+            harness
+                .output()
+                .platform_output
+                .commands
+                .iter()
+                .find_map(|command| match command {
+                    egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                    _ => None,
+                })
+        });
+    }
+    assert_eq!(
+        serde_json::from_str::<Value>(&copied.expect("a copy reaches the clipboard"))
+            .expect("the copy is JSON"),
+        json!({
+            "created": "2026-01-02",
+            "customer_id": 42,
+            "name": "Klant 42",
+            "status": "paid",
+            "total": 9.5,
+            "lines": [{"sku": "BK-001", "qty": 2}, {"sku": "LK-020", "qty": 1}],
+        })
     );
 }
