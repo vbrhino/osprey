@@ -215,13 +215,46 @@ pub fn file(kept: &mut Vec<Message>, message: Message, ask: Ask) {
 }
 
 /// Whether the payload of `message` holds `grep`, ignoring case; an empty grep holds every message.
-/// The payload is searched where it lies: a window of a thousand messages, each up to a megabyte,
-/// is grepped on every frame the list is drawn.
 pub fn matches(message: &Message, grep: &str) -> bool {
     if grep.is_empty() {
         return true;
     }
     holds(String::from_utf8_lossy(&message.payload).as_ref(), grep)
+}
+
+/// Which rows of a message list a grep leaves, kept between the frames that draw it: a window of a
+/// thousand messages, each up to a megabyte, is searched once — when the grep or the list changes —
+/// and not again on every frame the list is drawn or scrolled.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Filter {
+    /// The grep these rows were made with.
+    grep: String,
+    /// How many messages the list held when they were made.
+    read: usize,
+    /// The id of its last message then: a message filed into a window that is already full replaces
+    /// the one that falls off its end, so the number of messages alone does not say the list moved.
+    last: String,
+    /// The rows that held the grep, in the order of the list.
+    rows: Vec<usize>,
+}
+
+impl Filter {
+    /// The rows of `messages` whose payload holds `grep`, kept from the last call while neither the
+    /// grep nor the list changed. A list changes when it holds another number of messages or when
+    /// its last message is another one: [`file`] puts a message in the middle of a full window and
+    /// drops the end of it, which is what the parts of a partitioned topic do to one window.
+    pub fn rows(&mut self, messages: &[Message], grep: &str) -> &[usize] {
+        let last = messages.last().map_or("", |held| held.id.as_str());
+        if self.grep != grep || self.read != messages.len() || self.last != last {
+            self.grep = grep.to_owned();
+            self.read = messages.len();
+            self.last = last.to_owned();
+            self.rows = (0..messages.len())
+                .filter(|index| matches(&messages[*index], grep))
+                .collect();
+        }
+        &self.rows
+    }
 }
 
 /// Whether `text` holds `needle` anywhere, ignoring case, without copying either of them.

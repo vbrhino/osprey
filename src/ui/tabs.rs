@@ -7,7 +7,7 @@ use crate::es::index_query::IndexQuery;
 use crate::kv::protocol::{KeyCursor, KeyHeader};
 use crate::model::plan::Plan;
 use crate::model::result::ResultSet;
-use crate::pulsar::messages::{Ask, DEFAULT_MESSAGES, Message};
+use crate::pulsar::messages::{Ask, DEFAULT_MESSAGES, Filter, Message};
 use crate::pulsar::tree::{TopicStats, page_request};
 use crate::sql::table_query::TableQuery;
 use crate::store::profiles::{Environment, Kind};
@@ -160,6 +160,9 @@ pub struct TopicTab {
     pub messages: Vec<Message>,
     /// The message whose payload the pane beside the list shows: its index in `messages`.
     pub selected: Option<usize>,
+    /// Which rows the grep leaves, kept between the frames: the payloads are searched once when the
+    /// grep or the list changes, not on every paint of the list.
+    pub filter: Filter,
 }
 
 impl TopicTab {
@@ -616,6 +619,7 @@ impl Tabs {
             grep: String::new(),
             messages: Vec::new(),
             selected: None,
+            filter: Filter::default(),
         });
         tab.console_folded = true;
         self.tabs.push(tab);
@@ -655,6 +659,7 @@ impl Tabs {
             topic.stats = None;
             topic.messages.clear();
             topic.selected = None;
+            topic.filter = Filter::default();
         }
         tab.status = Status::Running { rows: 0 };
         self.running.retain(|(owner, _, _)| *owner != profile_id);

@@ -280,24 +280,19 @@ fn show_messages(ui: &mut Ui, tab: &mut TopicTab, reading: bool, actions: &mut V
         ui.weak(if reading { READING } else { NO_MESSAGES });
         return;
     }
-    let kept: Vec<usize> = tab
-        .messages
-        .iter()
-        .enumerate()
-        .filter(|(_, held)| messages::matches(held, &tab.grep))
-        .map(|(index, _)| index)
-        .collect();
+    let kept = tab.filter.rows(&tab.messages, &tab.grep);
     if kept.is_empty() {
         ui.weak(format!("{NO_MATCH} {}", tab.grep));
         return;
     }
     // The pane shows a message the list holds: a pick the grep filtered out is replaced by the first
     // row that survived it, so the payload beside the list is one the user can also see above it.
+    let first = kept[0];
     if !tab.selected.is_some_and(|picked| kept.contains(&picked)) {
-        tab.selected = Some(kept[0]);
+        tab.selected = Some(first);
     }
     ui.columns(2, |columns| {
-        show_list(&mut columns[0], &tab.messages, &kept, &mut tab.selected);
+        show_list(&mut columns[0], &tab.messages, kept, &mut tab.selected);
         show_payload(&mut columns[1], &tab.messages, tab.selected);
     });
 }
@@ -471,7 +466,7 @@ fn pill(ui: &mut Ui, text: &str, color: Color32) {
 
 #[cfg(test)]
 mod tests {
-    use crate::pulsar::messages::DEFAULT_MESSAGES;
+    use crate::pulsar::messages::{DEFAULT_MESSAGES, Filter};
 
     use super::*;
 
@@ -600,6 +595,7 @@ mod tests {
             grep: String::new(),
             messages: Vec::new(),
             selected: None,
+            filter: Filter::default(),
         }
     }
 
@@ -900,6 +896,65 @@ mod tests {
         assert!(
             drawn.has("hex · 5 B"),
             "the pane names the shape of the payload: {:?}",
+            drawn.texts()
+        );
+    }
+
+    // A grep that stays while a running read streams in more messages still finds the new ones: a
+    // filter kept between frames without noticing the list grew shows a page that stopped growing.
+    #[test]
+    fn a_grep_finds_the_messages_a_running_read_streams_in() {
+        let ctx = egui::Context::default();
+        let mut tab = messages_page(vec![held("247:4", 1_700_000_001_000, "agreement-42")]);
+        tab.grep = "agreement".to_owned();
+        let drawn = frame(&ctx, &mut tab, false, Vec::new());
+        assert!(
+            drawn.has("key-4"),
+            "the first message is listed: {:?}",
+            drawn.texts()
+        );
+
+        tab.messages
+            .push(held("247:3", 1_700_000_000_000, "agreement-7"));
+        let drawn = frame(&ctx, &mut tab, false, Vec::new());
+        assert!(
+            drawn.has("key-3"),
+            "the message that arrived under the grep is listed too: {:?}",
+            drawn.texts()
+        );
+    }
+
+    // A message filed into a window that is already full replaces the one that falls off its end:
+    // a grep that only notices how many messages the list holds keeps listing the message that is
+    // gone — what every part of a partitioned topic does to a page whose window the first part
+    // already filled.
+    #[test]
+    fn a_grep_follows_the_message_that_replaces_a_full_window() {
+        let ctx = egui::Context::default();
+        let mut tab = messages_page(vec![held("247:4", 1_700_000_001_000, "agreement-42")]);
+        tab.grep = "agreement-42".to_owned();
+        let drawn = frame(&ctx, &mut tab, false, Vec::new());
+        assert!(
+            drawn.has("key-4"),
+            "the window holds one: {:?}",
+            drawn.texts()
+        );
+
+        messages::file(
+            &mut tab.messages,
+            held("247:5", 1_700_000_002_000, "agreement-7"),
+            Ask::Latest(1),
+        );
+        assert_eq!(tab.messages.len(), 1, "the window is still one message");
+        let drawn = frame(&ctx, &mut tab, false, Vec::new());
+        assert!(
+            !drawn.has("key-5"),
+            "the message that replaced it does not hold the grep: {:?}",
+            drawn.texts()
+        );
+        assert!(
+            drawn.has(&format!("{NO_MATCH} agreement-42")),
+            "and the page says its list holds no match: {:?}",
             drawn.texts()
         );
     }

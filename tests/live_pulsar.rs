@@ -762,7 +762,7 @@ mod tree_walk {
 // for itself, and the page painted out of them.
 mod topic_page {
     use super::*;
-    use osprey::pulsar::messages::{Ask, DEFAULT_MESSAGES};
+    use osprey::pulsar::messages::{Ask, DEFAULT_MESSAGES, Filter};
     use osprey::pulsar::tree::TopicStats;
     use osprey::ui::icons;
     use osprey::ui::tabs::TopicTab;
@@ -823,6 +823,7 @@ mod topic_page {
             grep: String::new(),
             messages: Vec::new(),
             selected: None,
+            filter: Filter::default(),
         }
     }
 
