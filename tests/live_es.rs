@@ -752,3 +752,24 @@ fn searching_the_fixture_index_shows_the_score_and_keeps_the_index_out() {
     assert!(names.iter().any(|name| name == "_score"), "{names:?}");
     assert!(!names.iter().any(|name| name == "_index"), "{names:?}");
 }
+
+// hits that come from two indexes have to say which one each came from: over one index the column is
+// hidden as saying nothing, and this is the only place the answer of a real cluster decides it.
+#[test]
+#[ignore]
+fn hits_from_two_indexes_show_the_index_each_came_from() {
+    let Some(config) = live_server() else { return };
+    let (worker, _) = connected(&config);
+
+    let one = TestIndex::new(&config, "span-one", &[r#"{"name":"alpha"}"#]);
+    let other = TestIndex::new(&config, "span-two", &[r#"{"name":"beta"}"#]);
+    let rows = searched(&worker, &format!("{},{}", one.name, other.name), "");
+    let names = columns(&rows);
+    assert_eq!(names[0], "_index", "{names:?}");
+    assert_eq!(names.last().map(String::as_str), Some("_id"), "{names:?}");
+    let indexes: Vec<String> = (0..rows.row_count())
+        .map(|row| rows.cell(row, 0).unwrap_or_default().to_owned())
+        .collect();
+    assert!(indexes.contains(&one.name), "{indexes:?}");
+    assert!(indexes.contains(&other.name), "{indexes:?}");
+}

@@ -1829,15 +1829,10 @@ fn escape_pressed(ui: &egui::Ui) -> bool {
 /// The column drawn as the row numbers beside the grid: the place an element has in a Redis list, or
 /// the id of an Elasticsearch hit, which names a document rather than holding a value.
 fn weak_column(tab: &Tab, set: &ResultSet) -> Option<usize> {
-    if tab.key_tab().is_some() {
-        return key_view::weak_column(set);
+    let named = |name: &str| set.columns().iter().position(|column| column.name == name);
+    match &tab.source {
+        TabSource::Key(_) => key_view::weak_column(set),
+        TabSource::Index(_) => named(ID_COLUMN),
+        _ => None,
     }
-    tab.index()
-        .is_some()
-        .then(|| {
-            set.columns()
-                .iter()
-                .position(|column| column.name == ID_COLUMN)
-        })
-        .flatten()
 }

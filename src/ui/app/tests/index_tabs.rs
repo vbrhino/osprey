@@ -159,6 +159,27 @@ fn an_index_tab_shows_a_nested_array_as_what_it_holds() {
         !drawn.iter().any(|shown| shown.contains("BK-001")),
         "the raw JSON stays out of the grid: {drawn:?}"
     );
+    // the id of a hit names the row rather than holding a field of it, and a count says what the cell
+    // holds without being one: both read weak, as the row numbers beside them do
+    let weak = egui::Context::default()
+        .global_style()
+        .visuals
+        .weak_text_color();
+    let painted = colored(|ui| app.show_results(ui));
+    assert!(
+        painted
+            .iter()
+            .any(|(text, color)| text == "2 lines" && *color == weak),
+        "the count of a nested array is not weak text: {painted:?}"
+    );
+    assert_eq!(
+        painted
+            .iter()
+            .filter(|(text, color)| text == "1" && *color == weak)
+            .count(),
+        2,
+        "the row number and the id of the first hit read alike: {painted:?}"
+    );
 }
 
 // a tab opened straight from the tree has no mapping, and without one `customer_id = 42` goes out
