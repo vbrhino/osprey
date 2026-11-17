@@ -97,8 +97,6 @@ pub struct Ctx<'a> {
     pub filter: &'a mut String,
     /// Why the connection of a profile could not be opened, shown under its row.
     pub failed: &'a HashMap<i64, String>,
-    /// The database queries of a profile run in, drawn bold in its tree.
-    pub current_db: &'a dyn Fn(i64) -> Option<String>,
 }
 
 /// The saved profiles by folder, kept between frames, and below every open one the object tree of
@@ -125,7 +123,6 @@ impl Panel {
             links,
             filter,
             failed,
-            current_db,
         } = ctx;
         self.listing.refresh(profiles, filter, revision);
         let folders = &self.listing.folders;
@@ -181,15 +178,7 @@ impl Panel {
                                 &open,
                                 failed,
                                 |ui, id, profile| {
-                                    show_profile(
-                                        ui,
-                                        id,
-                                        profile,
-                                        links,
-                                        look,
-                                        &current_db,
-                                        &mut actions,
-                                    );
+                                    show_profile(ui, id, profile, links, look, &mut actions);
                                     // Why a connection the user asked for did not open, under the row
                                     // that asked for it.
                                     if let Some(message) = failed.get(&id) {
@@ -471,7 +460,6 @@ fn show_profile(
     profile: &Profile,
     links: &mut [Link],
     look: &mut TreeLook<'_>,
-    current_db: &impl Fn(i64) -> Option<String>,
     actions: &mut Vec<TreeAction>,
 ) {
     let open = links.iter().any(|link| link_profile(link) == Some(id));
@@ -505,15 +493,21 @@ fn show_profile(
         };
         let Link {
             tree,
+            session,
             favorites,
             recents,
             schema_marks,
             confirm_writes,
             ..
         } = link;
-        let current = current_db(id);
+        // The database this connection runs its queries in, borrowed off the link the row already
+        // holds: the frame copies nothing of it.
+        let current = session
+            .context
+            .as_ref()
+            .map(|context| context.database.as_str());
         let mut ctx = TreeCtx {
-            current_db: current.as_deref(),
+            current_db: current,
             favorites,
             recents,
             now_ms: look.now_ms,
@@ -966,7 +960,6 @@ mod tests {
                     kinds: &mut kinds,
                     now_ms: 0,
                 };
-                let no_db = |_id: i64| None;
                 actions = pane.panel.show(
                     ui,
                     Ctx {
@@ -975,7 +968,6 @@ mod tests {
                         links: &mut *pane.links,
                         filter: &mut *pane.filter,
                         failed: pane.failed,
-                        current_db: &no_db,
                     },
                     &mut look,
                 )

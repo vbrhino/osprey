@@ -1,7 +1,5 @@
 //! What a frame draws: the bars, the panels, the dialog, the result sets and the status line.
 
-use std::collections::HashMap;
-
 use egui::RichText;
 
 use crate::db::protocol::Command;
@@ -664,18 +662,13 @@ impl App {
         };
 
         let profile = &link.profile;
-        let server = link
-            .session
-            .server
-            .as_deref()
-            .unwrap_or_default()
-            .to_owned();
+        let server = link.session.server.as_deref().unwrap_or_default();
         let color = profile_color(profile);
         let database = link
             .session
             .context
             .as_ref()
-            .map(|context| context.database.clone());
+            .map(|context| context.database.as_str());
         let profile_id = link_id(link);
         let writes_confirmed = self.confirm_writes_on(profile_id);
         let has_databases = link.kind().caps().databases;
@@ -712,13 +705,12 @@ impl App {
                         } else if !current.is_empty() {
                             ui.label(RichText::new(current).weak());
                         }
-                        if ui
-                            .selectable_label(
-                                writes_confirmed,
-                                confirm_writes_label(writes_confirmed),
-                            )
-                            .clicked()
-                        {
+                        let confirm = if writes_confirmed {
+                            CONFIRM_WRITES_ON
+                        } else {
+                            CONFIRM_WRITES_OFF
+                        };
+                        if ui.selectable_label(writes_confirmed, confirm).clicked() {
                             toggle_writes = true;
                         }
                     }
@@ -875,18 +867,6 @@ impl App {
     pub(super) fn show_panels(&mut self, ui: &mut egui::Ui) {
         self.sync_active_tab();
         self.sync_shown_link();
-        // The tree draws the object trees of its open links, so it holds them mutably; the database
-        // each one runs in comes to it as a list read beforehand.
-        let current: HashMap<i64, String> = self
-            .links
-            .iter()
-            .filter_map(|link| {
-                link.session
-                    .context
-                    .as_ref()
-                    .map(|context| (link_id(link), context.database.clone()))
-            })
-            .collect();
         self.toggle_panels_on_shortcut(ui);
         if self.connections_folded {
             if show_strip(
@@ -929,7 +909,6 @@ impl App {
                         kinds: tree_kinds,
                         now_ms: now_ms(),
                     };
-                    let current_db = |profile_id| current.get(&profile_id).cloned();
                     let actions = connections.show(
                         ui,
                         conn_tree::Ctx {
@@ -938,7 +917,6 @@ impl App {
                             links,
                             filter: tree_filter,
                             failed: connect_error,
-                            current_db: &current_db,
                         },
                         &mut look,
                     );
@@ -1877,10 +1855,12 @@ pub(super) fn status_text(status: &Status) -> Option<String> {
     }
 }
 
-/// How the bar names the confirm-before-write setting of the database queries run in.
-fn confirm_writes_label(on: bool) -> String {
-    format!("Confirm writes: {}", if on { "on" } else { "off" })
-}
+/// What the bar names the confirm-before-write setting of the database queries run in: the words
+/// are fixed, so the frame that draws them copies nothing.
+const CONFIRM_WRITES_ON: &str = "Confirm writes: on";
+
+/// What the same setting is called while the database's writes need no confirmation.
+const CONFIRM_WRITES_OFF: &str = "Confirm writes: off";
 
 /// The radio entries of one submenu, the choice drawn now marked; whether one of them was clicked.
 /// Every entry is drawn even after a click: a menu that stops halfway is not a menu.
