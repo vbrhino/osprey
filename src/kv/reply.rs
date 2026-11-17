@@ -413,7 +413,11 @@ fn list_set(args: &[String], items: &[Value]) -> ResultSet {
     };
     let mut set = ResultSet::new(columns(&spec));
     for (index, item) in items.iter().enumerate() {
-        let number = start + index as u64 + u64::from(!range);
+        let number = if range {
+            start + index as u64
+        } else {
+            start + index as u64 + 1
+        };
         let _ = set.push_cell(|out| {
             let _ = write!(out, "{number}");
             true
