@@ -119,7 +119,7 @@ fn filter_on_paid(
 /// Writes what the tabs owe the store, as the frame that comes a second after the change would.
 fn write_now(app: &mut App) {
     app.index_views.written = Instant::now() - Duration::from_secs(2);
-    app.save_index_views_when_due();
+    app.save_index_views_when_due(&egui::Context::default());
 }
 
 /// Whether the results area draws `field`.
@@ -167,6 +167,56 @@ fn a_reopened_index_keeps_the_field_it_hid_and_the_chip_it_filtered_on() {
     assert!(
         !draws(&mut app, "customer_id"),
         "and the hidden one stays out"
+    );
+}
+
+/// Where this frame of `ctx` draws the `row`th button named `glyph`, counting in the order the
+/// menu draws its rows.
+fn caret_at(ctx: &egui::Context, app: &mut App, glyph: &str, row: usize) -> egui::Pos2 {
+    let output = ctx.run_ui(window_input(Vec::new()), |ui| app.show_results(ui));
+    let drawn = output.shapes.clone();
+    output.drop_without_applying_deltas();
+    drawn
+        .iter()
+        .filter(|clipped| {
+            matches!(&clipped.shape, egui::Shape::Text(text) if text.galley.text() == glyph)
+        })
+        .map(|clipped| clipped.shape.visual_bounding_rect().center())
+        .nth(row)
+        .unwrap_or_else(|| panic!("{row} + 1 `{glyph}` buttons are drawn"))
+}
+
+/// Where the results area draws `field`, or the end of what it draws when it does not draw it.
+fn at(drawn: &[String], field: &str) -> usize {
+    drawn
+        .iter()
+        .position(|shown| shown == field)
+        .unwrap_or(usize::MAX)
+}
+
+// the order the user put the fields in is part of what the index reopens as: keeping only the
+// fields they left out draws them again in the order the index happened to answer them.
+#[test]
+fn a_reopened_index_draws_its_fields_in_the_order_they_were_put_in() {
+    let (mut app, sent, events) = on_index_tab();
+    let ctx = egui::Context::default();
+
+    click_in_results(&mut app, &ctx, &menu_label(icons::EYE, VIEW));
+    // the menu lists the fields as the hits have them: move `customer_id` in front of `_id`
+    let up = caret_at(&ctx, &mut app, icons::CARET_UP, 1);
+    frame_of(|ui| app.show_results(ui), &ctx, click_in(up));
+    write_now(&mut app);
+
+    app.tabs.close_active();
+    open_index(&mut app);
+    forget(&sent);
+    rows_of(&mut app, &events, hits());
+    finish_query(&mut app, &events);
+
+    let drawn = texts(|ui| app.show_results(ui));
+    assert!(
+        at(&drawn, "customer_id") < at(&drawn, "_id"),
+        "the field the user moved stays in front: {drawn:?}"
     );
 }
 

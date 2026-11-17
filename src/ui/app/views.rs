@@ -128,8 +128,8 @@ pub(super) struct IndexViews {
     types: HashMap<u64, BTreeMap<String, String>>,
     /// What the store holds, per cluster and index.
     saved: HashMap<(String, String), IndexView>,
-    /// What the store should hold, as of the last change, and the cluster and index it belongs to.
-    pending: Option<(String, String, IndexView)>,
+    /// What the store should hold, per cluster and index, as of the last change.
+    pending: HashMap<(String, String), IndexView>,
     /// When the app last wrote what it owed the store.
     pub(super) written: Instant,
 }
@@ -140,7 +140,7 @@ impl Default for IndexViews {
             layout: HashMap::new(),
             types: HashMap::new(),
             saved: HashMap::new(),
-            pending: None,
+            pending: HashMap::new(),
             written: Instant::now(),
         }
     }
@@ -207,39 +207,51 @@ impl App {
     /// Remembers what the index tab on screen stands for as what the store should hold; the write
     /// itself follows at most [`SAVED_AFTER`] later.
     pub(super) fn mark_index_view(&mut self) {
-        self.index_views.pending = self.view_of_active_tab();
+        if let Some((server_name, index, view)) = self.view_of_active_tab() {
+            self.index_views.pending.insert((server_name, index), view);
+        }
     }
 
-    /// Writes what the index tabs owe the store, at most once every [`SAVED_AFTER`]; a store that
-    /// refuses says so in the status line and is asked again in a while, and the tab keeps working.
-    pub(super) fn save_index_views_when_due(&mut self) {
-        if self.index_views.written.elapsed() < SAVED_AFTER {
+    /// Writes what the index tabs owe the store, at most once every [`SAVED_AFTER`], and wakes the
+    /// window up for the moment the write is due; a store that refuses says so in the status line and
+    /// is asked again in a while, and the tab keeps working.
+    pub(super) fn save_index_views_when_due(&mut self, ctx: &egui::Context) {
+        let since = self.index_views.written.elapsed();
+        if since < SAVED_AFTER {
+            if !self.index_views.pending.is_empty() {
+                ctx.request_repaint_after(SAVED_AFTER - since);
+            }
             return;
         }
         self.index_views.written = Instant::now();
-        let Some((server_name, index, view)) = self.index_views.pending.clone() else {
-            return;
-        };
-        let key = (server_name.clone(), index.clone());
-        let kept = self.index_views.saved.get(&key);
-        if kept == Some(&view) || (view == IndexView::default() && kept.is_none()) {
-            self.index_views.pending = None;
-            return;
-        }
-        let written = self
-            .store
-            .as_ref()
-            .map(|store| store.set_index_view(&server_name, &index, &view));
-        match written {
-            Some(Ok(())) => {
-                self.index_views.saved.insert(key, view);
-                self.index_views.pending = None;
-                self.index_view_error = None;
+        let owed: Vec<(String, String, IndexView)> = self
+            .index_views
+            .pending
+            .iter()
+            .map(|((server_name, index), view)| (server_name.clone(), index.clone(), view.clone()))
+            .collect();
+        for (server_name, index, view) in owed {
+            let key = (server_name.clone(), index.clone());
+            let kept = self.index_views.saved.get(&key);
+            if kept == Some(&view) || (view == IndexView::default() && kept.is_none()) {
+                self.index_views.pending.remove(&key);
+                continue;
             }
-            Some(Err(error)) => {
-                self.index_view_error = Some(format!("index view is not saved: {error}"));
+            let written = self
+                .store
+                .as_ref()
+                .map(|store| store.set_index_view(&server_name, &index, &view));
+            match written {
+                Some(Ok(())) => {
+                    self.index_views.saved.insert(key.clone(), view);
+                    self.index_views.pending.remove(&key);
+                    self.index_view_error = None;
+                }
+                Some(Err(error)) => {
+                    self.index_view_error = Some(format!("index view is not saved: {error}"));
+                }
+                None => {}
             }
-            None => {}
         }
     }
 
@@ -356,9 +368,10 @@ impl App {
             .store
             .as_ref()
             .map(|store| store.clear_index_view(&server_name, &index));
+        let key = (server_name.clone(), index.clone());
         match cleared {
             Some(Ok(())) => {
-                self.index_views.saved.remove(&(server_name, index.clone()));
+                self.index_views.saved.remove(&key);
                 self.index_view_error = None;
             }
             Some(Err(error)) => {
@@ -368,7 +381,7 @@ impl App {
         }
         self.index_views.layout.remove(&tab_id);
         self.index_views.types.remove(&tab_id);
-        self.index_views.pending = None;
+        self.index_views.pending.remove(&key);
         if let Some(query) = self.tabs.active().index_mut() {
             query.filters.clear();
             query.order = None;

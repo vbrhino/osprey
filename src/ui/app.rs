@@ -945,7 +945,7 @@ impl eframe::App for App {
         self.drain_aggregates();
         self.tick_refresh(ui.ctx());
         self.save_tabs_when_due();
-        self.save_index_views_when_due();
+        self.save_index_views_when_due(ui.ctx());
         self.tick_health(ui.ctx());
 
         let held = hold_keys_for_modal(ui.ctx());
