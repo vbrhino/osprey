@@ -112,6 +112,10 @@ pub struct KeyTree {
     /// The folders last drawn open: a closed folder is one row a frame can count, an open one has
     /// children of its own to draw.
     open: HashSet<String>,
+    /// The folders whose loaded keys are all hashes, so `Open as table` has columns to lay out.
+    /// Cut with the children of a prefix, so a frame that lists a folder again reads a set and not
+    /// its keys.
+    hash_folders: HashSet<String>,
     /// How many times the tree cut the children of a prefix; a frame that lists a prefix it already
     /// has cuts none. Counted while testing.
     #[cfg(test)]
@@ -133,6 +137,8 @@ struct Frame<'a> {
     listed: &'a mut HashMap<String, Vec<KeyNode>>,
     /// The folders this frame leaves open, so the next one knows their row is more than a row.
     open: &'a mut HashSet<String>,
+    /// Where this frame writes which of the folders it cuts are all hashes.
+    hash_folders: &'a mut HashSet<String>,
     /// Where this frame counts the children it cut.
     #[cfg(test)]
     cuts: &'a mut usize,
@@ -152,6 +158,7 @@ impl KeyTree {
             scans: HashMap::new(),
             listed: HashMap::new(),
             open: HashSet::new(),
+            hash_folders: HashSet::new(),
             #[cfg(test)]
             cuts: 0,
             next_id: 0,
@@ -195,14 +202,9 @@ impl KeyTree {
     /// The keys the tree lists under `prefix`, sorted by name: empty while no scan listed that
     /// folder. These are the keys `Open as table` reads.
     pub fn folder_keys(&self, prefix: &str) -> Vec<String> {
-        let mut names: Vec<String> = match source(&self.scans, prefix) {
-            Some(Loaded::Ready { keys, .. }) => keys
-                .iter()
-                .filter(|item| item.name.starts_with(prefix))
-                .map(|item| item.name.clone())
-                .collect(),
-            _ => Vec::new(),
-        };
+        let mut names: Vec<String> = under(&self.scans, prefix)
+            .map(|item| item.name.clone())
+            .collect();
         names.sort();
         names
     }
@@ -214,6 +216,7 @@ impl KeyTree {
         // `open` mirrors what egui still holds open for these prefixes: neither is read before a
         // scan answers again.
         self.scans.clear();
+        self.hash_folders.clear();
         self.root.clear();
         self.filter.clear();
     }
@@ -264,6 +267,7 @@ impl KeyTree {
             actions: &mut actions,
             listed: &mut self.listed,
             open: &mut self.open,
+            hash_folders: &mut self.hash_folders,
             #[cfg(test)]
             cuts: &mut self.cuts,
             visible: egui::Rangef::new(view.min.y, view.max.y),
@@ -287,8 +291,9 @@ impl KeyTree {
         if awaited {
             self.scans.insert(prefix.to_owned(), loaded());
             // What the tree lists of every prefix comes from these scans: an answer makes the
-            // children it kept cut from them stale.
+            // children it kept cut from them, and the folders it read hashes from, stale.
             self.listed.clear();
+            self.hash_folders.clear();
         }
         awaited
     }
@@ -318,7 +323,17 @@ fn show_level(
                     {
                         *frame.cuts += 1;
                     }
-                    children(keys, prefix)
+                    let nodes = children(keys, prefix);
+                    // Which folders of this level are all hashes is settled here, once per scan
+                    // answer, and not again on every frame they stay open on screen.
+                    for node in &nodes {
+                        if let KeyNode::Folder { prefix, .. } = node
+                            && only_hashes(scans, prefix)
+                        {
+                            frame.hash_folders.insert(prefix.clone());
+                        }
+                    }
+                    nodes
                 }
             };
             show_children(ui, scans, &nodes, frame);
@@ -440,8 +455,9 @@ fn show_node(
                 frame.wanted.push(prefix.clone());
             }
             // Only a folder of hashes has fields the table can lay out as columns; a folder holding
-            // a string, a list or a key that went away between scan and click offers nothing.
-            if only_hashes(scans, prefix) {
+            // a string, a list or a key that went away between scan and click offers nothing. Which
+            // folders those are was settled when this level was cut, so a frame reads a set here.
+            if frame.hash_folders.contains(prefix) {
                 response.header_response.context_menu(|ui| {
                     if ui
                         .button(format!("{} {OPEN_AS_TABLE}", icons::TABLE))
@@ -487,15 +503,22 @@ fn show_node(
     }
 }
 
+/// The keys the tree has loaded under `prefix`: those of the scan that lists it, kept to the keys
+/// of that folder. `folder_keys` and `only_hashes` read the same list.
+fn under<'a>(scans: &'a HashMap<String, Loaded>, prefix: &str) -> impl Iterator<Item = &'a Item> {
+    source(scans, prefix)
+        .into_iter()
+        .filter_map(|loaded| match loaded {
+            Loaded::Ready { keys, .. } => Some(keys.iter()),
+            Loaded::Loading(_) | Loaded::Failed(_) => None,
+        })
+        .flatten()
+        .filter(move |item| item.name.starts_with(prefix))
+}
+
 /// True when the tree has keys loaded under `prefix` and every one of them is a hash.
 fn only_hashes(scans: &HashMap<String, Loaded>, prefix: &str) -> bool {
-    let Some(Loaded::Ready { keys, .. }) = source(scans, prefix) else {
-        return false;
-    };
-    let mut under = keys
-        .iter()
-        .filter(|item| item.name.starts_with(prefix))
-        .peekable();
+    let mut under = under(scans, prefix).peekable();
     under.peek().is_some() && under.all(|item| item.detail == HASH)
 }
 
@@ -609,7 +632,7 @@ mod tests {
                 .iter()
                 .filter_map(|action| match action {
                     KeyTreeAction::OpenTable(prefix) => Some(prefix.as_str()),
-                    _ => None,
+                    KeyTreeAction::Open(_) | KeyTreeAction::Send(_) => None,
                 })
                 .collect()
         }
@@ -1060,6 +1083,19 @@ mod tests {
                 .iter()
                 .any(|text| text.ends_with(OPEN_AS_TABLE)),
             "a folder holding a string has no fields to lay out as columns: {:?}",
+            menu.texts()
+        );
+
+        // the folder of both: hashes beside a string, the shape a table of rows and columns cannot
+        // show without a column of empty cells
+        frame(&mut tree, &ctx, right_click_at(listed.center("shop 3")));
+        let menu = frame(&mut tree, &ctx, Vec::new());
+        assert!(
+            !menu
+                .texts()
+                .iter()
+                .any(|text| text.ends_with(OPEN_AS_TABLE)),
+            "a folder with a string among its hashes is not offered: {:?}",
             menu.texts()
         );
     }
