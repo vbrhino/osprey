@@ -43,3 +43,4 @@ As a user who picks a number format and scrolls a big result, I want the grid to
 - 2026-11-17 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-17 `3-review-plan` — accept.
 - 2026-11-17 15:35 kanban-flow: implement on local
+- 2026-11-17 16:07 kanban-flow: facets accept after 1 round(s) on local; merged; functional review: overseer
