@@ -2,6 +2,7 @@
 //! costs, and what the connections tree asks the store and the keychain for.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::Ordering;
 
 use super::App;
 use crate::conn::config::ConnConfig;
@@ -279,7 +280,7 @@ impl App {
         if let Some(index) = self.link_index(profile_id) {
             self.links[index]
                 .cancel_flag()
-                .store(true, std::sync::atomic::Ordering::Relaxed);
+                .store(true, Ordering::Relaxed);
             self.links.remove(index);
         }
         self.save_when_open.remove(&profile_id);
