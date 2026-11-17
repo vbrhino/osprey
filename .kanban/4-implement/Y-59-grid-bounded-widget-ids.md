@@ -41,3 +41,4 @@ As a user who scrolls a big result, I want memory to stay flat and frames smooth
 - 2026-11-17 `1-requirement` — Y-50 functional review: the Forms window works, but `grid_forms_1m` still grows +424 MiB with 66 ms frames; the Y-50 worker traced it to `egui::Memory::focus_widgets_cache` (egui-0.37.0 `memory/mod.rs:537/661`), one `Rect` per focus-interested widget id ever drawn, never pruned outside Tab/arrow navigation; the grid gives every cell `Sense::click_and_drag` with a per-(row, col) id. Overseer confirmed in the egui source.
 - 2026-11-17 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-17 `3-review-plan` — accept.
+- 2026-11-17 19:30 kanban-flow: implement on local
