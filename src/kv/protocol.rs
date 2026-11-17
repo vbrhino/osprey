@@ -116,6 +116,38 @@ pub enum KeyCursor {
     Stream(String),
 }
 
+/// What the server says about a key above its value: how much it holds, how long it lives, what
+/// it weighs and how it is stored.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KeyHeader {
+    /// The key the header is about, as the key tree shows it.
+    pub key: String,
+    /// The type the server reported for the key; empty when nothing reported one.
+    pub kind: String,
+    /// Entries the key holds, or the bytes of its value for a string; None when the type has no
+    /// count to give or the login may not ask.
+    pub length: Option<u64>,
+    /// How long the key has left.
+    pub ttl: Ttl,
+    /// Bytes the key weighs per `MEMORY USAGE`; None when the login may not ask.
+    pub memory: Option<u64>,
+    /// The `OBJECT ENCODING` the server reports; None when the login may not ask.
+    pub encoding: Option<String>,
+    /// The moment the header was read: the TTL countdown runs from here.
+    pub read_at: std::time::Instant,
+}
+
+/// How long a key has left, as the `PTTL` reply says it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ttl {
+    /// Milliseconds the key had left when the header was read.
+    Left(u64),
+    /// The key has no expiry.
+    Never,
+    /// `PTTL` was refused, or the key is gone: the header has no TTL to show.
+    Unknown,
+}
+
 /// A request for the Redis thread. Not `Debug`: a derived `Debug` would print the password.
 pub enum KvCommand {
     /// Open a connection with these settings.

@@ -96,6 +96,7 @@ impl Session {
             // is not: the tab that ran the query is where its sets appear.
             Event::ResultStarted { .. }
             | Event::KeyPage { .. }
+            | Event::KeyHeader { .. }
             | Event::Paused { .. }
             | Event::Explored { .. }
             | Event::ExploreFailed { .. }

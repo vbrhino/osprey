@@ -1,6 +1,6 @@
 //! The events the connections report: applied to the tree and to the tab that ran the query.
 
-use crate::kv::protocol::KeyCursor;
+use crate::kv::protocol::{KeyCursor, KeyHeader};
 
 use super::*;
 
@@ -190,6 +190,12 @@ impl App {
                 next,
             } => {
                 self.file_key_page(profile_id, query_id, entries, total, next);
+                return;
+            }
+            // What a key is belongs to the tab that read it: the row above its value shows these
+            // figures and asks for no more of them.
+            Event::KeyHeader { query_id, header } => {
+                self.file_key_header(profile_id, query_id, header);
                 return;
             }
             // The plans belong to the tab that asked for them: one of a query the user replaced
@@ -465,6 +471,18 @@ impl App {
         key.shown += entries;
         key.total = total;
         key.next = next;
+    }
+
+    /// Files the header of a key read in the tab that ran it, so the row above its value shows what
+    /// the server said about the key.
+    pub(super) fn file_key_header(&mut self, profile_id: i64, query_id: u64, header: KeyHeader) {
+        if let Some(key) = self
+            .tabs
+            .running(profile_id, query_id)
+            .and_then(Tab::key_tab_mut)
+        {
+            key.header = Some(header);
+        }
     }
 
     /// Files a message of the running query in the tab that ran it.

@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use redis::Value;
 
 use crate::kv::command::quote_escaped;
-use crate::kv::protocol::KeyCursor;
+use crate::kv::protocol::{KeyCursor, KeyHeader, Ttl};
 use crate::model::result::{ColumnMeta, ResultSet};
 
 /// Columns of a flat field/value reply: `HGETALL`, `HSCAN`, `CONFIG GET`, a map.
@@ -102,6 +102,62 @@ pub fn length_command(key: &str, kind: &str) -> Option<String> {
         _ => return None,
     };
     Some(format!("{count} {}", quote_escaped(key)))
+}
+
+/// The commands that read the header of `key` as one pipeline, in the order [`key_header`] reads
+/// them back: the count of its value when its type has one, then `PTTL`, `MEMORY USAGE` and
+/// `OBJECT ENCODING`.
+pub fn header_commands(key: &str, kind: &str) -> Vec<String> {
+    let quoted = quote_escaped(key);
+    let mut lines = length_command(key, kind).into_iter().collect::<Vec<_>>();
+    lines.extend([
+        format!("PTTL {quoted}"),
+        format!("MEMORY USAGE {quoted}"),
+        format!("OBJECT ENCODING {quoted}"),
+    ]);
+    lines
+}
+
+/// The header of `key` of `kind` from the replies to [`header_commands`], in that order. A reply
+/// the server refused leaves its figure out, which shows that one pill as `n/a` and leaves the
+/// others as the server answered them.
+pub fn key_header(key: &str, kind: &str, replies: &[Value]) -> KeyHeader {
+    // The count leads the replies only for a type that has one; the three other reads follow it.
+    let at = usize::from(length_command(key, kind).is_some());
+    KeyHeader {
+        key: key.to_owned(),
+        kind: kind.to_owned(),
+        length: (at > 0)
+            .then(|| replies.first())
+            .flatten()
+            .and_then(count_of),
+        ttl: ttl_of(replies.get(at)),
+        memory: replies.get(at + 1).and_then(count_of),
+        encoding: encoding_of(replies.get(at + 2)),
+        read_at: std::time::Instant::now(),
+    }
+}
+
+/// How long a key has left as its `PTTL` reply says it: milliseconds, `-1` for no expiry, and
+/// anything else — a refusal, a key that is gone — as no answer.
+fn ttl_of(reply: Option<&Value>) -> Ttl {
+    match reply {
+        Some(Value::Int(seconds)) => match u64::try_from(*seconds) {
+            Ok(left) => Ttl::Left(left),
+            Err(_) if *seconds == -1 => Ttl::Never,
+            Err(_) => Ttl::Unknown,
+        },
+        _ => Ttl::Unknown,
+    }
+}
+
+/// The name of the encoding from an `OBJECT ENCODING` reply; None for a refusal or a gone key.
+fn encoding_of(reply: Option<&Value>) -> Option<String> {
+    match reply? {
+        Value::BulkString(bytes) => String::from_utf8(bytes.clone()).ok(),
+        Value::SimpleString(text) | Value::VerbatimString { text, .. } => Some(text.clone()),
+        _ => None,
+    }
 }
 
 /// The cursor a scan of `from` continues from; 0 for a first page.

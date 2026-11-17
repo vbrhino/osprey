@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use crate::es::index_query::IndexQuery;
-use crate::kv::protocol::KeyCursor;
+use crate::kv::protocol::{KeyCursor, KeyHeader};
 use crate::model::plan::Plan;
 use crate::model::result::ResultSet;
 use crate::sql::table_query::TableQuery;
@@ -124,6 +124,9 @@ pub struct KeyTab {
     pub total: Option<u64>,
     /// Where the next page starts; None when the value is read to its end.
     pub next: Option<KeyCursor>,
+    /// What the server says about the key, from the read that opened it; None until that read
+    /// answers, and while a read of the key is on its way.
+    pub header: Option<KeyHeader>,
 }
 
 impl Tab {
@@ -482,6 +485,7 @@ impl Tabs {
             shown: 0,
             total: None,
             next: None,
+            header: None,
         });
         tab.console_folded = true;
         self.tabs.push(tab);
@@ -535,6 +539,7 @@ impl Tabs {
             key.shown = 0;
             key.total = None;
             key.next = None;
+            key.header = None;
         }
         tab.status = Status::Running { rows: 0 };
         self.running.retain(|(owner, _, _)| *owner != profile_id);

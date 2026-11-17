@@ -16,6 +16,7 @@ use crate::ui::filter_bar::{FilterBarAction, show_filter_bar};
 use crate::ui::grid::{GridAction, GridView, column_widths, show_grid};
 use crate::ui::health_widget::show_health;
 use crate::ui::icons;
+use crate::ui::key_header;
 use crate::ui::plan_view::show_plan;
 use crate::ui::profiles::profile_color;
 use crate::ui::run_gate::ConfirmKind;
@@ -1016,6 +1017,7 @@ impl App {
     /// query planned, a `Plan` tab; the export and copy menus, a pin for the set on screen, and
     /// below them the grid or the plans that are selected.
     pub(super) fn show_results(&mut self, ui: &mut egui::Ui) {
+        self.show_key_header(ui);
         self.show_tab_results();
         self.sync_table_tab();
         // the bar scrolls on its own: a chip row wider than the results area would widen it, and the
@@ -1150,6 +1152,20 @@ impl App {
         if ui.button(LOAD_MORE).clicked() {
             self.read_key(profile_id, true);
         }
+    }
+    /// The row above the value of a key tab: the key and what the server said about it, drawn from
+    /// the read that opened the key. Nothing here asks the server anything, so the row costs one
+    /// pipeline per open or refresh and nothing per frame.
+    fn show_key_header(&mut self, ui: &mut egui::Ui) {
+        let Some(header) = self
+            .tabs
+            .active()
+            .key_tab()
+            .and_then(|key| key.header.as_ref())
+        else {
+            return;
+        };
+        key_header::show(ui, header);
     }
     /// The chips above the grid of a table or index tab (an index tab with its search box first),
     /// and Apply and Clear beside them: what the bar asks for changes the tab's filters and runs
