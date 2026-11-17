@@ -5,10 +5,10 @@ type: build
 complexity: mechanical
 depends_on: []
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -26,8 +26,8 @@ As the owner, I want the UAT scenarios green again, so that they keep proving th
 
 ## Acceptance criteria
 
-- [ ] `cargo test --test uat -- --ignored --test-threads 1` with the MSSQL/Redis/ES env of the working rules: all scenarios pass (today 3 fail: `browsing_a_table_shows_its_first_thousand_rows`, `filtering_orders_of_one_customer`, `sorting_orders_newest_first`, `No nodes found matching the query`)
-- [ ] screenshots under `target/uat/<scenario>/` still written for every step
+- [x] `cargo test --test uat -- --ignored --test-threads 1` with the MSSQL/Redis/ES env of the working rules: all scenarios pass (today 3 fail: `browsing_a_table_shows_its_first_thousand_rows`, `filtering_orders_of_one_customer`, `sorting_orders_newest_first`, `No nodes found matching the query`)
+- [x] screenshots under `target/uat/<scenario>/` still written for every step
 
 ## Artifacts
 
@@ -40,3 +40,4 @@ As the owner, I want the UAT scenarios green again, so that they keep proving th
 - 2026-11-17 `3-review-plan` — accept.
 - 2026-11-17 11:53 kanban-flow: implement on local
 - 2026-11-17 12:03 kanban-flow: facets accept after 1 round(s) on local; merged; functional review: overseer
+- 2026-11-17 12:04 overseer: functional accept — functional accept: UAT finds tree rows by name behind their kind glyph; full UAT suite 14/14 green on build against the local servers. → 6-done
