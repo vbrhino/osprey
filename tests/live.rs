@@ -55,6 +55,8 @@ const SLOW_COUNT: &str =
     "WAITFOR DELAY '00:00:30'; SELECT COUNT_BIG(*) FROM (SELECT 1 AS one) AS q";
 /// What `db::count` answers for a count the link cancelled.
 const COUNT_CANCELLED: &str = "the count was cancelled";
+/// How long a cancelled count may take to end its thread and close its connection.
+const COUNT_GONE_WITHIN: Duration = Duration::from_secs(1);
 /// How long the server is given to come to the same number of sessions a test expects for a login.
 const SESSIONS_WITHIN: Duration = Duration::from_secs(5);
 const SESSIONS_PAUSE: Duration = Duration::from_millis(200);
@@ -1699,7 +1701,7 @@ fn closing_the_link_ends_a_running_count_and_its_session() {
     sessions_of(&keeper, COUNT_LOGIN, 1);
     cancel.store(true, Ordering::Relaxed);
 
-    over.recv_timeout(CANCEL_WITHIN)
+    over.recv_timeout(COUNT_GONE_WITHIN)
         .expect("the count thread was still running a second after the cancel");
     assert_eq!(
         answer.recv_timeout(SILENCE),
