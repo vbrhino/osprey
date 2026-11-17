@@ -178,14 +178,16 @@ fn ship_page_opening(
         .expect("the read ends");
 }
 
-/// Ships the header of a key read the way the Redis thread does: the figures the read that opened
-/// the key brought back.
+/// Ships the header of a key read the way the Redis thread does: ahead of the rows, with the read
+/// that opened the key.
 fn ship_header(
     events: &Sender<Event>,
     query_id: u64,
-    figures: (Option<u64>, Ttl, Option<u64>, Option<&str>),
+    length: Option<u64>,
+    ttl: Ttl,
+    memory: Option<u64>,
+    encoding: Option<&str>,
 ) {
-    let (length, ttl, memory, encoding) = figures;
     events
         .send(Event::KeyHeader {
             query_id,
@@ -674,7 +676,10 @@ fn the_key_header_shows_every_figure_and_n_a_for_the_one_that_was_refused() {
     ship_header(
         &events,
         query_id,
-        (Some(2), Ttl::Never, None, Some("listpack")),
+        Some(2),
+        Ttl::Never,
+        None,
+        Some("listpack"),
     );
     ship_page(&events, query_id, 2, 2, Some(2), None);
     app.drain_events();
@@ -706,7 +711,10 @@ fn the_header_of_a_key_is_asked_once_when_it_opens_and_drawn_every_frame() {
     ship_header(
         &events,
         query_id,
-        (Some(2), Ttl::Never, Some(64), Some("listpack")),
+        Some(2),
+        Ttl::Never,
+        Some(64),
+        Some("listpack"),
     );
     ship_page(&events, query_id, 2, 2, Some(2), None);
     app.drain_events();
