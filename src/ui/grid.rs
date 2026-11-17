@@ -621,11 +621,16 @@ pub fn show_grid(
     ui.style_mut().interaction.selectable_labels = false;
     let rows = display_rows(rs, view.order);
     let cols = rs.columns().len();
-    // the columns the grid draws, in the order it draws them: an index tab whose view hides or
-    // reorders fields names its own list, every other grid draws the set's columns as they came in
-    let layout: Vec<usize> = match view.columns {
-        Some(order) => order.iter().copied().filter(|col| *col < cols).collect(),
-        None => (0..cols).collect(),
+    // the columns the grid draws, as indices into the set, in the order it draws them: an index tab
+    // whose view hides or reorders fields names its own list, every other grid draws the set's
+    // columns as they came in, which costs no list of its own
+    let drawn: Vec<usize>;
+    let layout = match view.columns {
+        Some(order) => {
+            drawn = order.iter().copied().filter(|col| *col < cols).collect();
+            Layout::Drawn(&drawn)
+        }
+        None => Layout::Set(cols),
     };
     // the server type behind each column, once a frame, for the cells the display transform touches
     let types = column_types(rs, view.formats);
@@ -641,10 +646,10 @@ pub fn show_grid(
         .data(|data| data.get_temp::<Option<Selection>>(state_id));
     let mut selection = selected
         .or(stored.flatten())
-        .filter(|cell| cell.row < rows && layout.contains(&cell.col));
+        .filter(|cell| cell.row < rows && layout.holds(cell.col));
     let extent = view
         .extent
-        .filter(|cell| cell.row < rows && layout.contains(&cell.col));
+        .filter(|cell| cell.row < rows && layout.holds(cell.col));
 
     let pick_id = ui.make_persistent_id(ROW_PICK_ID);
     let shape = (rows, layout.len(), view.sorted);
@@ -698,7 +703,7 @@ pub fn show_grid(
     let room =
         ui.available_width() - ROW_NUMBER_WIDTH - gaps - ui.spacing().scroll.allocated_width();
     // the widths are kept per column of the set; the grid lays them out in the order it draws them
-    let in_order = layout.iter().map(|col| widths[*col]).collect::<Vec<f32>>();
+    let in_order = layout.drawn_widths(widths);
     let given = if fit.dragged {
         in_order
     } else {
@@ -747,7 +752,7 @@ pub fn show_grid(
                     header.col(|_| {});
                 }
                 for at in shown.clone() {
-                    let col = layout[at];
+                    let col = layout.col(at);
                     let name = rs.columns()[col].name.as_str();
                     let sorted = view.sorted.filter(|(sorted, _)| *sorted == col);
                     // an unsorted header is painted from the column name itself, without a copy.
@@ -826,7 +831,7 @@ pub fn show_grid(
                         .unwrap_or_default();
                     let matched = matched_columns(rs, &lines);
                     for at in shown.clone() {
-                        let col = layout[at];
+                        let col = layout.col(at);
                         let cell = Selection { row: display, col };
                         row.set_selected(
                             pick.rows.contains(&display)
@@ -966,7 +971,7 @@ pub fn show_grid(
         // the target column may lie outside the columns laid out this frame, so its place comes
         // from the widths; the table has already scrolled to its row.
         if let Some(cell) = moved
-            && let Some(at) = layout.iter().position(|col| *col == cell.col)
+            && let Some(at) = layout.at(cell.col)
         {
             let left = columns_left + lefts[at];
             let target =
@@ -977,10 +982,8 @@ pub fn show_grid(
 
     // the first drag starts from the widths on screen, stretched or not, and keeps them from then on.
     if let Some((at, delta)) = drag {
-        for (position, col) in layout.iter().enumerate() {
-            widths[*col] = given[position];
-        }
-        let col = layout[at];
+        layout.put_widths(widths, &given);
+        let col = layout.col(at);
         widths[col] = drawn_width(widths[col] + delta);
         fit = GridFit {
             base: widths.to_vec(),
@@ -998,11 +1001,9 @@ pub fn show_grid(
             room.max(MIN_COLUMN_WIDTH),
             view.formats,
             view.documents,
-        )[layout[at]];
-        for (position, col) in layout.iter().enumerate() {
-            widths[*col] = given[position];
-        }
-        widths[layout[at]] = fit_to;
+        )[layout.col(at)];
+        layout.put_widths(widths, &given);
+        widths[layout.col(at)] = fit_to;
         fit = GridFit {
             base: widths.to_vec(),
             dragged: true,
@@ -1323,6 +1324,74 @@ fn in_block(a: Option<Selection>, b: Option<Selection>, cell: Selection) -> bool
         && (a.col.min(b.col)..=a.col.max(b.col)).contains(&cell.col)
 }
 
+/// The columns a grid draws, as indices into the set, in the order it draws them: the set's own
+/// order for a grid that names no list of its own, which is every grid but an index tab's.
+enum Layout<'a> {
+    /// The set's columns, in the order the set has them.
+    Set(usize),
+    /// The columns of the set the view names, in the order it names them; only ones the set has.
+    Drawn(&'a [usize]),
+}
+
+impl Layout<'_> {
+    /// How many columns the grid draws.
+    fn len(&self) -> usize {
+        match self {
+            Self::Set(cols) => *cols,
+            Self::Drawn(cols) => cols.len(),
+        }
+    }
+
+    /// Which column of the set the grid draws at `at`.
+    fn col(&self, at: usize) -> usize {
+        match self {
+            Self::Set(_) => at,
+            Self::Drawn(cols) => cols[at],
+        }
+    }
+
+    /// Whether the grid draws `col` at all.
+    fn holds(&self, col: usize) -> bool {
+        match self {
+            Self::Set(_) => true,
+            Self::Drawn(cols) => cols.contains(&col),
+        }
+    }
+
+    /// Where the grid draws `col`, when it draws it at all.
+    fn at(&self, col: usize) -> Option<usize> {
+        match self {
+            Self::Set(_) => Some(col),
+            Self::Drawn(cols) => cols.iter().position(|held| *held == col),
+        }
+    }
+
+    /// The widths the grid keeps per column of the set, in the order it draws them.
+    fn drawn_widths(&self, widths: &[f32]) -> Vec<f32> {
+        match self {
+            Self::Set(cols) => widths.iter().take(*cols).copied().collect(),
+            Self::Drawn(cols) => cols.iter().map(|col| widths[*col]).collect(),
+        }
+    }
+
+    /// Writes the widths the grid laid out — `given`, in the order it draws them — back onto the
+    /// widths it keeps per column of the set.
+    fn put_widths(&self, widths: &mut [f32], given: &[f32]) {
+        match self {
+            Self::Set(_) => {
+                for (col, width) in widths.iter_mut().zip(given) {
+                    *col = *width;
+                }
+            }
+            Self::Drawn(cols) => {
+                for (position, col) in cols.iter().enumerate() {
+                    widths[*col] = given[position];
+                }
+            }
+        }
+    }
+}
+
 /// The cell one arrow key moves to, staying inside a grid of `rows` rows whose columns are drawn in
 /// `layout`, and whether Shift was held: then the move starts from the far corner `extent` of the
 /// block and extends it, otherwise it starts from the selected cell `current`. A column moves to its
@@ -1332,7 +1401,7 @@ fn arrow_move(
     current: Selection,
     extent: Option<Selection>,
     rows: usize,
-    layout: &[usize],
+    layout: &Layout<'_>,
 ) -> Option<(Selection, bool)> {
     let shift = input.modifiers.shift;
     let base = if shift {
@@ -1342,13 +1411,10 @@ fn arrow_move(
     };
     for (key, row, col) in ARROW_KEYS {
         if input.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::NONE, key)) {
-            let here = layout
-                .iter()
-                .position(|held| *held == base.col)
-                .unwrap_or(0);
+            let here = layout.at(base.col).unwrap_or(0);
             let target = Selection {
                 row: base.row.saturating_add_signed(row).min(rows - 1),
-                col: layout[here.saturating_add_signed(col).min(layout.len() - 1)],
+                col: layout.col(here.saturating_add_signed(col).min(layout.len() - 1)),
             };
             return Some((target, shift));
         }
