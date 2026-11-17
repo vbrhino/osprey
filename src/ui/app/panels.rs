@@ -9,6 +9,7 @@ use crate::kv::protocol::{KeyCursor, KvCommand};
 use crate::kv::reply::{FOLDER_KEYS, page_command, view_command};
 use crate::pulsar::messages::Ask;
 use crate::pulsar::protocol::PulsarCommand;
+use crate::pulsar::schema::Schema;
 use crate::sql::script_as::{ScriptAs, ScriptSubject, script};
 use crate::sql::table_query::TableQuery;
 use crate::store::db::StoreError;
@@ -412,6 +413,7 @@ impl App {
         // written by the app, not typed: the tab keeps its topic
         self.editor_text.clone_from(&self.tabs.active().editor.text);
         self.read_topic_stats(profile_id);
+        self.read_topic_schema(profile_id);
     }
     /// Reads the figures of the topic page on screen: the one stats request whose answer the broker
     /// already sums over the topic's partitions, so a topic split over sixty of them costs one call
@@ -437,6 +439,36 @@ impl App {
             },
         );
     }
+    /// Reads the schema of the topic page on screen: once per topic per connection, because a broker
+    /// holds one definition per topic and every page of that topic shows the one it answered.
+    pub(super) fn read_topic_schema(&mut self, profile_id: i64) {
+        if self.blocked(profile_id) {
+            return;
+        }
+        let Some(topic) = self
+            .tabs
+            .active()
+            .topic_tab()
+            .map(|topic| topic.topic.clone())
+        else {
+            return;
+        };
+        // what this connection already knows of the topic needs no second call of the broker
+        if let Some(known) = self
+            .link(profile_id)
+            .and_then(|link| link.topic_schemas.get(&topic).cloned())
+        {
+            if let Some(page) = self.tabs.topic_page(profile_id, &topic) {
+                page.schema = known;
+            }
+            return;
+        }
+        if let Some(link) = self.link_mut(profile_id) {
+            link.topic_schemas.insert(topic.clone(), Schema::Waiting);
+        }
+        self.send_pulsar(profile_id, PulsarCommand::Schema { topic });
+    }
+
     /// Reads the messages of the topic page on screen: a broker hands out one message per request,
     /// so this is a walk of `ask` requests on the broker thread, each answer listed on the page as it
     /// arrives, and Stop ends it between two of them.

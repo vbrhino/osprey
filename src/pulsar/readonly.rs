@@ -102,6 +102,10 @@ const READS: &[Rule] = &[
         query: &[],
     },
     Rule {
+        segments: &["admin", "v2", "schemas", "*", "*", "*", "schema"],
+        query: &[],
+    },
+    Rule {
         segments: &["admin", "v2", "brokers", "version"],
         query: &[],
     },
@@ -225,6 +229,7 @@ mod tests {
             "/admin/v2/persistent/acerta/ce-calendar/payroll/ledger/12/entry/3",
             "/admin/v2/namespaces/acerta/ce-calendar/permissions",
             "/admin/v2/persistent/acerta/ce-calendar/payroll/permissions",
+            "/admin/v2/schemas/acerta/ce-calendar/payroll/schema",
             "/admin/v2/brokers/version",
         ] {
             assert_eq!(verdict(Method::Get, path), Ok(()), "{path}");
@@ -269,6 +274,8 @@ mod tests {
                 Method::Get,
                 "/admin/v2/persistent/a/b/c/permissions?authoritative=true",
             ),
+            (Method::Get, "/admin/v2/schemas/a/b/c/versions"),
+            (Method::Post, "/admin/v2/schemas/a/b/c/schema"),
             (Method::Get, "/admin/v2/namespaces"),
             (Method::Get, "/lookup/v2/topic/persistent/a/b/c"),
             (

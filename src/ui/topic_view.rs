@@ -1,10 +1,11 @@
-//! The page a Pulsar topic opens as: its figures in a row on top, its subscriptions or its
-//! messages below them.
+//! The page a Pulsar topic opens as: its figures in a row on top, and below them its subscriptions,
+//! its messages, or the schema its payloads are read with.
 
 use egui::{Color32, Frame, Label, Margin, Rect, RichText, Stroke, TextEdit, Ui};
 
 use crate::engine::health::bytes;
 use crate::pulsar::messages::{self, Ask, MAX_MESSAGES, Message};
+use crate::pulsar::schema::{Payload, Schema};
 use crate::pulsar::tree::{Subscription, TopicStats};
 use crate::ui::explorer::branch_row_height;
 use crate::ui::icons;
@@ -35,6 +36,16 @@ const READING: &str = "reading messages…";
 
 /// Shown on the Messages tab when the grep leaves no message of the list.
 const NO_MATCH: &str = "no message holds";
+
+/// Shown on the Schema tab while the topic's schema is on its way.
+const READING_SCHEMA: &str = "schema…";
+
+/// Shown on the Schema tab of a topic the broker holds no schema for.
+const NO_SCHEMA: &str = "no schema";
+
+/// Bytes of a schema definition the page lays out; it names the rest instead, so a definition of a
+/// megabyte does not cost every frame its text.
+const DEFINITION_BYTES: usize = 1 << 16;
 
 /// Shown where a message's payload is when the list holds no message picked.
 const NO_MESSAGE: &str = "no message picked";
@@ -113,11 +124,69 @@ pub fn show(ui: &mut Ui, tab: &mut TopicTab, reading: bool) -> Vec<TopicAction> 
             }
         },
         TopicPage::Messages => show_messages(ui, tab, reading, &mut actions),
-        TopicPage::Schema => {
-            ui.weak("no schema read");
-        }
+        TopicPage::Schema => show_schema(ui, &tab.schema),
     }
     actions
+}
+
+/// The Schema body: what the broker says of the topic's schema — its kind, its version and its
+/// definition on lines — or why the page does not know them.
+fn show_schema(ui: &mut Ui, schema: &Schema) {
+    match schema {
+        Schema::Waiting => {
+            ui.weak(READING_SCHEMA);
+        }
+        Schema::Absent => {
+            ui.weak(NO_SCHEMA);
+        }
+        Schema::Failed(why) => {
+            ui.colored_label(ui.visuals().error_fg_color, why);
+        }
+        Schema::Held(held) => {
+            egui::Grid::new("topic schema")
+                .striped(true)
+                .show(ui, |ui| {
+                    for (name, value) in [
+                        ("type", held.kind.label()),
+                        ("version", held.version.to_string()),
+                    ] {
+                        ui.weak(name);
+                        ui.label(value);
+                        ui.end_row();
+                    }
+                });
+            ui.separator();
+            show_definition(ui, &held.definition);
+        }
+    }
+}
+
+/// The definition of the topic's schema, in the font it was written in; a definition over
+/// [`DEFINITION_BYTES`] is drawn to that byte and the rest is named.
+fn show_definition(ui: &mut Ui, definition: &str) {
+    let mut end = DEFINITION_BYTES.min(definition.len());
+    // a byte of the form `10xxxxxx` continues the character before it: the cut backs off to where a
+    // character begins, so the text it keeps is whole characters to the last one
+    while end > 0 && !definition.is_char_boundary(end) {
+        end -= 1;
+    }
+    if end < definition.len() {
+        ui.weak(format!(
+            "first {} of {}",
+            bytes(end as u64),
+            bytes(definition.len() as u64)
+        ));
+    }
+    egui::ScrollArea::vertical()
+        .id_salt("topic schema definition")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.add(
+                egui::Label::new(RichText::new(&definition[..end]).monospace())
+                    .wrap()
+                    .selectable(false),
+            );
+        });
 }
 
 /// The row above the page: the topic the broker answered, then pills for what its stats say of it.
@@ -293,7 +362,13 @@ fn show_messages(ui: &mut Ui, tab: &mut TopicTab, reading: bool, actions: &mut V
     }
     ui.columns(2, |columns| {
         show_list(&mut columns[0], &tab.messages, kept, &mut tab.selected);
-        show_payload(&mut columns[1], &tab.messages, tab.selected);
+        show_payload(
+            &mut columns[1],
+            &mut tab.decoded,
+            &tab.schema,
+            &tab.messages,
+            tab.selected,
+        );
     });
 }
 
@@ -398,10 +473,16 @@ fn show_row(ui: &mut Ui, message: &Message, index: usize, selected: bool, height
     .clicked()
 }
 
-/// The payload of the picked message in the shape it has — a JSON tree, text, a hex dump — and the
-/// broker's `X-Pulsar-*` headers of it under that. A payload the walk cut short says how much of it
-/// the broker holds.
-fn show_payload(ui: &mut Ui, messages: &[Message], picked: Option<usize>) {
+/// The payload of the picked message in the shape it has — read by the topic's schema when the
+/// schema says how, and otherwise a JSON tree, text or a hex dump — and the broker's `X-Pulsar-*`
+/// headers of it under that. A payload the walk cut short says how much of it the broker holds.
+fn show_payload(
+    ui: &mut Ui,
+    decoded: &mut Decoded,
+    schema: &Schema,
+    messages: &[Message],
+    picked: Option<usize>,
+) {
     let Some(index) = picked.filter(|index| *index < messages.len()) else {
         ui.weak(NO_MESSAGE);
         return;
@@ -414,7 +495,17 @@ fn show_payload(ui: &mut Ui, messages: &[Message], picked: Option<usize>) {
         Some(at) => (at.ledger as usize, at.entry as usize),
         None => (index, 0),
     };
-    let value = value_view::cached(ui, (ledger, entry, 0), &message.payload);
+    let read = decoded.of(message, schema);
+    // A payload the schema does not fit is shown as the bytes the broker holds, with the reason weak
+    // above them; one it reads is shown as the JSON it read.
+    let source = match read {
+        Payload::Decoded(json) => json.as_bytes(),
+        Payload::Held | Payload::Corrupt(_) => message.payload.as_slice(),
+    };
+    let value = value_view::cached(ui, (ledger, entry, 0), source);
+    if let Payload::Corrupt(why) = read {
+        ui.weak(why);
+    }
     ui.label(RichText::new(value.label()).strong());
     if (message.size as usize) > message.payload.len() {
         ui.weak(format!(
@@ -428,6 +519,44 @@ fn show_payload(ui: &mut Ui, messages: &[Message], picked: Option<usize>) {
     ui.weak("properties");
     for (name, held) in &message.properties {
         ui.add(Label::new(RichText::new(format!("{name}={held}")).monospace()).truncate());
+    }
+}
+
+/// The payload the value pane shows, read by the topic's schema once for the message it was read
+/// from: a payload of a megabyte decoded again on every frame the pane is drawn would cost the pane
+/// its frame time.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Decoded {
+    /// The message the reading below is of, by the id the broker answered it with.
+    id: String,
+    /// The version of the schema it was read with; None while no schema is known for the topic.
+    version: Option<i64>,
+    /// Its payload as that schema reads it.
+    read: Payload,
+}
+
+impl Decoded {
+    /// The pane's reading of `message`'s payload: read once, and again only when the pane moves to
+    /// another message or the topic's schema turned up since it was read.
+    pub fn of(&mut self, message: &Message, schema: &Schema) -> &Payload {
+        let Schema::Held(held) = schema else {
+            if self.id != message.id || self.version.is_some() || self.read != Payload::Held {
+                *self = Self {
+                    id: message.id.clone(),
+                    version: None,
+                    read: Payload::Held,
+                };
+            }
+            return &self.read;
+        };
+        if self.id != message.id || self.version != Some(held.version) {
+            *self = Self {
+                id: message.id.clone(),
+                version: Some(held.version),
+                read: held.payload(&message.payload),
+            };
+        }
+        &self.read
     }
 }
 
@@ -466,7 +595,10 @@ fn pill(ui: &mut Ui, text: &str, color: Color32) {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use crate::pulsar::messages::{DEFAULT_MESSAGES, Filter};
+    use crate::pulsar::schema::{TopicSchema, answer};
 
     use super::*;
 
@@ -596,6 +728,8 @@ mod tests {
             messages: Vec::new(),
             selected: None,
             filter: Filter::default(),
+            schema: Schema::default(),
+            decoded: Decoded::default(),
         }
     }
 
@@ -626,6 +760,28 @@ mod tests {
                 ),
             ],
         }
+    }
+
+    /// The definition of a record of a long, a string and a nullable string, as a broker answers it.
+    const AGREEMENT: &str = r#"{"type":"record","name":"Agreement","fields":[{"name":"id","type":"long"},{"name":"kind","type":"string"},{"name":"note","type":["null","string"]}]}"#;
+
+    /// The topic's Avro schema, out of the answer a broker gives for it.
+    fn avro_schema() -> TopicSchema {
+        answer(
+            "public/default/orders",
+            &json!({"version": 3, "type": "AVRO", "data": AGREEMENT}),
+        )
+        .expect("an answer with a kind")
+    }
+
+    /// That record as Avro binary: `42` as a zigzag long, `agreement` as a length and its bytes, and
+    /// the null branch of the `["null","string"]` union — written out here, so the reader the app
+    /// makes of the schema is not what the test trusts.
+    fn record() -> Vec<u8> {
+        let mut bytes = vec![0x54, 0x12];
+        bytes.extend_from_slice(b"agreement");
+        bytes.push(0x00);
+        bytes
     }
 
     /// A subscription of `name` waiting on `backlog` messages for `consumers` consumers.
@@ -897,6 +1053,103 @@ mod tests {
             drawn.has("hex · 5 B"),
             "the pane names the shape of the payload: {:?}",
             drawn.texts()
+        );
+    }
+
+    // The pane reads a payload with the topic's schema: an Avro payload shows as the fields the
+    // schema says it holds, and one the schema does not fit shows the bytes the broker holds with the
+    // reason weak above them — a pane that only ever shows bytes shows a record nobody can read, and
+    // one that drops the payload on a read failure shows nothing at all.
+    #[test]
+    fn the_page_reads_a_payload_with_the_topics_schema() {
+        let ctx = egui::Context::default();
+        let mut good = held("247:4", 1_700_000_001_000, "x");
+        good.payload = record();
+        good.size = good.payload.len() as u64;
+        let mut tab = TopicTab {
+            schema: Schema::Held(avro_schema()),
+            ..messages_page(vec![good])
+        };
+        let drawn = frame(&ctx, &mut tab, false, Vec::new());
+        for wanted in ["id:", "42", "kind:", "\"agreement\"", "note:", "null"] {
+            assert!(
+                drawn.has(wanted),
+                "{wanted} is not in the payload the schema read: {:?}",
+                drawn.texts()
+            );
+        }
+
+        let mut cut = held("247:5", 1_700_000_002_000, "x");
+        cut.payload = record()[..4].to_vec();
+        cut.size = cut.payload.len() as u64;
+        let mut tab = TopicTab {
+            schema: Schema::Held(avro_schema()),
+            ..messages_page(vec![cut])
+        };
+        let drawn = frame(&ctx, &mut tab, false, Vec::new());
+        assert!(
+            drawn.texts().iter().any(|text| text.ends_with("· 4 B")),
+            "the bytes the broker holds stay on screen: {:?}",
+            drawn.texts()
+        );
+        assert!(
+            drawn
+                .texts()
+                .iter()
+                .any(|text| text.contains("not what the topic's schema says")),
+            "and the reason for them stands above them: {:?}",
+            drawn.texts()
+        );
+    }
+
+    // The Schema tab says what the broker said of the topic's schema — its kind, its version and its
+    // definition on lines — and when it said nothing, or refused, which of those it is: a tab that
+    // reads "no schema" while the read is still on its way tells the user something that is not true.
+    #[test]
+    fn the_schema_tab_shows_the_definition_or_why_there_is_none() {
+        let held = TopicTab {
+            page: TopicPage::Schema,
+            schema: Schema::Held(avro_schema()),
+            ..page(Vec::new())
+        };
+        let drawn = painted(&held);
+        for wanted in ["type", "AVRO", "version", "3"] {
+            assert!(
+                drawn.iter().any(|text| text == wanted),
+                "{wanted} is not on the Schema tab: {drawn:?}"
+            );
+        }
+        assert!(
+            drawn.iter().any(|text| text.contains("\"name\": \"kind\"")),
+            "the definition is drawn on lines: {drawn:?}"
+        );
+
+        for (state, wanted) in [
+            (Schema::Waiting, READING_SCHEMA),
+            (Schema::Absent, NO_SCHEMA),
+        ] {
+            let tab = TopicTab {
+                page: TopicPage::Schema,
+                schema: state,
+                ..page(Vec::new())
+            };
+            let drawn = painted(&tab);
+            assert!(
+                drawn.iter().any(|text| text == wanted),
+                "{wanted} is not what the Schema tab says: {drawn:?}"
+            );
+        }
+
+        let failed = TopicTab {
+            page: TopicPage::Schema,
+            schema: Schema::Failed("401: the broker refused this service account".to_owned()),
+            ..page(Vec::new())
+        };
+        assert!(
+            painted(&failed)
+                .iter()
+                .any(|text| text == "401: the broker refused this service account"),
+            "a read that failed says why"
         );
     }
 

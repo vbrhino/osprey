@@ -216,6 +216,12 @@ pub enum PulsarCommand {
         /// Where the walk starts and how many messages it asks for.
         ask: Ask,
     },
+    /// Ask for the schema of one topic, answered under its topic: the broker holds one definition
+    /// per topic, so a connection asks for it once.
+    Schema {
+        /// The topic as the admin API names it in a path: `tenant/namespace/name`.
+        topic: String,
+    },
     /// Forget the broker.
     Disconnect,
     /// End the Pulsar thread.

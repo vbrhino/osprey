@@ -21,6 +21,7 @@ use crate::pulsar::messages::{self, Ask, Message, Position};
 use crate::pulsar::protocol::{Method, PulsarCommand, PulsarConfig, PulsarRequest};
 use crate::pulsar::readonly::check;
 use crate::pulsar::reply::shape;
+use crate::pulsar::schema::{self, TopicSchema};
 use crate::pulsar::token::{self, Token};
 use crate::pulsar::tree::{self, TopicAnswer, TopicNode, TopicStats};
 
@@ -213,6 +214,16 @@ fn handle(cmd: PulsarCommand, broker: &mut Option<Broker>, uplink: Uplink<'_>) -
                 Err(message) => uplink.send(Event::QueryFailed { query_id, message }),
             }
         }
+        PulsarCommand::Schema { topic } => {
+            let answer = match broker.as_mut() {
+                None => Err(NOT_CONNECTED.to_owned()),
+                Some(open) => read_schema(open, &topic),
+            };
+            uplink.send(match answer {
+                Ok(schema) => Event::PulsarSchema { topic, schema },
+                Err(message) => Event::PulsarSchemaFailed { topic, message },
+            })
+        }
         PulsarCommand::Disconnect => {
             *broker = None;
             uplink.send(Event::Disconnected)
@@ -356,6 +367,17 @@ fn body(open: &mut Broker, req: &PulsarRequest) -> Result<Value, String> {
 fn stats(open: &mut Broker, topic: &str, partitioned: bool) -> Result<TopicStats, String> {
     let body = body(open, &tree::page_request(topic, partitioned))?;
     Ok(tree::topic_stats(topic, &body, now_ms()))
+}
+
+/// Reads the schema of one topic: the one GET the admin API answers with its definition. A broker
+/// that holds none for the topic refuses it with "Schema not found", which is a topic shown without
+/// a schema and not a read the user has to be told failed.
+fn read_schema(open: &mut Broker, topic: &str) -> Result<Option<TopicSchema>, String> {
+    let answer = request(open, &schema::request(topic))?;
+    if answer.status == 404 {
+        return Ok(None);
+    }
+    Ok(schema::answer(topic, &success_json(&answer)?))
 }
 
 /// Milliseconds since the unix epoch: the clock the page says its figures are of.
@@ -1564,6 +1586,75 @@ mod tests {
             seen.recv_timeout(Duration::from_millis(200)).is_err(),
             "one stats request, not one per partition"
         );
+    }
+
+    // A topic page that never asks for the schema, or asks it on a path the broker does not answer,
+    // shows no definition at all: the read is one GET on the schema endpoint, and its answer is the
+    // kind, the version and the definition the Schema tab shows.
+    #[test]
+    fn a_topic_schema_is_one_get_answered_with_its_definition() {
+        let (worker, seen) = connected(vec![(
+            200,
+            r#"{"version":3,"type":"AVRO","timestamp":1794922098390,
+                 "data":"{\"type\":\"record\",\"name\":\"A\",\"fields\":[]}","properties":{}}"#,
+        )]);
+        worker
+            .commands
+            .send(PulsarCommand::Schema {
+                topic: "public/default/orders".to_owned(),
+            })
+            .unwrap();
+
+        let Event::PulsarSchema { topic, schema } =
+            worker.events.recv_timeout(ANSWER_WITHIN).expect("event")
+        else {
+            panic!("the topic's schema comes back");
+        };
+        assert_eq!(topic, "public/default/orders");
+        let schema = schema.as_ref().expect("the broker answered a schema");
+        assert_eq!(schema.kind, schema::SchemaKind::Avro);
+        assert_eq!(schema.version, 3);
+        assert!(schema.definition.contains('\n'), "{}", schema.definition);
+
+        let request = seen.recv_timeout(ANSWER_WITHIN).expect("request");
+        assert!(
+            request.starts_with("GET /admin/v2/schemas/public/default/orders/schema "),
+            "{request}"
+        );
+    }
+
+    // A broker that holds no schema for a topic refuses the read with "Schema not found": the page
+    // shows the payloads as they are and must not read that as a failure, while a broker that really
+    // fails has to be told to the user rather than answer "no schema".
+    #[test]
+    fn no_schema_is_an_answer_and_a_refusal_is_a_failure() {
+        let (worker, _seen) = connected(vec![(404, r#"{"reason":"Schema not found"}"#)]);
+        worker
+            .commands
+            .send(PulsarCommand::Schema {
+                topic: "public/default/orders".to_owned(),
+            })
+            .unwrap();
+        let Event::PulsarSchema { schema, .. } =
+            worker.events.recv_timeout(ANSWER_WITHIN).expect("event")
+        else {
+            panic!("a topic without a schema is answered, not refused");
+        };
+        assert!(schema.is_none(), "the broker holds none");
+
+        let (worker, _seen) = connected(vec![(500, r#"{"reason":"Internal server error"}"#)]);
+        worker
+            .commands
+            .send(PulsarCommand::Schema {
+                topic: "public/default/orders".to_owned(),
+            })
+            .unwrap();
+        let Event::PulsarSchemaFailed { message, .. } =
+            worker.events.recv_timeout(ANSWER_WITHIN).expect("event")
+        else {
+            panic!("a refused read is a failure");
+        };
+        assert!(message.contains("Internal server error"), "{message}");
     }
 
     // A walk of a topic's messages is one request per message on the endpoints the read-only list

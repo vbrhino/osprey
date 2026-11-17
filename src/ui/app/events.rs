@@ -2,6 +2,7 @@
 
 use crate::kv::protocol::{KeyCursor, KeyHeader};
 use crate::pulsar::messages::{self, Message};
+use crate::pulsar::schema::Schema;
 use crate::pulsar::tree::TopicStats;
 use crate::ui::tabs::GroupReaders;
 
@@ -378,6 +379,21 @@ impl App {
                 self.file_topic_message(profile_id, query_id, message);
                 return;
             }
+            // What a topic's schema is belongs to the page of that topic and to the connection that
+            // heard it: the page reads its payloads with it, and the next page of the same topic gets
+            // the answer without another call of the broker.
+            Event::PulsarSchema { topic, schema } => {
+                self.file_topic_schema(
+                    profile_id,
+                    &topic,
+                    schema.map_or(Schema::Absent, Schema::Held),
+                );
+                return;
+            }
+            Event::PulsarSchemaFailed { topic, message } => {
+                self.file_topic_schema(profile_id, &topic, Schema::Failed(message));
+                return;
+            }
             Event::Health(_) | Event::HealthFailed(_) => {
                 self.apply_health(profile_id, event);
                 return;
@@ -540,6 +556,26 @@ impl App {
             .and_then(Tab::topic_tab_mut)
         {
             messages::file(&mut topic.messages, message, topic.ask);
+        }
+    }
+
+    /// Files what a broker says of a topic's schema on the connection that heard it — the page of
+    /// that topic shows it, and every later page of that topic gets it without another call — while
+    /// a read that failed is dropped, so the next page of the topic asks the broker again.
+    pub(super) fn file_topic_schema(&mut self, profile_id: i64, topic: &str, schema: Schema) {
+        if let Some(link) = self.link_mut(profile_id) {
+            match schema {
+                Schema::Absent | Schema::Held(_) => {
+                    link.topic_schemas.insert(topic.to_owned(), schema.clone());
+                }
+                Schema::Failed(_) => {
+                    link.topic_schemas.remove(topic);
+                }
+                Schema::Waiting => {}
+            }
+        }
+        if let Some(page) = self.tabs.topic_page(profile_id, topic) {
+            page.schema = schema;
         }
     }
 
