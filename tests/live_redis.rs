@@ -4,7 +4,7 @@
 //! to name a scratch server, never the default one.
 
 use std::fmt::Write as _;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
@@ -16,7 +16,9 @@ use osprey::conn::config::DbKey;
 use osprey::db::catalog::Item;
 use osprey::db::protocol::Event;
 use osprey::engine::health::Level;
-use osprey::kv::protocol::{KeyCursor, KeyHeader, KvCommand, KvConfig, Ttl};
+use osprey::kv::protocol::{
+    KeyCursor, KeyHeader, KvCommand, KvConfig, StreamConsumer, StreamGroup, Ttl,
+};
 use osprey::kv::worker::{KvHandle, spawn};
 
 /// How long the server may take for one command.
@@ -320,6 +322,159 @@ fn through(proxy: &KillableProxy) -> KvHandle {
         cfg.host = "127.0.0.1".to_owned();
         cfg.port = port;
     })
+}
+
+/// A proxy on a free local port that copies every command to the scratch server and writes down the
+/// ones it carried, so a test can say which commands the app sent and which it never sent.
+struct RecordingProxy {
+    port: u16,
+    commands: Arc<Mutex<Vec<String>>>,
+    stop: Arc<AtomicBool>,
+    acceptor: Option<JoinHandle<()>>,
+}
+
+impl RecordingProxy {
+    /// A proxy to the scratch server on a free local port.
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = live_server();
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        listener.set_nonblocking(true).unwrap();
+        let acceptor = {
+            let commands = Arc::clone(&commands);
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((client, _)) => {
+                            client.set_nonblocking(false).unwrap();
+                            let upstream =
+                                TcpStream::connect((server.host.as_str(), server.port)).unwrap();
+                            record(
+                                client.try_clone().unwrap(),
+                                upstream.try_clone().unwrap(),
+                                Arc::clone(&commands),
+                            );
+                            pipe(upstream, client);
+                        }
+                        Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(error) => panic!("the proxy stopped accepting: {error}"),
+                    }
+                }
+            })
+        };
+        RecordingProxy {
+            port,
+            commands,
+            stop,
+            acceptor: Some(acceptor),
+        }
+    }
+
+    /// The commands sent so far, each as its command and its subcommand.
+    fn commands(&self) -> Vec<String> {
+        self.commands.lock().unwrap().clone()
+    }
+}
+
+impl Drop for RecordingProxy {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(acceptor) = self.acceptor.take() {
+            let _ = acceptor.join();
+        }
+    }
+}
+
+/// Copies `from` into `to` on a thread of its own, recording every RESP command array it carries.
+fn record(mut from: TcpStream, mut to: TcpStream, out: Arc<Mutex<Vec<String>>>) {
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            let read = match from.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => read,
+            };
+            if to
+                .write_all(&chunk[..read])
+                .and_then(|_| to.flush())
+                .is_err()
+            {
+                break;
+            }
+            held.extend_from_slice(&chunk[..read]);
+            let mut sent = out.lock().unwrap();
+            sent.extend(resp_commands(&held));
+            drop(sent);
+            held.drain(..complete_commands(&held));
+        }
+        let _ = to.shutdown(Shutdown::Both);
+    });
+}
+
+/// The commands the front of `bytes` carries, each as its command and its subcommand.
+fn resp_commands(bytes: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some((command, next)) = one_command(bytes, at) {
+        out.push(command);
+        at = next;
+    }
+    out
+}
+
+/// How many bytes of `bytes` are complete commands.
+fn complete_commands(bytes: &[u8]) -> usize {
+    let mut at = 0;
+    while let Some((_, next)) = one_command(bytes, at) {
+        at = next;
+    }
+    at
+}
+
+/// The command at `at` of `bytes`: a RESP array of bulk strings, as both protocols send one, read
+/// as its first two arguments; None when the array is not there yet.
+fn one_command(bytes: &[u8], mut at: usize) -> Option<(String, usize)> {
+    if bytes.get(at) != Some(&b'*') {
+        return None;
+    }
+    at += 1;
+    let (count, next) = resp_number(bytes, at)?;
+    at = next;
+    let mut words = Vec::new();
+    for _ in 0..count {
+        if bytes.get(at) != Some(&b'$') {
+            return None;
+        }
+        at += 1;
+        let (len, next) = resp_number(bytes, at)?;
+        at = next;
+        let end = at.checked_add(len)?;
+        if bytes.len() < end + 2 || bytes[end] != b'\r' || bytes[end + 1] != b'\n' {
+            return None;
+        }
+        if words.len() < 2 {
+            words.push(String::from_utf8_lossy(&bytes[at..end]).to_uppercase());
+        }
+        at = end + 2;
+    }
+    Some((words.join(" "), at))
+}
+
+/// The number on one RESP line, and where the line after it starts.
+fn resp_number(bytes: &[u8], at: usize) -> Option<(usize, usize)> {
+    let line = bytes[at..].iter().position(|byte| *byte == b'\n')? + at;
+    let number = std::str::from_utf8(&bytes[at..line])
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    Some((number, line + 1))
 }
 
 /// Checks nothing arrives within [`SILENCE`]: a lost connection waits for the next command.
@@ -1365,6 +1520,47 @@ fn header_of(events: &[Event]) -> Option<KeyHeader> {
     })
 }
 
+/// The columns of the set a key read opened.
+fn columns_of(events: &[Event]) -> Vec<String> {
+    events
+        .iter()
+        .find_map(|event| match event {
+            Event::ResultStarted { columns, .. } => {
+                Some(columns.iter().map(|column| column.name.clone()).collect())
+            }
+            _ => None,
+        })
+        .expect("the read opened no set")
+}
+
+/// Asks the Redis thread who reads one group of a stream key: its answer, or the server's own words
+/// when the group is not there.
+fn consumers_of(worker: &KvHandle, key: &str, group: &str) -> Result<Vec<StreamConsumer>, String> {
+    let request_id = QUERY_ID.fetch_add(1, Ordering::Relaxed);
+    worker
+        .commands
+        .send(KvCommand::KeyConsumers {
+            request_id,
+            key: key.to_owned(),
+            group: group.to_owned(),
+        })
+        .unwrap();
+    match worker.events.recv_timeout(QUERY_WITHIN) {
+        Ok(Event::KeyConsumers {
+            request_id: id,
+            group: named,
+            consumers,
+        }) => {
+            assert_eq!(id, request_id, "the answer belongs to the read that asked");
+            assert_eq!(named, group, "the answer names the group it is about");
+            Ok(consumers)
+        }
+        Ok(Event::KeyConsumersFailed { message, .. }) => Err(message),
+        Ok(other) => panic!("the readers were answered by {other:?}"),
+        Err(error) => panic!("the readers never answered: {error}"),
+    }
+}
+
 // The largest key of a test set has to head the top-keys table, whatever order SCAN lists keys in,
 // and a key with an expiry has to show its seconds while one without shows "none": a TTL of -1
 // read as a number would empty the keys-without-TTL table.
@@ -1989,7 +2185,7 @@ fn a_big_stream_pages_below_its_oldest_entry() {
             "only the page that starts the read opens a set"
         );
         let (entries, total, next) = page_state(&events);
-        let page = page_cells(&events, 0);
+        let page = page_cells(&events, 1);
         assert_eq!(
             total,
             Some(KEY_ENTRIES as u64),
@@ -1998,7 +2194,7 @@ fn a_big_stream_pages_below_its_oldest_entry() {
         assert_eq!(
             entries as usize,
             page.len(),
-            "a page counts entries, not the field rows they make"
+            "a page counts entries, and the timeline holds one row per entry"
         );
         ids.extend(page);
         pages += 1;
@@ -2014,6 +2210,146 @@ fn a_big_stream_pages_below_its_oldest_entry() {
     once.dedup();
     assert_eq!(ids.len(), KEY_ENTRIES, "an entry came twice");
     assert_eq!(once.len(), KEY_ENTRIES, "an entry never came");
+
+    clear(&worker, &[key]);
+}
+
+// A stream key opens as a timeline: its entries newest first, the time of each one read from the
+// milliseconds its id carries, and the groups that read it with what they hold unacknowledged. Shaped
+// field by row an entry of two fields takes two rows, and without the groups a reader that stopped is
+// invisible.
+#[test]
+#[ignore]
+fn a_stream_key_opens_as_a_timeline_with_the_groups_that_read_it() {
+    let worker = connected(|_| {});
+
+    let events = read_key(&worker, "shop:events", "stream", KeyCursor::Start);
+
+    assert_eq!(
+        columns_of(&events),
+        ["time", "id", "type", "order"],
+        "time and id, then the fields the entries hold"
+    );
+    assert_eq!(
+        page_cells(&events, 1),
+        ["1700000000300-1", "1700000000200-1", "1700000000100-1"],
+        "a timeline starts at its newest entry"
+    );
+    assert_eq!(
+        page_cells(&events, 2),
+        ["order.shipped", "order.paid", "order.created"],
+        "every entry keeps its own type"
+    );
+    assert_eq!(
+        page_cells(&events, 3),
+        ["ORD-1003", "ORD-1002", "ORD-1001"],
+        "every entry keeps its own order"
+    );
+    let times = page_cells(&events, 0);
+    assert_eq!(times.len(), 3, "every entry gets a time");
+    for (id, shown) in page_cells(&events, 1).iter().zip(&times) {
+        let ms = id.split('-').next().expect("an id carries its ms");
+        let back = chrono::NaiveDateTime::parse_from_str(shown, "%Y-%m-%d %H:%M:%S%.3f")
+            .expect("the time reads as a local date and time")
+            .and_local_timezone(chrono::Local)
+            .single()
+            .expect("one moment in the local zone")
+            .timestamp_millis();
+        assert_eq!(
+            back,
+            ms.parse::<i64>().expect("the ms of an id is a number"),
+            "{shown} is not the time of {id}"
+        );
+    }
+
+    let header = header_of(&events).expect("opening a key reads its header");
+    assert_eq!(header.length, Some(3), "XLEN counts the entries");
+    assert_eq!(
+        header.groups,
+        [StreamGroup {
+            name: "billing".to_owned(),
+            pending: 1,
+            consumers: 1,
+            lag: Some(2),
+        }],
+        "billing holds one entry its reader has not acknowledged"
+    );
+}
+
+// The readers of a group answer the group that was asked for: read from another group, or answered
+// empty for a group the key does not have, the pane tells the user a reader is idle when there is no
+// reader at all.
+#[test]
+#[ignore]
+fn the_readers_of_a_stream_group_answer_the_group_that_was_asked_for() {
+    let worker = connected(|_| {});
+
+    let readers =
+        consumers_of(&worker, "shop:events", "billing").expect("billing reads the fixture stream");
+    assert_eq!(readers.len(), 1, "the fixture stream has one reader");
+    assert_eq!(readers[0].name, "worker-1");
+    assert_eq!(
+        readers[0].pending, 1,
+        "it holds the entry it never acknowledged"
+    );
+
+    let message = consumers_of(&worker, "shop:events", "shipping")
+        .expect_err("no such group reads the fixture stream");
+    assert!(
+        message.contains("NOGROUP"),
+        "the server's own words: {message}"
+    );
+}
+
+// The stream tab looks without touching: an `XREADGROUP` would take entries out of the stream into a
+// consumer of the app's own, and `XPENDING` or `XACK` would speak for the reader it came to watch.
+#[test]
+#[ignore]
+fn a_stream_tab_reads_a_stream_without_touching_it() {
+    let key = "osprey-test:quiet-stream:log";
+    let seeder = connected(|_| {});
+    clear(&seeder, &[key]);
+    for line in [
+        format!("XADD {key} 1700000000100-1 type order.created"),
+        format!("XGROUP CREATE {key} billing 0"),
+        format!("XREADGROUP GROUP billing worker-1 COUNT 1 STREAMS {key} >"),
+    ] {
+        let events = run(&seeder, &line, true);
+        assert!(
+            matches!(events.last(), Some(Event::QueryDone { .. })),
+            "{line}: {}",
+            failure(&events)
+        );
+    }
+    drop(seeder);
+
+    let proxy = RecordingProxy::start();
+    let port = proxy.port;
+    let worker = connected(|cfg| {
+        cfg.host = "127.0.0.1".to_owned();
+        cfg.port = port;
+    });
+
+    read_key(&worker, key, "stream", KeyCursor::Start);
+    consumers_of(&worker, key, "billing").expect("billing reads the stream");
+
+    let mut sent: Vec<String> = proxy
+        .commands()
+        .into_iter()
+        .filter(|command| command.starts_with('X'))
+        .collect();
+    sent.sort();
+    let named = key.to_uppercase();
+    assert_eq!(
+        sent,
+        [
+            "XINFO CONSUMERS".to_owned(),
+            "XINFO GROUPS".to_owned(),
+            format!("XLEN {named}"),
+            format!("XREVRANGE {named}"),
+        ],
+        "the stream tab sends no other stream command"
+    );
 
     clear(&worker, &[key]);
 }

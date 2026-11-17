@@ -186,6 +186,7 @@ mod tests {
             ttl: Ttl::Never,
             memory: Some(64),
             encoding: Some("listpack".to_owned()),
+            groups: Vec::new(),
             read_at: Instant::now(),
         }
     }

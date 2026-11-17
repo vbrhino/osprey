@@ -300,6 +300,38 @@ fn seed_redis(target: &Target) -> Result<String, String> {
         .arg("shop:config:feature:dark")
         .arg("on")
         .ignore();
+    // A stream of order events, and one group reading it: the group holds one entry its reader has
+    // not acknowledged, which is what its pill under the timeline shows.
+    for (id, kind, order) in [
+        ("1700000000100-1", "order.created", "ORD-1001"),
+        ("1700000000200-1", "order.paid", "ORD-1002"),
+        ("1700000000300-1", "order.shipped", "ORD-1003"),
+    ] {
+        pipe.cmd("XADD")
+            .arg("shop:events")
+            .arg(id)
+            .arg("type")
+            .arg(kind)
+            .arg("order")
+            .arg(order)
+            .ignore();
+    }
+    pipe.cmd("XGROUP")
+        .arg("CREATE")
+        .arg("shop:events")
+        .arg("billing")
+        .arg("0")
+        .ignore()
+        .cmd("XREADGROUP")
+        .arg("GROUP")
+        .arg("billing")
+        .arg("worker-1")
+        .arg("COUNT")
+        .arg("1")
+        .arg("STREAMS")
+        .arg("shop:events")
+        .arg(">")
+        .ignore();
     pipe.query::<()>(&mut con)
         .map_err(|error| error.to_string())?;
     let mut total = 0;

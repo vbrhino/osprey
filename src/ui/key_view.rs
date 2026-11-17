@@ -1,10 +1,14 @@
 //! The body of a Redis key tab: what the value of one type shows.
 
-use egui::{Rect, RichText, Stroke, Ui};
+use std::fmt::Write as _;
 
+use egui::{Color32, Rect, RichText, Stroke, Ui};
+
+use crate::kv::protocol::StreamGroup;
 use crate::model::result::ResultSet;
 use crate::ui::grid::Selection;
 use crate::ui::icons;
+use crate::ui::tabs::GroupReaders;
 use crate::ui::theme;
 use crate::ui::value_view;
 
@@ -21,6 +25,25 @@ const SCORE: &str = "score";
 const INDEX: &str = "index";
 /// The column of a member's place in the ranking.
 const RANK: &str = "#";
+/// The column of a stream entry's id.
+const ID: &str = "id";
+
+/// The label above the consumer groups of a stream.
+const GROUPS: &str = "groups";
+/// What the pill of a group says it holds that no reader has acknowledged.
+const PENDING: &str = "pending";
+/// What the pill of a group says about the readers it has.
+const CONSUMERS: &str = "consumers";
+/// What the column of one consumer of a group is named.
+const CONSUMER: &str = "consumer";
+/// What the pill of a group offers when the pointer rests on it.
+const WHO: &str = "who reads this group";
+/// What the pill of a group says about the entries no reader has taken yet.
+const LAG: &str = "lag";
+/// What the value pane says while the readers of a group are on their way.
+const READING: &str = "reading…";
+/// The colour of a group holding entries no reader has acknowledged: readers that fell behind.
+pub const WARNING: Color32 = Color32::from_rgb(0xe3, 0xb3, 0x41);
 
 /// Width of the column holding a member's place in the ranking.
 const RANK_WIDTH: f32 = 44.0;
@@ -60,12 +83,121 @@ pub fn body(kind: &str, set: &ResultSet) -> Body {
 }
 
 /// The column of the read whose text is a place in the collection rather than the thing that sits
-/// there: a list counts its elements from 0, and that number is drawn weak, as the row numbers
-/// beside the grid are.
+/// there: a list counts its elements from 0, and the id of a stream entry names the entry rather
+/// than what it carries; both are drawn weak, as the row numbers beside the grid are.
 pub fn weak_column(set: &ResultSet) -> Option<usize> {
-    set.columns()
-        .iter()
-        .position(|column| column.name.eq_ignore_ascii_case(INDEX))
+    set.columns().iter().position(|column| {
+        column.name.eq_ignore_ascii_case(INDEX) || column.name.eq_ignore_ascii_case(ID)
+    })
+}
+
+/// The consumer groups of a stream, under its timeline: one pill each for what it holds
+/// unacknowledged, how many readers it has and, from Redis 7 on, how many entries no reader has
+/// taken yet. A group holding entries nobody acknowledged is a warning pill, because that is a
+/// reader that stopped. Returns the index of the group whose pill was clicked.
+pub fn show_groups(ui: &mut Ui, groups: &[StreamGroup], picked: Option<&str>) -> Option<usize> {
+    let edge = ui.visuals().widgets.noninteractive.bg_stroke.color;
+    let mut clicked = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.weak(GROUPS);
+        for (index, group) in groups.iter().enumerate() {
+            let text = group_text(group);
+            let color = if group.pending > 0 { WARNING } else { edge };
+            let pill = if picked == Some(group.name.as_str()) {
+                theme::pill_selected(ui, &text, color)
+            } else {
+                theme::pill(ui, &text, color)
+            };
+            let area = pill.rect;
+            pill.on_hover_text(WHO);
+            let hit = ui.interact(
+                area,
+                ui.scope_id().with(("stream-group", index)),
+                egui::Sense::click(),
+            );
+            if hit.clicked() {
+                clicked = Some(index);
+            }
+        }
+    });
+    clicked
+}
+
+/// What the pill of a group says: its name, what it holds unacknowledged, how many readers it has
+/// and, when the server says it, how many entries are still unread.
+fn group_text(group: &StreamGroup) -> String {
+    let mut text = format!(
+        "{} · {} {PENDING} · {} {CONSUMERS}",
+        group.name, group.pending, group.consumers
+    );
+    if let Some(lag) = group.lag {
+        let _ = write!(text, " · {lag} {LAG}");
+    }
+    text
+}
+
+/// The readers of the consumer group the value pane shows: who they are, what each of them holds
+/// unacknowledged, and how long it is since each last read.
+pub fn show_readers(ui: &mut Ui, readers: &GroupReaders) {
+    ui.label(RichText::new(readers.group()).strong());
+    let consumers = match readers {
+        GroupReaders::Loading { .. } => {
+            ui.weak(READING);
+            return;
+        }
+        GroupReaders::Failed { message, .. } => {
+            ui.colored_label(WARNING, message);
+            return;
+        }
+        GroupReaders::Ready { consumers, .. } => consumers,
+    };
+    let row_height = ui.text_style_height(&egui::TextStyle::Body);
+    let header_height = row_height + 2.0 * ui.spacing().button_padding.y;
+    egui_extras::TableBuilder::new(ui)
+        .id_salt("readers")
+        .striped(true)
+        .column(egui_extras::Column::remainder())
+        .column(egui_extras::Column::auto())
+        .column(egui_extras::Column::auto())
+        .header(header_height, |mut header| {
+            for name in [CONSUMER, PENDING, "idle"] {
+                header.col(|ui| {
+                    ui.strong(name);
+                });
+            }
+        })
+        .body(|body| {
+            body.rows(row_height, consumers.len(), |mut row| {
+                let consumer = &consumers[row.index()];
+                row.col(|ui| {
+                    ui.label(&consumer.name);
+                });
+                row.col(|ui| {
+                    ui.label(consumer.pending.to_string());
+                });
+                row.col(|ui| {
+                    ui.weak(idle_text(consumer.idle_ms));
+                });
+            });
+        });
+}
+
+/// How long a consumer has been idle, in the shortest form that still says when: `47s`, `4m 12s`,
+/// `2h 04m`, `3d 04h`.
+fn idle_text(ms: u64) -> String {
+    let seconds = ms / 1_000;
+    if seconds < 60 {
+        return format!("{seconds}s");
+    }
+    let minutes = seconds / 60;
+    if minutes < 60 {
+        return format!("{minutes}m {:02}s", seconds % 60);
+    }
+    let hours = minutes / 60;
+    if hours < 24 {
+        return format!("{hours}h {:02}m", minutes % 60);
+    }
+    format!("{}d {:02}h", hours / 24, hours % 24)
 }
 
 /// The box that narrows the members of a set where they are: says whether the frame applied what
@@ -238,6 +370,7 @@ fn column(set: &ResultSet, name: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kv::protocol::StreamConsumer;
     use crate::model::result::ColumnMeta;
 
     /// A set of `member`/`score` columns holding `rows`, in ranking order.
@@ -355,14 +488,19 @@ mod tests {
         );
     }
 
-    // The index of a list names the place an element has, not the element that sits there: it is the
-    // one column of a read drawn weak. The field of a hash and the member of a zset are values, so
-    // nothing in their read is.
+    // The index of a list names the place an element has, and the id of a stream entry names the
+    // entry rather than what it carries: both are drawn weak, as the row numbers beside the grid
+    // are. The field of a hash and the member of a zset are values, so nothing in their read is.
     #[test]
-    fn a_list_read_names_the_column_that_is_a_place_not_a_value() {
+    fn a_key_read_names_the_columns_that_are_places_not_values() {
         assert_eq!(
             weak_column(&read([("index", "int"), ("value", "")])),
             Some(0)
+        );
+        assert_eq!(
+            weak_column(&read([("time", ""), ("id", ""), ("type", "")])),
+            Some(1),
+            "the id of a stream entry is a place in the stream"
         );
         assert_eq!(weak_column(&read([("field", ""), ("value", "")])), None);
         assert_eq!(
@@ -566,5 +704,157 @@ mod tests {
         text.chars()
             .map(|letter| egui::Event::Text(letter.to_string()))
             .collect()
+    }
+
+    /// One frame of the groups row of `groups`: the shapes it painted and the group whose pill was
+    /// clicked.
+    fn groups_frame(
+        ctx: &egui::Context,
+        groups: &[StreamGroup],
+        picked: Option<&str>,
+        events: Vec<egui::Event>,
+    ) -> (Vec<egui::epaint::ClippedShape>, Option<usize>) {
+        let mut clicked = None;
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(600.0, 200.0),
+                )),
+                focused: true,
+                events,
+                ..Default::default()
+            },
+            |ui| clicked = show_groups(ui, groups, picked),
+        );
+        let shapes = output.shapes.clone();
+        output.drop_without_applying_deltas();
+        (shapes, clicked)
+    }
+
+    /// The text and the place of every label in `shapes`.
+    fn labeled(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, egui::Rect)> {
+        shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some((
+                    text.galley.text().to_owned(),
+                    clipped.shape.visual_bounding_rect(),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The rectangles edged in `color`.
+    fn edged(shapes: &[egui::epaint::ClippedShape], color: egui::Color32) -> Vec<egui::Rect> {
+        shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) if rect.stroke.color == color => Some(rect.rect),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The text one frame of the readers pane painted.
+    fn readers_text(readers: &GroupReaders) -> Vec<String> {
+        let ctx = egui::Context::default();
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| show_readers(ui, readers));
+        let shapes = output.shapes.clone();
+        output.drop_without_applying_deltas();
+        text_of(&shapes)
+    }
+
+    // A group whose readers fell behind has to stand out in the row under the timeline, and that row
+    // is where the user clicks to see who reads it: every pill in one colour hides the group that
+    // stopped, and a pill without its pending count leaves the backlog uncounted.
+    #[test]
+    fn a_stream_shows_its_groups_and_asks_for_the_readers_of_the_one_clicked() {
+        let groups = [
+            StreamGroup {
+                name: "billing".to_owned(),
+                pending: 1,
+                consumers: 2,
+                lag: Some(1),
+            },
+            StreamGroup {
+                name: "shipping".to_owned(),
+                pending: 0,
+                consumers: 1,
+                lag: None,
+            },
+        ];
+        let ctx = egui::Context::default();
+        let (shapes, clicked) = groups_frame(&ctx, &groups, None, Vec::new());
+        assert_eq!(clicked, None, "an untouched row asks for nothing");
+        let shown: Vec<String> = labeled(&shapes)
+            .iter()
+            .map(|(text, _)| text.to_owned())
+            .collect();
+        for wanted in [
+            "billing · 1 pending · 2 consumers · 1 lag",
+            "shipping · 0 pending · 1 consumers",
+        ] {
+            assert!(
+                shown.iter().any(|text| text == wanted),
+                "{wanted}: {shown:?}"
+            );
+        }
+        assert_eq!(
+            edged(&shapes, WARNING).len(),
+            1,
+            "only the group holding entries nobody acknowledged is a warning pill"
+        );
+
+        let at = labeled(&shapes)
+            .iter()
+            .find(|(text, _)| text.starts_with("billing"))
+            .map(|(_, rect)| rect.center())
+            .expect("the pill of the group that fell behind");
+        let (_, clicked) = groups_frame(&ctx, &groups, None, click_at(at));
+        assert_eq!(clicked, Some(0), "the pill of billing asks for its readers");
+    }
+
+    // The pane beside the timeline answers who reads the group that was clicked: while its answer is
+    // on its way, or when the server refused it, a pane that shows nothing reads as a pill that did
+    // nothing.
+    #[test]
+    fn the_value_pane_says_who_reads_the_group_that_was_clicked() {
+        let ready = GroupReaders::Ready {
+            group: "billing".to_owned(),
+            consumers: vec![StreamConsumer {
+                name: "worker-1".to_owned(),
+                pending: 1,
+                idle_ms: 92_400,
+            }],
+        };
+        let drawn = readers_text(&ready);
+        for wanted in ["billing", "worker-1", "1", "1m 32s", "idle"] {
+            assert!(
+                drawn.iter().any(|text| text == wanted),
+                "{wanted}: {drawn:?}"
+            );
+        }
+
+        let drawn = readers_text(&GroupReaders::Loading {
+            group: "billing".to_owned(),
+            request_id: 3,
+        });
+        assert!(
+            drawn.iter().any(|text| text == READING),
+            "the read is said to be on its way: {drawn:?}"
+        );
+
+        let drawn = readers_text(&GroupReaders::Failed {
+            group: "billing".to_owned(),
+            message: "NOGROUP No such group 'billing'".to_owned(),
+        });
+        assert!(
+            drawn
+                .iter()
+                .any(|text| text == "NOGROUP No such group 'billing'"),
+            "the server's own words are shown: {drawn:?}"
+        );
     }
 }

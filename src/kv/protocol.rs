@@ -134,8 +134,35 @@ pub struct KeyHeader {
     pub memory: Option<u64>,
     /// The `OBJECT ENCODING` the server reports; None when the login may not ask.
     pub encoding: Option<String>,
+    /// The consumer groups of a stream, read with the header; empty for another type and for a
+    /// stream no group reads yet.
+    pub groups: Vec<StreamGroup>,
     /// The moment the header was read: the TTL countdown runs from here.
     pub read_at: Instant,
+}
+
+/// A consumer group of a stream and how far its readers keep up, as `XINFO GROUPS` reports it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamGroup {
+    /// The name the group reads the stream under.
+    pub name: String,
+    /// Entries delivered to its consumers and not acknowledged yet.
+    pub pending: u64,
+    /// Consumers that have read from the group.
+    pub consumers: u64,
+    /// Entries no consumer has read yet, a figure Redis 7 adds; None on an older server.
+    pub lag: Option<u64>,
+}
+
+/// A consumer of a stream group, as `XINFO CONSUMERS` reports it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamConsumer {
+    /// The name this consumer reads the stream under.
+    pub name: String,
+    /// Entries it holds and has not acknowledged.
+    pub pending: u64,
+    /// Milliseconds since it last read.
+    pub idle_ms: u64,
 }
 
 /// How long a key has left, as the `PTTL` reply says it.
@@ -176,6 +203,15 @@ pub enum KvCommand {
         script: String,
         /// Single-use read-only override: this one command skips the gate.
         allow_write: bool,
+    },
+    /// Ask for the consumers of one group of a stream key, answered under `request_id`.
+    KeyConsumers {
+        /// Identifies this request so the UI can match its answer to the group that asked.
+        request_id: u64,
+        /// The key as the key tree shows it: bytes written by `escape_bytes`.
+        key: String,
+        /// The group whose readers are asked for.
+        group: String,
     },
     /// Ask for the keys under one prefix of the key tree, answered under `request_id`.
     Scan {

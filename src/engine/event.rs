@@ -5,7 +5,7 @@ use std::time::Duration;
 use crate::conn::config::DbKey;
 use crate::db::catalog::{CatalogObject, DbObject, Node, SchemaObject, SearchHit, TableDetails};
 use crate::engine::health::Health;
-use crate::kv::protocol::{KeyCursor, KeyHeader};
+use crate::kv::protocol::{KeyCursor, KeyHeader, StreamConsumer};
 use crate::model::result::{ColumnMeta, ResultSet};
 use crate::pulsar::messages::Message;
 use crate::pulsar::tree::{TopicAnswer, TopicNode, TopicStats};
@@ -72,6 +72,24 @@ pub enum Event {
         query_id: u64,
         /// The figures that row shows.
         header: KeyHeader,
+    },
+    /// The consumers of one group of a stream key.
+    KeyConsumers {
+        /// Request this answers.
+        request_id: u64,
+        /// The group these consumers read.
+        group: String,
+        /// Its consumers, in the order the server listed them.
+        consumers: Vec<StreamConsumer>,
+    },
+    /// Asking for the consumers of one group of a stream key failed.
+    KeyConsumersFailed {
+        /// Request this answers.
+        request_id: u64,
+        /// The group whose consumers could not be read.
+        group: String,
+        /// Message to show the user.
+        message: String,
     },
     /// The query reached its row allowance and stops reading until the allowance grows or it is cancelled.
     Paused {
