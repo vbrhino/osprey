@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [Y-38]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -27,10 +27,10 @@ As a user opening a Redis key, I want its type, length, TTL, memory and encoding
 
 ## Acceptance criteria
 
-- [ ] live: `shop:customer:1` shows `hash`, `2 fields`, `no TTL`, a byte size and `listpack`
-- [ ] live: a key the test sets with `PX 60000` shows `expires in` with a value between 50 s and 60 s
-- [ ] test: a `NOPERM` reply to `MEMORY USAGE` gives `n/a` for that pill only
-- [ ] test: the header asks once per open/refresh, never per frame
+- [x] live: `shop:customer:1` shows `hash`, `2 fields`, `no TTL`, a byte size and `listpack`
+- [x] live: a key the test sets with `PX 60000` shows `expires in` with a value between 50 s and 60 s
+- [x] test: a `NOPERM` reply to `MEMORY USAGE` gives `n/a` for that pill only
+- [x] test: the header asks once per open/refresh, never per frame
 
 ## Artifacts
 
@@ -46,3 +46,4 @@ As a user opening a Redis key, I want its type, length, TTL, memory and encoding
 - 2026-11-16 `3-review-plan` — accept.
 - 2026-11-17 01:26 kanban-flow: implement on local
 - 2026-11-17 01:51 kanban-flow: facets accept after 2 round(s) on local; merged; functional review: overseer
+- 2026-11-17 02:00 overseer: functional accept — functional accept: key header (type, length in the type's unit, TTL countdown from one PTTL, MEMORY USAGE, OBJECT ENCODING) as one pipeline per open/refresh, NOPERM costs only its own pill; live Redis 42 green, 1843 unit green. → 6-done
