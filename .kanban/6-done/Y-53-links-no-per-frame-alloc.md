@@ -5,10 +5,10 @@ type: build
 complexity: mechanical
 depends_on: [Y-52]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -26,8 +26,8 @@ As a user with many connections open, I want the frame cost not to grow with str
 
 ## Acceptance criteria
 
-- [ ] perf: 50 links open, idle frame p95 ≤ 1 ms
-- [ ] test: drawing 10 frames with 20 links allocates no `String` for link state (a counting allocator in the test, or a debug counter on the clone sites)
+- [x] perf: 50 links open, idle frame p95 ≤ 1 ms
+- [x] test: drawing 10 frames with 20 links allocates no `String` for link state (a counting allocator in the test, or a debug counter on the clone sites)
 
 ## Artifacts
 
@@ -43,3 +43,4 @@ As a user with many connections open, I want the frame cost not to grow with str
 - 2026-11-17 `3-review-plan` — accept.
 - 2026-11-17 17:08 kanban-flow: implement on local
 - 2026-11-17 17:54 kanban-flow: facets accept after 2 round(s) on local; merged; functional review: overseer
+- 2026-11-17 18:01 overseer: functional accept — functional accept: trees and connection bar borrow database/server names, no per-frame HashMap<i64,String>; 50 links idle median 0.30 ms measured by the overseer; 2019 unit green. → 6-done
