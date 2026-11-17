@@ -1,9 +1,8 @@
 //! The view the user left each Elasticsearch index in: its columns, filters and sort.
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use rusqlite::{OptionalExtension, params};
 
+use crate::clock::now_ms;
 use crate::es::index_query::IndexView;
 use crate::store::db::{Store, StoreError};
 
@@ -70,13 +69,6 @@ impl Store {
             .conn()
             .execute("DELETE FROM index_views WHERE updated_at < ?", [cutoff])?)
     }
-}
-
-/// The moment an index was left as it is, in unix milliseconds.
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_millis() as i64)
 }
 
 #[cfg(test)]
