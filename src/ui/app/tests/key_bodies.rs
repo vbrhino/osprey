@@ -182,6 +182,40 @@ fn press_with(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
     }
 }
 
+/// Opens the row filter with Ctrl+F.
+fn ctrl_f() -> egui::Event {
+    egui::Event::Key {
+        key: egui::Key::F,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::COMMAND,
+    }
+}
+
+/// Types `text` into the row filter and waits for the filter thread to answer.
+fn filter_rows(app: &mut App, ctx: &egui::Context, text: &str) {
+    frame_of(|ui| app.show_results(ui), ctx, vec![ctrl_f()]);
+    frame_of(|ui| app.show_results(ui), ctx, Vec::new());
+    frame_of(
+        |ui| app.show_results(ui),
+        ctx,
+        vec![egui::Event::Text(text.to_owned())],
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        app.drain_filters();
+        frame_of(|ui| app.show_results(ui), ctx, Vec::new());
+        if app.filtering.is_none() && app.filter_wait.is_none() {
+            return;
+        }
+        if Instant::now() >= deadline {
+            panic!("the filter thread never answered");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 // A string is one value, not a table: a grid around it puts a column header and a row number over
 // a single word, and the value pane beside the grid repeats what the body already shows whole.
 #[test]
@@ -283,6 +317,47 @@ fn a_zset_key_draws_its_ranking_with_a_bar_of_every_score() {
     assert!(
         score_bars(|ui| app.show_results(ui)).is_empty(),
         "a hash is not a ranking"
+    );
+}
+
+// A member picked in the ranking is the member the pane shows: the ranking draws the rows the
+// filter kept, and a pane reading the row of the set behind the display row shows the value of a
+// member that is not even on screen.
+#[test]
+fn a_picked_member_of_the_ranking_shows_its_own_value() {
+    let (mut app, workers) = app_on_kv_workers();
+    let (sent, events, _cancel) = open_redis(&mut app, &workers, redis_profile(7, true, "0"));
+    let query_id = open_key(&mut app, 7, &sent, &events, "shop:leaderboard", "zset");
+    ship(
+        &events,
+        query_id,
+        ranking(&[("Klant 12", "980"), ("Klant 48", "512"), ("Klant 7", "120")]),
+        3,
+        Some(3),
+        None,
+    );
+    app.drain_events();
+
+    let ctx = egui::Context::default();
+    frame_of(|ui| app.show_results(ui), &ctx, Vec::new());
+    filter_rows(&mut app, &ctx, "48");
+    let drawn = texts(|ui| app.show_results(ui));
+    assert!(
+        drawn.iter().any(|text| text == "Klant 48") && !drawn.iter().any(|text| text == "Klant 12"),
+        "the filter keeps one member of the ranking: {drawn:?}"
+    );
+
+    let member = text_center(&ctx, |ui| app.show_results(ui), "Klant 48");
+    frame_of(|ui| app.show_results(ui), &ctx, press_and_release(member));
+    let drawn = texts(|ui| app.show_results(ui));
+    assert_eq!(
+        drawn.iter().filter(|text| *text == "Klant 48").count(),
+        2,
+        "the member is drawn in the ranking and again in the pane: {drawn:?}"
+    );
+    assert!(
+        !drawn.iter().any(|text| text == "Klant 12"),
+        "the pane shows the value of another member: {drawn:?}"
     );
 }
 

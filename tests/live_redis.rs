@@ -1916,6 +1916,21 @@ fn a_big_zset_pages_its_windows_with_each_score_by_its_member() {
             "a zset page counts members, not the cells they are sent in"
         );
         assert_eq!(members.len(), scores.len(), "a member lost its score cell");
+        if pages == 0 {
+            // a ranking read from its lowest score puts its top on the last page: the first page
+            // holds the highest score of the zset.
+            let top = format!("m{}", KEY_ENTRIES - 1);
+            assert_eq!(
+                members.first().map(String::as_str),
+                Some(top.as_str()),
+                "the first page of a ranking starts at its highest score"
+            );
+            assert_eq!(
+                scores.first().map(String::as_str),
+                Some("2499"),
+                "and carries the highest score with it"
+            );
+        }
         rows.extend(members.into_iter().zip(scores));
         pages += 1;
         match next {
