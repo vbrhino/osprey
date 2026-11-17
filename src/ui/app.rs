@@ -199,6 +199,10 @@ pub struct App {
     index_fields: search::IndexFields,
     /// The details of the indices the app asked for, per connection.
     index_details: index_details::IndexDetailsStore,
+    /// What the index tabs draw and what the store keeps of that, per tab and per index.
+    index_views: views::IndexViews,
+    /// Why the view of an index could not be read from, or written back to, the store.
+    index_view_error: Option<String>,
     /// Why the connection of a profile could not be opened, shown under its row in the tree.
     connect_error: HashMap<i64, String>,
     /// The query log of the connection the tab on screen belongs to.
@@ -554,6 +558,8 @@ impl App {
             tree_kinds: GROUPED_KINDS,
             index_fields: search::IndexFields::default(),
             index_details: index_details::IndexDetailsStore::default(),
+            index_views: views::IndexViews::default(),
+            index_view_error: None,
             connect_error: HashMap::new(),
             history: HistoryPanel::new(),
             favorites_error: None,
@@ -939,6 +945,7 @@ impl eframe::App for App {
         self.drain_aggregates();
         self.tick_refresh(ui.ctx());
         self.save_tabs_when_due();
+        self.save_index_views_when_due();
         self.tick_health(ui.ctx());
 
         let held = hold_keys_for_modal(ui.ctx());
@@ -1019,6 +1026,7 @@ mod search;
 mod sort;
 mod transfer;
 mod view;
+mod views;
 
 #[cfg(test)]
 mod tests;

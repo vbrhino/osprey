@@ -61,6 +61,9 @@ const ARROW_KEYS: [(egui::Key, isize, isize); 4] = [
 /// Menu entry of a column header that adds a filter for that column.
 const FILTER_ON_COLUMN: &str = "Filter on column";
 
+/// What the menu of a column header calls leaving that column out of the grid.
+const HIDE_COLUMN: &str = "Hide column";
+
 /// Menu entry of a cell that keeps the rows with the clicked value.
 const FILTER_ON_VALUE: &str = "Filter on this value";
 
@@ -118,6 +121,11 @@ pub struct GridView<'a> {
     /// array or an object shows what it holds — `2 lines`, `{3 fields}`, `a, b, c` — in weak text,
     /// while the set keeps the raw JSON for copy, export and the value pane.
     pub documents: bool,
+    /// The columns to draw, as indices into the set, in the order they are drawn; `None` draws every
+    /// column of the set in the order the set has them. A column left out of the list is not drawn.
+    pub columns: Option<&'a [usize]>,
+    /// Whether the menu of a column header offers leaving that column out.
+    pub hidable: bool,
 }
 
 /// What a click in the grid asks the caller to do.
@@ -133,6 +141,8 @@ pub enum GridAction {
         row: usize,
         exclude: bool,
     },
+    /// `Hide column` in the menu of this column's header: leave the column out of the grid.
+    HideColumn(usize),
     /// The menu entry `links[link]` was clicked on source row `row`.
     Follow { link: usize, row: usize },
     /// A cell of [`GridView::open`] was clicked on source row `row`.
@@ -611,6 +621,12 @@ pub fn show_grid(
     ui.style_mut().interaction.selectable_labels = false;
     let rows = display_rows(rs, view.order);
     let cols = rs.columns().len();
+    // the columns the grid draws, in the order it draws them: an index tab whose view hides or
+    // reorders fields names its own list, every other grid draws the set's columns as they came in
+    let layout: Vec<usize> = match view.columns {
+        Some(order) => order.iter().copied().filter(|col| *col < cols).collect(),
+        None => (0..cols).collect(),
+    };
     // the server type behind each column, once a frame, for the cells the display transform touches
     let types = column_types(rs, view.formats);
     let null_text = view.formats.null.text();
@@ -625,13 +641,13 @@ pub fn show_grid(
         .data(|data| data.get_temp::<Option<Selection>>(state_id));
     let mut selection = selected
         .or(stored.flatten())
-        .filter(|cell| cell.row < rows && cell.col < cols);
+        .filter(|cell| cell.row < rows && layout.contains(&cell.col));
     let extent = view
         .extent
-        .filter(|cell| cell.row < rows && cell.col < cols);
+        .filter(|cell| cell.row < rows && layout.contains(&cell.col));
 
     let pick_id = ui.make_persistent_id(ROW_PICK_ID);
-    let shape = (rows, cols, view.sorted);
+    let shape = (rows, layout.len(), view.sorted);
     let mut pick = ui
         .ctx()
         .data(|data| data.get_temp::<RowPick>(pick_id))
@@ -647,7 +663,7 @@ pub fn show_grid(
         && (selection.is_some() || !pick.rows.is_empty())
     {
         let step = selection.and_then(|current| {
-            ui.input_mut(|input| arrow_move(input, current, extent, rows, cols))
+            ui.input_mut(|input| arrow_move(input, current, extent, rows, &layout))
         });
         if let Some((target, extend)) = step {
             pick.rows.clear();
@@ -678,13 +694,15 @@ pub fn show_grid(
             dragged: false,
         };
     }
-    let gaps = ui.spacing().item_spacing.x * cols as f32;
+    let gaps = ui.spacing().item_spacing.x * layout.len() as f32;
     let room =
         ui.available_width() - ROW_NUMBER_WIDTH - gaps - ui.spacing().scroll.allocated_width();
+    // the widths are kept per column of the set; the grid lays them out in the order it draws them
+    let in_order = layout.iter().map(|col| widths[*col]).collect::<Vec<f32>>();
     let given = if fit.dragged {
-        widths.to_vec()
+        in_order
     } else {
-        stretched(widths, room)
+        stretched(&in_order, room)
     };
     let font = egui::TextStyle::Body.resolve(ui.style());
     let mut drag = None;
@@ -699,7 +717,8 @@ pub fn show_grid(
             egui::Rangef::new(clip.left() - columns_left, clip.right() - columns_left),
         );
         let leading = (shown.start > 0).then(|| lefts[shown.start] - spacing);
-        let trailing = (shown.end < cols).then(|| lefts[cols] - lefts[shown.end] - spacing);
+        let trailing =
+            (shown.end < layout.len()).then(|| lefts[layout.len()] - lefts[shown.end] - spacing);
 
         let mut table = egui_extras::TableBuilder::new(ui)
             .striped(true)
@@ -711,8 +730,8 @@ pub fn show_grid(
         if let Some(width) = leading {
             table = table.column(egui_extras::Column::exact(width));
         }
-        for col in shown.clone() {
-            table = table.column(egui_extras::Column::exact(drawn_width(given[col])));
+        for at in shown.clone() {
+            table = table.column(egui_extras::Column::exact(drawn_width(given[at])));
         }
         if let Some(width) = trailing {
             table = table.column(egui_extras::Column::exact(width));
@@ -727,7 +746,8 @@ pub fn show_grid(
                 if leading.is_some() {
                     header.col(|_| {});
                 }
-                for col in shown.clone() {
+                for at in shown.clone() {
+                    let col = layout[at];
                     let name = rs.columns()[col].name.as_str();
                     let sorted = view.sorted.filter(|(sorted, _)| *sorted == col);
                     // an unsorted header is painted from the column name itself, without a copy.
@@ -754,7 +774,7 @@ pub fn show_grid(
                             ),
                         );
                     });
-                    header_rects.push((col, rect));
+                    header_rects.push((at, rect));
                     // the button fills the header cell, so its response is the cell's: a click
                     // anywhere in the header sorts the column.
                     if let Some(response) = header_cell
@@ -767,6 +787,10 @@ pub fn show_grid(
                             response.context_menu(|ui| {
                                 if ui.button(FILTER_ON_COLUMN).clicked() {
                                     asked = Some(GridAction::FilterColumn(col));
+                                    ui.close();
+                                }
+                                if view.hidable && ui.button(HIDE_COLUMN).clicked() {
+                                    asked = Some(GridAction::HideColumn(col));
                                     ui.close();
                                 }
                             });
@@ -801,7 +825,8 @@ pub fn show_grid(
                         .map(match_lines)
                         .unwrap_or_default();
                     let matched = matched_columns(rs, &lines);
-                    for col in shown.clone() {
+                    for at in shown.clone() {
+                        let col = layout[at];
                         let cell = Selection { row: display, col };
                         row.set_selected(
                             pick.rows.contains(&display)
@@ -929,30 +954,33 @@ pub fn show_grid(
                 });
             });
 
-        for (col, rect) in header_rects {
-            let (delta, double_clicked) = resize_handle(ui, col, rect, spacing);
+        for (at, rect) in header_rects {
+            let (delta, double_clicked) = resize_handle(ui, at, rect, spacing);
             if delta != 0.0 {
-                drag = Some((col, delta));
+                drag = Some((at, delta));
             }
             if double_clicked {
-                fitted = Some(col);
+                fitted = Some(at);
             }
         }
         // the target column may lie outside the columns laid out this frame, so its place comes
         // from the widths; the table has already scrolled to its row.
-        if let Some(cell) = moved {
-            let left = columns_left + lefts[cell.col];
-            let target = egui::Rect::from_x_y_ranges(
-                left..=left + drawn_width(given[cell.col]),
-                clip.y_range(),
-            );
+        if let Some(cell) = moved
+            && let Some(at) = layout.iter().position(|col| *col == cell.col)
+        {
+            let left = columns_left + lefts[at];
+            let target =
+                egui::Rect::from_x_y_ranges(left..=left + drawn_width(given[at]), clip.y_range());
             ui.scroll_to_rect_animation(target, None, egui::style::ScrollAnimation::none());
         }
     });
 
     // the first drag starts from the widths on screen, stretched or not, and keeps them from then on.
-    if let Some((col, delta)) = drag {
-        widths.copy_from_slice(&given);
+    if let Some((at, delta)) = drag {
+        for (position, col) in layout.iter().enumerate() {
+            widths[*col] = given[position];
+        }
+        let col = layout[at];
         widths[col] = drawn_width(widths[col] + delta);
         fit = GridFit {
             base: widths.to_vec(),
@@ -960,7 +988,7 @@ pub fn show_grid(
         };
     }
     // a double click on the edge fits the column to its widest sampled text, up to the window.
-    if let Some(col) = fitted {
+    if let Some(at) = fitted {
         let char_width = text_width(ui, &font, "0");
         let fit_to = column_widths(
             rs,
@@ -970,9 +998,11 @@ pub fn show_grid(
             room.max(MIN_COLUMN_WIDTH),
             view.formats,
             view.documents,
-        )[col];
-        widths.copy_from_slice(&given);
-        widths[col] = fit_to;
+        )[layout[at]];
+        for (position, col) in layout.iter().enumerate() {
+            widths[*col] = given[position];
+        }
+        widths[layout[at]] = fit_to;
         fit = GridFit {
             base: widths.to_vec(),
             dragged: true,
@@ -1293,15 +1323,16 @@ fn in_block(a: Option<Selection>, b: Option<Selection>, cell: Selection) -> bool
         && (a.col.min(b.col)..=a.col.max(b.col)).contains(&cell.col)
 }
 
-/// The cell one arrow key moves to, staying inside a grid of `rows` rows and `cols` columns, and
-/// whether Shift was held: then the move starts from the far corner `extent` of the block and
-/// extends it, otherwise it starts from the selected cell `current`.
+/// The cell one arrow key moves to, staying inside a grid of `rows` rows whose columns are drawn in
+/// `layout`, and whether Shift was held: then the move starts from the far corner `extent` of the
+/// block and extends it, otherwise it starts from the selected cell `current`. A column moves to its
+/// neighbour on screen, which is not its neighbour in the set once a view reorders the columns.
 fn arrow_move(
     input: &mut egui::InputState,
     current: Selection,
     extent: Option<Selection>,
     rows: usize,
-    cols: usize,
+    layout: &[usize],
 ) -> Option<(Selection, bool)> {
     let shift = input.modifiers.shift;
     let base = if shift {
@@ -1311,9 +1342,13 @@ fn arrow_move(
     };
     for (key, row, col) in ARROW_KEYS {
         if input.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::NONE, key)) {
+            let here = layout
+                .iter()
+                .position(|held| *held == base.col)
+                .unwrap_or(0);
             let target = Selection {
                 row: base.row.saturating_add_signed(row).min(rows - 1),
-                col: base.col.saturating_add_signed(col).min(cols - 1),
+                col: layout[here.saturating_add_signed(col).min(layout.len() - 1)],
             };
             return Some((target, shift));
         }

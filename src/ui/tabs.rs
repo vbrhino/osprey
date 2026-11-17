@@ -695,6 +695,14 @@ impl Tabs {
         index
     }
 
+    /// Whether a tab of `profile_id` already searches `index`.
+    pub fn has_index(&self, profile_id: i64, index: &str) -> bool {
+        self.tabs.iter().any(|tab| {
+            tab.profile_id == Some(profile_id)
+                && tab.index().is_some_and(|query| query.index == index)
+        })
+    }
+
     /// Shows the tab of `profile_id` for `index`, adding one titled with the index and holding a
     /// search of its first 1000 documents when no tab of that connection shows it yet; returns the
     /// index of the tab shown. A tab already searching the index keeps its search, filters and

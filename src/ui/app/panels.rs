@@ -267,8 +267,14 @@ impl App {
     /// A click on an index: its first documents get a tab of their own, bound to the connection the
     /// tree hangs under, and the search runs through the same gate as a request the user typed.
     /// The mapping of the index is asked for when nobody has it yet: its types pick the clauses.
+    /// A tab opened for an index nobody has open yet opens the way the user left it, which is also
+    /// what types the chips it reopens with.
     pub(super) fn open_index_tab(&mut self, profile_id: i64, index: &str) {
+        let fresh = !self.tabs.has_index(profile_id, index);
         self.tabs.open_index(profile_id, index);
+        if fresh {
+            self.load_index_view(profile_id, index);
+        }
         self.ask_index_fields(profile_id, index);
         self.run_index_query();
     }
