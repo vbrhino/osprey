@@ -76,12 +76,14 @@ impl Layout {
         let Some(at) = drawn.iter().position(|held| held == field) else {
             return;
         };
-        let to = at as isize + by;
-        if to < 0 || to as usize >= drawn.len() {
+        let Some(to) = at.checked_add_signed(by) else {
+            return;
+        };
+        if to >= drawn.len() {
             return;
         }
         let moved = drawn.remove(at);
-        drawn.insert(to as usize, moved);
+        drawn.insert(to, moved);
         *self = Self::of(drawn, fields);
     }
 
@@ -120,6 +122,7 @@ pub(super) fn drawn_columns(layout: Option<&Layout>, set: &ResultSet) -> Option<
 
 /// What the app keeps of the index tabs' views: what each draws, what the store holds, and what it
 /// still owes the store.
+#[derive(Default)]
 pub(super) struct IndexViews {
     /// What each index tab draws, by tab id.
     layout: HashMap<u64, Layout>,
@@ -130,20 +133,8 @@ pub(super) struct IndexViews {
     saved: HashMap<(String, String), IndexView>,
     /// What the store should hold, per cluster and index, as of the last change.
     pending: HashMap<(String, String), IndexView>,
-    /// When the app last wrote what it owed the store.
-    pub(super) written: Instant,
-}
-
-impl Default for IndexViews {
-    fn default() -> Self {
-        Self {
-            layout: HashMap::new(),
-            types: HashMap::new(),
-            saved: HashMap::new(),
-            pending: HashMap::new(),
-            written: Instant::now(),
-        }
-    }
+    /// When an index tab last changed; None while nothing is owed the store.
+    pub(super) changed: Option<Instant>,
 }
 
 impl IndexViews {
@@ -164,11 +155,7 @@ impl App {
     /// Reads back how the user left `index` on `profile_id` and puts it on the tab just opened for
     /// it: its chips, its order, and the fields the grid draws.
     pub(super) fn load_index_view(&mut self, profile_id: i64, index: &str) {
-        let Some(server_name) = self
-            .link(profile_id)
-            .and_then(|link| link.session.context.as_ref())
-            .map(|key| key.server_name.clone())
-        else {
+        let Some(server_name) = self.server_name_of(profile_id) else {
             return;
         };
         let stored = self
@@ -204,26 +191,37 @@ impl App {
             .insert((server_name, index.to_owned()), view);
     }
 
-    /// Remembers what the index tab on screen stands for as what the store should hold; the write
-    /// itself follows at most [`SAVED_AFTER`] later.
+    /// Remembers what the index tab on screen stands for as what the store should hold, and the
+    /// moment it changed: the write itself follows [`SAVED_AFTER`] later, so a user hiding three
+    /// fields in a row gets one write.
     pub(super) fn mark_index_view(&mut self) {
         if let Some((server_name, index, view)) = self.view_of_active_tab() {
             self.index_views.pending.insert((server_name, index), view);
+            self.index_views.changed = Some(Instant::now());
         }
     }
 
-    /// Writes what the index tabs owe the store, at most once every [`SAVED_AFTER`], and wakes the
-    /// window up for the moment the write is due; a store that refuses says so in the status line and
-    /// is asked again in a while, and the tab keeps working.
+    /// Writes what the index tabs owe the store once [`SAVED_AFTER`] has passed since the last
+    /// change to one of them, and wakes the window up for that moment; a store that refuses keeps
+    /// what it owes and is asked again in a while, and the tab keeps working.
     pub(super) fn save_index_views_when_due(&mut self, ctx: &egui::Context) {
-        let since = self.index_views.written.elapsed();
+        let Some(since) = self.index_views.changed.map(|at| at.elapsed()) else {
+            return;
+        };
         if since < SAVED_AFTER {
-            if !self.index_views.pending.is_empty() {
-                ctx.request_repaint_after(SAVED_AFTER - since);
-            }
+            ctx.request_repaint_after(SAVED_AFTER - since);
             return;
         }
-        self.index_views.written = Instant::now();
+        self.index_views.changed = None;
+        self.write_index_views();
+        if !self.index_views.pending.is_empty() {
+            self.index_views.changed = Some(Instant::now());
+        }
+    }
+
+    /// Writes every view an index tab left to the store, keeping what it owes when the store
+    /// refuses; the window close calls this directly, without waiting for the debounce.
+    pub(super) fn write_index_views(&mut self) {
         let owed: Vec<(String, String, IndexView)> = self
             .index_views
             .pending
@@ -266,25 +264,26 @@ impl App {
         let Some(tab_id) = tab_id else {
             return;
         };
-        let fields = self.shown_fields(slot);
-        if fields.is_empty() {
+        if set_of(self.tabs.active(), slot).is_none() {
             return;
         }
-        let mut layout = self
-            .index_views
-            .layout
-            .get(&tab_id)
-            .cloned()
-            .unwrap_or_default();
-        let drawn = layout.drawn(&fields);
-        let hidden: Vec<String> = fields
-            .iter()
-            .filter(|field| !drawn.contains(field))
-            .cloned()
-            .collect();
-        let mut changed = false;
+        let mut chosen: Option<Layout> = None;
         let mut reset = false;
         ui.menu_button(menu_label(icons::EYE, VIEW), |ui| {
+            let fields = self.shown_fields(slot);
+            let mut layout = self
+                .index_views
+                .layout
+                .get(&tab_id)
+                .cloned()
+                .unwrap_or_default();
+            let drawn = layout.drawn(&fields);
+            let hidden: Vec<String> = fields
+                .iter()
+                .filter(|field| !drawn.contains(field))
+                .cloned()
+                .collect();
+            let mut changed = false;
             for field in &drawn {
                 ui.horizontal(|ui| {
                     let mut shown = true;
@@ -314,8 +313,11 @@ impl App {
                 reset = true;
                 ui.close();
             }
+            if changed {
+                chosen = Some(layout);
+            }
         });
-        if changed {
+        if let Some(layout) = chosen {
             self.index_views.layout.insert(tab_id, layout);
             self.mark_index_view();
         }
@@ -327,8 +329,7 @@ impl App {
     /// `Hide column` in the menu of a column header: the field leaves the grid of the index tab on
     /// screen; the store catches up with the next write.
     pub(super) fn hide_index_column(&mut self, field: &str) {
-        let index_tab = self.tabs.active().index().is_some();
-        if !index_tab {
+        if self.tabs.active().index().is_none() {
             return;
         }
         let tab_id = self.tabs.active().id;
@@ -357,11 +358,7 @@ impl App {
         let Some((tab_id, profile_id, index)) = opened else {
             return;
         };
-        let Some(server_name) = self
-            .link(profile_id)
-            .and_then(|link| link.session.context.as_ref())
-            .map(|key| key.server_name.clone())
-        else {
+        let Some(server_name) = self.server_name_of(profile_id) else {
             return;
         };
         let cleared = self
@@ -393,66 +390,43 @@ impl App {
     /// chips, its order and its columns add up to. None for a tab that searches no index, or one
     /// whose connection has not said what cluster it is on.
     fn view_of_active_tab(&mut self) -> Option<(String, String, IndexView)> {
-        let (tab_id, profile_id, query) = {
+        let (tab_id, profile_id, index) = {
             let tab = self.tabs.active();
-            let query = tab.index()?.clone();
-            (tab.id, tab.profile_id?, query)
+            let query = tab.index()?;
+            (tab.id, tab.profile_id?, query.index.clone())
         };
-        let server_name = self
-            .link(profile_id)?
-            .session
-            .context
-            .as_ref()?
-            .server_name
-            .clone();
+        let server_name = self.server_name_of(profile_id)?;
+        let types = self.field_types(tab_id, profile_id, &index);
         let layout = self
             .index_views
             .layout
             .get(&tab_id)
             .cloned()
             .unwrap_or_default();
-        let types = self.index_types(tab_id, profile_id, &query.index);
+        let query = self.tabs.active().index()?;
         Some((
             server_name,
-            query.index.clone(),
-            IndexView::of(&query, &layout.columns, &layout.hidden, &types),
+            index,
+            IndexView::of(query, &layout.columns, &layout.hidden, &types),
         ))
     }
 
-    /// Field → ES mapping type of the fields the chips and the order of a tab name: what the cluster
-    /// answered for its index, over what the view the store saved carried.
-    fn index_types(
-        &mut self,
-        tab_id: u64,
-        profile_id: i64,
-        index: &str,
-    ) -> BTreeMap<String, String> {
-        let mut types = self
-            .index_views
+    /// The cluster `profile_id`'s connection said it is on; None while it has not said.
+    fn server_name_of(&self, profile_id: i64) -> Option<String> {
+        self.link(profile_id)
+            .and_then(|link| link.session.context.as_ref())
+            .map(|key| key.server_name.clone())
+    }
+
+    /// Drops what the index tabs keep of tabs that are closed.
+    pub(super) fn forget_closed_index_views(&mut self) {
+        let open: Vec<u64> = self.tabs.ids().collect();
+        self.index_views
+            .layout
+            .retain(|tab_id, _| open.contains(tab_id));
+        self.index_views
             .types
-            .get(&tab_id)
-            .cloned()
-            .unwrap_or_default();
-        let listed = self
-            .link_mut(profile_id)
-            .and_then(|link| link.tree.indices_mut())
-            .and_then(|indices| indices.fields(index))
-            .map(|items| {
-                items
-                    .iter()
-                    .map(|item| (item.name.clone(), item.detail.clone()))
-                    .collect::<Vec<(String, String)>>()
-            });
-        if let Some(items) = listed {
-            types.extend(items);
-        }
-        if let Some(own) = self.index_fields.learnt(profile_id, index) {
-            types.extend(
-                own.iter()
-                    .map(|(field, es_type)| (field.clone(), es_type.clone())),
-            );
-        }
-        types
+            .retain(|tab_id, _| open.contains(tab_id));
     }
 
     /// The fields of the set the results area draws, in the order the set has them; empty while that

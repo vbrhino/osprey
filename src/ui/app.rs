@@ -951,6 +951,7 @@ impl eframe::App for App {
         let held = hold_keys_for_modal(ui.ctx());
         self.open_dropped_plans(ui.ctx());
         self.forget_closed_plans();
+        self.forget_closed_index_views();
         egui::Panel::top("menu").show(ui, |ui| self.show_menu(ui));
         egui::Panel::top("connection").show(ui, |ui| self.show_connection(ui));
         egui::Panel::bottom("status").show(ui, |ui| self.show_status(ui));
@@ -985,10 +986,12 @@ impl eframe::App for App {
         self.show_secret_dialogs(ui.ctx());
     }
 
-    /// Ends every open connection's DB thread, so a window that closes leaves no thread behind.
+    /// Writes what the index tabs owe the store and ends every open connection's DB thread, so a
+    /// window that closes leaves neither a change behind nor a thread behind.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_tabs();
         self.save_open_profiles();
+        self.write_index_views();
         let _ = self.ai.commands.send(AiCommand::Shutdown);
         for link in &self.links {
             link.backend.shutdown();

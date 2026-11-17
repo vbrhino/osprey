@@ -138,17 +138,17 @@ impl IndexView {
         hidden: &[String],
         types: &BTreeMap<String, String>,
     ) -> Self {
-        let named = |field: &str| types.get(field).is_some();
         let mut kept = BTreeMap::new();
-        for chip in &query.filters {
-            if named(&chip.column) {
-                kept.insert(chip.column.clone(), types[&chip.column].clone());
+        let mut keep = |field: &str| {
+            if let Some(es_type) = types.get(field) {
+                kept.insert(field.to_owned(), es_type.clone());
             }
+        };
+        for chip in &query.filters {
+            keep(&chip.column);
         }
-        if let Some((field, _)) = &query.order
-            && named(field)
-        {
-            kept.insert(field.clone(), types[field].clone());
+        if let Some((field, _)) = &query.order {
+            keep(field);
         }
         Self {
             columns: columns.to_vec(),

@@ -104,16 +104,27 @@ impl App {
         );
     }
 
-    /// Field → ES mapping type of the index the tab on screen searches: the tree's listing, else
-    /// the app's own; empty while neither answered or for a tab that is not an index tab. The types
-    /// the tab's saved view carried are the base, so the chips it reopened with are typed before the
-    /// cluster has answered for the index.
+    /// Field → ES mapping type of the index the tab on screen searches, as [`App::field_types`];
+    /// empty for a tab that is not an index tab.
     fn active_types(&mut self) -> BTreeMap<String, String> {
         let tab = self.tabs.active();
         let (Some(profile_id), Some(query)) = (tab.profile_id, tab.index()) else {
             return BTreeMap::new();
         };
         let (index, tab_id) = (query.index.clone(), tab.id);
+        self.field_types(tab_id, profile_id, &index)
+    }
+
+    /// Field → ES mapping type of `index` on `profile_id`, as the tab `tab_id` sees it: what the
+    /// view the store saved for it carried, with the cluster's answer over it — the tree's listing,
+    /// then the listing this app asked for itself. The saved types are the base so that the chips a
+    /// reopened index came back with are typed before the cluster has answered for the index.
+    pub(super) fn field_types(
+        &mut self,
+        tab_id: u64,
+        profile_id: i64,
+        index: &str,
+    ) -> BTreeMap<String, String> {
         let mut types = self
             .index_views
             .saved_types(tab_id)
@@ -122,20 +133,21 @@ impl App {
         let listed = self
             .link_mut(profile_id)
             .and_then(|link| link.tree.indices_mut())
-            .and_then(|indices| indices.fields(&index))
+            .and_then(|indices| indices.fields(index))
             .map(|items| {
                 items
                     .iter()
                     .map(|item| (item.name.clone(), item.detail.clone()))
                     .collect::<Vec<(String, String)>>()
             });
-        match listed {
-            Some(items) => types.extend(items),
-            None => {
-                if let Some(own) = self.index_fields.learnt(profile_id, &index).cloned() {
-                    types.extend(own);
-                }
-            }
+        if let Some(items) = listed {
+            types.extend(items);
+        }
+        if let Some(own) = self.index_fields.learnt(profile_id, index) {
+            types.extend(
+                own.iter()
+                    .map(|(field, es_type)| (field.clone(), es_type.clone())),
+            );
         }
         types
     }

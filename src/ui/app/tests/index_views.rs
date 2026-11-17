@@ -116,9 +116,9 @@ fn filter_on_paid(
     finish_query(app, events);
 }
 
-/// Writes what the tabs owe the store, as the frame that comes a second after the change would.
+/// Writes what the tabs owe the store, as the frame that comes a second after the last change would.
 fn write_now(app: &mut App) {
-    app.index_views.written = Instant::now() - Duration::from_secs(2);
+    app.index_views.changed = Some(Instant::now() - Duration::from_secs(2));
     app.save_index_views_when_due(&egui::Context::default());
 }
 
