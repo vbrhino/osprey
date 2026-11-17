@@ -80,6 +80,8 @@ struct TestTopic {
     config: PulsarConfig,
     /// The topic as the admin API names it in a path.
     path: String,
+    /// The partitions the topic is split over; 0 for one the broker keeps whole.
+    partitions: u32,
 }
 
 impl TestTopic {
@@ -91,8 +93,15 @@ impl TestTopic {
                 .new_agent(),
             config: config.clone(),
             path: format!("persistent/public/default/osprey-test-{test}"),
+            partitions,
         };
         topic.call("DELETE", "", None);
+        if partitions == 0 {
+            // A whole topic is created by the metadata call itself: there is no count to put.
+            let status = topic.call("PUT", "", None);
+            assert_eq!(status, 204, "creating {}", topic.path);
+            return topic;
+        }
         // A 4.x broker takes the partition count as the body itself, not as a field of an object.
         let status = topic.call("PUT", "/partitions", Some(&partitions.to_string()));
         assert_eq!(status, 204, "creating {}", topic.path);
@@ -102,17 +111,51 @@ impl TestTopic {
     /// Gives the topic a subscription, by the one broker call that makes a cursor appear: the peek
     /// of a subscription that does not exist yet creates it. Osprey itself never peeks.
     fn subscribe(&self, cursor: &str) {
-        // A partitioned topic is only read partition by partition.
-        let partition = format!("{}-partition-0", self.path);
-        let peeked = self.call_at(
-            &partition,
-            "GET",
-            &format!("/subscription/{cursor}/position/1"),
-            None,
+        for at in self.readable() {
+            let peeked = self.call_at(
+                &at,
+                "GET",
+                &format!("/subscription/{cursor}/position/1"),
+                None,
+            );
+            assert!(peeked == 200 || peeked == 404, "peeking {cursor}: {peeked}");
+            let listed = self.call_at(&at, "GET", "/subscriptions", None);
+            assert_eq!(listed, 200, "the cursors of {at}");
+        }
+    }
+
+    /// The topics the broker reads this one under: itself when it is whole, one per part when it
+    /// is split - a partitioned topic is only read partition by partition.
+    fn readable(&self) -> Vec<String> {
+        if self.partitions == 0 {
+            return vec![self.path.clone()];
+        }
+        (0..self.partitions)
+            .map(|part| format!("{}-partition-{part}", self.path))
+            .collect()
+    }
+
+    /// Puts `count` messages on the topic by the broker's own produce endpoint, which is not an
+    /// admin path and is never reached by Osprey: a backlog is only there once messages were sent.
+    fn publish(&self, count: u32) {
+        let path = self.path.clone();
+        self.publish_to(&path, count);
+    }
+
+    /// Puts `count` messages on a topic of the broker's own naming: the whole topic, or one of its
+    /// parts, so a test knows what each part holds.
+    fn publish_to(&self, path: &str, count: u32) {
+        let body = format!(
+            "{{\"messages\":[{}]}}",
+            vec![r#"{"payload":"bXNn"}"#; count as usize].join(",")
         );
-        assert!(peeked == 200 || peeked == 404, "peeking {cursor}: {peeked}");
-        let listed = self.call_at(&partition, "GET", "/subscriptions", None);
-        assert_eq!(listed, 200, "the cursors of {partition}");
+        let status = self.post(&format!("/topics/{path}"), &body);
+        assert_eq!(status, 200, "publishing to {path}");
+    }
+
+    /// The topic as the object tree names it: without the `persistent/` an admin path starts with.
+    fn topic(&self) -> String {
+        self.path.trim_start_matches("persistent/").to_owned()
     }
 
     /// Sends one `METHOD /admin/v2/<path><suffix>` request and returns its status.
@@ -141,6 +184,26 @@ impl TestTopic {
             ),
             None => self.agent.run(builder.body(()).unwrap()),
         };
+        response.unwrap().status().as_u16()
+    }
+
+    /// Sends one `POST <url>` of the broker's own API, outside the admin paths, and returns its
+    /// status.
+    fn post(&self, url: &str, body: &str) -> u16 {
+        let mut builder = ureq::http::Request::builder()
+            .method("POST")
+            .uri(format!("{}{url}", self.config.base_url));
+        if self.config.service_account() {
+            let token = osprey::pulsar::token::mint(&self.agent, &self.config)
+                .expect("a token to call with");
+            builder = builder.header("Authorization", token.header());
+        }
+        let response = self.agent.run(
+            builder
+                .header("Content-Type", "application/json")
+                .body(body.to_owned())
+                .unwrap(),
+        );
         response.unwrap().status().as_u16()
     }
 }
@@ -480,7 +543,7 @@ mod tree_walk {
                     TopicTreeAction::Send(PulsarCommand::List { request_id, node }) => {
                         Some((*request_id, node.clone()))
                     }
-                    TopicTreeAction::Send(_) => None,
+                    TopicTreeAction::Send(_) | TopicTreeAction::Open(_) => None,
                 })
                 .collect()
         }
@@ -657,6 +720,133 @@ mod tree_walk {
                 .any(|t| t.contains("backlog") && t.contains("consumers 0")),
             "the cursor's backlog and consumers: {:?}",
             drawn.texts()
+        );
+    }
+}
+
+// The topic page against the real broker: one stats read for the topic, the figures the broker sums
+// for itself, and the page painted out of them.
+mod topic_page {
+    use super::*;
+    use osprey::pulsar::tree::TopicStats;
+    use osprey::ui::icons;
+    use osprey::ui::tabs::TopicTab;
+    use osprey::ui::topic_view::{self, TopicPage};
+
+    /// The figures the page reads for `topic`: the one stats command the app sends, answered by the
+    /// broker.
+    fn page_stats(worker: &PulsarHandle, topic: &str, partitioned: bool) -> TopicStats {
+        worker
+            .commands
+            .send(PulsarCommand::Stats {
+                query_id: 1,
+                topic: topic.to_owned(),
+                partitioned,
+            })
+            .expect("the ask reaches the thread");
+        loop {
+            let event = worker
+                .events
+                .recv_timeout(ANSWER_WITHIN)
+                .expect("an answer from the broker");
+            match event {
+                Event::PulsarStats { stats, .. } => return stats,
+                Event::QueryFailed { message, .. } => panic!("{topic}: {message}"),
+                _ => {}
+            }
+        }
+    }
+
+    /// The text one frame of the page of `tab` paints.
+    fn painted(tab: &TopicTab) -> Vec<String> {
+        let ctx = egui::Context::default();
+        let mut tab = tab.clone();
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            topic_view::show(ui, &mut tab);
+        });
+        let shapes = output.shapes.clone();
+        output.drop_without_applying_deltas();
+        shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The page of `topic` as the app would open it on the broker's figures.
+    fn tab(topic: &str, partitioned: bool, stats: TopicStats) -> TopicTab {
+        TopicTab {
+            topic: topic.to_owned(),
+            partitioned,
+            page: TopicPage::Overview,
+            stats: Some(stats),
+        }
+    }
+
+    // a whole topic's page lists the cursor the test made and the backlog the test published, and
+    // marks the cursor that has messages waiting and nobody reading them.
+    #[test]
+    #[ignore]
+    fn the_topic_page_lists_its_cursor_and_marks_the_one_nobody_reads() {
+        let Some(config) = live_broker() else { return };
+        let topic = TestTopic::new(&config, "page", 0);
+        topic.subscribe("s1");
+        topic.publish(5);
+        let (worker, _) = connected(&config);
+
+        let stats = page_stats(&worker, &topic.topic(), false);
+        assert_eq!(stats.partitions, 0, "the broker keeps this topic whole");
+        assert!(stats.read_at > 0, "the page dates its figures");
+        let cursor = stats
+            .subscriptions
+            .iter()
+            .find(|held| held.name == "s1")
+            .unwrap_or_else(|| panic!("s1 is a subscription: {:?}", stats.subscriptions));
+        assert_eq!(cursor.backlog, 5, "the messages the test published");
+        assert_eq!(cursor.consumers, 0, "nobody reads them");
+        assert!(
+            stats.subscriptions.iter().all(|held| !held.kind.is_empty()),
+            "the broker names each cursor's type: {:?}",
+            stats.subscriptions
+        );
+
+        let drawn = painted(&tab(&topic.topic(), false, stats));
+        for wanted in ["s1", "0", "5"] {
+            assert!(
+                drawn.iter().any(|text| text == wanted),
+                "{wanted} is not in the page: {drawn:?}"
+            );
+        }
+        assert!(
+            drawn.iter().any(|text| text == icons::WARNING),
+            "a backlog nobody reads is marked: {drawn:?}"
+        );
+    }
+
+    // a topic split over three partitions shows three partitions and the figures of all three at
+    // once: nine messages published to the topic, and one read of it answers nine.
+    #[test]
+    #[ignore]
+    fn a_partitioned_topic_page_shows_its_parts_and_their_sum() {
+        let Some(config) = live_broker() else { return };
+        let topic = TestTopic::new(&config, "parts", 3);
+        topic.subscribe("s1");
+        topic.publish(9);
+        let (worker, _) = connected(&config);
+
+        let stats = page_stats(&worker, &topic.topic(), true);
+        assert_eq!(stats.partitions, 3, "one entry per partition");
+        assert_eq!(
+            stats.backlog, 9,
+            "what waits in all three parts, not in the one the broker answers first"
+        );
+
+        let drawn = painted(&tab(&topic.topic(), true, stats));
+        assert!(
+            drawn.iter().any(|text| text == "3 partitions"),
+            "the page names the partition count: {drawn:?}"
         );
     }
 }

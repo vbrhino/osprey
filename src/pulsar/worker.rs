@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 use ureq::Agent;
@@ -21,7 +21,7 @@ use crate::pulsar::protocol::{Method, PulsarCommand, PulsarConfig, PulsarRequest
 use crate::pulsar::readonly::check;
 use crate::pulsar::reply::shape;
 use crate::pulsar::token::{self, Token};
-use crate::pulsar::tree::{self, TopicAnswer, TopicNode};
+use crate::pulsar::tree::{self, TopicAnswer, TopicNode, TopicStats};
 
 /// How long one request may take, connect to last byte, before it fails.
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -150,6 +150,30 @@ fn handle(cmd: PulsarCommand, broker: &mut Option<Broker>, uplink: Uplink<'_>) -
                     message,
                 },
             })
+        }
+        PulsarCommand::Stats {
+            query_id,
+            topic,
+            partitioned,
+        } => {
+            // A flag set for a query that already ended, or for none at all, may not eat this one.
+            uplink.cancel.store(false, Ordering::Relaxed);
+            let started = Instant::now();
+            let answer = match broker.as_mut() {
+                None => Err(NOT_CONNECTED.to_owned()),
+                Some(open) => stats(open, &topic, partitioned),
+            };
+            match answer {
+                Ok(stats) => {
+                    uplink.send(Event::PulsarStats { query_id, stats })
+                        && uplink.send(Event::QueryDone {
+                            query_id,
+                            elapsed: started.elapsed(),
+                            total_rows: 0,
+                        })
+                }
+                Err(message) => uplink.send(Event::QueryFailed { query_id, message }),
+            }
         }
         PulsarCommand::Disconnect => {
             *broker = None;
@@ -287,6 +311,20 @@ fn list(open: &mut Broker, node: &TopicNode) -> Result<TopicAnswer, String> {
 /// One request's body as JSON, the gate judging it before a byte goes out.
 fn body(open: &mut Broker, req: &PulsarRequest) -> Result<Value, String> {
     success_json(&request(open, req)?)
+}
+
+/// Reads the figures of one topic's page: the one stats request whose answer the broker already
+/// sums, judged by the gate like every other request.
+fn stats(open: &mut Broker, topic: &str, partitioned: bool) -> Result<TopicStats, String> {
+    let body = body(open, &tree::page_request(topic, partitioned))?;
+    Ok(tree::topic_stats(topic, &body, now_ms()))
+}
+
+/// Milliseconds since the unix epoch: the clock the page says its figures are of.
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as i64)
 }
 
 /// Sends one request to the broker: the gate judges it first, refusing every method that is not a
@@ -1151,6 +1189,54 @@ mod tests {
                 )
             }),
             "{asked:?}"
+        );
+    }
+
+    // A topic page that asks a partitioned topic's bare name gets "Topic not found", and one that
+    // asks every partition separately holds the broker thread for sums the broker hands out ready.
+    #[test]
+    fn a_topic_page_asks_one_stats_request_and_answers_its_figures() {
+        let (worker, seen) = connected(vec![(
+            200,
+            r#"{"msgRateIn":2.5,"storageSize":4096,
+                 "subscriptions":{"s1":{"type":"Exclusive","msgBacklog":5,"numberOfConsumers":0}},
+                 "partitions":{"persistent://public/default/orders-partition-0":{},
+                               "persistent://public/default/orders-partition-1":{}}}"#,
+        )]);
+        worker
+            .commands
+            .send(PulsarCommand::Stats {
+                query_id: 4,
+                topic: "public/default/orders".to_owned(),
+                partitioned: true,
+            })
+            .unwrap();
+
+        let events = events_until(&worker, ended);
+        let Event::PulsarStats { query_id, stats } = &events[0] else {
+            panic!("the topic's figures come back: {events:?}");
+        };
+        assert_eq!(*query_id, 4);
+        assert_eq!(stats.topic, "public/default/orders");
+        assert_eq!(stats.partitions, 2);
+        assert_eq!(stats.rate_in, 2.5);
+        assert_eq!(stats.storage, 4096);
+        assert_eq!(stats.subscriptions[0].kind, "Exclusive");
+        assert!(stats.read_at > 0, "the page says when its figures are of");
+        assert!(
+            matches!(events[1], Event::QueryDone { query_id: 4, .. }),
+            "{events:?}"
+        );
+
+        let request = seen.recv_timeout(ANSWER_WITHIN).expect("request");
+        assert!(
+            request
+                .starts_with("GET /admin/v2/persistent/public/default/orders/partitioned-stats "),
+            "{request}"
+        );
+        assert!(
+            seen.recv_timeout(Duration::from_millis(200)).is_err(),
+            "one stats request, not one per partition"
         );
     }
 }

@@ -28,6 +28,8 @@ const NAME_SLACK: f32 = 2.0;
 pub enum TopicTreeAction {
     /// Send this command to the Pulsar thread.
     Send(PulsarCommand),
+    /// Open the topic page of `tenant/namespace/name`.
+    Open(String),
 }
 
 /// What the tree knows of one answer it asked for.
@@ -193,7 +195,9 @@ impl TopicTree {
         ui.add_space(first as f32 * pitch);
         let mut toggled = None;
         for row in &self.rows[first..last] {
-            self.show_row(ui, row, row_height, &mut toggled);
+            if let Some(action) = self.show_row(ui, row, row_height, &mut toggled) {
+                actions.push(action);
+            }
         }
         ui.add_space((self.rows.len() - last) as f32 * pitch);
 
@@ -241,6 +245,19 @@ impl TopicTree {
         let request_id = self.take_id();
         self.nodes.insert(node.key(), Loaded::Loading(request_id));
         Some(PulsarCommand::List { request_id, node })
+    }
+
+    /// Whether the tree knows `topic` is split over partitions: from the namespace's listing, or
+    /// from the topic's own answer once its node is loaded.
+    pub fn partitioned(&self, topic: &str) -> bool {
+        if let Some(Loaded::Ready(TopicAnswer::Topic(detail))) = self.nodes.get(topic) {
+            return detail.partitions > 0;
+        }
+        let name = topic.rsplit('/').next().unwrap_or(topic);
+        let parent = topic.rsplit_once('/').map_or("", |(parent, _)| parent);
+        self.children_of(parent)
+            .iter()
+            .any(|item| item.name == name && item.detail == PARTITIONED)
     }
 
     /// Stores `loaded` for `node`, and only when `request_id` is the one pending for it.
@@ -472,7 +489,15 @@ impl TopicTree {
     }
 
     /// One row of the tree, always one text line high: the rows a frame skips take that height.
-    fn show_row(&self, ui: &mut egui::Ui, row: &Row, height: f32, toggled: &mut Option<TopicNode>) {
+    /// Returns what the row set off, a topic row opening its page.
+    fn show_row(
+        &self,
+        ui: &mut egui::Ui,
+        row: &Row,
+        height: f32,
+        toggled: &mut Option<TopicNode>,
+    ) -> Option<TopicTreeAction> {
+        let mut opened = None;
         ui.horizontal(|ui| {
             ui.add_space(ui.spacing().indent * f32::from(row.indent));
             match row.level {
@@ -521,17 +546,24 @@ impl TopicTree {
                         &row.detail,
                     );
                     if level == Level::Topic {
-                        response.context_menu(|ui| topic_menu(ui, &full));
+                        if response.clicked() {
+                            opened = Some(TopicTreeAction::Open(full.clone()));
+                        }
+                        response.context_menu(|ui| topic_menu(ui, &full, &mut opened));
                     }
                 }
             }
         });
+        opened
     }
 }
 
-/// What a topic offers in its context menu. `Browse messages` and `Stats` arrive with the topic page
-/// of the cards after this one; the name the broker answers is here now.
-fn topic_menu(ui: &mut egui::Ui, topic: &str) {
+/// What a topic offers in its context menu: its page, and the name the broker answers it by.
+fn topic_menu(ui: &mut egui::Ui, topic: &str, chosen: &mut Option<TopicTreeAction>) {
+    if ui.button(format!("{} Stats", icons::BROADCAST)).clicked() {
+        *chosen = Some(TopicTreeAction::Open(topic.to_owned()));
+        ui.close();
+    }
     if ui.button(format!("{} Copy name", icons::COPY)).clicked() {
         ui.ctx().copy_text(format!("persistent://{topic}"));
         ui.close();
@@ -663,6 +695,17 @@ mod tests {
                     TopicTreeAction::Send(PulsarCommand::List { request_id, node }) => {
                         Some((*request_id, node.clone()))
                     }
+                    TopicTreeAction::Send(_) | TopicTreeAction::Open(_) => None,
+                })
+                .collect()
+        }
+
+        /// The topics this frame asked the app to open a page for.
+        fn opened(&self) -> Vec<String> {
+            self.actions
+                .iter()
+                .filter_map(|action| match action {
+                    TopicTreeAction::Open(topic) => Some(topic.clone()),
                     TopicTreeAction::Send(_) => None,
                 })
                 .collect()
@@ -938,6 +981,37 @@ mod tests {
         assert!(!closed.texts().contains(&"orders"));
         let reopened = frame(&mut tree, &ctx, click_at(closed.center(icons::CARET_RIGHT)));
         assert!(reopened.asks().is_empty(), "topics are kept");
+    }
+
+    // A click on a topic's name is the way to its page: the caret beside that name opens the row of
+    // the tree instead, and a frame that clicks nothing opens nothing again.
+    #[test]
+    fn a_click_on_a_topic_name_opens_its_page() {
+        let (mut tree, ctx, drawn) = open_namespace(&[item("orders", PARTITIONED)]);
+        let name = format!("{icon} orders", icon = icons::BROADCAST);
+
+        let clicked = frame(&mut tree, &ctx, click_at(drawn.center(&name)));
+        assert_eq!(
+            clicked.opened(),
+            ["public/default/orders".to_owned()],
+            "{:?}",
+            clicked.texts()
+        );
+
+        let idle = frame(&mut tree, &ctx, Vec::new());
+        assert!(
+            idle.opened().is_empty(),
+            "a frame without a click: {:?}",
+            idle.texts()
+        );
+
+        let caret = frame(&mut tree, &ctx, click_at(drawn.center(icons::CARET_RIGHT)));
+        assert!(
+            caret.opened().is_empty(),
+            "the caret opens the row, not the page: {:?}",
+            caret.opened()
+        );
+        assert!(!caret.asks().is_empty(), "the caret asks for the topic");
     }
 
     // A topic says how many parts it is and who reads it only after its own answer: without the

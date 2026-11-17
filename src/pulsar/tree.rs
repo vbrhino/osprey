@@ -1,6 +1,6 @@
-//! What the topic tree asks a broker for: the node it opened, the requests that answer it, and what
-//! the broker's JSON says of the topics under it. Every request built here is a GET on a path the
-//! read-only list names, with no query parameter that makes the broker act.
+//! What the topic tree and the topic page ask a broker for: the node it opened, the requests that
+//! answer it, and what the broker's JSON says of the topics under it. Every request built here is a
+//! GET on a path the read-only list names, with no query parameter that makes the broker act.
 
 use serde_json::Value;
 
@@ -88,6 +88,108 @@ impl TopicNode {
     }
 }
 
+/// The one request a topic page reads its figures from: `partitioned-stats` for a topic the broker
+/// splits over partitions, whose answer already sums them, and `stats` for a whole one.
+pub fn page_request(topic: &str, partitioned: bool) -> PulsarRequest {
+    let tail = if partitioned {
+        "partitioned-stats"
+    } else {
+        "stats"
+    };
+    get(format!("/admin/v2/persistent/{topic}/{tail}"))
+}
+
+/// What one topic's stats answer says of it, the rates and storage as the broker sums them over the
+/// partitions it read them from.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TopicStats {
+    /// The topic as the admin API names it in a path: `tenant/namespace/name`.
+    pub topic: String,
+    /// The partitions the topic is split over; 0 when it is one whole topic.
+    pub partitions: u64,
+    /// Messages per second the topic takes in.
+    pub rate_in: f64,
+    /// Messages per second its subscriptions take out.
+    pub rate_out: f64,
+    /// Bytes the topic's ledgers hold.
+    pub storage: u64,
+    /// Messages waiting for all its subscriptions together.
+    pub backlog: u64,
+    /// The schema type the broker names for the topic; None when its answer names none.
+    pub schema: Option<String>,
+    /// Its subscriptions, by name.
+    pub subscriptions: Vec<Subscription>,
+    /// Milliseconds since the unix epoch the broker answered: the page says when its figures are of.
+    pub read_at: i64,
+}
+
+/// One subscription of one topic: what the stats answer says of it, summed over the partitions those
+/// stats were read from.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Subscription {
+    /// The subscription's name, as the broker lists it.
+    pub name: String,
+    /// The type the broker names for it — `Exclusive`, `Shared`, `Failover`, `Key_Shared` — empty
+    /// when its answer names none.
+    pub kind: String,
+    /// Consumers reading it.
+    pub consumers: u64,
+    /// Messages waiting for it.
+    pub backlog: u64,
+    /// Messages per second it takes out.
+    pub rate_out: f64,
+}
+
+/// What a topic's stats answer says the page shows: the broker's own sums, and its subscriptions by
+/// name, each with the consumers its answer lists for it.
+pub fn topic_stats(topic: &str, body: &Value, read_at: i64) -> TopicStats {
+    // A partitioned topic's answer names its partitions as an object of one entry per partition; a
+    // whole topic's answer names none.
+    let partitions = match body.get("partitions") {
+        Some(Value::Object(parts)) => parts.len() as u64,
+        Some(_) => body["partitions"].as_u64().unwrap_or_default(),
+        None => 0,
+    };
+    let mut subscriptions: Vec<Subscription> = body["subscriptions"]
+        .as_object()
+        .map(|entries| {
+            entries
+                .iter()
+                .map(|(name, entry)| Subscription {
+                    name: name.clone(),
+                    kind: entry["type"].as_str().unwrap_or_default().to_owned(),
+                    consumers: consumers_of(entry),
+                    backlog: entry["msgBacklog"].as_u64().unwrap_or_default(),
+                    rate_out: entry["msgRateOut"].as_f64().unwrap_or_default(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    subscriptions.sort_by(|a, b| a.name.cmp(&b.name));
+    TopicStats {
+        topic: topic.to_owned(),
+        partitions,
+        rate_in: body["msgRateIn"].as_f64().unwrap_or_default(),
+        rate_out: body["msgRateOut"].as_f64().unwrap_or_default(),
+        storage: body["storageSize"].as_u64().unwrap_or_default(),
+        backlog: subscriptions.iter().map(|held| held.backlog).sum(),
+        schema: body["schemaType"].as_str().map(str::to_owned),
+        subscriptions,
+        read_at,
+    }
+}
+
+/// How many consumers one subscription entry of a stats answer lists: the broker's own count when it
+/// gives one, else the consumers it names.
+fn consumers_of(entry: &Value) -> u64 {
+    match entry["numberOfConsumers"].as_u64() {
+        Some(count) => count,
+        None => entry["consumers"]
+            .as_array()
+            .map_or(0, |list| list.len() as u64),
+    }
+}
+
 /// The children a tenants, namespaces or topics answer names, by the bare name the tree shows them
 /// under and sorted by it. A partitioned topic is one row: the broker lists its partitions among the
 /// namespace's topics, and its base name among the partitioned ones.
@@ -166,12 +268,7 @@ pub fn detail(metadata: &Value, stats: &[Value]) -> TopicDetail {
         };
         for (name, entry) in entries {
             let backlog = entry["msgBacklog"].as_u64().unwrap_or_default();
-            let consumers = match entry["numberOfConsumers"].as_u64() {
-                Some(count) => count,
-                None => entry["consumers"]
-                    .as_array()
-                    .map_or(0, |list| list.len() as u64),
-            };
+            let consumers = consumers_of(entry);
             match subscriptions.iter_mut().find(|held| held.name == *name) {
                 Some(held) => {
                     held.backlog += backlog;
@@ -181,6 +278,7 @@ pub fn detail(metadata: &Value, stats: &[Value]) -> TopicDetail {
                     name: name.clone(),
                     backlog,
                     consumers,
+                    ..Subscription::default()
                 }),
             }
         }
@@ -197,13 +295,6 @@ pub fn detail(metadata: &Value, stats: &[Value]) -> TopicDetail {
             })
             .collect(),
     }
-}
-
-/// One subscription of one topic, summed over the partitions its stats were read from.
-struct Subscription {
-    name: String,
-    backlog: u64,
-    consumers: u64,
 }
 
 /// What a topic-tree node's answer brings the tree.
@@ -295,6 +386,10 @@ mod tests {
             .iter()
             .flat_map(|node| node.requests())
             .chain(stats)
+            .chain([
+                page_request("acerta/ce-calendar/orders", true),
+                page_request("acerta/ce-calendar/audit", false),
+            ])
             .map(|req| req.path)
             .collect();
         assert!(
@@ -312,6 +407,8 @@ mod tests {
                 "/admin/v2/persistent/acerta/ce-calendar/orders-partition-0/stats",
                 "/admin/v2/persistent/acerta/ce-calendar/orders-partition-1/stats",
                 "/admin/v2/persistent/acerta/ce-calendar/orders-partition-2/stats",
+                "/admin/v2/persistent/acerta/ce-calendar/orders/partitioned-stats",
+                "/admin/v2/persistent/acerta/ce-calendar/audit/stats",
             ]
         );
     }
@@ -418,5 +515,85 @@ mod tests {
                 .subscriptions
                 .is_empty()
         );
+    }
+
+    // A partitioned topic's answer holds its figures as the broker's own sums and names its
+    // partitions as one entry per partition: counting a field that is not a number leaves the page
+    // without a partition count, and a subscription whose consumers the answer lists instead of
+    // counts reads as consumer-less, which is the warning the page draws.
+    #[test]
+    fn the_page_reads_the_brokers_sums_and_names_its_partitions_by_the_answer() {
+        let stats = topic_stats(
+            "public/default/orders",
+            &serde_json::json!({
+                "msgRateIn": 2.5,
+                "msgRateOut": 1.5,
+                "storageSize": 4096,
+                "schemaType": "AVRO",
+                "subscriptions": {
+                    "s1": {
+                        "type": "Exclusive",
+                        "msgBacklog": 5,
+                        "numberOfConsumers": 0,
+                        "msgRateOut": 0.0
+                    },
+                    "dlq": {
+                        "type": "Shared",
+                        "msgBacklog": 2,
+                        "consumers": [{"consumerId": "c"}],
+                        "msgRateOut": 0.5
+                    }
+                },
+                "partitions": {
+                    "persistent://public/default/orders-partition-0": {"storageSize": 1024},
+                    "persistent://public/default/orders-partition-1": {"storageSize": 2048},
+                    "persistent://public/default/orders-partition-2": {"storageSize": 1024}
+                }
+            }),
+            1_700_000_000_000,
+        );
+        assert_eq!(stats.topic, "public/default/orders");
+        assert_eq!(stats.partitions, 3, "one entry per partition");
+        assert_eq!(stats.rate_in, 2.5);
+        assert_eq!(stats.rate_out, 1.5);
+        assert_eq!(stats.storage, 4096, "the broker's sum, not one partition's");
+        assert_eq!(stats.backlog, 7);
+        assert_eq!(stats.schema.as_deref(), Some("AVRO"));
+        assert_eq!(stats.read_at, 1_700_000_000_000);
+        assert_eq!(
+            stats.subscriptions,
+            [
+                Subscription {
+                    name: "dlq".to_owned(),
+                    kind: "Shared".to_owned(),
+                    consumers: 1,
+                    backlog: 2,
+                    rate_out: 0.5,
+                },
+                Subscription {
+                    name: "s1".to_owned(),
+                    kind: "Exclusive".to_owned(),
+                    consumers: 0,
+                    backlog: 5,
+                    rate_out: 0.0,
+                },
+            ]
+        );
+    }
+
+    // A whole topic answers no partition map and a broker that knows no schema answers no schema
+    // type: read as a count of nothing the page claims a topic of one is split, and a topic with no
+    // subscription at all has to leave an empty list rather than a row of zeros.
+    #[test]
+    fn a_whole_topic_without_a_schema_or_a_subscription_counts_nothing() {
+        let stats = topic_stats(
+            "public/default/audit",
+            &serde_json::json!({"msgRateIn": 0.0, "storageSize": 0, "subscriptions": {}}),
+            1_700_000_000_000,
+        );
+        assert_eq!(stats.partitions, 0);
+        assert_eq!(stats.schema, None);
+        assert!(stats.subscriptions.is_empty());
+        assert_eq!(stats.backlog, 0);
     }
 }

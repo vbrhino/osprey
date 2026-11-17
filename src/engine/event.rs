@@ -7,7 +7,7 @@ use crate::db::catalog::{CatalogObject, DbObject, Node, SchemaObject, SearchHit,
 use crate::engine::health::Health;
 use crate::kv::protocol::{KeyCursor, KeyHeader};
 use crate::model::result::{ColumnMeta, ResultSet};
-use crate::pulsar::tree::{TopicAnswer, TopicNode};
+use crate::pulsar::tree::{TopicAnswer, TopicNode, TopicStats};
 use crate::sql::script_as::ScriptSubject;
 
 /// Something that happened on the DB thread.
@@ -296,6 +296,13 @@ pub enum Event {
         node: TopicNode,
         /// Message to show the user.
         message: String,
+    },
+    /// What a broker says of one topic, read for its page.
+    PulsarStats {
+        /// Query this read belongs to.
+        query_id: u64,
+        /// The figures the page shows.
+        stats: TopicStats,
     },
 }
 

@@ -7,6 +7,7 @@ use crate::es::index_query::IndexQuery;
 use crate::kv::protocol::{KeyCursor, KeyHeader};
 use crate::model::plan::Plan;
 use crate::model::result::ResultSet;
+use crate::pulsar::tree::{TopicStats, page_request};
 use crate::sql::table_query::TableQuery;
 use crate::store::profiles::{Environment, Kind};
 use crate::store::tabs::SavedTab;
@@ -16,6 +17,7 @@ use crate::ui::icons;
 use crate::ui::profiles::{NO_FOLDER, environment_color, environment_name};
 use crate::ui::session::Status;
 use crate::ui::theme;
+use crate::ui::topic_view::TopicPage;
 
 /// Start of the name of a tab the user has not renamed.
 const QUERY: &str = "Query";
@@ -71,7 +73,7 @@ pub struct Tab {
     pub statistics: Option<crate::sql::statistics::StatsSummary>,
     /// Shares of result sets the user pinned: title and set, kept across runs.
     pub pinned: Vec<(String, Arc<ResultSet>)>,
-    /// What this tab shows: a table, a key, an index search, or nothing but the typed SQL.
+    /// What this tab shows: a table, a key, an index search, a topic, or nothing but the typed SQL.
     pub source: TabSource,
     /// How this tab shows its rows: the column it sorts on, whether that descends, and the order
     /// the rows of its sets are drawn and copied and exported in.
@@ -108,6 +110,8 @@ pub enum TabSource {
     Key(KeyTab),
     /// A search on an index whose console text has not been typed over.
     Index(IndexQuery),
+    /// One topic of a Pulsar broker and the page it opens as.
+    Topic(TopicTab),
 }
 
 /// One key of a key-value store as its tab shows it: the name, the type the server reported, and
@@ -127,6 +131,28 @@ pub struct KeyTab {
     /// What the server says about the key, from the read that opened it; None until that read
     /// answers, and while a read of the key is on its way.
     pub header: Option<KeyHeader>,
+}
+
+/// One topic of a Pulsar broker as its page shows it: the name the broker answers it by, whether it
+/// is split over partitions, the sub-tab on screen, and the figures of the read that opened it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TopicTab {
+    /// The topic as the admin API names it in a path: `tenant/namespace/name`.
+    pub topic: String,
+    /// Whether the topic is split over partitions, which is what picks the stats read.
+    pub partitioned: bool,
+    /// The sub-tab of the page that is on screen.
+    pub page: TopicPage,
+    /// What the broker says of the topic, from the read that opened it; None until that read
+    /// answers, and while a read of the topic is on its way.
+    pub stats: Option<TopicStats>,
+}
+
+impl TopicTab {
+    /// The console line the page runs: the one stats request its figures come from.
+    pub fn request_line(&self) -> String {
+        format!("GET {}", page_request(&self.topic, self.partitioned).path)
+    }
 }
 
 impl Tab {
@@ -186,6 +212,22 @@ impl Tab {
         }
     }
 
+    /// The topic this tab shows and its page; None for any other kind of tab.
+    pub fn topic_tab(&self) -> Option<&TopicTab> {
+        match &self.source {
+            TabSource::Topic(topic) => Some(topic),
+            _ => None,
+        }
+    }
+
+    /// The topic this tab shows and its page, for change; None for any other kind of tab.
+    pub fn topic_tab_mut(&mut self) -> Option<&mut TopicTab> {
+        match &mut self.source {
+            TabSource::Topic(topic) => Some(topic),
+            _ => None,
+        }
+    }
+
     /// Whether this tab draws its console as one line rather than the editor: a generated tab the
     /// user has not unfolded.
     pub fn folds_console(&self) -> bool {
@@ -217,6 +259,12 @@ impl Tab {
             self.free_console();
         }
         if matches!(self.source, TabSource::Key(_)) {
+            self.free_console();
+        }
+        let topic_edited = self
+            .topic_tab()
+            .is_some_and(|topic| self.editor.text != topic.request_line());
+        if topic_edited {
             self.free_console();
         }
         // A query with a filter that is not finished typing has no SQL to compare against: the tab
@@ -516,6 +564,37 @@ impl Tabs {
         position
     }
 
+    /// Shows the tab of `profile_id` for `topic`, adding one titled with the topic and reading its
+    /// figures when no tab of that connection shows it yet; returns the index of the tab shown. A
+    /// tab already showing the topic keeps its sub-tab and its figures, and the same topic on
+    /// another connection gets a tab of its own.
+    pub fn open_topic(&mut self, profile_id: i64, topic: &str, partitioned: bool) -> usize {
+        if let Some(index) = self.tabs.iter().position(|tab| {
+            tab.profile_id == Some(profile_id)
+                && tab.topic_tab().is_some_and(|held| held.topic == topic)
+        }) {
+            self.select(index);
+            return index;
+        }
+        let index = self.tabs.len();
+        let line = page_request(topic, partitioned).path;
+        let mut tab = self.fresh_tab(
+            topic.rsplit('/').next().unwrap_or(topic).to_owned(),
+            format!("GET {line}"),
+            Some(profile_id),
+        );
+        tab.source = TabSource::Topic(TopicTab {
+            topic: topic.to_owned(),
+            partitioned,
+            page: TopicPage::default(),
+            stats: None,
+        });
+        tab.console_folded = true;
+        self.tabs.push(tab);
+        self.active = index;
+        index
+    }
+
     /// Marks the active tab as running `query_id` for `profile_id`: its sets, plans and local sort
     /// are cleared, its pinned sets and its editor are left alone. A tab bound to another
     /// connection is refused: false, and nothing about these tabs changes.
@@ -540,6 +619,11 @@ impl Tabs {
             key.total = None;
             key.next = None;
             key.header = None;
+        }
+        // A topic page starts its figures over: kept from the read before, the page would show the
+        // backlog of a topic as it was before this run.
+        if let Some(topic) = tab.topic_tab_mut() {
+            topic.stats = None;
         }
         tab.status = Status::Running { rows: 0 };
         self.running.retain(|(owner, _, _)| *owner != profile_id);

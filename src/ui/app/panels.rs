@@ -7,6 +7,7 @@ use crate::db::catalog::CatalogObject;
 use crate::db::protocol::Command;
 use crate::kv::protocol::{KeyCursor, KvCommand};
 use crate::kv::reply::view_command;
+use crate::pulsar::protocol::PulsarCommand;
 use crate::sql::script_as::{ScriptAs, ScriptSubject, script};
 use crate::sql::table_query::TableQuery;
 use crate::store::db::StoreError;
@@ -316,6 +317,42 @@ impl App {
                 key,
                 kind,
                 from,
+            },
+        );
+    }
+    /// A click on a topic, or its `Stats` menu item: its page gets a tab of its own, bound to the
+    /// connection the tree hangs under, reading the figures the broker sums for it.
+    pub(super) fn open_topic_tab(&mut self, profile_id: i64, topic: &str) {
+        let partitioned = self
+            .link_mut(profile_id)
+            .and_then(|link| link.tree.topics_mut())
+            .is_some_and(|tree| tree.partitioned(topic));
+        self.tabs.open_topic(profile_id, topic, partitioned);
+        // written by the app, not typed: the tab keeps its topic
+        self.editor_text.clone_from(&self.tabs.active().editor.text);
+        self.read_topic_stats(profile_id);
+    }
+    /// Reads the figures of the topic page on screen: the one stats request whose answer the broker
+    /// already sums over the topic's partitions, so a topic split over sixty of them costs one call
+    /// and not sixty.
+    pub(super) fn read_topic_stats(&mut self, profile_id: i64) {
+        if self.blocked(profile_id) || self.refused_while_running(profile_id) {
+            return;
+        }
+        let Some(topic) = self.tabs.active().topic_tab() else {
+            return;
+        };
+        let (topic, partitioned) = (topic.topic.clone(), topic.partitioned);
+        let Some(query_id) = self.start_query_in_tab(profile_id, false) else {
+            return;
+        };
+        self.clear_results();
+        self.send_pulsar(
+            profile_id,
+            PulsarCommand::Stats {
+                query_id,
+                topic,
+                partitioned,
             },
         );
     }

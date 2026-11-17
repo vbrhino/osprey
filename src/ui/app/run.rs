@@ -178,6 +178,12 @@ impl App {
         let Some(profile_id) = self.sync_active_tab() else {
             return;
         };
+        // The line of a topic page is the stats read that opened it: running the page again asks for
+        // its figures once more, not for the same line as a query whose table the page would hide.
+        if self.tabs.active().topic_tab().is_some() {
+            self.read_topic_stats(profile_id);
+            return;
+        }
         if self.link(profile_id).is_none() {
             self.open_for_run(profile_id, sql, None);
             return;

@@ -1,6 +1,7 @@
 use super::*;
 use crate::pulsar::protocol::PulsarCommand;
-use crate::pulsar::tree::{TopicAnswer, TopicNode};
+use crate::pulsar::tree::{Subscription, TopicAnswer, TopicNode, TopicStats};
+use crate::ui::topic_tree::TopicTreeAction;
 
 /// The Pulsar profile a test connects: a service account on a plain-HTTP proxy, browsing one tenant.
 fn pulsar_profile(id: i64) -> Profile {
@@ -261,5 +262,345 @@ fn the_topic_tree_asks_its_thread_for_its_scope_and_lists_what_it_answers() {
             .iter()
             .any(|shown| shown.contains("calendar-timespend")),
         "the topic hangs under its profile: {drawn:?}"
+    );
+}
+/// A Pulsar connection the app has opened, with the ends of its fake thread.
+fn open_pulsar(app: &mut App, workers: &PulsarWorkers, id: i64) -> PulsarEnds {
+    seed_password(id, "client-secret");
+    let profile = pulsar_profile(id);
+    save_profile(app, &profile);
+    app.connect(profile);
+    let ends = workers
+        .last()
+        .expect("a Pulsar thread for the Pulsar profile");
+    ends.1
+        .send(Event::Connected {
+            server: "Pulsar 4.0.4".to_owned(),
+        })
+        .expect("the connected answer");
+    ends.1
+        .send(Event::ContextChanged(DbKey {
+            server_name: "http://pulsar-proxy.example.test".to_owned(),
+            database: "acerta/ce-calendar".to_owned(),
+        }))
+        .expect("the scope answer");
+    app.drain_events();
+    ends
+}
+
+/// The topics the tree of the open connection lists, as the broker answered them.
+fn list_topics(
+    app: &mut App,
+    sent: &Receiver<PulsarCommand>,
+    events: &Sender<Event>,
+    topics: &[(&str, &str)],
+) {
+    frame(app, &egui::Context::default(), Vec::new());
+    let Some(PulsarCommand::List { request_id, node }) = sent
+        .try_iter()
+        .find(|command| matches!(command, PulsarCommand::List { .. }))
+    else {
+        panic!("the topic tree asks its broker for its topics");
+    };
+    events
+        .send(Event::PulsarListed {
+            request_id,
+            node,
+            answer: TopicAnswer::Children(
+                topics
+                    .iter()
+                    .map(|(name, detail)| Item {
+                        name: (*name).to_owned(),
+                        detail: (*detail).to_owned(),
+                    })
+                    .collect(),
+            ),
+        })
+        .expect("the listing answer");
+    app.drain_events();
+}
+
+/// Opens the page of `topic` the way the tree does: a click on its row.
+fn open_topic(app: &mut App, profile_id: i64, topic: &str) {
+    app.apply_tree_action(TreeAction::Tree {
+        profile_id,
+        ask: TreeAsk::Topics(TopicTreeAction::Open(topic.to_owned())),
+    });
+}
+
+/// The stats reads that went out to the broker since the last look: what each asked for, and
+/// whether it asked as a topic split over partitions.
+fn stats_reads(sent: &Receiver<PulsarCommand>) -> Vec<(u64, String, bool)> {
+    sent.try_iter()
+        .filter_map(|command| match command {
+            PulsarCommand::Stats {
+                query_id,
+                topic,
+                partitioned,
+            } => Some((query_id, topic, partitioned)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The figures of a topic split over three partitions, one subscription of which reads nothing.
+fn figures(topic: &str) -> TopicStats {
+    TopicStats {
+        topic: topic.to_owned(),
+        partitions: 3,
+        rate_in: 2.5,
+        rate_out: 1.5,
+        storage: 4096,
+        backlog: 5,
+        schema: Some("AVRO".to_owned()),
+        subscriptions: vec![Subscription {
+            name: "s1".to_owned(),
+            kind: "Exclusive".to_owned(),
+            consumers: 0,
+            backlog: 5,
+            rate_out: 0.0,
+        }],
+        read_at: 1_700_000_000_000,
+    }
+}
+
+// A partitioned topic asked for partition by partition holds the broker thread for sums the broker
+// hands out ready, a whole topic asked with `partitioned-stats` is a name the broker refuses, and a
+// query parameter is a broker that acts on the topic it was only asked about.
+#[test]
+fn opening_a_topic_asks_one_stats_read_and_opening_it_again_one_more() {
+    let (mut app, workers) = app_on_pulsar_workers();
+    let (sent, events, _cancel) = open_pulsar(&mut app, &workers, 46);
+    list_topics(
+        &mut app,
+        &sent,
+        &events,
+        &[("calendar-timespend", "partitioned"), ("audit", "")],
+    );
+
+    open_topic(&mut app, 46, "acerta/ce-calendar/calendar-timespend");
+    let reads = stats_reads(&sent);
+    assert_eq!(
+        reads.len(),
+        1,
+        "one stats read for the topic, not one per partition: {reads:?}"
+    );
+    assert_eq!(
+        (reads[0].1.as_str(), reads[0].2),
+        ("acerta/ce-calendar/calendar-timespend", true),
+        "the tree knows the topic is split"
+    );
+    let line = app.tabs.active().editor.text.clone();
+    assert_eq!(
+        line,
+        "GET /admin/v2/persistent/acerta/ce-calendar/calendar-timespend/partitioned-stats"
+    );
+    assert!(
+        !line.contains('?'),
+        "no query the broker could act on: {line}"
+    );
+
+    events
+        .send(Event::QueryDone {
+            query_id: link(&app).session.query_id,
+            elapsed: Duration::from_millis(20),
+            total_rows: 0,
+        })
+        .expect("the end of the read");
+    app.drain_events();
+
+    open_topic(&mut app, 46, "acerta/ce-calendar/calendar-timespend");
+    assert_eq!(
+        stats_reads(&sent).len(),
+        1,
+        "opening the topic again reads it once more"
+    );
+    events
+        .send(Event::QueryDone {
+            query_id: link(&app).session.query_id,
+            elapsed: Duration::from_millis(20),
+            total_rows: 0,
+        })
+        .expect("the end of the read");
+    app.drain_events();
+
+    open_topic(&mut app, 46, "acerta/ce-calendar/audit");
+    let reads = stats_reads(&sent);
+    assert_eq!(
+        reads
+            .last()
+            .map(|(_, topic, partitioned)| (topic.as_str(), *partitioned)),
+        Some(("acerta/ce-calendar/audit", false)),
+        "a whole topic is asked for its own stats: {reads:?}"
+    );
+    assert_eq!(
+        app.tabs.active().editor.text,
+        "GET /admin/v2/persistent/acerta/ce-calendar/audit/stats"
+    );
+}
+
+// The page above its sub-tabs shows the figures of the read that opened the topic and nothing else:
+// figures kept from the read before show a backlog the topic no longer has, and a page still waiting
+// for its figures is not a topic without subscriptions.
+#[test]
+fn the_topic_page_shows_its_figures_and_the_status_says_when_they_were_read() {
+    let (mut app, workers) = app_on_pulsar_workers();
+    let (sent, events, _cancel) = open_pulsar(&mut app, &workers, 47);
+    list_topics(
+        &mut app,
+        &sent,
+        &events,
+        &[("calendar-timespend", "partitioned")],
+    );
+    open_topic(&mut app, 47, "acerta/ce-calendar/calendar-timespend");
+    let query_id = link(&app).session.query_id;
+
+    let waiting = texts(|ui| app.show_results(ui));
+    for wanted in [
+        "acerta/ce-calendar/calendar-timespend",
+        "Overview",
+        "Messages",
+        "Schema",
+    ] {
+        assert!(
+            waiting.iter().any(|shown| shown == wanted),
+            "{wanted} is drawn while the read is on its way: {waiting:?}"
+        );
+    }
+    assert!(
+        !waiting.iter().any(|shown| shown == "no subscriptions"),
+        "waiting is not empty: {waiting:?}"
+    );
+
+    events
+        .send(Event::PulsarStats {
+            query_id,
+            stats: figures("acerta/ce-calendar/calendar-timespend"),
+        })
+        .expect("the topic's figures");
+    events
+        .send(Event::QueryDone {
+            query_id,
+            elapsed: Duration::from_millis(20),
+            total_rows: 0,
+        })
+        .expect("the end of the read");
+    app.drain_events();
+
+    let drawn = texts(|ui| app.show_results(ui));
+    for wanted in ["3 partitions", "2.5 msg/s in", "s1", "Exclusive", "5"] {
+        assert!(
+            drawn.iter().any(|shown| shown == wanted),
+            "{wanted} is not in the page: {drawn:?}"
+        );
+    }
+    let status = texts(|ui| app.show_status(ui));
+    assert!(
+        status.iter().any(|shown| shown.starts_with("stats at ")),
+        "the status line says when the figures were read: {status:?}"
+    );
+
+    open_topic(&mut app, 47, "acerta/ce-calendar/calendar-timespend");
+    assert_eq!(
+        stats_reads(&sent).len(),
+        2,
+        "opening the topic again reads it again"
+    );
+    assert!(
+        app.tabs.active().topic_tab().unwrap().stats.is_none(),
+        "the read that starts over drops the figures of the one before"
+    );
+}
+
+// A figures answer belongs to the read that asked for it: one that arrives for a read the tab has
+// replaced puts the backlog of the topic of that read above the page the user is looking at.
+#[test]
+fn the_figures_of_a_read_the_tab_replaced_do_not_reach_the_page() {
+    let (mut app, workers) = app_on_pulsar_workers();
+    let (sent, events, _cancel) = open_pulsar(&mut app, &workers, 48);
+    list_topics(&mut app, &sent, &events, &[("audit", "")]);
+    open_topic(&mut app, 48, "acerta/ce-calendar/audit");
+    let replaced = link(&app).session.query_id;
+    events
+        .send(Event::QueryDone {
+            query_id: replaced,
+            elapsed: Duration::from_millis(20),
+            total_rows: 0,
+        })
+        .expect("the end of the read");
+    app.drain_events();
+
+    open_topic(&mut app, 48, "acerta/ce-calendar/audit");
+    let current = link(&app).session.query_id;
+    events
+        .send(Event::PulsarStats {
+            query_id: replaced,
+            stats: figures("acerta/ce-calendar/old-orders"),
+        })
+        .expect("the answer of a read the tab replaced");
+    app.drain_events();
+    assert_eq!(
+        app.tabs
+            .active()
+            .topic_tab()
+            .unwrap()
+            .stats
+            .as_ref()
+            .map(|stats| stats.topic.as_str()),
+        None,
+        "the replaced read's figures are not the page's"
+    );
+
+    events
+        .send(Event::PulsarStats {
+            query_id: current,
+            stats: figures("acerta/ce-calendar/audit"),
+        })
+        .expect("the answer of the read still running");
+    app.drain_events();
+    assert_eq!(
+        app.tabs
+            .active()
+            .topic_tab()
+            .unwrap()
+            .stats
+            .as_ref()
+            .map(|stats| stats.topic.as_str()),
+        Some("acerta/ce-calendar/audit")
+    );
+}
+
+// The line in the strip of a topic page names the read that opened it: running it again asks the
+// broker for the page's figures once more, not for the same line as a query whose table the page
+// would hide.
+#[test]
+fn running_a_topic_page_again_reads_its_figures_and_nothing_else() {
+    let (mut app, workers) = app_on_pulsar_workers();
+    let (sent, events, _cancel) = open_pulsar(&mut app, &workers, 49);
+    list_topics(
+        &mut app,
+        &sent,
+        &events,
+        &[("calendar-timespend", "partitioned")],
+    );
+    open_topic(&mut app, 49, "acerta/ce-calendar/calendar-timespend");
+    let line = app.tabs.active().editor.text.clone();
+
+    app.run(line);
+    let commands: Vec<PulsarCommand> = sent.try_iter().collect();
+    let (reads, queries) = (
+        commands
+            .iter()
+            .filter(|command| matches!(command, PulsarCommand::Stats { .. }))
+            .count(),
+        commands
+            .iter()
+            .filter(|command| matches!(command, PulsarCommand::Execute { .. }))
+            .count(),
+    );
+    assert_eq!(
+        (reads, queries),
+        (1, 0),
+        "the page's line re-reads the page, once, and sends no query"
     );
 }
