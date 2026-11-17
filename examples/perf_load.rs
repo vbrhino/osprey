@@ -3,8 +3,9 @@
 //!
 //! `cargo run --release --example perf_load` runs the default scenarios in well under a minute.
 //! `grid_forms_1m` (minutes of scrolling) and `threads_real_links` (the local scratch servers) run
-//! only when `PERF_ONLY=<name>` names them. `PERF_RUNS` sets the frames of the frame scenarios,
-//! `PERF_LINKS` / `PERF_TABS` / `PERF_PROFILES` the load. Each scenario prints one JSON line to
+//! only when `PERF_ONLY=<name>` names them. `PERF_RUNS` sets the frames of the frame scenarios and
+//! `PERF_LINKS` / `PERF_TABS` / `PERF_PROFILES` the load; every one of those a positive number, or
+//! the run says so instead of measuring nothing. Each scenario prints one JSON line to
 //! stdout, in the shape `perf_frames` prints, and a row to stderr; it reports and never gates.
 //! The memory scenario runs first: it measures this process's own RSS, so a scenario before it
 //! would be counted as part of what the load costs.
@@ -86,11 +87,17 @@ const MAX_WIDTH: f32 = 400.0;
 const IDLE_SECONDS: usize = 10;
 const STEP_DT: f32 = 1.0 / 60.0;
 
-/// One scenario: its name, and whether a run without `PERF_ONLY` executes it.
+/// One scenario: its name, the frames a run gives it when `PERF_RUNS` says nothing, whether a run
+/// without `PERF_ONLY` executes it, and its runner.
+#[derive(Clone, Copy)]
 struct Scenario {
     name: &'static str,
+    /// Frames of a frame scenario; a scenario that measures one whole run ignores it.
+    frames: usize,
     /// false for what a quick run must not pay for: minutes of frames, or servers it cannot assume.
     in_default_run: bool,
+    /// The scenario over `frames` frames, as its JSON line.
+    run: fn(usize) -> Result<serde_json::Value, Box<dyn Error>>,
 }
 
 /// Every scenario, in run order. `rss_open_close` comes first: its baseline is this process's own
@@ -98,98 +105,107 @@ struct Scenario {
 const SCENARIOS: [Scenario; 7] = [
     Scenario {
         name: "rss_open_close",
+        frames: 0,
         in_default_run: true,
+        run: |_: usize| rss_open_close(),
     },
     Scenario {
         name: "idle_20_links_50_tabs",
+        frames: FRAMES,
         in_default_run: true,
+        run: idle_with_load,
     },
     Scenario {
         name: "tab_switch_50_tabs",
+        frames: FRAMES,
         in_default_run: true,
+        run: tab_switch,
     },
     Scenario {
         name: "threads_real_links",
+        frames: 0,
         in_default_run: false,
+        run: |_: usize| threads_real_links(),
     },
     Scenario {
         name: "grid_forms_1m",
+        frames: GRID_FRAMES,
         in_default_run: false,
+        run: grid_forms,
     },
     Scenario {
         name: "startup_1k_100k",
+        frames: 0,
         in_default_run: true,
+        run: |_: usize| startup(),
     },
     Scenario {
         name: "idle_repaints",
+        frames: 0,
         in_default_run: true,
+        run: |_: usize| idle_repaints(),
     },
 ];
 
-/// The scenarios a run executes: the default ones in order, or the one `only` names, whatever it
-/// is. Fails when `only` names no scenario.
-fn selected(only: Option<&str>) -> Result<Vec<&'static str>, String> {
+impl Scenario {
+    /// Whether this scenario runs when `PERF_ONLY` names `only`, or names nothing and it is part of
+    /// the default run.
+    fn wanted(&self, only: Option<&str>) -> bool {
+        match only {
+            Some(name) => self.name == name,
+            None => self.in_default_run,
+        }
+    }
+}
+
+/// Fails when `PERF_ONLY` names no scenario.
+fn check_only(only: Option<&str>) -> Result<(), String> {
     match only {
-        Some(name) => SCENARIOS
-            .iter()
-            .find(|scenario| scenario.name == name)
-            .map(|scenario| vec![scenario.name])
-            .ok_or_else(|| format!("PERF_ONLY: unknown scenario `{name}`")),
-        None => Ok(SCENARIOS
-            .iter()
-            .filter(|scenario| scenario.in_default_run)
-            .map(|scenario| scenario.name)
-            .collect::<Vec<&'static str>>()),
+        Some(name) if !SCENARIOS.iter().any(|scenario| scenario.name == name) => {
+            Err(format!("PERF_ONLY: unknown scenario `{name}`"))
+        }
+        _ => Ok(()),
     }
 }
 
 /// Runs the selected scenarios, printing a JSON line per scenario to stdout and a row to stderr.
 fn main() -> Result<(), Box<dyn Error>> {
-    let names = selected(env::var("PERF_ONLY").ok().as_deref())?;
-    let frames = parse_runs(env::var("PERF_RUNS").ok().as_deref())?;
+    let only = env::var("PERF_ONLY").ok();
+    check_only(only.as_deref())?;
+    let frames = positive("PERF_RUNS", env::var("PERF_RUNS").ok().as_deref())?;
     let mut out = match env::var("PERF_OUT") {
         Ok(path) => Some(
-            std::fs::OpenOptions::new()
+            fs::OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(path)?,
         ),
         Err(_) => None,
     };
-    for name in names {
-        let value = run(name, frames)?;
+    for scenario in SCENARIOS {
+        if !scenario.wanted(only.as_deref()) {
+            continue;
+        }
+        let value = (scenario.run)(frames.unwrap_or(scenario.frames))?;
         let line = value.to_string();
         println!("{line}");
         if let Some(file) = out.as_mut() {
             writeln!(file, "{line}")?;
         }
-        eprintln!("{name}: {}", summary(&value));
+        eprintln!("{}: {}", scenario.name, summary(&value));
     }
     Ok(())
 }
 
-/// The frames per scenario `PERF_RUNS` asks for; fails when it is not a positive number.
-fn parse_runs(value: Option<&str>) -> Result<Option<usize>, String> {
+/// The positive number `name` asks for in `value`, or `None` when it is not set. Fails on garbage
+/// or zero: those would run a scenario that measures nothing, or divide by zero on the load.
+fn positive(name: &str, value: Option<&str>) -> Result<Option<usize>, String> {
     match value {
         None => Ok(None),
-        Some(runs) => match runs.parse::<usize>() {
-            Ok(frames) if frames > 0 => Ok(Some(frames)),
-            _ => Err(format!("PERF_RUNS: `{runs}` is not a positive number")),
+        Some(value) => match value.parse::<usize>() {
+            Ok(number) if number > 0 => Ok(Some(number)),
+            _ => Err(format!("{name}: `{value}` is not a positive number")),
         },
-    }
-}
-
-/// The scenario `name` over `frames` frames, as its JSON line.
-fn run(name: &str, frames: Option<usize>) -> Result<serde_json::Value, Box<dyn Error>> {
-    match name {
-        "idle_20_links_50_tabs" => idle_with_load(frames.unwrap_or(FRAMES)),
-        "tab_switch_50_tabs" => tab_switch(frames.unwrap_or(FRAMES)),
-        "rss_open_close" => rss_open_close(),
-        "threads_real_links" => threads_real_links(),
-        "grid_forms_1m" => grid_forms(frames.unwrap_or(GRID_FRAMES)),
-        "startup_1k_100k" => startup(),
-        "idle_repaints" => idle_repaints(),
-        other => Err(format!("no runner for scenario `{other}`").into()),
     }
 }
 
@@ -264,10 +280,8 @@ fn rss_kib() -> Result<u64, Box<dyn Error>> {
     if !out.status.success() {
         return Err("`ps -o rss= -p <pid>` failed".into());
     }
-    String::from_utf8_lossy(&out.stdout)
-        .trim()
-        .parse::<u64>()
-        .map_err(|error| error.into())
+    let rss = String::from_utf8_lossy(&out.stdout);
+    Ok(rss.trim().parse::<u64>()?)
 }
 
 /// Kernel threads of this process, as `ps -M` lists them (its header line does not count).
@@ -554,21 +568,17 @@ fn last_row_drawn<S>(harness: &Harness<'_, S>) -> usize {
 }
 
 /// The load the frame scenarios run: [`LINKS`] links and [`TABS`] tabs, or what `PERF_LINKS`
-/// and `PERF_TABS` ask for.
-fn knobs() -> (usize, usize) {
-    let number = |name: &str, default: usize| {
-        env::var(name)
-            .ok()
-            .and_then(|value| value.parse::<usize>().ok())
-            .unwrap_or(default)
-    };
-    (number("PERF_LINKS", LINKS), number("PERF_TABS", TABS))
+/// and `PERF_TABS` ask for. Fails when either is not a positive number.
+fn knobs() -> Result<(usize, usize), Box<dyn Error>> {
+    let links = positive("PERF_LINKS", env::var("PERF_LINKS").ok().as_deref())?.unwrap_or(LINKS);
+    let tabs = positive("PERF_TABS", env::var("PERF_TABS").ok().as_deref())?.unwrap_or(TABS);
+    Ok((links, tabs))
 }
 
 /// Frame time of an idle app holding its links and tabs.
 /// Fails when the window does not show the query of the tab the store opened.
 fn idle_with_load(frames: usize) -> Result<serde_json::Value, Box<dyn Error>> {
-    let (links, tabs) = knobs();
+    let (links, tabs) = knobs()?;
     let (mut harness, fakes) = fake_app(load_store(links, tabs)?)?;
     connect_all(&mut harness, &fakes, 4)?;
     let timings = time_frames(&mut harness, frames);
@@ -581,15 +591,15 @@ fn idle_with_load(frames: usize) -> Result<serde_json::Value, Box<dyn Error>> {
     Ok(frame_line("idle_20_links_50_tabs", links, tabs, timings))
 }
 
-/// Frame time of switching to another tab every frame, [`TABS`] tabs open.
+/// Frame time of switching to another tab every frame, `tabs` tabs open.
 /// Fails when the tab a switch chose is not the one on screen afterwards.
 fn tab_switch(frames: usize) -> Result<serde_json::Value, Box<dyn Error>> {
-    let (links, tabs) = knobs();
+    let (links, tabs) = knobs()?;
     let (mut harness, fakes) = fake_app(load_store(links, tabs)?)?;
     connect_all(&mut harness, &fakes, 4)?;
     let mut timings = Vec::with_capacity(frames);
     for frame in 0..frames {
-        let chosen = (frame + 1) % TABS;
+        let chosen = (frame + 1) % tabs;
         harness
             .query_by_label(&format!("{TAB_TITLE} {chosen}"))
             .ok_or_else(|| format!("`{TAB_TITLE} {chosen}` is not on screen"))?
@@ -625,7 +635,7 @@ fn close_all_tabs(harness: &mut Harness<'_, App>, tabs: usize) -> Result<(), Box
 /// RSS and threads at start, with [`LINKS`] links and [`TABS`] tabs open, after closing the tabs,
 /// and after the app is dropped with its links.
 fn rss_open_close() -> Result<serde_json::Value, Box<dyn Error>> {
-    let (links, tabs) = knobs();
+    let (links, tabs) = knobs()?;
     let start_rss = rss_kib()?;
     let start_threads = thread_count()?;
     let (mut harness, fakes) = fake_app(load_store(links, tabs)?)?;
@@ -659,10 +669,7 @@ fn rss_open_close() -> Result<serde_json::Value, Box<dyn Error>> {
 /// Threads and RSS of this process as real links to the local servers open, five at a time.
 /// Fails when the threads do not grow with the links: a link without a thread is not this scenario.
 fn threads_real_links() -> Result<serde_json::Value, Box<dyn Error>> {
-    let links = env::var("PERF_LINKS")
-        .ok()
-        .and_then(|links| links.parse::<usize>().ok())
-        .unwrap_or(LINKS);
+    let links = positive("PERF_LINKS", env::var("PERF_LINKS").ok().as_deref())?.unwrap_or(LINKS);
     let start_rss = rss_kib()?;
     let start_threads = thread_count()?;
     let mut harness = real_app(load_store(links, TABS)?);
@@ -849,9 +856,7 @@ fn seed_history(path: &std::path::Path, rows: usize) -> Result<(), Box<dyn Error
 /// Startup on a file store of [`STORE_PROFILES`] profiles and [`STORE_HISTORY`] history rows:
 /// store open, app build, first frame, then the idle frame with that many profiles in the tree.
 fn startup() -> Result<serde_json::Value, Box<dyn Error>> {
-    let profiles = env::var("PERF_PROFILES")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
+    let profiles = positive("PERF_PROFILES", env::var("PERF_PROFILES").ok().as_deref())?
         .unwrap_or(STORE_PROFILES);
     let dir: PathBuf = env::temp_dir().join(format!("osprey-perf-{}", std::process::id()));
     fs::create_dir_all(&dir)?;
@@ -908,7 +913,7 @@ fn repaint_now(harness: &Harness<'_, App>) -> bool {
 /// The app with [`LINKS`] links and [`TABS`] tabs, then nothing: how many frames it draws itself,
 /// how many of a 10 s idle window it asks for, and which call sites ask.
 fn idle_repaints() -> Result<serde_json::Value, Box<dyn Error>> {
-    let (links, tabs) = knobs();
+    let (links, tabs) = knobs()?;
     let (mut harness, fakes) = fake_app(load_store(links, tabs)?)?;
     connect_all(&mut harness, &fakes, 4)?;
     harness.run_steps(4);
@@ -940,8 +945,8 @@ fn idle_repaints() -> Result<serde_json::Value, Box<dyn Error>> {
         .count();
     Ok(serde_json::json!({
         "scenario": "idle_repaints",
-        "links": LINKS,
-        "tabs": TABS,
+        "links": links,
+        "tabs": tabs,
         "frames_to_idle": frames_to_idle,
         "window_frames": window,
         "window_immediate_repaints": asked,
@@ -964,8 +969,13 @@ mod tests {
     // being the quick check the card asks for.
     #[test]
     fn the_default_run_skips_the_long_scenario_and_the_server_scenario() {
+        let default: Vec<&str> = SCENARIOS
+            .iter()
+            .filter(|scenario| scenario.wanted(None))
+            .map(|scenario| scenario.name)
+            .collect();
         assert_eq!(
-            selected(None).unwrap(),
+            default,
             [
                 "rss_open_close",
                 "idle_20_links_50_tabs",
@@ -976,24 +986,32 @@ mod tests {
         );
     }
 
-    // a `PERF_ONLY` name that matches nothing would run the default set instead of what was asked.
+    // a `PERF_ONLY` name that matches nothing would run the default set instead of what was asked,
+    // and the scenario named would still be skipped as not a default one.
     #[test]
-    fn perf_only_selects_one_scenario_by_name() {
-        assert_eq!(selected(Some("grid_forms_1m")).unwrap(), ["grid_forms_1m"]);
-        assert_eq!(
-            selected(Some("threads_real_links")).unwrap(),
-            ["threads_real_links"]
-        );
-        assert!(selected(Some("nope")).is_err());
+    fn perf_only_runs_the_named_scenario_even_when_it_is_not_a_default_one() {
+        assert!(check_only(Some("grid_forms_1m")).is_ok());
+        assert!(check_only(Some("threads_real_links")).is_ok());
+        assert!(check_only(Some("nope")).is_err());
+        let grid = SCENARIOS
+            .iter()
+            .find(|scenario| scenario.name == "grid_forms_1m")
+            .unwrap();
+        assert!(grid.wanted(Some("grid_forms_1m")));
+        assert!(!grid.wanted(None));
+        assert!(!grid.wanted(Some("idle_repaints")));
     }
 
-    // PERF_RUNS=0 times no frames at all, and the median of an empty sample underflows.
+    // a knob of garbage or zero silently runs a scenario that measures nothing, and PERF_LINKS=0
+    // divides by zero while the store is filled.
     #[test]
-    fn perf_runs_is_a_positive_number_or_absent() {
-        assert_eq!(parse_runs(None), Ok(None));
-        assert_eq!(parse_runs(Some("7")), Ok(Some(7)));
-        assert!(parse_runs(Some("0")).is_err());
-        assert!(parse_runs(Some("x")).is_err());
+    fn an_env_number_is_a_positive_number_or_absent() {
+        assert_eq!(positive("PERF_RUNS", None), Ok(None));
+        assert_eq!(positive("PERF_RUNS", Some("7")), Ok(Some(7)));
+        assert!(positive("PERF_RUNS", Some("0")).is_err());
+        assert!(positive("PERF_LINKS", Some("x")).is_err());
+        assert!(positive("PERF_TABS", Some("-3")).is_err());
+        assert!(positive("PERF_PROFILES", Some("")).is_err());
     }
 
     // the report reads these keys off every frame line; a rename in one scenario breaks the table.
@@ -1026,7 +1044,59 @@ mod tests {
                 "tabs",
             ]
         );
-        assert_eq!(line["n"], 20);
-        assert!(!line["over"].as_bool().unwrap());
+    }
+
+    // the baselines the next round compares are these ranks: an off-by-one p95, or an even-n median
+    // that takes one value instead of the middle two, corrupts every frame scenario silently.
+    #[test]
+    fn a_frame_line_reports_the_median_p95_and_max_of_its_sample() {
+        let twenty = frame_line(
+            "idle_20_links_50_tabs",
+            20,
+            50,
+            (1..=20).map(Duration::from_millis).collect(),
+        );
+        assert_eq!(twenty["n"], 20);
+        assert_eq!(twenty["median_ms"], 10.5);
+        assert_eq!(twenty["p95_ms"], 19.0);
+        assert_eq!(twenty["max_ms"], 20.0);
+        let one = frame_line(
+            "idle_20_links_50_tabs",
+            20,
+            50,
+            vec![Duration::from_millis(3)],
+        );
+        assert_eq!(one["median_ms"], 3.0);
+        assert_eq!(one["p95_ms"], 3.0);
+        assert_eq!(one["max_ms"], 3.0);
+    }
+
+    // `over` is the p95 against the budget: one that reads the max, or a flipped comparison, marks a
+    // run of late frames fine or a good run over.
+    #[test]
+    fn over_is_the_p95_against_the_budget() {
+        let every_frame_late = frame_line(
+            "tab_switch_50_tabs",
+            20,
+            50,
+            (1..=20).map(Duration::from_millis).collect(),
+        );
+        assert!(every_frame_late["over"].as_bool().unwrap());
+        let one_late_frame = frame_line(
+            "tab_switch_50_tabs",
+            20,
+            50,
+            (0..20)
+                .map(|frame| {
+                    if frame == 0 {
+                        Duration::from_millis(100)
+                    } else {
+                        Duration::from_millis(1)
+                    }
+                })
+                .collect(),
+        );
+        assert_eq!(one_late_frame["max_ms"], 100.0);
+        assert!(!one_late_frame["over"].as_bool().unwrap());
     }
 }
