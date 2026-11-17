@@ -2242,6 +2242,82 @@ mod tests {
         assert_eq!(asked, Some(GridAction::FilterColumn(1)));
     }
 
+    // the list a view names is what the grid draws: drawing the set's own columns shows the field
+    // the user hid and puts the one they moved back where the index happened to have it.
+    #[test]
+    fn a_view_of_the_columns_draws_them_hidden_and_in_its_order() {
+        let ctx = egui::Context::default();
+        let rs = table(&["a", "b", "c"], &[Some("1"), Some("2"), Some("3")]);
+        let mut widths = vec![40.0, 40.0, 40.0];
+        let columns = [2usize, 0];
+        let view = GridView {
+            columns: Some(&columns),
+            ..GridView::default()
+        };
+
+        let drawn = frame_of(&ctx, &rs, &mut widths, None, &view, &[]);
+        assert_eq!(drawn.texts(), ["#", "c", "a", "1", "3", "1"]);
+
+        // the header of a moved column still asks for its own column, not for the place it is in
+        let asked = frame_of(
+            &ctx,
+            &rs,
+            &mut widths,
+            None,
+            &view,
+            &click_in(drawn.center("c")),
+        )
+        .asked;
+        assert_eq!(asked, Some(GridAction::Sort(2)));
+    }
+
+    // `Hide column` belongs to the header the user clicked, and only to a tab whose columns the
+    // view can leave out: offered for a table tab, it hides a column nothing can bring back.
+    #[test]
+    fn a_header_menu_offers_to_hide_that_column() {
+        let ctx = egui::Context::default();
+        let rs = table(&["left", "right"], &[Some("1"), Some("2")]);
+        let mut widths = vec![80.0, 80.0];
+        let view = GridView {
+            filterable: true,
+            hidable: true,
+            ..GridView::default()
+        };
+        let header = frame_of(&ctx, &rs, &mut widths, None, &view, &[]).center("right");
+
+        frame_of(&ctx, &rs, &mut widths, None, &view, &right_click_in(header));
+        let menu = frame_of(&ctx, &rs, &mut widths, None, &view, &[]);
+        assert!(menu.texts().contains(&HIDE_COLUMN));
+
+        let asked = frame_of(
+            &ctx,
+            &rs,
+            &mut widths,
+            None,
+            &view,
+            &click_in(menu.center(HIDE_COLUMN)),
+        )
+        .asked;
+        assert_eq!(asked, Some(GridAction::HideColumn(1)));
+
+        let plain = GridView {
+            filterable: true,
+            ..GridView::default()
+        };
+        let header = frame_of(&ctx, &rs, &mut widths, None, &plain, &[]).center("right");
+        frame_of(
+            &ctx,
+            &rs,
+            &mut widths,
+            None,
+            &plain,
+            &right_click_in(header),
+        );
+        let menu = frame_of(&ctx, &rs, &mut widths, None, &plain, &[]);
+        assert!(menu.texts().contains(&FILTER_ON_COLUMN));
+        assert!(!menu.texts().contains(&HIDE_COLUMN));
+    }
+
     // a column that leads to another tab: the click that selects its cell asks for the row behind it
     // too, and a click in another column asks for nothing the selection did not already say.
     #[test]

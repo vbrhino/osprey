@@ -1012,6 +1012,7 @@ mod follow;
 mod gate;
 mod health;
 mod index_tabs;
+mod index_views;
 mod key_bodies;
 mod kill;
 mod layout;
