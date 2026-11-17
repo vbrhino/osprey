@@ -12,8 +12,9 @@ use serde_json::{Map, Value};
 
 use crate::es::reply::ID_COLUMN;
 use crate::model::result::ResultSet;
+use crate::model::sort::{ValueKind, value_kind};
 use crate::ui::theme::{self, Tone};
-use crate::ui::value_view;
+use crate::ui::value_view::{self, MAX_ARRAY_ITEMS};
 
 /// The columns a hits set carries around the document rather than in it.
 const META_COLUMNS: [&str; 3] = ["match", "_index", "_score"];
@@ -133,21 +134,20 @@ impl Field {
 }
 
 /// The text of a cell as the JSON value it holds: an array or an object is what the set kept as
-/// JSON text; anything else follows the type the column was given, so a keyword that reads as a
-/// number stays the text it was.
+/// JSON text; anything else follows the kind the column's server type says it is, so a keyword that
+/// reads as a number stays the text it was.
 fn cell(text: &str, type_name: &str) -> Value {
     if let Ok(value @ (Value::Array(_) | Value::Object(_))) = serde_json::from_str(text) {
         return value;
     }
-    match type_name {
-        "long" | "integer" | "short" | "byte" | "unsigned_long" | "double" | "float"
-        | "half_float" | "scaled_float" => {
+    match value_kind(type_name) {
+        ValueKind::Number => {
             serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_owned()))
         }
-        "boolean" => match text {
+        ValueKind::Bit => match text {
             "true" => Value::Bool(true),
             "false" => Value::Bool(false),
-            _ => Value::String(text.to_owned()),
+            other => Value::String(other.to_owned()),
         },
         _ => Value::String(text.to_owned()),
     }
@@ -318,7 +318,7 @@ fn show_fields(ui: &mut egui::Ui, fields: &[Entry], path: &str) {
                 egui::CollapsingHeader::new(format!("{} [{} items]", entry.name, items.len()))
                     .id_salt(&at)
                     .show(ui, |ui| {
-                        for (index, item) in items.iter().enumerate() {
+                        for (index, item) in items.iter().enumerate().take(MAX_ARRAY_ITEMS) {
                             ui.horizontal(|ui| {
                                 ui.colored_label(
                                     theme::tone_color(Tone::Comment),
@@ -326,6 +326,9 @@ fn show_fields(ui: &mut egui::Ui, fields: &[Entry], path: &str) {
                                 );
                                 show_inline(ui, item);
                             });
+                        }
+                        if items.len() > MAX_ARRAY_ITEMS {
+                            ui.weak(format!("… {} more items", items.len() - MAX_ARRAY_ITEMS));
                         }
                     });
             }
@@ -339,11 +342,8 @@ fn show_table(ui: &mut egui::Ui, name: &str, at: &str, table: &Table) {
     ui.label(RichText::new(format!("{name} [{} items]", table.rows.len())).strong());
     let row_height = ui.text_style_height(&egui::TextStyle::Body);
     let header_height = row_height + 2.0 * ui.spacing().button_padding.y;
-    let mut builder = egui_extras::TableBuilder::new(ui)
-        .id_salt(at)
-        .striped(true)
-        .column(egui_extras::Column::auto());
-    for _ in 1..table.columns.len() {
+    let mut builder = egui_extras::TableBuilder::new(ui).id_salt(at).striped(true);
+    for _ in &table.columns {
         builder = builder.column(egui_extras::Column::auto());
     }
     builder
@@ -380,6 +380,7 @@ fn show_inline(ui: &mut egui::Ui, field: &Field) {
 
 #[cfg(test)]
 mod tests {
+    use egui_kittest::kittest::Queryable;
     use serde_json::json;
 
     use super::*;
@@ -552,6 +553,51 @@ mod tests {
         assert!(
             !drawn.iter().any(|text| text == "city:"),
             "a NULL field has no line: {drawn:?}"
+        );
+    }
+
+    // an array of scalars has no keys to make columns of, so it is a list of its items; and a long
+    // one is not a wall of rows laid out for a frame that shows a few: the pane draws the cap and
+    // names the rest.
+    #[test]
+    fn an_array_of_scalars_is_a_list_and_a_long_one_stops_at_the_cap() {
+        let items: Vec<String> = (0..1_200).map(|index| format!("\"t{index}\"")).collect();
+        let set = hit(
+            &[("skus", "keyword"), ("tags", "keyword"), ("_id", "keyword")],
+            &[
+                r#"["BK-001","LK-020"]"#,
+                &format!("[{}]", items.join(",")),
+                "3",
+            ],
+        );
+        let document = Document::of(&set, 0).expect("the first hit");
+        // a window tall enough for every row the pane lays out: egui leaves what does not fit out,
+        // so a row past the cap is only provable absent where the whole list fits
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(400.0, 40_000.0))
+            .with_accessibility_check(false)
+            .build_ui_state(|ui, document| show(ui, document), document);
+        harness.run_steps(2);
+        harness.get_by_label("skus [2 items]").click();
+        harness.run_steps(2);
+        harness.get_by_label("tags [1200 items]").click();
+        harness.run_steps(3);
+
+        assert!(
+            harness.query_by_label("\"BK-001\"").is_some(),
+            "the list draws its items"
+        );
+        assert!(
+            harness.query_by_label("\"t999\"").is_some(),
+            "the last item within the cap is drawn"
+        );
+        assert!(
+            harness.query_by_label("\"t1000\"").is_none(),
+            "and nothing past the cap"
+        );
+        assert!(
+            harness.query_by_label("… 200 more items").is_some(),
+            "the rest is named"
         );
     }
 }
