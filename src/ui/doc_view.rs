@@ -5,7 +5,7 @@
 //! The hits set carries the document flat: one column per dotted path of `_source`, an array left
 //! as the JSON text of the cell. Reading it back is what puts `lines` under `lines` again.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use egui::RichText;
 use serde_json::{Map, Value};
@@ -256,11 +256,14 @@ pub fn cached(ui: &egui::Ui, set: &Arc<ResultSet>, row: usize) -> Option<Arc<Doc
     })
 }
 
-/// What a pane holds: the set and row its document was read from, and that document.
+/// What a pane holds: the document of one row, and a handle on the set it was read from that is
+/// enough to tell that set from the next one and never enough to keep its rows alive. The pane
+/// lives in egui's data, which gives nothing back, so a closed tab would otherwise leave its whole
+/// result set held here.
 #[derive(Clone, Default)]
 struct Held {
-    /// The set the document was read from; None while the pane holds nothing.
-    set: Option<Arc<ResultSet>>,
+    /// The set the document was read from; it answers only while a tab still holds that set.
+    set: Option<Weak<ResultSet>>,
     /// The row of that set it was read from.
     row: usize,
     /// The document a frame draws.
@@ -271,16 +274,22 @@ impl Held {
     /// The entry for `row` of `set`.
     fn of(set: &Arc<ResultSet>, row: usize) -> Self {
         Self {
-            set: Some(Arc::clone(set)),
+            set: Some(Arc::downgrade(set)),
             row,
             document: Document::of(set, row).map(Arc::new),
         }
     }
 
     /// Whether this is the document of exactly this row of exactly this set: a search run again
-    /// answers with another set, and the document of the old one says nothing about the new.
+    /// answers with another set, and the document of the old one says nothing about the new. The
+    /// handle is raised to a set before its address is compared, so a set that is gone cannot be
+    /// mistaken for a later one that took its memory.
     fn holds(&self, set: &Arc<ResultSet>, row: usize) -> bool {
-        self.set.as_ref().is_some_and(|held| Arc::ptr_eq(held, set)) && self.row == row
+        self.row == row
+            && self
+                .set
+                .as_ref()
+                .is_some_and(|held| held.upgrade().is_some_and(|held| Arc::ptr_eq(&held, set)))
     }
 }
 
@@ -410,6 +419,57 @@ mod tests {
             .expect("a cell inside the arena");
         }
         set
+    }
+
+    /// A hits set of `rows` rows: a city, a status and an id per row, the way an index search
+    /// answers.
+    fn hits(rows: usize) -> ResultSet {
+        let mut set = hit(
+            &[
+                ("city", "keyword"),
+                ("status", "keyword"),
+                ("_id", "keyword"),
+            ],
+            &[],
+        );
+        for row in 0..rows {
+            for cell in [
+                format!("city {row}"),
+                format!("status {row}"),
+                format!("hit-{row}"),
+            ] {
+                set.push_cell(|text| {
+                    text.push_str(&cell);
+                    true
+                })
+                .expect("a cell inside the arena");
+            }
+        }
+        set
+    }
+
+    /// Runs one frame of the pane over the document `cached` hands back for `row` of `set`, and
+    /// returns what that frame drew.
+    fn frame_of(ctx: &egui::Context, set: &Arc<ResultSet>, row: usize) -> Option<Arc<Document>> {
+        let mut taken = None;
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_max(
+                    egui::Pos2::ZERO,
+                    egui::pos2(400.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                let document = cached(ui, set, row);
+                if let Some(document) = &document {
+                    show(ui, document);
+                }
+                taken = document;
+            },
+        );
+        output.drop_without_applying_deltas();
+        taken
     }
 
     /// The text `document` draws in a pane of its own, `high` points tall.
@@ -603,6 +663,47 @@ mod tests {
             harness.query_by_label("… 200 more items").is_some(),
             "the rest is named"
         );
+    }
+
+    // the pane's cache lives in egui's data, which never gives an entry back: a pane that kept the
+    // set it read from keeps a hundred thousand rows after the tab that showed them is closed.
+    #[test]
+    fn a_closed_tab_frees_its_rows() {
+        let ctx = egui::Context::default();
+        let set = Arc::new(hits(100_000));
+        let kept = Arc::downgrade(&set);
+        assert!(frame_of(&ctx, &set, 7).is_some(), "the pane shows the hit");
+        drop(set);
+        assert!(kept.upgrade().is_none(), "the pane still holds the set");
+    }
+
+    // the pane repaints on every frame of its own; the document under it is read once, on the frame
+    // that picks the row: a frame that read it again would build another document, so the same one
+    // over ten frames is the count the card asks for.
+    #[test]
+    fn a_hit_shown_over_ten_frames_is_read_once() {
+        let ctx = egui::Context::default();
+        let set = Arc::new(hits(100_000));
+        let first = frame_of(&ctx, &set, 42).expect("the hit");
+        for _ in 1..10 {
+            let again = frame_of(&ctx, &set, 42).expect("the hit");
+            assert!(Arc::ptr_eq(&first, &again), "a frame read the hit again");
+        }
+    }
+
+    // a search run again answers with another set, and its rows carry the same numbers: a pane that
+    // told one set from another by address alone sees the freed set come back as the new one.
+    #[test]
+    fn another_set_answers_with_another_document() {
+        let ctx = egui::Context::default();
+        let columns = [("status", "keyword"), ("_id", "keyword")];
+        let before = Arc::new(hit(&columns, &["paid", "7"]));
+        assert_eq!(frame_of(&ctx, &before, 0).expect("the hit").id(), "7");
+        // the freed set's memory is there for the taking by the set of the next search
+        drop(before);
+        let after = Arc::new(hit(&columns, &["open", "8"]));
+        let second = frame_of(&ctx, &after, 0).expect("the hit");
+        assert_eq!(second.id(), "8", "the pane reads the set on screen");
     }
 
     // a set that names no document — an aggregation, a `_cat` answer — is no hit: a pane that drew
