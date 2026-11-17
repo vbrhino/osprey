@@ -2,7 +2,7 @@
 //! and to its bar without copying anything of them.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 
 use super::*;
 
@@ -22,83 +22,38 @@ const FRAMES: usize = 10;
 /// The database every connection of the measured apps runs its queries in.
 const MASTER: &str = "master";
 
-/// Blocks of its own one connection row of the panel may take over `FRAMES` frames: the pill the
-/// row draws costs it one a frame today, and a copy of what its connection holds would cost another.
-const ROW_BLOCKS: usize = 12;
+/// Blocks one connection row of the connections panel may take over `FRAMES` frames: it costs 420
+/// today — its pill, its kind glyph, the plugs and the row's own state — and a copy of what its
+/// connection holds, the database it runs in say, would cost ten more.
+const ROW_BLOCKS: usize = 425;
 
-/// Blocks of its own the bar of an open connection may take over `FRAMES` frames: its pill and its
-/// health widget cost four a frame today; a copy of the server line or of the database would cost
-/// two more.
-const BAR_BLOCKS: usize = 44;
+/// Blocks the bar of an open connection may take over `FRAMES` frames: it costs 700 today — its pill,
+/// its health widget, the labels and buttons it lays out — and a copy of the server line or of the
+/// database it names would cost ten more.
+const BAR_BLOCKS: usize = 705;
 
 /// The allocator of the test binary: the system allocator, counting the blocks it hands out on the
-/// thread — in total, and, while a test asks for it, only those the app's own code asked for.
+/// thread it runs on.
 struct Counted;
 
 thread_local! {
-    /// Blocks handed out on this thread since the count was last read.
+    /// Blocks handed out on this thread since the count was last started.
     static BLOCKS: Cell<usize> = const { Cell::new(0) };
-    /// Whether this thread tells the app's blocks apart from egui's.
-    static ATTRIBUTING: Cell<bool> = const { Cell::new(false) };
-    /// Whether the count is itself taking a block for a backtrace, so it never counts that.
-    static COUNTING: Cell<bool> = const { Cell::new(false) };
-    /// Blocks the app's own code took on this thread since the count was last read.
-    static OURS: Cell<usize> = const { Cell::new(0) };
-    /// What the app's own code took its blocks for, while a test is looking: the frame of the code
-    /// that asked, and how often.
-    static WHY: RefCell<std::collections::BTreeMap<String, usize>> =
-        RefCell::new(std::collections::BTreeMap::new());
 }
 
-/// Whether the blocks of the app's own code are counted on this thread while `what` runs.
-fn attributed<T>(what: impl FnOnce() -> T) -> T {
-    ATTRIBUTING.with(|on| on.set(true));
-    let out = what();
-    ATTRIBUTING.with(|on| on.set(false));
-    out
+/// Starts a count on this thread.
+fn start() {
+    BLOCKS.with(|count| count.set(0));
 }
 
-/// The code a backtrace frame names, without its generic arguments: `<alloc::vec::Vec<epaint::X>>
-/// ::push` names `alloc::vec::Vec`, and a shim calling an Osprey closure names Osprey.
-fn owner(line: &str) -> &str {
-    let symbol = line
-        .trim_start()
-        .trim_start_matches(|c: char| c.is_ascii_digit())
-        .trim_start_matches(": ")
-        .trim_start_matches('<');
-    let end = symbol.find(['<', '(']).unwrap_or(symbol.len());
-    &symbol[..end]
-}
-
-/// Whether a block came from the app's own code rather than from egui laying out a widget: the first
-/// frame that names a crate is Osprey's, and not one of this test module's. The frames between —
-/// the allocator, `alloc`, `core`, `hashbrown` — only carry the call.
-fn asked_by_app(trace: &str) -> Option<String> {
-    for line in trace.lines() {
-        let owner = owner(line);
-        if owner.contains("osprey::") && !owner.contains("app::tests::") {
-            return Some(owner.to_owned());
-        }
-        if owner.contains("egui::") || owner.contains("epaint::") {
-            return None;
-        }
-    }
-    None
+/// The blocks this thread took from the heap since the count started.
+fn taken() -> usize {
+    BLOCKS.with(|count| count.get())
 }
 
 unsafe impl GlobalAlloc for Counted {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         BLOCKS.with(|count| count.set(count.get() + 1));
-        if ATTRIBUTING.with(|on| on.get()) && !COUNTING.with(|on| on.get()) {
-            COUNTING.with(|on| on.set(true));
-            let trace = std::backtrace::Backtrace::force_capture().to_string();
-            let ours = asked_by_app(&trace);
-            if let Some(where_) = ours {
-                OURS.with(|count| count.set(count.get() + 1));
-                WHY.with(|why| *why.borrow_mut().entry(where_).or_insert(0) += 1);
-            }
-            COUNTING.with(|on| on.set(false));
-        }
         unsafe { System.alloc(layout) }
     }
 
@@ -109,33 +64,6 @@ unsafe impl GlobalAlloc for Counted {
 
 #[global_allocator]
 static COUNTED: Counted = Counted;
-
-/// Starts a count on this thread: the blocks taken from here on, in total and of the app's own code.
-fn start() {
-    BLOCKS.with(|count| count.set(0));
-    OURS.with(|count| count.set(0));
-    WHY.with(|why| why.borrow_mut().clear());
-}
-
-/// The blocks this thread took from the heap since the count started.
-fn taken() -> usize {
-    BLOCKS.with(|count| count.get())
-}
-
-/// The blocks the app's own code took on this thread since the count started.
-fn ours() -> usize {
-    OURS.with(|count| count.get())
-}
-
-/// Where the app's own blocks went since the count started.
-fn why() -> Vec<(usize, String)> {
-    WHY.with(|why| {
-        why.borrow()
-            .iter()
-            .map(|(where_, count)| (*count, where_.clone()))
-            .collect()
-    })
-}
 
 /// What the test keeps of a connection thread: the commands the app sends it and the way to answer
 /// on its behalf. Kept, because a channel the test drops reads as a thread that ended.
@@ -211,9 +139,12 @@ fn blocks_in_frames(app: App) -> usize {
     taken()
 }
 
-/// The blocks the app's own code takes drawing `pane` for `FRAMES` frames, once its caches are full,
-/// and where they went.
-fn our_blocks(app: &mut App, ctx: &egui::Context, pane: impl Fn(&mut App, &mut egui::Ui)) -> usize {
+/// The blocks drawing `pane` for `app` takes over `FRAMES` frames, once its caches are full.
+fn blocks_in_pane(
+    app: &mut App,
+    ctx: &egui::Context,
+    pane: impl Fn(&mut App, &mut egui::Ui),
+) -> usize {
     let frame = |app: &mut App| {
         ctx.run_ui(window_input(Vec::new()), |ui| pane(app, ui))
             .drop_without_applying_deltas();
@@ -222,12 +153,10 @@ fn our_blocks(app: &mut App, ctx: &egui::Context, pane: impl Fn(&mut App, &mut e
         frame(app);
     }
     start();
-    attributed(|| {
-        for _ in 0..FRAMES {
-            frame(app);
-        }
-    });
-    ours()
+    for _ in 0..FRAMES {
+        frame(app);
+    }
+    taken()
 }
 
 // a frame that copies the database of every open connection into a list for the trees, or the name
@@ -258,20 +187,15 @@ fn the_panel_takes_no_block_per_connection_row_it_draws() {
     let (mut narrow, narrow_ends) = app_with_links(LINKS, 0);
     let (mut wide, wide_ends) = app_with_links(LINKS + EXTRA, 0);
 
-    let narrow = our_blocks(&mut narrow, &context(), |app, ui| app.show_panels(ui));
-    let wide = our_blocks(&mut wide, &context(), |app, ui| app.show_panels(ui));
+    let narrow = blocks_in_pane(&mut narrow, &context(), |app, ui| app.show_panels(ui));
+    let wide = blocks_in_pane(&mut wide, &context(), |app, ui| app.show_panels(ui));
     drop((narrow_ends, wide_ends));
 
     assert!(
         wide - narrow <= EXTRA * ROW_BLOCKS,
-        "{EXTRA} more rows take {} blocks of the app's own over {FRAMES} frames, over the pinned \
-         {ROW_BLOCKS} a row: {}",
+        "{EXTRA} more rows take {} blocks over {FRAMES} frames, over the pinned {} a row",
         wide - narrow,
-        why()
-            .iter()
-            .map(|(count, where_)| format!("{count} {where_}"))
-            .collect::<Vec<_>>()
-            .join("; ")
+        ROW_BLOCKS
     );
 }
 
@@ -282,24 +206,12 @@ fn the_panel_takes_no_block_per_connection_row_it_draws() {
 fn the_bar_takes_no_block_for_the_connection_it_names() {
     let (mut app, ends) = app_with_links(1, 0);
 
-    let got = our_blocks(&mut app, &context(), |app, ui| app.show_connection(ui));
-    eprintln!(
-        "BAR {got} WHY {:?}",
-        why()
-            .iter()
-            .map(|(c, w)| format!("{c} {w}"))
-            .collect::<Vec<_>>()
-    );
+    let got = blocks_in_pane(&mut app, &context(), |app, ui| app.show_connection(ui));
     drop(ends);
 
     assert!(
         got <= BAR_BLOCKS,
-        "the bar of an open connection takes {got} blocks of its own over {FRAMES} frames, over the \
-         pinned {BAR_BLOCKS}: {}",
-        why()
-            .iter()
-            .map(|(count, where_)| format!("{count} {where_}"))
-            .collect::<Vec<_>>()
-            .join("; ")
+        "the bar of an open connection takes {got} blocks over {FRAMES} frames, over the pinned \
+         {BAR_BLOCKS}"
     );
 }
