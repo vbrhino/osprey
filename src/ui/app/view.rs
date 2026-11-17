@@ -35,7 +35,7 @@ use super::refresh::Refresh;
 use super::run::TAB_GONE;
 use super::run_on::RUN_ON;
 use super::schema_compare::COMPARE_SCHEMAS;
-use super::sort::{local_sort, order_of};
+use super::sort::{local_sort, order_of, source_row};
 use super::transfer::{EXPORT_PROFILES, IMPORT_PROFILES};
 use super::{App, Asked, ResultsTab, Side, link_id, set_of, slot_count, slot_index};
 
@@ -1337,15 +1337,25 @@ impl App {
         // the pane can draw it while the rest of the app moves on
         let set = set_of(self.tabs.active(), slot).cloned();
         let picked = self.cell.get(index).copied().flatten();
+        // the grid picks a row of the order it draws in: the pane reads the row of the set behind it,
+        // the same row the cell viewer under it reads
+        let order = order_of(
+            self.tabs.active(),
+            self.sorted_slot,
+            self.filtered.as_ref(),
+            slot,
+        );
         let shown = picked.zip(set.as_ref()).and_then(|(cell, set)| {
-            set.cell(cell.row, cell.col).map(|text| {
-                // the value is read once for the cell, and every frame that shows that cell
-                // draws the same one
-                (
-                    text,
-                    value_view::cached(ui, (index, cell.row, cell.col), text.as_bytes()),
-                )
-            })
+            source_row(order, cell.row)
+                .and_then(|row| set.cell(row, cell.col))
+                .map(|text| {
+                    // the value is read once for the cell, and every frame that shows that cell
+                    // draws the same one
+                    (
+                        text,
+                        value_view::cached(ui, (index, cell.row, cell.col), text.as_bytes()),
+                    )
+                })
         });
         let mut fold = false;
         ui.horizontal(|ui| {

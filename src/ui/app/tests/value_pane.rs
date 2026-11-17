@@ -3,6 +3,7 @@
 use egui_kittest::kittest::Queryable;
 
 use super::redis::{answer_first_scan, open_redis, redis_profile};
+use super::sort::{sort_qty, tab_order};
 use super::view::{HIDE_VALUE, SHOW_VALUE, VALUE_PANEL};
 use super::*;
 
@@ -130,6 +131,31 @@ fn the_picked_cell_of_a_key_shows_in_the_pane() {
             .iter()
             .any(|value| value.left() >= pane.left() - 1.0 && value.top() > pane.top()),
         "the pane draws the value under its own heading: {drawn:?} by {pane:?}"
+    );
+}
+
+// the pane reads the row of the set behind the row the grid draws: a header click orders a key
+// tab's rows, and the picked row is then a display row, not the row the value came from.
+#[test]
+fn the_pane_reads_the_row_behind_the_order_the_grid_draws_in() {
+    let mut app = on_key_tab();
+    let ctx = egui::Context::default();
+    sort_qty(&mut app, &ctx, "field");
+    assert_eq!(
+        tab_order(&mut app),
+        Some((0, false, vec![1, 0])),
+        "city before name"
+    );
+
+    pick(&mut app, "Antwerpen");
+    let shown = texts(|ui| app.show_results(ui));
+    assert!(
+        shown.iter().any(|text| text == "text · 9 B"),
+        "the pane shows the city of the row it draws there: {shown:?}"
+    );
+    assert!(
+        !shown.iter().any(|text| text == "text · 7 B"),
+        "the pane shows the row above the order: {shown:?}"
     );
 }
 
