@@ -1358,24 +1358,25 @@ impl App {
         set_of(tab, slot).map_or(key_view::Body::Grid, |set| key_view::body(&key.kind, set))
     }
     /// The box above the members of a set, which narrows them where they are; says whether the read
-    /// has to start over for the glob that was applied. Only the set the tab reads now gets a box:
-    /// a pinned set is a snapshot of the members as they were.
+    /// has to start over for the glob that was just applied. Only the set the tab reads now gets a
+    /// box: a pinned set is a snapshot of the members as they were. The glob the read carries is set
+    /// here, on the frame that applies it, so a page asked for while the box is still being typed
+    /// continues the members that are on screen.
     fn show_set_filter(&mut self, ui: &mut egui::Ui, slot: ResultsTab) -> bool {
         if slot != ResultsTab::Set(0) {
             return false;
         }
-        let reads = self
-            .tabs
-            .active()
-            .key_tab()
-            .is_some_and(|key| key.kind.eq_ignore_ascii_case("set"));
-        if !reads {
+        let Some(key) = self.tabs.active().key_tab_mut() else {
+            return false;
+        };
+        if !key.kind.eq_ignore_ascii_case("set") {
             return false;
         }
-        self.tabs
-            .active()
-            .key_tab_mut()
-            .is_some_and(|key| key_view::show_filter(ui, &mut key.filter).is_some())
+        if !key_view::show_filter(ui, &mut key.narrowing) {
+            return false;
+        }
+        key.filter = key.narrowing.clone();
+        true
     }
     /// The pane right of the grid of a key tab: the cell the grid holds picked, in the shape the
     /// value view reads it. It folds away to a strip and keeps the width the user dragged it to.

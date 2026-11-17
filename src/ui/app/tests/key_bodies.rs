@@ -3,7 +3,8 @@
 
 use super::*;
 use crate::kv::protocol::KeyCursor;
-use crate::ui::app::view::HIDE_VALUE;
+use crate::ui::app::view::{HIDE_VALUE, LOAD_MORE};
+use crate::ui::key_view;
 use crate::ui::key_view::NARROW;
 use crate::ui::theme;
 
@@ -144,6 +145,14 @@ fn score_bars(pane: impl FnMut(&mut egui::Ui)) -> Vec<f32> {
         .collect()
 }
 
+/// Clicks the button drawn as `wanted` in the results area.
+fn click(app: &mut App, wanted: &str) {
+    let ctx = egui::Context::default();
+    frame_of(|ui| app.show_results(ui), &ctx, Vec::new());
+    let at = text_center(&ctx, |ui| app.show_results(ui), wanted);
+    frame_of(|ui| app.show_results(ui), &ctx, press_and_release(at));
+}
+
 /// Types `text` into whatever box has the keyboard.
 fn typed(text: &str) -> Vec<egui::Event> {
     text.chars()
@@ -159,6 +168,17 @@ fn press(key: egui::Key) -> egui::Event {
         pressed: true,
         repeat: false,
         modifiers: egui::Modifiers::NONE,
+    }
+}
+
+/// A press of `key` held with `modifiers`.
+fn press_with(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+    egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
     }
 }
 
@@ -226,9 +246,25 @@ fn a_zset_key_draws_its_ranking_with_a_bar_of_every_score() {
     }
     let bars = score_bars(|ui| app.show_results(ui));
     assert_eq!(bars.len(), 2, "every member gets a bar: {bars:?}");
+    let top = drawn
+        .iter()
+        .position(|text| text == "Klant 12")
+        .expect("the member with the highest score");
+    let runner_up = drawn
+        .iter()
+        .position(|text| text == "Klant 48")
+        .expect("the member behind it");
     assert!(
-        bars[0] > bars[1] * 1.7,
-        "980 fills about twice what 512 fills: {bars:?}"
+        top < runner_up,
+        "the ranking starts at its highest score: {drawn:?}"
+    );
+    assert!(
+        (bars[0] - key_view::BAR_WIDTH).abs() < 1.0,
+        "the highest score of the page fills the bar: {bars:?}"
+    );
+    assert!(
+        (bars[1] / bars[0] - 0.5).abs() < 0.05,
+        "512 is half of 980, so its bar is half of the top bar: {bars:?}"
     );
 
     // a hash of the same two columns is fields and values, not a ranking
@@ -325,5 +361,221 @@ fn a_key_that_is_not_a_set_offers_no_member_box() {
     assert!(
         !drawn.iter().any(|text| text == NARROW),
         "a hash body offers no member box: {drawn:?}"
+    );
+}
+
+// A page asked for while the members are narrowed continues the narrowing: a `Load more` that
+// dropped the glob appends unfiltered members under the ones the user narrowed to, and one that
+// forgot the cursor reads the first page again.
+#[test]
+fn loading_more_of_a_narrowed_set_keeps_the_glob_and_the_cursor() {
+    let (mut app, workers) = app_on_kv_workers();
+    let (sent, events, _cancel) = open_redis(&mut app, &workers, redis_profile(7, true, "0"));
+    let query_id = open_key(&mut app, 7, &sent, &events, "shop:sessions", "set");
+    ship(
+        &events,
+        query_id,
+        member_set(&["sess-a1f3", "sess-b2e4", "sess-c3d5"]),
+        3,
+        Some(5_000),
+        Some(KeyCursor::Scan(17)),
+    );
+    app.drain_events();
+
+    let ctx = egui::Context::default();
+    frame_of(|ui| app.show_results(ui), &ctx, Vec::new());
+    let box_at = text_center(&ctx, |ui| app.show_results(ui), NARROW);
+    frame_of(|ui| app.show_results(ui), &ctx, press_and_release(box_at));
+    frame_of(|ui| app.show_results(ui), &ctx, typed("sess-a*"));
+    frame_of(
+        |ui| app.show_results(ui),
+        &ctx,
+        vec![press(egui::Key::Enter)],
+    );
+    ship(
+        &events,
+        link(&app).session.query_id,
+        member_set(&["sess-a1f3"]),
+        1,
+        Some(5_000),
+        Some(KeyCursor::Scan(41)),
+    );
+    app.drain_events();
+
+    click(&mut app, LOAD_MORE);
+    let (key, kind, from, filter) = sent_read(&sent);
+    assert_eq!(
+        (key.as_str(), kind.as_str(), filter.as_str()),
+        ("shop:sessions", "set", "sess-a*"),
+        "the next page is narrowed like the one before it"
+    );
+    assert_eq!(
+        from,
+        KeyCursor::Scan(41),
+        "the next page continues from the cursor the narrowed page left"
+    );
+}
+
+// Emptying the box asks the server for the members again: a glob that stuck after the user typed it
+// away keeps the key narrowed to nothing they asked for.
+#[test]
+fn emptying_the_member_box_reads_the_whole_key_again() {
+    let (mut app, workers) = app_on_kv_workers();
+    let (sent, events, _cancel) = open_redis(&mut app, &workers, redis_profile(7, true, "0"));
+    let query_id = open_key(&mut app, 7, &sent, &events, "shop:sessions", "set");
+    ship(
+        &events,
+        query_id,
+        member_set(&["sess-a1f3", "sess-b2e4", "sess-c3d5"]),
+        3,
+        Some(5_000),
+        Some(KeyCursor::Scan(17)),
+    );
+    app.drain_events();
+
+    let ctx = egui::Context::default();
+    frame_of(|ui| app.show_results(ui), &ctx, Vec::new());
+    let box_at = text_center(&ctx, |ui| app.show_results(ui), NARROW);
+    frame_of(|ui| app.show_results(ui), &ctx, press_and_release(box_at));
+    frame_of(|ui| app.show_results(ui), &ctx, typed("sess-a*"));
+    frame_of(
+        |ui| app.show_results(ui),
+        &ctx,
+        vec![press(egui::Key::Enter)],
+    );
+    ship(
+        &events,
+        link(&app).session.query_id,
+        member_set(&["sess-a1f3"]),
+        1,
+        Some(5_000),
+        Some(KeyCursor::Scan(17)),
+    );
+    app.drain_events();
+
+    let box_at = text_center(&ctx, |ui| app.show_results(ui), "sess-a*");
+    frame_of(|ui| app.show_results(ui), &ctx, press_and_release(box_at));
+    // the way the app clears a box of its own: select all, delete, Enter.
+    frame_of(
+        |ui| app.show_results(ui),
+        &ctx,
+        vec![
+            press_with(egui::Key::A, egui::Modifiers::COMMAND),
+            press(egui::Key::Backspace),
+            press(egui::Key::Enter),
+        ],
+    );
+
+    let (_, _, from, filter) = sent_read(&sent);
+    assert_eq!(filter, "", "an emptied box asks for every member again");
+    assert_eq!(from, KeyCursor::Start, "and starts the key over");
+
+    ship(
+        &events,
+        link(&app).session.query_id,
+        member_set(&["sess-a1f3", "sess-b2e4", "sess-c3d5"]),
+        3,
+        Some(5_000),
+        Some(KeyCursor::Scan(17)),
+    );
+    app.drain_events();
+    assert!(
+        status_says(&mut app, "3 of 5000"),
+        "the status line stops claiming a filter: {:?}",
+        texts(|ui| app.show_status(ui))
+    );
+}
+
+// A pinned set is a snapshot of the members as they were: a box over it would narrow rows that no
+// longer come from the key, and the read it starts would land in the live set instead.
+#[test]
+fn a_pinned_set_offers_no_member_box() {
+    let (mut app, workers) = app_on_kv_workers();
+    let (sent, events, _cancel) = open_redis(&mut app, &workers, redis_profile(7, true, "0"));
+    let query_id = open_key(&mut app, 7, &sent, &events, "shop:sessions", "set");
+    ship(
+        &events,
+        query_id,
+        member_set(&["sess-a1f3", "sess-b2e4"]),
+        2,
+        Some(2),
+        None::<KeyCursor>,
+    );
+    app.drain_events();
+
+    app.tabs.pin(0);
+    // the results area starts a freshly seen tab at its own first set; only after that frame does
+    // the pinned set stay the one on screen.
+    texts(|ui| app.show_results(ui));
+    app.tab = ResultsTab::Pinned(0);
+    let drawn = texts(|ui| app.show_results(ui));
+    assert!(
+        drawn.iter().any(|text| text == "sess-a1f3"),
+        "the pinned members stay on screen: {drawn:?}"
+    );
+    assert!(
+        !drawn.iter().any(|text| text == NARROW),
+        "a pinned set offers no box to narrow it: {drawn:?}"
+    );
+}
+
+// A list reads head to tail, and its places are not its elements: an index counted from 1 hides
+// that the first element has place 0, and an index as loud as the element makes a row read as two
+// values.
+#[test]
+fn a_list_key_counts_its_elements_from_zero_in_weak_text() {
+    let (mut app, workers) = app_on_kv_workers();
+    let (sent, events, _cancel) = open_redis(&mut app, &workers, redis_profile(7, true, "0"));
+    let query_id = open_key(&mut app, 7, &sent, &events, "shop:cart:7", "list");
+    ship(
+        &events,
+        query_id,
+        table(
+            &[("index", "int"), ("value", "")],
+            &["0", "BK-001", "1", "BK-002", "2", "HL-010"],
+        ),
+        3,
+        Some(3),
+        None::<KeyCursor>,
+    );
+    app.drain_events();
+
+    let drawn = texts(|ui| app.show_results(ui));
+    let head = drawn
+        .iter()
+        .position(|text| text == "BK-001")
+        .expect("the head of the list");
+    let behind = drawn
+        .iter()
+        .position(|text| text == "BK-002")
+        .expect("the element behind the head");
+    assert!(head < behind, "a list reads head to tail: {drawn:?}");
+
+    let visuals = egui::Visuals::default();
+    let painted = colored(|ui| app.show_results(ui));
+    for place in ["0", "1", "2"] {
+        let galleys: Vec<&(String, egui::Color32)> =
+            painted.iter().filter(|(text, _)| text == place).collect();
+        assert!(
+            !galleys.is_empty(),
+            "the place {place} is not drawn: {painted:?}"
+        );
+        assert!(
+            galleys
+                .iter()
+                .all(|(_, color)| *color == visuals.weak_text_color()),
+            "the place {place} is drawn as loud as the element: {painted:?}"
+        );
+    }
+    let elements: Vec<&(String, egui::Color32)> = painted
+        .iter()
+        .filter(|(text, _)| text == "BK-001")
+        .collect();
+    assert!(
+        !elements.is_empty()
+            && elements
+                .iter()
+                .all(|(_, color)| *color == visuals.text_color()),
+        "the element is drawn as a value, not as a place: {painted:?}"
     );
 }

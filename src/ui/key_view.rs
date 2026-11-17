@@ -19,13 +19,16 @@ const MEMBER: &str = "member";
 const SCORE: &str = "score";
 /// The column of an element's place in a list.
 const INDEX: &str = "index";
+/// The column of a member's place in the ranking.
+const RANK: &str = "#";
 
 /// Width of the column holding a member's place in the ranking.
 const RANK_WIDTH: f32 = 44.0;
 /// Width of the column holding a member, before it takes what the body leaves.
 const MEMBER_WIDTH: f32 = 200.0;
-/// Width of the bar that sets a score against the highest score the page holds.
-const BAR_WIDTH: f32 = 90.0;
+/// Width of the bar that sets a score against the highest score the page holds; the highest score
+/// of the page fills it whole.
+pub const BAR_WIDTH: f32 = 90.0;
 /// Width of the box that narrows the members of a set.
 const FILTER_WIDTH: f32 = 220.0;
 
@@ -65,18 +68,15 @@ pub fn weak_column(set: &ResultSet) -> Option<usize> {
         .position(|column| column.name.eq_ignore_ascii_case(INDEX))
 }
 
-/// The box that narrows the members of a set where they are: says the glob the members were
-/// narrowed to, on the frame that applies it.
-pub fn show_filter(ui: &mut Ui, filter: &mut String) -> Option<String> {
+/// The box that narrows the members of a set where they are: says whether the frame applied what
+/// was typed, which is the frame its Enter lands on.
+pub fn show_filter(ui: &mut Ui, narrowing: &mut String) -> bool {
     let box_response = ui.add(
-        egui::TextEdit::singleline(filter)
+        egui::TextEdit::singleline(narrowing)
             .hint_text(NARROW)
             .desired_width(FILTER_WIDTH),
     );
-    if box_response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
-        return Some(filter.clone());
-    }
-    None
+    box_response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter))
 }
 
 /// The value of a string key: what it is, how large it is, and the whole of it; `slot` salts the
@@ -129,7 +129,7 @@ pub fn show_ranking(
         .column(egui_extras::Column::exact(BAR_WIDTH))
         .header(header_height, |mut header| {
             header.col(|ui| {
-                ui.weak("#");
+                ui.weak(RANK);
             });
             header.col(|ui| {
                 ui.strong(MEMBER);
@@ -484,37 +484,34 @@ mod tests {
     #[test]
     fn the_member_box_narrows_on_enter_only() {
         let ctx = egui::Context::default();
-        let mut filter = String::new();
-        let (painted, applied) = draw(&ctx, &mut filter, Vec::new());
-        assert_eq!(applied, None, "an untouched box asks for nothing");
+        let mut narrowing = String::new();
+        let (painted, applied) = draw(&ctx, &mut narrowing, Vec::new());
+        assert!(!applied, "an untouched box asks for nothing");
 
         let box_at = painted
             .iter()
             .find(|(text, _)| text == NARROW)
             .map(|(_, rect)| rect.center())
             .expect("the box hints what it narrows");
-        draw(&ctx, &mut filter, click_at(box_at));
+        draw(&ctx, &mut narrowing, click_at(box_at));
 
         let typing = typed("sess-b*");
-        let (_, applied) = draw(&ctx, &mut filter, typing);
-        assert_eq!(applied, None, "a letter typed is not a narrowing yet");
+        let (_, applied) = draw(&ctx, &mut narrowing, typing);
+        assert!(!applied, "a letter typed is not a narrowing yet");
 
-        let (_, applied) = draw(&ctx, &mut filter, vec![press(egui::Key::Enter)]);
-        assert_eq!(
-            applied.as_deref(),
-            Some("sess-b*"),
-            "Enter narrows the members to what the box holds"
-        );
+        let (_, applied) = draw(&ctx, &mut narrowing, vec![press(egui::Key::Enter)]);
+        assert!(applied, "Enter narrows the members to what the box holds");
+        assert_eq!(narrowing, "sess-b*", "the box keeps what was typed");
     }
 
     /// Draws one frame of the box holding `filter` over `events`; returns the text and rectangles it
     /// painted and the glob the frame applied.
     fn draw(
         ctx: &egui::Context,
-        filter: &mut String,
+        narrowing: &mut String,
         events: Vec<egui::Event>,
-    ) -> (Vec<(String, egui::Rect)>, Option<String>) {
-        let mut applied = None;
+    ) -> (Vec<(String, egui::Rect)>, bool) {
+        let mut applied = false;
         let output = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -525,7 +522,7 @@ mod tests {
                 events,
                 ..Default::default()
             },
-            |ui| applied = show_filter(ui, filter),
+            |ui| applied = show_filter(ui, narrowing),
         );
         let painted = output
             .shapes

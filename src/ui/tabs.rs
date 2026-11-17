@@ -122,8 +122,12 @@ pub struct KeyTab {
     pub key: String,
     /// The type the server reported for the key.
     pub kind: String,
-    /// Entries the body asks the server for, as Redis reads a `MATCH`; empty asks for every entry.
+    /// The glob the members on screen were read with, as Redis reads a `MATCH`; empty reads every
+    /// entry.
     pub filter: String,
+    /// The text in the box that narrows the members: what is typed, until Enter makes it the glob
+    /// the key is read with.
+    pub narrowing: String,
     /// Entries of the key on screen; for a string, the bytes of its value.
     pub shown: u64,
     /// Entries the key holds; None when the server would not say.
@@ -533,6 +537,7 @@ impl Tabs {
             key: key.to_owned(),
             kind: kind.to_owned(),
             filter: String::new(),
+            narrowing: String::new(),
             shown: 0,
             total: None,
             next: None,
