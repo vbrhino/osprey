@@ -748,6 +748,9 @@ fn number_set(rows: usize, columns: usize) -> Result<ResultSet, Box<dyn Error>> 
 
 /// The grid of a [`GRID_ROWS`]-row set scrolled through with [`NumberFormat::Comma`] on: RSS before
 /// and after, and the frame time of the scroll. Reports how far it got.
+///
+/// The format goes into the [`GridView`] as well as the widths: it is the grid drawing with a
+/// non-default format that builds a display form per cell, which is what the scenario measures.
 fn grid_forms(frames: usize) -> Result<serde_json::Value, Box<dyn Error>> {
     let formats = CellFormat {
         numbers: NumberFormat::Comma,
@@ -766,7 +769,10 @@ fn grid_forms(frames: usize) -> Result<serde_json::Value, Box<dyn Error>> {
         false,
     );
     let mut forms = Forms::default();
-    let view = GridView::default();
+    let view = GridView {
+        formats,
+        ..GridView::default()
+    };
     let mut harness = Harness::builder().with_size(WINDOW).build_ui_state(
         |ui, page: &mut f32| {
             if *page > 0.0 {
