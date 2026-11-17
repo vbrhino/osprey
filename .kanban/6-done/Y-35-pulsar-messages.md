@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [Y-36]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -28,10 +28,10 @@ As a CE developer, I want to read the last N messages of a topic, or from a time
 
 ## Acceptance criteria
 
-- [ ] live: after the test publishes 5 JSON messages (test-side ureq), `Latest 3` shows the last three newest first; selecting one shows its JSON as a tree; `Grep agreement-42` keeps only the matching one
-- [ ] live: `From <time>` resolves the start via `messageid/{ts}` and walks forward
-- [ ] test: one `examinemessage` (or ledger entry) GET per message, stop honoured between calls, never the peek endpoint
-- [ ] a payload over 1 MiB is cut with a note; binary shows as hex (from `value_view`)
+- [x] live: after the test publishes 5 JSON messages (test-side ureq), `Latest 3` shows the last three newest first; selecting one shows its JSON as a tree; `Grep agreement-42` keeps only the matching one
+- [x] live: `From <time>` resolves the start via `messageid/{ts}` and walks forward
+- [x] test: one `examinemessage` (or ledger entry) GET per message, stop honoured between calls, never the peek endpoint
+- [x] a payload over 1 MiB is cut with a note; binary shows as hex (from `value_view`)
 
 ## Artifacts
 
@@ -50,3 +50,5 @@ As a CE developer, I want to read the last N messages of a topic, or from a time
 - 2026-11-17 overseer: round 2 stalled 40 min on a model request that never returned (llama.cpp idle); pane closed, flow stopped the card. Resume after flow-y18 with a continue note.
 - 2026-11-17 11:01 kanban-flow: implement on local
 - 2026-11-17 11:31 kanban-flow: STOPPED for the overseer: merge conflict
+- 2026-11-17 overseer: merge conflict (imports in src/ui/app/panels.rs, Y-41 vs Y-35) resolved by keeping both; verify green; merged as f515585.
+- 2026-11-17 11:46 overseer: functional accept — functional accept: Messages sub-tab walks examinemessage/ledger entries one GET each (no peek), Latest/From time/Earliest, Grep, Stop keeps what was read, payload in the value pane; live Pulsar 16 green, 1930 unit green. → 6-done
