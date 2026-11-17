@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [Y-41]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -27,9 +27,9 @@ As a user opening a Redis stream, I want its entries newest first with the field
 
 ## Acceptance criteria
 
-- [ ] live: a stream with 3 entries (fields `type`, `order`) and a group `billing` with 1 pending shows the entries newest first, columns `time id type order`, and `billing · 1 pending`
-- [ ] test: an entry missing a field leaves its cell empty, not shifted
-- [ ] test: only `XREVRANGE`, `XINFO GROUPS`, `XINFO CONSUMERS` are sent
+- [x] live: a stream with 3 entries (fields `type`, `order`) and a group `billing` with 1 pending shows the entries newest first, columns `time id type order`, and `billing · 1 pending`
+- [x] test: an entry missing a field leaves its cell empty, not shifted
+- [x] test: only `XREVRANGE`, `XINFO GROUPS`, `XINFO CONSUMERS` are sent
 
 ## Artifacts
 
@@ -45,3 +45,5 @@ As a user opening a Redis stream, I want its entries newest first with the field
 - 2026-11-16 `3-review-plan` — accept.
 - 2026-11-17 11:31 kanban-flow: implement on local
 - 2026-11-17 11:53 kanban-flow: STOPPED for the overseer: merge conflict
+- 2026-11-17 overseer: merge conflict (src/ui/app/events.rs, two new filer fns side by side, Y-35 vs Y-42) resolved by keeping both; verify green.
+- 2026-11-17 12:01 overseer: functional accept — functional accept: stream timeline newest first (time from id, union of fields), XINFO GROUPS row with pending warning, XINFO CONSUMERS on click; live Redis 46 green, 1937 unit green. → 6-done
