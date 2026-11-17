@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [Y-35]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -28,9 +28,9 @@ As a CE developer, I want the topic's schema shown and payloads decoded with it,
 
 ## Acceptance criteria
 
-- [ ] live: a topic with a JSON schema uploaded by the test shows type `JSON` and the definition; its messages show as trees
-- [ ] test: an Avro record payload with a known schema decodes to the expected JSON; a corrupt one shows raw + error
-- [ ] test: the schema GET passes the read-only gate and happens once per topic per link
+- [x] live: a topic with a JSON schema uploaded by the test shows type `JSON` and the definition; its messages show as trees
+- [x] test: an Avro record payload with a known schema decodes to the expected JSON; a corrupt one shows raw + error
+- [x] test: the schema GET passes the read-only gate and happens once per topic per link
 
 ## Artifacts
 
@@ -46,3 +46,4 @@ As a CE developer, I want the topic's schema shown and payloads decoded with it,
 - 2026-11-16 `3-review-plan` — accept.
 - 2026-11-17 14:26 kanban-flow: implement on local
 - 2026-11-17 14:45 kanban-flow: facets accept after 1 round(s) on local; merged; functional review: overseer
+- 2026-11-17 14:46 overseer: functional accept — functional accept: Schema sub-tab (one schema GET per topic per link, through the gate), payloads decoded by the schema (JSON, Avro via apache-avro =0.23.0, string), raw + error on a bad decode; apache-avro brings no TLS crate and no duplicate digest family (cargo tree -d clean); live Pulsar 18 green, 2004 unit green. → 6-done
