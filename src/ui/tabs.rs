@@ -11,12 +11,12 @@ use crate::pulsar::messages::{Ask, DEFAULT_MESSAGES, Filter, Message};
 use crate::pulsar::schema::Schema;
 use crate::pulsar::tree::{TopicStats, page_request};
 use crate::sql::table_query::TableQuery;
-use crate::store::profiles::{Environment, Kind};
+use crate::store::profiles::{Environment, Kind, Profile};
 use crate::store::tabs::SavedTab;
 use crate::ui::details_view::Details;
 use crate::ui::editor::Editor;
 use crate::ui::icons;
-use crate::ui::profiles::{NO_FOLDER, environment_color, environment_name};
+use crate::ui::profiles::{NO_FOLDER, environment_color, environment_name, profile_color};
 use crate::ui::session::Status;
 use crate::ui::theme;
 use crate::ui::topic_view::{Decoded, MOMENT, TopicPage};
@@ -385,10 +385,10 @@ impl Tab {
     }
 }
 
-/// What the tab bar needs to know of the profile a tab is bound to.
-pub struct TabOwner {
+/// What the tab bar needs to know of the profile a tab is bound to, borrowed from that profile.
+pub struct TabOwner<'a> {
     /// Folder the profile lives in, "" for no folder, shown as `(no folder)`.
-    pub folder: String,
+    pub folder: &'a str,
     /// Environment the profile points at.
     pub environment: Environment,
     /// The colour the tab carries its profile in.
@@ -396,7 +396,79 @@ pub struct TabOwner {
     /// Which kind of datasource the profile points at.
     pub kind: Kind,
     /// Name of the profile, which the band under the bar names.
-    pub name: String,
+    pub name: &'a str,
+}
+
+/// What the tab bar looks its owners up in: the saved connections the tabs are bound to.
+pub struct Owners<'a> {
+    /// The saved connections, as the app holds them.
+    pub profiles: &'a [Profile],
+    /// How often the saved connections were read back: the bar looks them up again when this changes.
+    pub revision: u64,
+}
+
+/// What the bar keeps between frames: where every saved connection sits, and which folders its rows
+/// name.
+#[derive(Default)]
+struct Bar {
+    /// How many saved connections, and which revision of them, the rest was built from.
+    count: usize,
+    revision: u64,
+    /// Where each saved connection sits in the list it was built from, by its store id.
+    by_id: HashMap<i64, usize>,
+    /// The profile id of every tab, in tab order, the folders were built from: a tab opened,
+    /// closed or bound to another profile changes them.
+    bound: Vec<Option<i64>>,
+    /// The folders holding a tab, in the order the bar draws them, each named by one of its tabs'
+    /// profiles.
+    folders: Vec<usize>,
+    /// Whether a tab bound to no saved connection is open.
+    unbound: bool,
+}
+
+impl Bar {
+    /// The lookups the bar draws from: the ones already here while the tabs and the saved
+    /// connections are what they were built from, built again the frame after any of them changes.
+    fn refresh(&mut self, tabs: &[Tab], profiles: &[Profile], revision: u64) {
+        let profiles_are_new = self.count != profiles.len() || self.revision != revision;
+        let tabs_are_new = self.bound.len() != tabs.len()
+            || !self
+                .bound
+                .iter()
+                .zip(tabs)
+                .all(|(bound, tab)| *bound == tab.profile_id);
+        if !profiles_are_new && !tabs_are_new {
+            return;
+        }
+        if profiles_are_new {
+            self.by_id = profiles
+                .iter()
+                .enumerate()
+                .filter_map(|(at, profile)| Some((profile.id?, at)))
+                .collect();
+            self.count = profiles.len();
+            self.revision = revision;
+        }
+        self.bound = tabs.iter().map(|tab| tab.profile_id).collect();
+        let mut folders: Vec<usize> = self
+            .bound
+            .iter()
+            .copied()
+            .filter_map(|bound| bound.and_then(|id| self.by_id.get(&id).copied()))
+            .collect();
+        folders.sort_by_key(|at| profiles[*at].folder.as_str());
+        folders.dedup_by(|a, b| profiles[*a].folder == profiles[*b].folder);
+        self.folders = folders;
+        self.unbound = self
+            .bound
+            .iter()
+            .any(|bound| bound.is_none_or(|id| !self.by_id.contains_key(&id)));
+    }
+
+    /// The saved connection `profile_id` names, borrowed from the list the bar was built from.
+    fn profile<'a>(&self, profile_id: Option<i64>, profiles: &'a [Profile]) -> Option<&'a Profile> {
+        self.by_id.get(&profile_id?).map(|at| &profiles[*at])
+    }
 }
 
 /// What a folder tab's console says the read is: a comment, because no single Redis command reads a
@@ -461,6 +533,8 @@ pub struct Tabs {
     shown_in: HashMap<String, HashMap<Option<Environment>, u64>>,
     /// The tab last shown among the tabs bound to no profile the app knows.
     unbound: Option<u64>,
+    /// The bar's lookups, kept between frames: the saved connections and the folders of its rows.
+    bar: Bar,
 }
 
 impl Tabs {
@@ -477,6 +551,7 @@ impl Tabs {
             next_id: 1,
             shown_in: HashMap::new(),
             unbound: None,
+            bar: Bar::default(),
         };
         let restored: Vec<Tab> = saved
             .into_iter()
@@ -928,16 +1003,24 @@ impl Tabs {
     /// environment shows the tab last shown there, else its first; a click shows a tab, `×` closes it,
     /// `+` opens one on the connection of the tab shown, a double click renames it in place, and the
     /// tab a query runs in shows a spinner. Under the rows a band names the environment of the shown
-    /// tab in its colour. `owner_of` says what a profile id is.
-    pub fn show_bar(
-        &mut self,
-        ui: &mut egui::Ui,
-        owner_of: impl Fn(Option<i64>) -> Option<TabOwner>,
-    ) {
-        let owners: Vec<Option<TabOwner>> = self
+    /// tab in its colour. `owners` is the saved connections the tabs are bound to.
+    pub fn show_bar(&mut self, ui: &mut egui::Ui, owners: Owners<'_>) {
+        let Owners { profiles, revision } = owners;
+        self.bar.refresh(&self.tabs, profiles, revision);
+        let owners: Vec<Option<TabOwner<'_>>> = self
             .tabs
             .iter()
-            .map(|tab| owner_of(tab.profile_id))
+            .map(|tab| {
+                self.bar
+                    .profile(tab.profile_id, profiles)
+                    .map(|profile| TabOwner {
+                        folder: profile.folder.as_str(),
+                        environment: profile.environment,
+                        color: profile_color(profile),
+                        kind: profile.kind,
+                        name: profile.name.as_str(),
+                    })
+            })
             .collect();
         let shown_owner = owners.get(self.active).and_then(Option::as_ref);
         let chosen = group_of(shown_owner);
@@ -955,16 +1038,9 @@ impl Tabs {
 
         // Row 1: the folders holding open tabs, in the order the connection tree lists them, and
         // `No connection` last, only when a tab bound to no profile is open.
-        let mut listed: Vec<&str> = owners
-            .iter()
-            .flatten()
-            .map(|owner| owner.folder.as_str())
-            .collect();
-        listed.sort_unstable();
-        listed.dedup();
-        let unbound = owners.iter().any(Option::is_none);
         row(ui, "folders", |ui| {
-            for folder in listed {
+            for at in self.bar.folders.iter().copied() {
+                let folder = profiles[at].folder.as_str();
                 if ui
                     .selectable_label(chosen.folder() == Some(folder), folder_label(folder))
                     .clicked()
@@ -972,7 +1048,7 @@ impl Tabs {
                     picked = Some(Picked::Folder(folder));
                 }
             }
-            if unbound
+            if self.bar.unbound
                 && ui
                     .selectable_label(chosen == Group::Unbound, NO_CONNECTION)
                     .clicked()
@@ -1055,7 +1131,7 @@ impl Tabs {
         });
 
         if let Some(owner) = shown_owner {
-            band(ui, owner.environment, &owner.name);
+            band(ui, owner.environment, owner.name);
         }
 
         if let Some(picked) = picked
@@ -1113,7 +1189,7 @@ impl Tabs {
 
     /// The tab a click on `picked` shows: the one last shown there while it is still open, else the
     /// first tab of that group.
-    fn tab_in(&self, owners: &[Option<TabOwner>], picked: Picked<'_>) -> Option<usize> {
+    fn tab_in(&self, owners: &[Option<TabOwner<'_>>], picked: Picked<'_>) -> Option<usize> {
         let remembered = match picked {
             Picked::Folder(folder) => self
                 .shown_in
@@ -1142,10 +1218,10 @@ impl Tabs {
 
 /// The group a tab bound to `owner` is shown in; a tab bound to no profile the app knows is in
 /// `No connection`.
-fn group_of(owner: Option<&TabOwner>) -> Group<'_> {
+fn group_of<'a>(owner: Option<&TabOwner<'a>>) -> Group<'a> {
     match owner {
         Some(owner) => Group::Profile {
-            folder: &owner.folder,
+            folder: owner.folder,
             environment: owner.environment,
         },
         None => Group::Unbound,
@@ -1153,7 +1229,7 @@ fn group_of(owner: Option<&TabOwner>) -> Group<'_> {
 }
 
 /// Whether a tab bound to `owner` is one of the tabs `picked` names.
-fn of_group(owner: Option<&TabOwner>, picked: Picked<'_>) -> bool {
+fn of_group(owner: Option<&TabOwner<'_>>, picked: Picked<'_>) -> bool {
     match (group_of(owner), picked) {
         (Group::Unbound, Picked::Unbound) => true,
         (Group::Profile { folder, .. }, Picked::Folder(wanted)) => folder == wanted,
@@ -1254,6 +1330,7 @@ fn default_title(tabs: &[Tab]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::conn::config::ConnConfig;
     use crate::model::result::ColumnMeta;
     use crate::sql::table_query::Filter;
     use std::time::Duration;
@@ -1275,6 +1352,9 @@ mod tests {
 
     /// A connection on an environment no tab of folder `A` runs on.
     const DEV_B: i64 = 6;
+
+    /// A connection the app no longer has, which a tab can still be bound to.
+    const GONE: i64 = 99;
 
     /// A saved tab, as the store hands it over.
     fn saved(title: &str, sql: &str) -> SavedTab {
@@ -2161,9 +2241,23 @@ mod tests {
         TableQuery::new("shop", schema, name)
     }
 
-    /// One frame of the strip in `ctx` with `events` as its input: the text it drew.
+    /// One frame of the strip in `ctx` with `events` as its input, over the saved connections of
+    /// these tests: the text it drew.
     fn strip(tabs: &mut Tabs, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<String> {
-        let output = run(tabs, ctx, events);
+        let saved = profiles();
+        strip_on(tabs, ctx, events, &saved, 0)
+    }
+
+    /// One frame of the strip in `ctx` with `events` as its input, over `saved` connections at
+    /// `revision`: the text it drew.
+    fn strip_on(
+        tabs: &mut Tabs,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+        saved: &[Profile],
+        revision: u64,
+    ) -> Vec<String> {
+        let output = run_on(tabs, ctx, events, saved, revision);
         let text = output
             .shapes
             .iter()
@@ -2176,8 +2270,21 @@ mod tests {
         text
     }
 
-    /// One frame of the strip in a 800 × 100 window.
+    /// One frame of the strip in a 800 × 100 window, over the saved connections of these tests.
     fn run(tabs: &mut Tabs, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
+        let saved = profiles();
+        run_on(tabs, ctx, events, &saved, 0)
+    }
+
+    /// One frame of the strip in a 800 × 100 window over `saved` connections, read back `revision`
+    /// times.
+    fn run_on(
+        tabs: &mut Tabs,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+        saved: &[Profile],
+        revision: u64,
+    ) -> egui::FullOutput {
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -2187,30 +2294,53 @@ mod tests {
             events,
             ..Default::default()
         };
-        ctx.run_ui(input, |ui| tabs.show_bar(ui, owner_of))
+        ctx.run_ui(input, |ui| {
+            tabs.show_bar(
+                ui,
+                Owners {
+                    profiles: saved,
+                    revision,
+                },
+            )
+        })
     }
 
-    /// What the app knows of a profile id: `PROFILE` sits in folder `A` on Production, `OTHER` in
-    /// `A` on Test, `THIRD` in `B` on Test, `DEV_B` in `B` on Development, `FOLDERLESS` on no folder
-    /// and Test, `REDIS` in `A` on Test as a Redis server; every other id is a profile the app does
-    /// not know.
-    fn owner_of(profile_id: Option<i64>) -> Option<TabOwner> {
-        let (folder, environment, kind) = match profile_id {
-            Some(PROFILE) => ("A", Environment::Production, Kind::Mssql),
-            Some(OTHER) => ("A", Environment::Test, Kind::Mssql),
-            Some(THIRD) => ("B", Environment::Test, Kind::Mssql),
-            Some(FOLDERLESS) => ("", Environment::Test, Kind::Mssql),
-            Some(REDIS) => ("A", Environment::Test, Kind::Redis),
-            Some(DEV_B) => ("B", Environment::Dev, Kind::Mssql),
-            _ => return None,
-        };
-        Some(TabOwner {
+    /// The saved connections the bar of these tests draws its rows from: `PROFILE` sits in folder
+    /// `A` on Production, `OTHER` in `A` on Test, `THIRD` in `B` on Test, `DEV_B` in `B` on
+    /// Development, `FOLDERLESS` on no folder and Test, `REDIS` in `A` on Test as a Redis server.
+    /// Every one carries the same pill colour, so a dot shows what a profile carries rather than
+    /// what its environment colours.
+    fn profiles() -> Vec<Profile> {
+        [
+            (PROFILE, "A", Environment::Production, Kind::Mssql),
+            (OTHER, "A", Environment::Test, Kind::Mssql),
+            (THIRD, "B", Environment::Test, Kind::Mssql),
+            (FOLDERLESS, "", Environment::Test, Kind::Mssql),
+            (REDIS, "A", Environment::Test, Kind::Redis),
+            (DEV_B, "B", Environment::Dev, Kind::Mssql),
+        ]
+        .into_iter()
+        .map(|(id, folder, environment, kind)| Profile {
+            id: Some(id),
             folder: folder.to_owned(),
-            environment,
-            color: egui::Color32::from_rgb(0xe3, 0xb3, 0x41),
-            kind,
             name: "shop".to_owned(),
+            environment,
+            ai_local_only: false,
+            cfg: ConnConfig {
+                host: "example.test".to_owned(),
+                ..ConnConfig::default()
+            },
+            kind,
+            color: Some([0xe3, 0xb3, 0x41]),
         })
+        .collect()
+    }
+
+    /// The text an idle strip draws over `saved` connections at `revision`, from the second frame.
+    fn drawn_from(tabs: &mut Tabs, saved: &[Profile], revision: u64) -> Vec<String> {
+        let ctx = egui::Context::default();
+        strip_on(tabs, &ctx, Vec::new(), saved, revision);
+        strip_on(tabs, &ctx, Vec::new(), saved, revision)
     }
 
     /// The text an idle strip draws, from the second frame: egui lays a widget out in the frame
@@ -2225,7 +2355,6 @@ mod tests {
         strip(tabs, ctx, Vec::new());
         strip(tabs, ctx, Vec::new())
     }
-
     /// The colour of every dot the strip draws, from the second frame: egui lays a widget out in the
     /// frame after the one that added it.
     fn dots(tabs: &mut Tabs, ctx: &egui::Context) -> Vec<egui::Color32> {
@@ -2706,6 +2835,40 @@ mod tests {
 
         click_text(&mut tabs, &ctx, "A");
         assert_eq!(tabs.active().title, "cache", "back to the tab left in A");
+    }
+
+    // A connection deleted under an open tab leaves that tab bound to an id the app has no saved
+    // connection for: without a row of its own the tab is unreachable, and it must not land in the
+    // folder of the tab it was opened next to.
+    #[test]
+    fn a_tab_bound_to_a_connection_the_app_no_longer_has_is_a_tab_of_no_connection() {
+        let mut tabs = Tabs::new(vec![saved_on("orders", PROFILE), saved_on("gone", GONE)]);
+        let ctx = egui::Context::default();
+
+        let text = drawn(&mut tabs);
+        assert!(
+            has(&text, "No connection"),
+            "a tab of a connection that is gone is still a group: {text:?}"
+        );
+
+        click_text(&mut tabs, &ctx, "No connection");
+
+        assert_eq!(tabs.active().title, "gone", "its tab is reachable");
+    }
+
+    // A bar that keeps the rows it already drew lists the folder a connection left, and not the one
+    // it moved to, for as long as the open tabs stay as they are.
+    #[test]
+    fn the_bar_lists_the_folders_of_the_connections_it_is_shown() {
+        let mut tabs = Tabs::new(vec![saved_on("orders", PROFILE)]);
+        assert!(has(&drawn(&mut tabs), "A"), "A as the store lists it");
+
+        let mut moved = profiles();
+        moved[0].folder = "C".to_owned();
+        let text = drawn_from(&mut tabs, &moved, 1);
+
+        assert!(has(&text, "C"), "the folder it is in now: {text:?}");
+        assert!(!has(&text, "A"), "not the folder it left: {text:?}");
     }
 
     // A bar that colours nothing, or a band naming the environment of another tab, lets the user
