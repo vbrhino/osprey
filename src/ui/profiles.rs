@@ -861,12 +861,25 @@ fn switched_port(port: u16, from: Kind, to: Kind) -> u16 {
     }
 }
 
+/// The order saved profiles are listed in: folder, then environment, then name.
+pub(crate) fn list_order(a: &Profile, b: &Profile) -> std::cmp::Ordering {
+    (&a.folder, a.environment, &a.name).cmp(&(&b.folder, b.environment, &b.name))
+}
+
+/// The name a folder is listed under, which for a profile with no folder is the name the
+/// connection tree gives it.
+pub(crate) fn folder_label(profile: &Profile) -> &str {
+    if profile.folder.is_empty() {
+        NO_FOLDER
+    } else {
+        &profile.folder
+    }
+}
+
 /// Profiles by folder (sorted), each folder's profiles by environment, then name.
 pub fn grouped(profiles: &[Profile]) -> Vec<(&str, Vec<&Profile>)> {
     let mut sorted: Vec<&Profile> = profiles.iter().collect();
-    sorted.sort_by(|a, b| {
-        (&a.folder, a.environment, &a.name).cmp(&(&b.folder, b.environment, &b.name))
-    });
+    sorted.sort_by(|a, b| list_order(a, b));
 
     let mut folders: Vec<(&str, Vec<&Profile>)> = Vec::new();
     for profile in sorted {

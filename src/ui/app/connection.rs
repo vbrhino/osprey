@@ -583,11 +583,14 @@ impl App {
             self.profile_error = Some(message);
         }
     }
-    /// Reads the saved profiles back into the tree; a store that cannot be read says so in the
-    /// status line.
+    /// Reads the saved profiles back into the tree, on a revision of their own the connections
+    /// panel lists them from; a store that cannot be read says so in the status line.
     pub(super) fn reload_profiles(&mut self) {
         match self.store.as_ref().map(Store::profiles) {
-            Some(Ok(profiles)) => self.profiles = profiles,
+            Some(Ok(profiles)) => {
+                self.profiles = profiles;
+                self.profiles_revision += 1;
+            }
             Some(Err(error)) => self.profile_error = Some(error.to_string()),
             None => {}
         }

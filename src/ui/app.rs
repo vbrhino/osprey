@@ -30,6 +30,7 @@ use crate::store::secrets::{self, SecretError};
 use crate::store::settings::{DEFAULT_ROW_LIMIT, DEFAULT_VALUE_PANE_WIDTH, Preferences};
 use crate::store::tabs::SavedTab;
 use crate::ui::ai_panel::AiPanel;
+use crate::ui::conn_tree;
 use crate::ui::details_view::Details;
 use crate::ui::editor::EditorAction;
 use crate::ui::explorer::{GROUPED_KINDS, KindChips, select_top_sql};
@@ -191,6 +192,11 @@ pub struct App {
     deleting: Option<i64>,
     /// The filter box of the connections tree, kept by the app so it survives the frames.
     tree_filter: String,
+    /// The connections panel on the left: the listing of the saved profiles, kept between frames.
+    connections: conn_tree::Panel,
+    /// How often the saved profiles were read back: the connections panel lists them again when
+    /// this changes.
+    profiles_revision: u64,
     /// What the Preferences menu sets, as the store saved it; every choice applies at once.
     preferences: Preferences,
     /// Which kinds the grouped view's chip row lights; one choice for the app, kept this session.
@@ -554,6 +560,8 @@ impl App {
             save_when_open: HashSet::new(),
             deleting: None,
             tree_filter: String::new(),
+            connections: conn_tree::Panel::default(),
+            profiles_revision: 0,
             preferences,
             tree_kinds: GROUPED_KINDS,
             index_fields: search::IndexFields::default(),

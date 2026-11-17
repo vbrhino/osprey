@@ -263,6 +263,39 @@ fn a_duplicate_saves_a_row_of_its_own() {
     assert_ne!(copies[0].id, copies[1].id, "the copy is a row of its own");
 }
 
+// the panel keeps the listing it draws from frame to frame: what the app reads back from the store
+// has to come over into it, or the tree goes on grouping a profile the user moved to another folder
+// under the folder it left.
+#[test]
+fn the_tree_lists_the_profiles_the_store_holds_now() {
+    let (mut app, _sent, _events) = app_on_test_channels();
+    save_profile(
+        &mut app,
+        &profile(Some(84), "clients", "shop", Environment::Test, false),
+    );
+    save_profile(
+        &mut app,
+        &profile(Some(85), "clients", "warehouse", Environment::Test, false),
+    );
+    let drawn = texts(|ui| app.show_panels(ui));
+    assert!(
+        names(&drawn, &format!("{} clients", icons::FOLDER))
+            && !names(&drawn, &format!("{} ops", icons::FOLDER)),
+        "both profiles sit in clients: {drawn:?}"
+    );
+
+    let moved = profile(Some(85), "ops", "000 depot", Environment::Test, false);
+    store(&app)
+        .save_profile(&moved)
+        .expect("the moved profile is saved");
+    app.reload_profiles();
+    let drawn = texts(|ui| app.show_panels(ui));
+    assert!(
+        names(&drawn, &format!("{} ops", icons::FOLDER)) && names(&drawn, "000 depot"),
+        "the tree lists the profile under the folder the store holds it in: {drawn:?}"
+    );
+}
+
 // a Delete that removes on the button press takes a profile, its password and its connection
 // without asking; one that asks and never removes leaves a connection the user closed on the list.
 #[test]
