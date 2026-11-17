@@ -347,3 +347,61 @@ fn typing_over_a_table_tabs_sql_takes_its_filter_bar_away() {
     );
     assert!(!names(&drawn, "Apply"), "and shows no bar: {drawn:?}");
 }
+
+// a table tab holds text, not documents: a `varchar` whose text is a JSON array is drawn as that text,
+// and a column of the table that happens to be named `_id` is a column like any other — the grid only
+// summarises and weakens when the tab is an Elasticsearch index.
+#[test]
+fn a_table_tab_draws_its_json_cell_as_text_and_its_id_column_as_a_value() {
+    let (mut app, sent, events) = app_on_test_channels();
+    connect_to(&mut app, "example.test", "shop");
+    app.apply_explorer_action(
+        APP_PROFILE,
+        ExplorerAction::OpenTable {
+            database: "reporting".to_owned(),
+            schema: "dbo".to_owned(),
+            name: "Invoice".to_owned(),
+        },
+    );
+    sent_execute(&sent);
+    rows_of(
+        &mut app,
+        &events,
+        typed_set(
+            &[("payload", "nvarchar"), ("_id", "int")],
+            &[r#"[{"a":1}]"#, "7"],
+        ),
+    );
+    finish_query(&mut app, &events);
+
+    let drawn = frame_of(
+        |ui| app.show_results(ui),
+        &egui::Context::default(),
+        Vec::new(),
+    );
+    assert!(
+        names(&drawn, r#"[{"a":1}]"#),
+        "the JSON of a table's varchar is drawn as the server sent it: {drawn:?}"
+    );
+    assert!(
+        !names(&drawn, "1 a"),
+        "nothing counts the items of a table's text: {drawn:?}"
+    );
+
+    let weak = egui::Context::default()
+        .global_style()
+        .visuals
+        .weak_text_color();
+    let painted = colored(|ui| app.show_results(ui));
+    let text = painted
+        .iter()
+        .find_map(|(text, color)| (text == r#"[{"a":1}]"#).then_some(*color))
+        .expect("the JSON cell is drawn");
+    assert_ne!(text, weak, "a table's value is not drawn weak: {painted:?}");
+    assert!(
+        painted
+            .iter()
+            .any(|(value, color)| value == "7" && *color == text),
+        "a table column named `_id` reads as the values beside it: {painted:?}"
+    );
+}

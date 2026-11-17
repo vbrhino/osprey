@@ -327,6 +327,7 @@ fn grid_wide_scroll(
         MIN_WIDTH,
         MAX_WIDTH,
         CellFormat::default(),
+        false,
     );
     let view = GridView::default();
     let mut harness = Harness::builder().with_size(WINDOW).build_ui_state(
@@ -370,6 +371,7 @@ fn grid_wide_hscroll(
         MIN_WIDTH,
         MAX_WIDTH,
         CellFormat::default(),
+        false,
     );
     let view = GridView::default();
     let mut harness = Harness::builder().with_size(WINDOW).build_ui_state(
@@ -424,6 +426,7 @@ fn grid_big_cells(
         MIN_WIDTH,
         MAX_WIDTH,
         CellFormat::default(),
+        false,
     );
     let view = GridView::default();
     let mut harness = Harness::builder().with_size(WINDOW).build_ui(|ui| {

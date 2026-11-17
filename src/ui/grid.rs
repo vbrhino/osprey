@@ -4,11 +4,12 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 
 use egui::RichText;
+use serde_json::Value;
 
 use crate::model::copy_as::CopyAs;
 use crate::model::export::copy_tsv;
 use crate::model::format::{CellFormat, ColumnType};
-use crate::model::result::{MATCH_TYPE, MatchLine, ResultSet, match_lines, unmarked};
+use crate::model::result::{ColumnMeta, MATCH_TYPE, MatchLine, ResultSet, match_lines, unmarked};
 use crate::ui::icons;
 use crate::ui::text_fit::{elide_middle, text_width};
 use crate::ui::value_view::{compact_json, moment_text};
@@ -21,6 +22,9 @@ const ROW_NUMBER_WIDTH: f32 = 48.0;
 
 /// Longest text a cell draws, in characters; the rest stays in the set for copy, viewer and export.
 const DISPLAY_CHARS: usize = 256;
+
+/// Longest text a cell summarising an array of scalars shows, in characters; the whole value stays in the set.
+const SUMMARY_CHARS: usize = 60;
 
 /// How strongly a cell whose field the search matched is tinted with the selection colour.
 const MATCH_TINT: f32 = 0.35;
@@ -110,6 +114,10 @@ pub struct GridView<'a> {
     /// The column whose text is a place in a collection rather than a value: drawn weak, like the
     /// row numbers beside the grid.
     pub weak: Option<usize>,
+    /// The columns hold fields of JSON documents (an Elasticsearch hit's `_source`): a cell holding an
+    /// array or an object shows what it holds — `2 lines`, `{3 fields}`, `a, b, c` — in weak text,
+    /// while the set keeps the raw JSON for copy, export and the value pane.
+    pub documents: bool,
 }
 
 /// What a click in the grid asks the caller to do.
@@ -144,6 +152,7 @@ pub fn column_widths(
     min: f32,
     max: f32,
     formats: CellFormat,
+    documents: bool,
 ) -> Vec<f32> {
     let rows = rs.row_count().min(sample_rows);
     let null_chars = formats.null.text().chars().count();
@@ -157,9 +166,10 @@ pub fn column_widths(
                 let cell = rs.cell(row, col);
                 chars = chars.max(cell.map_or(null_chars, |text| {
                     let ty = column_type(&types, col);
+                    let shown = dress(text, formats, ty, documents, &column.name).shown;
                     // the date beside an epoch cell is drawn as a second label: the column has to
                     // hold it too, or the suffix the user reads the cell for is elided away
-                    shown_text(text, formats, ty).chars().count()
+                    shown.as_deref().unwrap_or(text).chars().count()
                         + moment_text(text).map_or(0, |moment| moment.chars().count() + 1)
                 }));
             }
@@ -168,16 +178,175 @@ pub fn column_widths(
         .collect()
 }
 
-/// What a cell of a column shows: the text in the format the user picked, a JSON document on one
-/// line. Neither is rebuilt when the cell is already drawn as the server sent it.
-fn shown_text<'a>(text: &'a str, formats: CellFormat, ty: ColumnType) -> Cow<'a, str> {
-    let formatted = formats.display(text, ty);
-    if multi_line(&formatted)
-        && let Some(compact) = compact_json(&formatted)
-    {
-        return Cow::Owned(compact);
+/// What the display transform makes of one cell's text; every field `None` or false leaves the cell
+/// drawn from the set's own bytes.
+#[derive(Default)]
+struct Dress {
+    /// The text drawn in the cell; `None` draws the cell's own text.
+    shown: Option<String>,
+    /// The drawn text leaves something out: a hover shows the cell's own text.
+    hover_raw: bool,
+    /// The drawn text counts what the cell holds instead of spelling it out: drawn weak.
+    weak: bool,
+}
+
+/// What a cell of a column shows: the summary of a document field, an instant of a `date` column
+/// without its seconds and zone, the text in the format the user picked, a JSON document on one
+/// line. None of them is rebuilt when the cell is already drawn as the server sent it.
+fn dress(text: &str, formats: CellFormat, ty: ColumnType, documents: bool, column: &str) -> Dress {
+    if documents && let Some(summary) = document_summary(text, column) {
+        return Dress {
+            shown: Some(summary),
+            hover_raw: true,
+            weak: true,
+        };
     }
-    formatted
+    let instant = instant_text(text, ty);
+    let base = instant.as_deref().unwrap_or(text);
+    let formatted = formats.display(base, ty);
+    let compact = multi_line(&formatted)
+        .then(|| compact_json(&formatted))
+        .flatten();
+    Dress {
+        shown: compact.or((formatted != text).then(|| formatted.into_owned())),
+        hover_raw: instant.is_some(),
+        weak: false,
+    }
+}
+
+/// The summary of a cell holding a JSON array or object: `N <field>` for an array of objects, the
+/// items joined for any other array, `{N fields}` for an object; None when the cell holds neither.
+fn document_summary(text: &str, column: &str) -> Option<String> {
+    if !opens_document(text) {
+        return None;
+    }
+    match serde_json::from_str::<Value>(text).ok()? {
+        Value::Array(items) => Some(array_summary(&items, column)),
+        Value::Object(fields) => Some(format!(
+            "{{{} {}}}",
+            fields.len(),
+            if fields.len() == 1 { "field" } else { "fields" }
+        )),
+        _ => None,
+    }
+}
+
+/// What an array of a document field shows: `N <field>` when every item is an object, named by the
+/// last part of the column and singular for one item; the items joined with `, `, cut short, for
+/// anything else.
+fn array_summary(items: &[Value], column: &str) -> String {
+    if items.iter().all(Value::is_object) {
+        let field = column.rsplit('.').next().unwrap_or(column);
+        let name = if items.len() == 1 {
+            singular(field)
+        } else {
+            plural(field)
+        };
+        return format!("{} {name}", items.len());
+    }
+    let mut joined = String::new();
+    for item in items {
+        if !joined.is_empty() {
+            joined.push_str(", ");
+        }
+        match item {
+            Value::String(text) => joined.push_str(text),
+            other => joined.push_str(&other.to_string()),
+        }
+        if joined.chars().count() >= SUMMARY_CHARS {
+            break;
+        }
+    }
+    cut_at(&joined, SUMMARY_CHARS)
+}
+
+/// The field name read as one thing: `lines` → `line`, `cities` → `city`, `statuses` → `status`. A
+/// name that is no regular plural (`status`, `data`, `menu`) keeps its own spelling: guessing at an
+/// irregular singular cuts real words in half, and the count in front of it already says one.
+fn singular(field: &str) -> String {
+    if let Some(stem) = field.strip_suffix("ies") {
+        return format!("{stem}y");
+    }
+    if let Some(stem) = field.strip_suffix("es")
+        && (stem.ends_with(['s', 'x', 'z']) || stem.ends_with("ch") || stem.ends_with("sh"))
+    {
+        return stem.to_owned();
+    }
+    match field.strip_suffix('s') {
+        Some(stem) if !stem.is_empty() && !stem.ends_with(['s', 'u']) => stem.to_owned(),
+        _ => field.to_owned(),
+    }
+}
+
+/// The field name read as more than one thing: `line` → `lines`, `box` → `boxes`, `city` → `cities`;
+/// a field already spelled as a plural (`lines`) is spelled as it came.
+fn plural(field: &str) -> String {
+    if singular(field) != field {
+        return field.to_owned();
+    }
+    if field.ends_with(['s', 'x', 'z']) || field.ends_with("ch") || field.ends_with("sh") {
+        return format!("{field}es");
+    }
+    match field.strip_suffix('y') {
+        Some(stem) if !stem.is_empty() && !stem.ends_with(['a', 'e', 'i', 'o', 'u']) => {
+            format!("{stem}ies")
+        }
+        _ => format!("{field}s"),
+    }
+}
+
+/// `text` cut to `chars` characters, with `…` where it was cut.
+fn cut_at(text: &str, chars: usize) -> String {
+    let end = text
+        .char_indices()
+        .nth(chars)
+        .map_or(text.len(), |(end, _)| end);
+    if end == text.len() {
+        return text.to_owned();
+    }
+    format!("{}…", &text[..end])
+}
+
+/// The text an instant of a `date` column shows: `YYYY-MM-DD HH:MM`, its `T`, seconds, fraction and
+/// zone left out; None when `text` is no such instant.
+fn instant_text(text: &str, ty: ColumnType) -> Option<String> {
+    instant_like(text, ty).then(|| format!("{} {}", &text[..10], &text[11..16]))
+}
+
+/// Whether `text` opens with an instant as Elasticsearch writes one in a `date` column: an ISO day, a
+/// `T`, a time of day, and after the minute only a terminator — nothing, a zone, or seconds that a
+/// fraction or zone may follow. The cheap look before [`instant_text`] cuts one; a `date` field holds
+/// whatever the source sent, which is why the whole shape is checked before a byte of it is cut.
+fn instant_like(text: &str, ty: ColumnType) -> bool {
+    let bytes = text.as_bytes();
+    ty == ColumnType::Date
+        && bytes.len() >= 16
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[10] == b'T'
+        && bytes[13] == b':'
+        && digits(&bytes[0..4])
+        && digits(&bytes[5..7])
+        && digits(&bytes[8..10])
+        && digits(&bytes[11..13])
+        && digits(&bytes[14..16])
+        && match &bytes[16..] {
+            [] | [b'Z' | b'+' | b'-', ..] => true,
+            [b':', tens, ones, rest @ ..] => {
+                digits(&[*tens, *ones])
+                    && match rest {
+                        [] | [b'Z' | b'+' | b'-', ..] => true,
+                        [b'.', tenth, ..] => tenth.is_ascii_digit(),
+                        _ => false,
+                    }
+            }
+            _ => false,
+        }
+}
+
+/// Whether every byte is an ASCII digit.
+fn digits(bytes: &[u8]) -> bool {
+    bytes.iter().all(u8::is_ascii_digit)
 }
 
 /// The display forms of the cells a grid draws: a cell whose text needs a display transform gets one
@@ -204,6 +373,22 @@ struct Form {
     shown: String,
     /// The date the text stands for; empty when it is no moment.
     moment: String,
+    /// The drawn text leaves something out: a hover shows the cell's own text.
+    hover_raw: bool,
+    /// The drawn text counts what the cell holds instead of spelling it out: drawn weak.
+    weak: bool,
+}
+
+/// What the grid draws for one cell, borrowed from the cell's own text or from the form built for it.
+struct Shown<'a> {
+    /// The text drawn in the cell.
+    text: Cow<'a, str>,
+    /// The date drawn beside it when its text stands for a moment.
+    moment: Option<&'a str>,
+    /// The text a hover explains the cell with.
+    hover: &'a str,
+    /// The cell is drawn weak, as the row numbers beside the grid are.
+    weak: bool,
 }
 
 impl Forms {
@@ -221,9 +406,16 @@ impl Forms {
         text: &'a str,
         formats: CellFormat,
         ty: ColumnType,
-    ) -> (Cow<'a, str>, Option<&'a str>) {
-        if !needs_form(text, formats) {
-            return (Cow::Borrowed(text), None);
+        documents: bool,
+        column: &str,
+    ) -> Shown<'a> {
+        if !needs_form(text, formats, ty, documents) {
+            return Shown {
+                text: Cow::Borrowed(text),
+                moment: None,
+                hover: text,
+                weak: false,
+            };
         }
         if self.formats != Some(formats) {
             self.cells.clear();
@@ -236,29 +428,28 @@ impl Forms {
             {
                 self.built += 1;
             }
-            let (shown, moment) = build(text, formats, ty);
-            self.cells.insert(
-                key,
-                Form {
-                    from,
-                    shown,
-                    moment,
-                },
-            );
+            self.cells
+                .insert(key, build(from, text, formats, ty, documents, column));
         }
         let form = &self.cells[&key];
-        (
-            Cow::Borrowed(&form.shown),
-            (!form.moment.is_empty()).then_some(form.moment.as_str()),
-        )
+        Shown {
+            text: Cow::Borrowed(&form.shown),
+            moment: (!form.moment.is_empty()).then_some(form.moment.as_str()),
+            hover: if form.hover_raw { text } else { &form.shown },
+            weak: form.weak,
+        }
     }
 }
 
 /// Whether a cell's text needs anything done to it: a format that changes it, digits of the length a
-/// moment has, or a JSON document over more than one line. All three are read off the text without
-/// building anything, so a plain cell costs nothing it did not cost before.
-fn needs_form(text: &str, formats: CellFormat) -> bool {
-    !formats.is_canonical() || moment_like(text) || (opens_document(text) && multi_line(text))
+/// moment has, an instant of a `date` column, or a JSON document the grid summarises or draws on one
+/// line. All of them are read off the text without building anything, so a plain cell costs nothing
+/// it did not cost before.
+fn needs_form(text: &str, formats: CellFormat, ty: ColumnType, documents: bool) -> bool {
+    !formats.is_canonical()
+        || moment_like(text)
+        || instant_like(text, ty)
+        || (opens_document(text) && (documents || multi_line(text)))
 }
 
 /// Whether `text` can stand for a moment at all: digits only, of the length a count of seconds or of
@@ -287,25 +478,43 @@ fn head_end(text: &str) -> usize {
         .map_or(text.len(), |(end, _)| end)
 }
 
-/// The form of a cell that needs one, built once per cell: the text in the format the user picked,
-/// a JSON document on one line, and the date its text stands for when it is a moment.
-fn build(text: &str, formats: CellFormat, ty: ColumnType) -> (String, String) {
-    (
-        shown_text(text, formats, ty).into_owned(),
-        moment_text(text).unwrap_or_default(),
-    )
+/// The form of a cell that needs one, built once per cell: the text the display transform draws,
+/// how it is read back, and the date its text stands for when it is a moment.
+fn build(
+    from: (usize, usize),
+    text: &str,
+    formats: CellFormat,
+    ty: ColumnType,
+    documents: bool,
+    column: &str,
+) -> Form {
+    let dressed = dress(text, formats, ty, documents, column);
+    Form {
+        from,
+        shown: dressed.shown.unwrap_or_else(|| text.to_owned()),
+        moment: moment_text(text).unwrap_or_default(),
+        hover_raw: dressed.hover_raw,
+        weak: dressed.weak,
+    }
 }
 
-/// The server type of every column, for the display transform; empty while the formats draw what
-/// the server sent, which is when no column type is read.
+/// The server type of every column, for the display transform; empty when nothing in the frame reads
+/// a type: the formats draw what the server sent and no column can hold an instant.
 fn column_types(rs: &ResultSet, formats: CellFormat) -> Vec<ColumnType> {
-    if formats.is_canonical() {
+    if formats.is_canonical() && !rs.columns().iter().any(holds_instant) {
         return Vec::new();
     }
     rs.columns()
         .iter()
         .map(|column| ColumnType::parse(&column.type_name))
         .collect()
+}
+
+/// Whether a column's server type can hold an instant: the one type the display transform reads even
+/// while the formats draw what the server sent. Four ASCII bytes are the cheapest look that tells.
+fn holds_instant(column: &ColumnMeta) -> bool {
+    let name = column.type_name.as_bytes();
+    name.len() >= 4 && name[..4].eq_ignore_ascii_case(b"date")
 }
 
 /// The type of column `col` as far as the display transform cares: `Other` when nothing is transformed.
@@ -402,7 +611,7 @@ pub fn show_grid(
     ui.style_mut().interaction.selectable_labels = false;
     let rows = display_rows(rs, view.order);
     let cols = rs.columns().len();
-    // the server type behind each column, once a frame and only while a format rebuilds a cell
+    // the server type behind each column, once a frame, for the cells the display transform touches
     let types = column_types(rs, view.formats);
     let null_text = view.formats.null.text();
     let match_col = rs
@@ -622,20 +831,24 @@ pub fn show_grid(
                                 }
                                 Some(text) => {
                                     // a plain cell is drawn from the set's own bytes; only a cell the
-                                    // formats or the value view change is looked at, and then once,
-                                    // so no cell is parsed, rebuilt or copied per frame
-                                    let (shown, moment) = forms.of(
+                                    // formats, the value view or a document summary change is looked
+                                    // at, and then once, so no cell is parsed, rebuilt or copied per
+                                    // frame
+                                    let shown = forms.of(
                                         (source, col),
                                         text,
                                         view.formats,
                                         column_type(&types, col),
+                                        view.documents,
+                                        &rs.columns()[col].name,
                                     );
                                     draw_cell_text(
                                         ui,
                                         &font,
-                                        &display_text(&shown),
-                                        moment,
-                                        view.weak == Some(col),
+                                        &display_text(&shown.text),
+                                        shown.moment,
+                                        shown.hover,
+                                        view.weak == Some(col) || shown.weak,
                                     );
                                 }
                                 None => {
@@ -756,6 +969,7 @@ pub fn show_grid(
             MIN_COLUMN_WIDTH,
             room.max(MIN_COLUMN_WIDTH),
             view.formats,
+            view.documents,
         )[col];
         widths.copy_from_slice(&given);
         widths[col] = fit_to;
@@ -773,12 +987,14 @@ pub fn show_grid(
     (selection, asked)
 }
 
-/// Draws one cell's text: cut to the width the column has, and the whole of it on hover.
+/// Draws one cell's text: cut to the width the column has, and `hover` — the cell as the set holds
+/// it, or what is drawn — on hover.
 fn draw_cell_text(
     ui: &mut egui::Ui,
     font: &egui::FontId,
     shown: &str,
     moment: Option<&str>,
+    hover: &str,
     weak: bool,
 ) {
     // the date keeps the room it needs and the number gives way: the date is what the user reads
@@ -806,10 +1022,9 @@ fn draw_cell_text(
             egui::TextFormat::simple(font.clone(), visuals.weak_text_color()),
         );
     }
-    // the hover text is the cell as the set holds it, borrowed: nothing is built for a cell the
-    // user is only looking at
+    // the hover text is borrowed: nothing is built for a cell the user is only looking at
     ui.add(egui::Label::new(job).truncate())
-        .on_hover_text(shown);
+        .on_hover_text(hover);
 }
 
 /// What a cell shows: its first line, cut to [`DISPLAY_CHARS`] characters, with `…` where it was cut.
@@ -1206,7 +1421,7 @@ mod tests {
             &[Some("wide cell value"), Some("x")],
         );
         assert_eq!(
-            column_widths(&rs, 10, 1.0, 0.0, 1_000.0, CellFormat::default()),
+            column_widths(&rs, 10, 1.0, 0.0, 1_000.0, CellFormat::default(), false),
             vec![15.0, 18.0]
         );
     }
@@ -1219,7 +1434,7 @@ mod tests {
             &[Some("xx"), Some("y"), Some("z"), Some("wwwwww")],
         );
         assert_eq!(
-            column_widths(&rs, 10, 1.0, 0.0, 1_000.0, CellFormat::default()),
+            column_widths(&rs, 10, 1.0, 0.0, 1_000.0, CellFormat::default(), false),
             vec![2.0, 6.0]
         );
     }
@@ -1229,7 +1444,7 @@ mod tests {
     fn width_counts_characters_not_bytes() {
         let rs = table(&["col"], &[Some("héllo ✓"), Some("日本語")]);
         assert_eq!(
-            column_widths(&rs, 10, 1.0, 0.0, 1_000.0, CellFormat::default()),
+            column_widths(&rs, 10, 1.0, 0.0, 1_000.0, CellFormat::default(), false),
             vec![7.0]
         );
     }
@@ -1239,7 +1454,7 @@ mod tests {
     fn null_counts_as_four_characters() {
         let rs = table(&["ab"], &[Some("x"), None]);
         assert_eq!(
-            column_widths(&rs, 10, 2.0, 0.0, 1_000.0, CellFormat::default()),
+            column_widths(&rs, 10, 2.0, 0.0, 1_000.0, CellFormat::default(), false),
             vec![8.0]
         );
     }
@@ -1249,11 +1464,11 @@ mod tests {
     fn only_the_first_sample_rows_are_measured() {
         let rs = table(&["c"], &[Some("x"), Some("xxxxxxxxxxxxxxxxxxxx")]);
         assert_eq!(
-            column_widths(&rs, 1, 1.0, 0.0, 1_000.0, CellFormat::default()),
+            column_widths(&rs, 1, 1.0, 0.0, 1_000.0, CellFormat::default(), false),
             vec![1.0]
         );
         assert_eq!(
-            column_widths(&rs, 2, 1.0, 0.0, 1_000.0, CellFormat::default()),
+            column_widths(&rs, 2, 1.0, 0.0, 1_000.0, CellFormat::default(), false),
             vec![20.0]
         );
     }
@@ -1284,7 +1499,7 @@ mod tests {
             &[Some("1"), Some("some value")],
         );
         assert_eq!(
-            column_widths(&rs, 10, 8.0, 40.0, 200.0, CellFormat::default()),
+            column_widths(&rs, 10, 8.0, 40.0, 200.0, CellFormat::default(), false),
             vec![40.0, 200.0]
         );
     }
@@ -1317,6 +1532,8 @@ mod tests {
         rules: Vec<f32>,
         /// The filled rectangles drawn, with their colour.
         fills: Vec<(egui::Rect, egui::Color32)>,
+        /// The texts drawn, with the colour of their first section.
+        colored: Vec<(String, egui::Color32)>,
     }
 
     impl Drawn {
@@ -1330,6 +1547,14 @@ mod tests {
             self.painted
                 .iter()
                 .find_map(|(text, center)| (text == wanted).then_some(*center))
+                .unwrap_or_else(|| panic!("{wanted} is drawn"))
+        }
+
+        /// The colour this frame drew `wanted` in.
+        fn color(&self, wanted: &str) -> egui::Color32 {
+            self.colored
+                .iter()
+                .find_map(|(text, color)| (text == wanted).then_some(*color))
                 .unwrap_or_else(|| panic!("{wanted} is drawn"))
         }
     }
@@ -1409,6 +1634,18 @@ mod tests {
                 _ => None,
             })
             .unwrap_or_default();
+        let colored = out
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => {
+                    let job = &text.galley.job;
+                    let color = job.sections.first()?.format.color;
+                    (!job.text.is_empty()).then(|| (job.text.clone(), color))
+                }
+                _ => None,
+            })
+            .collect();
         out.drop_without_applying_deltas();
         Drawn {
             selected: shown,
@@ -1418,6 +1655,7 @@ mod tests {
             cut,
             rules,
             fills,
+            colored,
         }
     }
 
@@ -1586,7 +1824,7 @@ mod tests {
     fn an_epoch_column_is_sampled_wide_enough_for_its_dates() {
         let rs = table(&["since"], &[Some("1763290000000")]);
         assert_eq!(
-            column_widths(&rs, 10, 1.0, 0.0, 1_000.0, CellFormat::default()),
+            column_widths(&rs, 10, 1.0, 0.0, 1_000.0, CellFormat::default(), false),
             vec![13.0 + 20.0],
             "thirteen digits, a date of nineteen characters and the air between them"
         );
@@ -2636,24 +2874,48 @@ mod tests {
     #[test]
     fn a_width_measures_the_formatted_text_and_the_text_drawn_for_null() {
         let rs = typed_two();
-        let widths = column_widths(&rs, 10, 1.0, 0.0, 1_000.0, european(NullDisplay::Null));
+        let widths = column_widths(
+            &rs,
+            10,
+            1.0,
+            0.0,
+            1_000.0,
+            european(NullDisplay::Null),
+            false,
+        );
         assert_eq!(
             widths[0], 9.0,
             "`1.234.567` is nine characters where the arena holds seven"
         );
         assert_eq!(
-            column_widths(&rs, 10, 1.0, 0.0, 1_000.0, CellFormat::default())[0],
+            column_widths(&rs, 10, 1.0, 0.0, 1_000.0, CellFormat::default(), false)[0],
             7.0,
             "the default format measures the arena's own text"
         );
         let nulls = table(&["n"], &[None, None]);
         assert_eq!(
-            column_widths(&nulls, 10, 1.0, 0.0, 1_000.0, european(NullDisplay::Symbol))[0],
+            column_widths(
+                &nulls,
+                10,
+                1.0,
+                0.0,
+                1_000.0,
+                european(NullDisplay::Symbol),
+                false
+            )[0],
             1.0,
             "`∅` is one character"
         );
         assert_eq!(
-            column_widths(&nulls, 10, 1.0, 0.0, 1_000.0, european(NullDisplay::Empty))[0],
+            column_widths(
+                &nulls,
+                10,
+                1.0,
+                0.0,
+                1_000.0,
+                european(NullDisplay::Empty),
+                false
+            )[0],
             1.0,
             "nothing at all for NULL leaves the header's width"
         );
@@ -2978,5 +3240,291 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// A set of one hit: a nested array of objects, an array of scalars, a `date` field and the hit's
+    /// id, the columns an index tab draws.
+    fn hit(columns: &[(&str, &str)], cells: &[&str]) -> ResultSet {
+        let mut rs = ResultSet::new(
+            columns
+                .iter()
+                .map(|(name, type_name)| ColumnMeta {
+                    name: (*name).to_owned(),
+                    type_name: (*type_name).to_owned(),
+                })
+                .collect(),
+        );
+        for cell in cells {
+            rs.push_cell(|text| {
+                text.push_str(cell);
+                true
+            })
+            .expect("a cell inside the arena");
+        }
+        rs
+    }
+
+    /// A grid of an index tab: document cells are summarised and the column `id` names is drawn weak.
+    fn documents(id: usize) -> GridView<'static> {
+        GridView {
+            documents: true,
+            weak: Some(id),
+            ..GridView::default()
+        }
+    }
+
+    /// A grid of an index tab with no weak column: every column holds a document field.
+    fn doc_grid() -> GridView<'static> {
+        GridView {
+            documents: true,
+            ..GridView::default()
+        }
+    }
+
+    /// What the grid draws for one cell of `cell` in a column named `name` of server type `type_name`.
+    fn drawn_cell(name: &str, type_name: &str, cell: &str) -> Drawn {
+        let rs = hit(&[(name, type_name)], &[cell]);
+        let ctx = egui::Context::default();
+        let mut widths = vec![400.0];
+        frame_of(&ctx, &rs, &mut widths, None, &doc_grid(), &[])
+    }
+
+    /// The texts on screen once the pointer has rested on the cell showing `shown`.
+    fn hovered(
+        ctx: &egui::Context,
+        rs: &ResultSet,
+        widths: &mut [f32],
+        view: &GridView<'_>,
+        shown: &str,
+    ) -> Vec<String> {
+        let at = frame_of(ctx, rs, widths, None, view, &[]).center(shown);
+        ctx.global_style_mut(|style| style.interaction.tooltip_delay = 0.0);
+        let mut texts = Vec::new();
+        for step in 1..9 {
+            let out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_max(
+                        egui::Pos2::ZERO,
+                        egui::pos2(1_200.0, 800.0),
+                    )),
+                    time: Some(f64::from(step) * 0.5),
+                    focused: true,
+                    events: vec![egui::Event::PointerMoved(at)],
+                    ..Default::default()
+                },
+                |ui| {
+                    show_grid(ui, rs, widths, None, view, &mut Forms::default());
+                },
+            );
+            texts = text_of_shapes(&out.shapes);
+            out.drop_without_applying_deltas();
+        }
+        texts
+    }
+
+    // a nested array of objects shows as a count of the field it is, and the hit's id reads weak as the
+    // row numbers do: a grid of 20 000 orders that shows every `lines` array in full is unreadable,
+    // and a summary written into the set would export documents nobody stored.
+    #[test]
+    fn a_nested_array_shows_its_count_and_copies_its_json() {
+        let raw = r#"[{"sku":"A-1","qty":2},{"sku":"B-2","qty":1}]"#;
+        let rs = hit(&[("lines", "keyword"), ("_id", "keyword")], &[raw, "o-1"]);
+        let ctx = egui::Context::default();
+        let mut widths = vec![200.0; 2];
+        let drawn = frame_of(&ctx, &rs, &mut widths, None, &documents(1), &[]);
+        assert!(drawn.texts().contains(&"2 lines"), "{:?}", drawn.texts());
+        assert_eq!(
+            drawn.color("2 lines"),
+            drawn.color("1"),
+            "the count reads as the row numbers beside the grid"
+        );
+        assert_eq!(
+            drawn.color("o-1"),
+            drawn.color("1"),
+            "the hit's id names a document, it is not a value"
+        );
+        assert!(
+            !drawn.texts().iter().any(|text| text.contains("sku")),
+            "the JSON is not drawn: {:?}",
+            drawn.texts()
+        );
+        assert_eq!(rs.cell(0, 0), Some(raw), "the set keeps the raw JSON");
+        assert_eq!(
+            row_tsv(&rs, 0, CellFormat::default()),
+            format!("{raw}\to-1"),
+            "the copy stays canonical"
+        );
+        let mut json = Vec::new();
+        export(&rs, (0..1).into(), None, Format::Json, "", &mut json).expect("an export");
+        let json = String::from_utf8(json).expect("utf-8");
+        assert!(
+            json.contains("A-1"),
+            "the export carries the document: {json}"
+        );
+        assert!(!json.contains("2 lines"), "never the summary: {json}");
+        let hovered = hovered(&ctx, &rs, &mut widths, &documents(1), "2 lines");
+        assert!(
+            hovered.iter().any(|text| text == raw),
+            "a hover shows what the cell holds: {hovered:?}"
+        );
+    }
+
+    // the summary of a document cell names the field it is and counts what it holds: a dotted column
+    // names its last part, a field that is no regular plural keeps its own spelling, an array that
+    // holds more than objects shows those values, and a cell that only starts like JSON keeps its text.
+    #[test]
+    fn a_document_summary_names_its_field_and_counts_what_it_holds() {
+        for (column, cell, shown) in [
+            ("lines", r#"[{"a":1}]"#, "1 line"),
+            ("lines", r#"[{"a":1},{"a":2}]"#, "2 lines"),
+            ("order.lines", r#"[{"a":1}]"#, "1 line"),
+            ("item", r#"[{"a":1}]"#, "1 item"),
+            ("item", r#"[{"a":1},{"a":2}]"#, "2 items"),
+            ("status", r#"[{"a":1}]"#, "1 status"),
+            ("status", r#"[{"a":1},{"a":2}]"#, "2 statuses"),
+            ("address", r#"[{"a":1}]"#, "1 address"),
+            ("city", r#"[{"a":1},{"a":2}]"#, "2 cities"),
+            ("cities", r#"[{"a":1}]"#, "1 city"),
+            ("box", r#"[{"a":1},{"a":2}]"#, "2 boxes"),
+            ("tags", r#"["a",{"b":1}]"#, r#"a, {"b":1}"#),
+            ("rows", "[[1,2],[3]]", "[1,2], [3]"),
+            ("settings", r#"{"a":1}"#, "{1 field}"),
+            ("settings", "{}", "{0 fields}"),
+            ("broken", "[abc", "[abc"),
+            ("note", "plain", "plain"),
+        ] {
+            let drawn = drawn_cell(column, "keyword", cell);
+            assert!(
+                drawn.texts().contains(&shown),
+                "{column} {cell}: {:?}",
+                drawn.texts()
+            );
+        }
+    }
+
+    // an array of scalars shows its values, whole while they fit and cut with an ellipsis past
+    // SUMMARY_CHARS: a hundred tags would push every other column out of the window, and a cut that
+    // ignores character boundaries turns the cell into replacement characters.
+    #[test]
+    fn an_array_of_scalars_shows_its_values_cut_at_sixty() {
+        for (cell, shown) in [
+            (r#"["a","b","c"]"#, "a, b, c"),
+            (r#"[1,true,null,"x"]"#, "1, true, null, x"),
+        ] {
+            let drawn = drawn_cell("tags", "keyword", cell);
+            assert!(
+                drawn.texts().contains(&shown),
+                "{cell}: {:?}",
+                drawn.texts()
+            );
+        }
+        for (items, letter) in [(20, "x"), (21, "x"), (21, "é")] {
+            let cell = scalar_cell(items, letter);
+            let drawn = drawn_cell("tags", "keyword", &cell);
+            let shown = drawn
+                .texts()
+                .into_iter()
+                .find(|text| !text.is_empty() && text.chars().count() > 10)
+                .expect("the tags are drawn");
+            let whole = 3 * items - 2;
+            assert_eq!(
+                shown.chars().count(),
+                whole.min(SUMMARY_CHARS) + usize::from(whole > SUMMARY_CHARS),
+                "{items} tags of {letter}: {shown}"
+            );
+            assert_eq!(shown.ends_with('…'), whole > SUMMARY_CHARS, "{shown}");
+        }
+    }
+
+    /// A JSON array of `items` copies of `letter`, as one cell.
+    fn scalar_cell(items: usize, letter: &str) -> String {
+        let list: Vec<String> = (0..items).map(|_| format!("\"{letter}\"")).collect();
+        format!("[{}]", list.join(","))
+    }
+
+    // an Elasticsearch `date` cell holds an ISO instant with seconds, a fraction and a zone: the grid
+    // shows the minute the user reads, and a `date` field holding a plain day, free text or a date not
+    // spelled as an instant is drawn as it came — as does an instant in a column that is no date,
+    // where nothing says what the text means. The near-misses matter on their own: the minute is cut
+    // out of the text by byte position, which is only safe where the shape proved those bytes ASCII.
+    #[test]
+    fn a_date_column_shows_an_instant_without_its_seconds_or_zone() {
+        for (type_name, cell, shown) in [
+            ("date", "2026-01-15T08:30:00Z", "2026-01-15 08:30"),
+            ("date", "2026-01-15T08:30:45.123456Z", "2026-01-15 08:30"),
+            ("date", "2026-01-15T08:30:00+01:00", "2026-01-15 08:30"),
+            ("date_nanos", "2026-01-15T08:30:00Z", "2026-01-15 08:30"),
+            ("date", "2026-02-03", "2026-02-03"),
+            ("date", "gisteren", "gisteren"),
+            ("date", "2026-1-15T08:30:00Z", "2026-1-15T08:30:00Z"),
+            ("date", "2026-01-15T08:300Z", "2026-01-15T08:300Z"),
+            ("date", "2026-01-15T08:3", "2026-01-15T08:3"),
+            ("date", "2026-01-15T08:30:0", "2026-01-15T08:30:0"),
+            ("date", "2026-01-15T08:3é", "2026-01-15T08:3é"),
+            ("keyword", "2026-01-15T08:30:00Z", "2026-01-15T08:30:00Z"),
+        ] {
+            let drawn = drawn_cell("created", type_name, cell);
+            assert!(
+                drawn.texts().contains(&shown),
+                "{type_name} {cell}: {:?}",
+                drawn.texts()
+            );
+        }
+        let rs = hit(&[("created", "date")], &["2026-01-15T08:30:00Z"]);
+        let ctx = egui::Context::default();
+        let mut widths = vec![200.0];
+        let hovered = hovered(
+            &ctx,
+            &rs,
+            &mut widths,
+            &GridView::default(),
+            "2026-01-15 08:30",
+        );
+        assert!(
+            hovered.iter().any(|text| text == "2026-01-15T08:30:00Z"),
+            "a hover shows the whole instant: {hovered:?}"
+        );
+        assert_eq!(rs.cell(0, 0), Some("2026-01-15T08:30:00Z"));
+    }
+
+    // a grid that shows no documents keeps its JSON cells as JSON: a `varchar` holding an array is
+    // the text of that array, and nothing was ever counted for it.
+    #[test]
+    fn a_grid_without_documents_keeps_its_json_cells_as_json() {
+        let rs = hit(
+            &[("payload", "nvarchar")],
+            &[r#"[{"sku":"A-1"},{"sku":"B-2"}]"#],
+        );
+        let ctx = egui::Context::default();
+        let mut widths = vec![400.0];
+        let drawn = frame_of(&ctx, &rs, &mut widths, None, &GridView::default(), &[]);
+        assert!(
+            drawn
+                .texts()
+                .iter()
+                .any(|text| text.starts_with(r#"[{"sku":"A-1"}"#)),
+            "{:?}",
+            drawn.texts()
+        );
+    }
+
+    // a column width is measured on the summary, not on the JSON behind it: a `lines` column sampled
+    // at its raw text takes the whole window for three characters of count.
+    #[test]
+    fn a_document_column_is_as_wide_as_its_summary() {
+        let rs = hit(
+            &[("lines", "keyword")],
+            &[r#"[{"sku":"A-1","qty":2},{"sku":"B-2","qty":1}]"#],
+        );
+        assert_eq!(
+            column_widths(&rs, 10, 1.0, 0.0, 1_000.0, CellFormat::default(), true),
+            vec![7.0],
+            "`2 lines` is seven characters, the header is five"
+        );
+        assert_eq!(
+            column_widths(&rs, 10, 1.0, 0.0, 1_000.0, CellFormat::default(), false)[0],
+            45.0,
+            "without documents the JSON itself is measured"
+        );
     }
 }

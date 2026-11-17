@@ -9,11 +9,41 @@ use crate::es::profile::{asks_profile, profile_set};
 use crate::model::json::{JsonKind, flatten, meta, push_cell};
 use crate::model::result::{MATCH_START, MATCH_TYPE, ResultSet};
 
+/// The column naming the document a hits row is; the grid draws it weak, last.
+pub const ID_COLUMN: &str = "_id";
+
+/// The query clauses that make Elasticsearch score its hits: a search built without one answers with
+/// a `_score` that says nothing, so it gets no column.
+const SCORING_CLAUSES: [&str; 10] = [
+    "match",
+    "match_phrase",
+    "match_phrase_prefix",
+    "match_bool_prefix",
+    "multi_match",
+    "query_string",
+    "simple_query_string",
+    "fuzzy",
+    "function_score",
+    "script_score",
+];
+
+/// The request keys whose clauses run in filter context, or answer with something other than scored
+/// hits: a clause below one of them never scores, whatever its name.
+const UNSCORED_KEYS: [&str; 6] = [
+    "filter",
+    "must_not",
+    "post_filter",
+    "aggs",
+    "aggregations",
+    "highlight",
+];
+
 /// The JSON response to `req` as result sets: hits, one set per aggregation, `_cat` arrays,
 /// SQL / ES|QL columnar answers, else `path`,`value` leaves.
 pub fn shape(req: &EsRequest, body: &Value) -> Vec<ResultSet> {
     let marks = req.body.as_deref().is_some_and(asks_marks);
-    let mut sets = shape_body(body, marks);
+    let scoring = asks_scoring(req.body.as_deref());
+    let mut sets = shape_body(body, marks, scoring);
     if asks_profile(req) {
         sets.push(profile_set(body));
     }
@@ -26,11 +56,33 @@ fn asks_marks(body: &str) -> bool {
     body.contains(MATCH_START) || body.to_ascii_lowercase().contains(&escape)
 }
 
+/// Whether the request asks Elasticsearch to score: its `query` names one of [`SCORING_CLAUSES`]
+/// outside filter context. A body that is no JSON asks for nothing.
+fn asks_scoring(body: Option<&str>) -> bool {
+    body.and_then(|body| serde_json::from_str::<Value>(body).ok())
+        .is_some_and(|request| request.get("query").is_some_and(scores))
+}
+
+/// Whether `value` is a scoring clause, or holds one below it; the clauses of one of
+/// [`UNSCORED_KEYS`] are left out of the walk, because they answer with matches that carry no score.
+/// A clause body is always an object, which keeps a document field named `match` from reading as one.
+fn scores(value: &Value) -> bool {
+    match value {
+        Value::Object(fields) => fields.iter().any(|(name, child)| {
+            (SCORING_CLAUSES.contains(&name.as_str()) && child.is_object())
+                || (!UNSCORED_KEYS.contains(&name.as_str()) && scores(child))
+        }),
+        Value::Array(items) => items.iter().any(scores),
+        _ => false,
+    }
+}
+
 /// The sets of a JSON response; `marks` when the request asked for highlights tagged with
-/// [`MATCH_START`], which gives its hits a `match` column.
-fn shape_body(body: &Value, marks: bool) -> Vec<ResultSet> {
+/// [`MATCH_START`], which gives its hits a `match` column, and `scoring` when it asked Elasticsearch
+/// to score, which gives them a `_score` column.
+fn shape_body(body: &Value, marks: bool, scoring: bool) -> Vec<ResultSet> {
     match body {
-        Value::Object(fields) => object_sets(body, fields, marks),
+        Value::Object(fields) => object_sets(body, fields, marks, scoring),
         Value::Array(items) if items.iter().any(Value::is_object) => vec![object_rows(items)],
         Value::Null => Vec::new(),
         other => vec![leaf_set(other)],
@@ -57,7 +109,12 @@ pub(crate) fn no_unassigned_shards(path: &str, status: u16, body: &str) -> Optio
 }
 
 /// Sets of a JSON object response: its hits, one per aggregation, a columnar answer, else its leaves.
-fn object_sets(body: &Value, fields: &Map<String, Value>, marks: bool) -> Vec<ResultSet> {
+fn object_sets(
+    body: &Value,
+    fields: &Map<String, Value>,
+    marks: bool,
+    scoring: bool,
+) -> Vec<ResultSet> {
     let mut sets = Vec::new();
     if let Some(hits) = fields
         .get("hits")
@@ -66,7 +123,7 @@ fn object_sets(body: &Value, fields: &Map<String, Value>, marks: bool) -> Vec<Re
         .and_then(Value::as_array)
         && (!hits.is_empty() || !fields.contains_key("aggregations"))
     {
-        sets.push(hits_set(hits, marks));
+        sets.push(hits_set(hits, marks, scoring));
     }
     if let Some(set) = columnar_set(fields) {
         sets.push(set);
@@ -112,10 +169,22 @@ fn match_cell(hit: &Value) -> Option<String> {
     (!cell.is_empty()).then_some(cell)
 }
 
-/// One row per hit: `_index`, `_id`, `_score`, then every `_source` leaf in first-seen order; a
-/// search that asked for marked highlights (`marks`) or got them puts the `match` column first,
-/// NULL for a hit that matched only where ES makes no fragment (numbers, dates).
-fn hits_set(hits: &[Value], marks: bool) -> ResultSet {
+/// Whether `hits` come from more than one index: an alias over one index answers every hit with the
+/// index behind it, which is the same for all of them and says nothing as a column.
+fn spans_indexes(hits: &[Value]) -> bool {
+    let first = hits
+        .iter()
+        .find_map(|hit| hit.get("_index").and_then(Value::as_str));
+    hits.iter()
+        .filter_map(|hit| hit.get("_index").and_then(Value::as_str))
+        .any(|index| Some(index) != first)
+}
+
+/// One row per hit: the `match` column first when the search asked for marked highlights (`marks`),
+/// NULL for a hit that matched only where ES makes no fragment (numbers, dates); `_index` only when
+/// the hits come from more than one index, `_score` only when the query scores; then every `_source`
+/// leaf in first-seen order and [`ID_COLUMN`] last.
+fn hits_set(hits: &[Value], marks: bool, scoring: bool) -> ResultSet {
     let mut names: Vec<String> = Vec::new();
     let mut kinds: Vec<JsonKind> = Vec::new();
     let mut leaves: Vec<(String, &Value)> = Vec::new();
@@ -125,21 +194,24 @@ fn hits_set(hits: &[Value], marks: bool) -> ResultSet {
     }
     let matches: Vec<Option<String>> = hits.iter().map(match_cell).collect();
     let matched = marks || matches.iter().any(Option::is_some);
+    let across = spans_indexes(hits);
     let mut columns = Vec::new();
     if matched {
         columns.push(meta("match", MATCH_TYPE));
     }
-    columns.extend([
-        meta("_index", "keyword"),
-        meta("_id", "keyword"),
-        meta("_score", "double"),
-    ]);
+    if across {
+        columns.push(meta("_index", "keyword"));
+    }
+    if scoring {
+        columns.push(meta("_score", "double"));
+    }
     columns.extend(
         names
             .iter()
             .zip(&kinds)
             .map(|(name, kind)| meta(name, kind.type_name())),
     );
+    columns.push(meta(ID_COLUMN, "keyword"));
 
     let mut set = ResultSet::new(columns);
     for (hit, cell) in hits.iter().zip(&matches) {
@@ -153,9 +225,12 @@ fn hits_set(hits: &[Value], marks: bool) -> ResultSet {
                 None => false,
             });
         }
-        push_cell(&mut set, hit.get("_index"));
-        push_cell(&mut set, hit.get("_id"));
-        push_cell(&mut set, hit.get("_score"));
+        if across {
+            push_cell(&mut set, hit.get("_index"));
+        }
+        if scoring {
+            push_cell(&mut set, hit.get("_score"));
+        }
         for name in &names {
             push_cell(
                 &mut set,
@@ -165,6 +240,7 @@ fn hits_set(hits: &[Value], marks: bool) -> ResultSet {
                     .map(|(_, v)| *v),
             );
         }
+        push_cell(&mut set, hit.get(ID_COLUMN));
     }
     set
 }
@@ -367,7 +443,9 @@ mod tests {
             .collect()
     }
 
-    // Columns appear in first-seen order over the hits (keys within one object come sorted), a missing field is NULL, arrays stay JSON text, types follow the values.
+    // Columns appear in first-seen order over the hits (keys within one object come sorted), a
+    // missing field is NULL, arrays stay JSON text, types follow the values, and the hit's own id
+    // comes last.
     #[test]
     fn hits_become_dotted_columns_with_types_and_nulls() {
         let sets = shaped(json!({"hits": {"hits": [
@@ -381,23 +459,151 @@ mod tests {
         assert_eq!(
             names(set),
             [
-                ("_index", "keyword"),
-                ("_id", "keyword"),
-                ("_score", "double"),
                 ("customer.city", "keyword"),
                 ("ok", "boolean"),
                 ("qty", "double"),
                 ("tags", "keyword"),
                 ("extra", "keyword"),
+                ("_id", "keyword"),
             ]
         );
-        assert_eq!(set.cell(0, 3), Some("Ghent"));
-        assert_eq!(set.cell(0, 6), Some(r#"["a",{"b":1}]"#));
-        assert_eq!(set.cell(0, 4), Some("true"));
-        assert_eq!(set.cell(1, 2), None);
-        assert_eq!(set.cell(1, 3), None);
-        assert_eq!(set.cell(1, 5), Some("3.5"));
-        assert_eq!(set.cell(1, 7), Some("x"));
+        assert_eq!(set.cell(0, 0), Some("Ghent"));
+        assert_eq!(set.cell(0, 3), Some(r#"["a",{"b":1}]"#));
+        assert_eq!(set.cell(0, 1), Some("true"));
+        assert_eq!(set.cell(1, 0), None, "a field the second hit lacks");
+        assert_eq!(set.cell(1, 2), Some("3.5"));
+        assert_eq!(set.cell(1, 4), Some("x"));
+        assert_eq!(set.cell(0, 5), Some("1"), "the id of the hit, last");
+    }
+
+    // An alias over one index answers every hit with the same `_index`: a column repeating it says
+    // nothing, as does a page whose hits carry no `_index` at all; hits that really come from two
+    // indexes must say which one each came from, even when one of them names neither.
+    #[test]
+    fn the_index_column_appears_only_when_the_hits_span_indexes() {
+        let one = shaped(json!({"hits": {"hits": [
+            {"_index": "shop-orders-2026", "_id": "1"},
+            {"_index": "shop-orders-2026", "_id": "2"}
+        ]}}));
+        assert!(
+            names(&one[0]).iter().all(|(name, _)| *name != "_index"),
+            "{:?}",
+            names(&one[0])
+        );
+        let none = shaped(json!({"hits": {"hits": [{"_id": "1"}, {"_id": "2"}]}}));
+        assert!(
+            names(&none[0]).iter().all(|(name, _)| *name != "_index"),
+            "{:?}",
+            names(&none[0])
+        );
+        let two = shaped(json!({"hits": {"hits": [
+            {"_index": "shop-orders-2026", "_id": "1"},
+            {"_index": "shop-customers", "_id": "2"}
+        ]}}));
+        assert_eq!(names(&two[0])[0], ("_index", "keyword"));
+        assert_eq!(two[0].cell(1, 0), Some("shop-customers"));
+        let half = shaped(json!({"hits": {"hits": [
+            {"_index": "shop-orders-2026", "_id": "1"},
+            {"_index": "shop-customers", "_id": "2"},
+            {"_id": "3"}
+        ]}}));
+        assert_eq!(names(&half[0])[0], ("_index", "keyword"));
+        assert_eq!(half[0].cell(2, 0), None, "the hit that carries no index");
+    }
+
+    // With marked highlights, hits from two indexes and a scoring clause at once, the columns come in
+    // the order the grid draws them: `match` first, then the meta columns, the document's fields and
+    // the id last — an `_id` pushed before the fields shifts every cell one column to the left.
+    #[test]
+    fn a_search_with_marks_two_indexes_and_a_score_orders_its_columns() {
+        let req = EsRequest {
+            method: Method::Post,
+            path: "/orders/_search".to_owned(),
+            body: Some(
+                r#"{"query":{"match":{"note":"paid"}},
+                    "highlight":{"pre_tags":["\ue000"],"post_tags":["\ue001"]}}"#
+                    .to_owned(),
+            ),
+        };
+        let sets = shape(
+            &req,
+            &json!({"hits": {"hits": [
+                {"_index": "a", "_id": "1", "_score": 2.5, "_source": {"note": "paid"},
+                 "highlight": {"note": ["\u{E000}paid\u{E001}"]}},
+                {"_index": "b", "_id": "2", "_score": 1.5, "_source": {"note": "paid"},
+                 "highlight": {"note": ["\u{E000}paid\u{E001}"]}}
+            ]}}),
+        );
+        assert_eq!(
+            names(&sets[0]),
+            [
+                ("match", MATCH_TYPE),
+                ("_index", "keyword"),
+                ("_score", "double"),
+                ("note", "keyword"),
+                ("_id", "keyword"),
+            ]
+        );
+        assert_eq!(sets[0].cell(0, 1), Some("a"));
+        assert_eq!(sets[0].cell(0, 2), Some("2.5"));
+        assert_eq!(sets[0].cell(1, 4), Some("2"), "the id of the second hit");
+    }
+
+    // Every clause that scores must give the hits a `_score`, wherever it sits in the query, and one
+    // in filter context — the clause a filter chip on a text field becomes — or in an aggregation,
+    // and a document field that happens to be named `match`, must not: that column would hold the
+    // same number on every row.
+    #[test]
+    fn the_score_column_follows_the_query_that_scored() {
+        let names_of = |body: Option<&str>| -> Vec<String> {
+            let req = EsRequest {
+                method: Method::Post,
+                path: "/orders/_search".to_owned(),
+                body: body.map(str::to_owned),
+            };
+            shape(
+                &req,
+                &json!({"hits": {"hits": [{"_id": "1", "_score": 2.5}]}}),
+            )[0]
+            .columns()
+            .iter()
+            .map(|column| column.name.clone())
+            .collect()
+        };
+        let scores = |body: &str| names_of(Some(body)).iter().any(|name| name == "_score");
+        for clause in SCORING_CLAUSES {
+            assert!(
+                scores(&format!(r#"{{"query":{{"{clause}":{{"f":"paid"}}}}}}"#)),
+                "{clause}"
+            );
+        }
+        for body in [
+            r#"{"query":{"bool":{"must":[{"match":{"note":"paid"}}]}}}"#,
+            r#"{"query":{"bool":{"should":[{"multi_match":{"query":"paid"}}]}}}"#,
+            r#"{"query":{"function_score":{"query":{"match":{"note":"paid"}}}}}"#,
+        ] {
+            assert!(scores(body), "{body}");
+        }
+        for body in [
+            r#"{"query":{"match_all":{}}}"#,
+            r#"{"query":{"bool":{"filter":[{"match":{"note":"paid"}}]}}}"#,
+            r#"{"query":{"bool":{"must_not":[{"match":{"note":"paid"}}]}}}"#,
+            r#"{"query":{"match_all":{}},"aggs":{"m":{"terms":{"field":"match"}}}}"#,
+            r#"{"query":{"term":{"match":"paid"}}}"#,
+            r#"{"query":{"bool":{"filter":[{"term":{"match":"paid"}}]}}}"#,
+            "{ not json",
+        ] {
+            assert!(!scores(body), "{body}");
+        }
+        assert!(
+            names_of(None).iter().all(|name| name != "_score"),
+            "a request without a body"
+        );
+        assert_eq!(
+            names_of(Some(r#"{"query":{"match":{"note":"paid"}}}"#))[0],
+            "_score",
+            "the score comes before the fields"
+        );
     }
 
     // A hit must keep each highlighted field with its fragment, flattened to one line so a match past
@@ -442,7 +648,7 @@ mod tests {
         let sets = shaped(json!({"hits": {"hits": [
             {"_index": "orders", "_id": "1", "_source": {"note": "a\u{E000}b\u{E001}c"}}
         ]}}));
-        assert_eq!(sets[0].cell(0, 3), Some("abc"));
+        assert_eq!(sets[0].cell(0, 0), Some("abc"));
     }
 
     // Strings nested in arrays and objects are data too: they show without the markers.
@@ -451,7 +657,7 @@ mod tests {
         let sets = shaped(json!({"hits": {"hits": [
             {"_index": "orders", "_id": "1", "_source": {"tags": ["a\u{E000}b"]}}
         ]}}));
-        assert_eq!(sets[0].cell(0, 3), Some(r#"["ab"]"#));
+        assert_eq!(sets[0].cell(0, 0), Some(r#"["ab"]"#));
     }
 
     // A request naming the marker as the raw char or a lowercase escape still asks for marks.
@@ -481,7 +687,11 @@ mod tests {
             {"_index": "orders", "_id": "1", "_source": {"note": "x"},
              "highlight": {"note": ["<em>x</em>"]}}
         ]}}));
-        assert_eq!(names(&sets[0])[0], ("_index", "keyword"));
+        assert!(
+            names(&sets[0]).iter().all(|(name, _)| *name != "match"),
+            "{:?}",
+            names(&sets[0])
+        );
     }
 
     // ES makes no fragment for a match on a number or date: a search that asked for marked
@@ -580,11 +790,11 @@ mod tests {
             {"_index": "i", "_id": "3", "_score": 1.0}
         ]}}));
         assert_eq!(
-            names(&sets[0])[3..],
+            names(&sets[0])[..3],
             [("b", "keyword"), ("m", "keyword"), ("n", "long")]
         );
         assert_eq!(sets[0].row_count(), 3);
-        assert_eq!(sets[0].cell(2, 5), None);
+        assert_eq!(sets[0].cell(2, 2), None);
     }
 
     // Hits without aggregations stay a (possibly empty) set; with aggregations they come first.
@@ -592,13 +802,17 @@ mod tests {
     fn hits_set_is_kept_unless_empty_beside_aggregations() {
         let empty = shaped(json!({"hits": {"hits": []}}));
         assert_eq!(empty.len(), 1);
-        assert_eq!(empty[0].columns().len(), 3);
+        assert_eq!(
+            empty[0].columns()[0].name,
+            "_id",
+            "an empty page keeps the column that names a row"
+        );
         assert_eq!(empty[0].row_count(), 0);
 
         let both = shaped(json!({"hits": {"hits": [{"_index": "i", "_id": "1"}]},
             "aggregations": {"a": {"value": 1}}}));
         assert_eq!(both.len(), 2);
-        assert_eq!(names(&both[0])[0].0, "_index");
+        assert_eq!(names(&both[0])[0].0, "_id");
         assert_eq!(names(&both[1]), [("value", "long")]);
     }
 
@@ -691,7 +905,7 @@ mod tests {
         });
         let sets = shape(&req(Some("{\"profile\":true}")), &body);
         assert_eq!(sets.len(), 2);
-        assert_eq!(sets[0].columns()[1].name, "_id");
+        assert_eq!(sets[0].columns()[0].name, "_id");
         assert_eq!(sets[1].columns()[3].name, "time_ms");
         assert_eq!(sets[1].row_count(), 3);
         assert_eq!(shape(&req(Some("{}")), &body).len(), 1);

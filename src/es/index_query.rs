@@ -242,6 +242,9 @@ fn escape_wildcard(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::es::console::{EsRequest, Method};
+    use crate::es::reply::shape;
+    use serde_json::json;
 
     fn types(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs
@@ -268,6 +271,51 @@ mod tests {
         let mut query = IndexQuery::new("orders");
         query.filters.push(chip);
         body_of(&query.console(&types).expect("console"))["query"].clone()
+    }
+
+    // The console of an index tab runs this same body by hand, so it must answer with the columns the
+    // tab itself shows: no `_index` for hits of one index, no `_score` for a search that never scored
+    // (a filter chip alone), and the score back the moment the box holds text.
+    #[test]
+    fn the_console_shows_the_columns_of_the_request_it_runs() {
+        let columns = |query: IndexQuery| -> Vec<String> {
+            let request = query
+                .console(&types(&[("status", "keyword")]))
+                .expect("console");
+            let (_, body) = request.split_once('\n').expect("a body");
+            let sets = shape(
+                &EsRequest {
+                    method: Method::Post,
+                    path: "/orders/_search".to_owned(),
+                    body: Some(body.to_owned()),
+                },
+                &json!({"hits": {"hits": [
+                    {"_index": "orders", "_id": "1", "_score": 2.5, "_source": {"status": "paid"}}
+                ]}}),
+            );
+            sets[0]
+                .columns()
+                .iter()
+                .map(|column| column.name.clone())
+                .collect()
+        };
+        assert_eq!(columns(IndexQuery::new("orders")), ["status", "_id"]);
+        let mut searched = IndexQuery::new("orders");
+        searched.search = "paid".to_owned();
+        assert_eq!(
+            columns(searched),
+            ["match", "_score", "status", "_id"],
+            "a search marks its matches and scores them"
+        );
+        let mut filtered = IndexQuery::new("orders");
+        filtered
+            .filters
+            .push(chip("status", "keyword", FilterOp::Like, "pai"));
+        assert_eq!(
+            columns(filtered),
+            ["status", "_id"],
+            "a chip alone matches in filter context"
+        );
     }
 
     // A wrong size, missing total hits or a lost match_all would break every unfiltered tab.

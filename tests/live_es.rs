@@ -688,3 +688,88 @@ fn a_match_on_a_text_field_marks_exactly_the_word() {
         "customer.city: \u{E000}Klant\u{E001} 1"
     );
 }
+
+/// The fixture index `examples/seed_fixtures.rs` loads: 20 000 orders with a nested `lines` field,
+/// one alias `shop-orders` over it.
+const FIXTURE: &str = "shop-orders-2026";
+
+/// The column names of a set, in the order the grid draws them.
+fn columns(rows: &osprey::model::result::ResultSet) -> Vec<String> {
+    rows.columns()
+        .iter()
+        .map(|column| column.name.clone())
+        .collect()
+}
+
+// browsing an index has to show the document's own fields: every hit comes from one index and a
+// match_all scores them all the same, so `_index` and `_score` are columns that say nothing, and the
+// id that names a document comes last.
+#[test]
+#[ignore]
+fn browsing_the_fixture_index_shows_the_document_fields() {
+    let Some(config) = live_server() else { return };
+    let (worker, _) = connected(&config);
+
+    let rows = searched(&worker, FIXTURE, "");
+    assert_eq!(
+        rows.row_count(),
+        1000,
+        "{FIXTURE} answers {} rows: seed it with `cargo run --example seed_fixtures`",
+        rows.row_count()
+    );
+    let names = columns(&rows);
+    for silent in ["_index", "_score"] {
+        assert!(
+            !names.iter().any(|name| name == silent),
+            "{silent} says nothing over one index: {names:?}"
+        );
+    }
+    assert_eq!(names.last().map(String::as_str), Some("_id"), "{names:?}");
+    let lines = names
+        .iter()
+        .position(|name| name == "lines")
+        .expect("the nested lines column");
+    assert!(
+        rows.cell(0, lines)
+            .is_some_and(|text| text.starts_with('[')),
+        "the set keeps the raw JSON of the nested array"
+    );
+}
+
+// a search with a full-text clause ranks its hits, so the score it ranked on has to be a column, and
+// an alias over one index answers every hit from the index behind it: `_index` still says nothing.
+#[test]
+#[ignore]
+fn searching_the_fixture_index_shows_the_score_and_keeps_the_index_out() {
+    let Some(config) = live_server() else { return };
+    let (worker, _) = connected(&config);
+
+    let names = columns(&searched(&worker, FIXTURE, "paid"));
+    assert!(names.iter().any(|name| name == "_score"), "{names:?}");
+    assert!(!names.iter().any(|name| name == "_index"), "{names:?}");
+
+    let names = columns(&searched(&worker, "shop-orders*", "paid"));
+    assert!(names.iter().any(|name| name == "_score"), "{names:?}");
+    assert!(!names.iter().any(|name| name == "_index"), "{names:?}");
+}
+
+// hits that come from two indexes have to say which one each came from: over one index the column is
+// hidden as saying nothing, and this is the only place the answer of a real cluster decides it.
+#[test]
+#[ignore]
+fn hits_from_two_indexes_show_the_index_each_came_from() {
+    let Some(config) = live_server() else { return };
+    let (worker, _) = connected(&config);
+
+    let one = TestIndex::new(&config, "span-one", &[r#"{"name":"alpha"}"#]);
+    let other = TestIndex::new(&config, "span-two", &[r#"{"name":"beta"}"#]);
+    let rows = searched(&worker, &format!("{},{}", one.name, other.name), "");
+    let names = columns(&rows);
+    assert_eq!(names[0], "_index", "{names:?}");
+    assert_eq!(names.last().map(String::as_str), Some("_id"), "{names:?}");
+    let indexes: Vec<String> = (0..rows.row_count())
+        .map(|row| rows.cell(row, 0).unwrap_or_default().to_owned())
+        .collect();
+    assert!(indexes.contains(&one.name), "{indexes:?}");
+    assert!(indexes.contains(&other.name), "{indexes:?}");
+}

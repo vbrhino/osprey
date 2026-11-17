@@ -68,6 +68,18 @@ fn an_index_opens_as_hits_and_a_delete_is_refused() {
         uat.sees_exactly("customer_id"),
         "a _source field is a column"
     );
+    assert!(
+        ["0 lines", "1 line", "2 lines", "3 lines"]
+            .iter()
+            .any(|shown| uat.sees(shown)),
+        "a nested array shows what it holds, not its JSON"
+    );
+    for silent in ["_index", "_score"] {
+        assert!(
+            !uat.sees_exactly(silent),
+            "{silent} says nothing over one index"
+        );
+    }
     uat.shot("hits");
 
     uat.click("New tab");
@@ -112,6 +124,14 @@ fn finding_paid_orders_of_one_customer_without_a_query() {
     uat.wait_for(" rows in", ANSWER);
     assert!(!uat.sees("1000 rows in"), "the hits are narrowed");
     assert!(!uat.sees("(0 rows)"), "customer 42 has paid orders");
+    assert!(
+        !uat.sees("_score"),
+        "chips alone match in filter context: nothing was scored"
+    );
+    assert!(
+        !uat.sees("_index"),
+        "every hit of this tab comes from the index it was opened on"
+    );
     uat.scroll_until("paid", "lines", true);
     for other in ["open", "shipped", "cancelled"] {
         assert!(!uat.sees_exactly(other), "no {other} order is listed");
@@ -126,6 +146,10 @@ fn finding_paid_orders_of_one_customer_without_a_query() {
     uat.wait_for(" rows in", ANSWER);
     assert!(!uat.sees("1000 rows in"), "the customers are narrowed");
     assert!(!uat.sees("(0 rows)"), "Gent has customers");
+    assert!(
+        uat.sees("_score"),
+        "the search ranked these hits, so its score is a column"
+    );
     for other in ["Antwerpen", "Brussel", "Leuven", "Brugge", "Liège", "Namur"] {
         assert!(!uat.sees_exactly(other), "no customer in {other} is listed");
     }
