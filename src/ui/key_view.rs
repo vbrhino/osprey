@@ -1,10 +1,14 @@
 //! The body of a Redis key tab: what the value of one type shows.
 
-use egui::{Rect, RichText, Stroke, Ui};
+use std::fmt::Write as _;
 
+use egui::{Color32, Rect, RichText, Stroke, Ui};
+
+use crate::kv::protocol::StreamGroup;
 use crate::model::result::ResultSet;
 use crate::ui::grid::Selection;
 use crate::ui::icons;
+use crate::ui::tabs::GroupReaders;
 use crate::ui::theme;
 use crate::ui::value_view;
 
@@ -21,6 +25,21 @@ const SCORE: &str = "score";
 const INDEX: &str = "index";
 /// The column of a member's place in the ranking.
 const RANK: &str = "#";
+/// The column of a stream entry's id.
+const ID: &str = "id";
+
+/// The label above the consumer groups of a stream.
+const GROUPS: &str = "groups";
+/// What the pill of a group says it holds that no reader has acknowledged.
+const PENDING: &str = "pending";
+/// What the pill of a group says about the readers it has.
+const CONSUMERS: &str = "consumers";
+/// What the pill of a group says about the entries no reader has taken yet.
+const LAG: &str = "lag";
+/// What the value pane says while the readers of a group are on their way.
+const READING: &str = "reading…";
+/// The colour of a group holding entries no reader has acknowledged: readers that fell behind.
+pub const WARNING: Color32 = Color32::from_rgb(0xe3, 0xb3, 0x41);
 
 /// Width of the column holding a member's place in the ranking.
 const RANK_WIDTH: f32 = 44.0;
@@ -60,12 +79,121 @@ pub fn body(kind: &str, set: &ResultSet) -> Body {
 }
 
 /// The column of the read whose text is a place in the collection rather than the thing that sits
-/// there: a list counts its elements from 0, and that number is drawn weak, as the row numbers
-/// beside the grid are.
+/// there: a list counts its elements from 0, and the id of a stream entry names the entry rather
+/// than what it carries; both are drawn weak, as the row numbers beside the grid are.
 pub fn weak_column(set: &ResultSet) -> Option<usize> {
-    set.columns()
-        .iter()
-        .position(|column| column.name.eq_ignore_ascii_case(INDEX))
+    set.columns().iter().position(|column| {
+        column.name.eq_ignore_ascii_case(INDEX) || column.name.eq_ignore_ascii_case(ID)
+    })
+}
+
+/// The consumer groups of a stream, under its timeline: one pill each for what it holds
+/// unacknowledged, how many readers it has and, from Redis 7 on, how many entries no reader has
+/// taken yet. A group holding entries nobody acknowledged is a warning pill, because that is a
+/// reader that stopped. Returns the index of the group whose pill was clicked.
+pub fn show_groups(ui: &mut Ui, groups: &[StreamGroup], picked: Option<&str>) -> Option<usize> {
+    let edge = ui.visuals().widgets.noninteractive.bg_stroke.color;
+    let mut clicked = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.weak(GROUPS);
+        for (index, group) in groups.iter().enumerate() {
+            let text = group_text(group);
+            let color = if group.pending > 0 { WARNING } else { edge };
+            let pill = if picked == Some(group.name.as_str()) {
+                theme::pill_selected(ui, &text, color)
+            } else {
+                theme::pill(ui, &text, color)
+            };
+            let area = pill.rect;
+            pill.on_hover_text(CONSUMERS);
+            let hit = ui.interact(
+                area,
+                ui.scope_id().with(("stream-group", index)),
+                egui::Sense::click(),
+            );
+            if hit.clicked() {
+                clicked = Some(index);
+            }
+        }
+    });
+    clicked
+}
+
+/// What the pill of a group says: its name, what it holds unacknowledged, how many readers it has
+/// and, when the server says it, how many entries are still unread.
+fn group_text(group: &StreamGroup) -> String {
+    let mut text = format!(
+        "{} · {} {PENDING} · {} {CONSUMERS}",
+        group.name, group.pending, group.consumers
+    );
+    if let Some(lag) = group.lag {
+        let _ = write!(text, " · {lag} {LAG}");
+    }
+    text
+}
+
+/// The readers of the consumer group the value pane shows: who they are, what each of them holds
+/// unacknowledged, and how long it is since each last read.
+pub fn show_readers(ui: &mut Ui, readers: &GroupReaders) {
+    ui.label(RichText::new(readers.group()).strong());
+    let consumers = match readers {
+        GroupReaders::Loading { .. } => {
+            ui.weak(READING);
+            return;
+        }
+        GroupReaders::Failed { message, .. } => {
+            ui.colored_label(WARNING, message);
+            return;
+        }
+        GroupReaders::Ready { consumers, .. } => consumers,
+    };
+    let row_height = ui.text_style_height(&egui::TextStyle::Body);
+    let header_height = row_height + 2.0 * ui.spacing().button_padding.y;
+    egui_extras::TableBuilder::new(ui)
+        .id_salt("readers")
+        .striped(true)
+        .column(egui_extras::Column::remainder())
+        .column(egui_extras::Column::auto())
+        .column(egui_extras::Column::auto())
+        .header(header_height, |mut header| {
+            for name in [CONSUMERS, PENDING, "idle"] {
+                header.col(|ui| {
+                    ui.strong(name);
+                });
+            }
+        })
+        .body(|body| {
+            body.rows(row_height, consumers.len(), |mut row| {
+                let consumer = &consumers[row.index()];
+                row.col(|ui| {
+                    ui.label(&consumer.name);
+                });
+                row.col(|ui| {
+                    ui.label(consumer.pending.to_string());
+                });
+                row.col(|ui| {
+                    ui.weak(idle_text(consumer.idle_ms));
+                });
+            });
+        });
+}
+
+/// How long a consumer has been idle, in the shortest form that still says when: `47s`, `4m 12s`,
+/// `2h 04m`, `3d 04h`.
+fn idle_text(ms: u64) -> String {
+    let seconds = ms / 1_000;
+    if seconds < 60 {
+        return format!("{seconds}s");
+    }
+    let minutes = seconds / 60;
+    if minutes < 60 {
+        return format!("{minutes}m {:02}s", seconds % 60);
+    }
+    let hours = minutes / 60;
+    if hours < 24 {
+        return format!("{hours}h {:02}m", minutes % 60);
+    }
+    format!("{}d {:02}h", hours / 24, hours % 24)
 }
 
 /// The box that narrows the members of a set where they are: says whether the frame applied what

@@ -19,7 +19,7 @@ use crate::ui::editor::EditorAction;
 use crate::ui::explorer::{ExplorerAction, new_query_sql};
 use crate::ui::history::HistoryAction;
 use crate::ui::profiles::profile_color;
-use crate::ui::tabs::TabOwner;
+use crate::ui::tabs::{GroupReaders, TabOwner};
 
 use super::{byte_at, cached_objects, editor_caret, named};
 
@@ -286,6 +286,42 @@ impl App {
         self.editor_text.clone_from(&command);
         self.tabs.active().editor.set_text(command);
         self.read_key(profile_id, false);
+    }
+    /// Reads the readers of the `index`th consumer group of the stream on screen: what the value
+    /// pane shows under the pill that was clicked. A read of its own, so the timeline on screen
+    /// stays where it is.
+    pub(super) fn read_group_readers(&mut self, profile_id: i64, index: usize) {
+        if self.blocked(profile_id) {
+            return;
+        }
+        let Some(key) = self.tabs.active().key_tab() else {
+            return;
+        };
+        let Some(group) = key
+            .header
+            .as_ref()
+            .and_then(|header| header.groups.get(index))
+            .map(|group| group.name.clone())
+        else {
+            return;
+        };
+        let key = key.key.clone();
+        self.readers_id += 1;
+        let request_id = self.readers_id;
+        if let Some(key) = self.tabs.active().key_tab_mut() {
+            key.readers = Some(GroupReaders::Loading {
+                group: group.clone(),
+                request_id,
+            });
+        }
+        self.send_kv(
+            profile_id,
+            KvCommand::KeyConsumers {
+                request_id,
+                key,
+                group,
+            },
+        );
     }
     /// Reads a page of the key tab on screen: its first page, or the page after the cursor the last
     /// one left. The worker ships every page after the first into the set the tab already shows, so

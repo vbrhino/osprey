@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use crate::es::index_query::IndexQuery;
-use crate::kv::protocol::{KeyCursor, KeyHeader};
+use crate::kv::protocol::{KeyCursor, KeyHeader, StreamConsumer};
 use crate::model::plan::Plan;
 use crate::model::result::ResultSet;
 use crate::pulsar::tree::{TopicStats, page_request};
@@ -137,6 +137,41 @@ pub struct KeyTab {
     /// What the server says about the key, from the read that opened it; None until that read
     /// answers, and while a read of the key is on its way.
     pub header: Option<KeyHeader>,
+    /// The consumer group of a stream whose readers the value pane shows; None until one is clicked.
+    pub readers: Option<GroupReaders>,
+}
+
+/// What the value pane of a stream key tab shows for the consumer group that was clicked.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GroupReaders {
+    /// Its readers were asked for under `request_id` and have not come back.
+    Loading { group: String, request_id: u64 },
+    /// The readers of `group`, as the server named them.
+    Ready {
+        group: String,
+        consumers: Vec<StreamConsumer>,
+    },
+    /// Asking for the readers of `group` failed.
+    Failed { group: String, message: String },
+}
+
+impl GroupReaders {
+    /// The group these readers belong to.
+    pub fn group(&self) -> &str {
+        match self {
+            GroupReaders::Loading { group, .. }
+            | GroupReaders::Ready { group, .. }
+            | GroupReaders::Failed { group, .. } => group,
+        }
+    }
+
+    /// The request these readers were asked under, while they are still on their way.
+    fn request(&self) -> Option<u64> {
+        match self {
+            GroupReaders::Loading { request_id, .. } => Some(*request_id),
+            _ => None,
+        }
+    }
 }
 
 /// One topic of a Pulsar broker as its page shows it: the name the broker answers it by, whether it
@@ -542,6 +577,7 @@ impl Tabs {
             total: None,
             next: None,
             header: None,
+            readers: None,
         });
         tab.console_folded = true;
         self.tabs.push(tab);
@@ -676,6 +712,15 @@ impl Tabs {
         self.tabs
             .iter_mut()
             .find(|tab| tab.details == Some(Details::Loading(request_id)))
+    }
+
+    /// The key tab waiting for the readers of a consumer group it asked for under `request_id`.
+    pub fn awaiting_readers(&mut self, request_id: u64) -> Option<&mut KeyTab> {
+        self.tabs.iter_mut().find_map(|tab| {
+            let key = tab.key_tab_mut()?;
+            (key.readers.as_ref().and_then(GroupReaders::request) == Some(request_id))
+                .then_some(key)
+        })
     }
 
     /// The query `profile_id` runs is over: no tab of that connection runs.

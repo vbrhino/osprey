@@ -100,6 +100,7 @@ fn command_kind(command: &KvCommand) -> &'static str {
         KvCommand::Connect(_) => "Connect",
         KvCommand::Execute { .. } => "Execute",
         KvCommand::ReadKey { .. } => "ReadKey",
+        KvCommand::KeyConsumers { .. } => "KeyConsumers",
         KvCommand::Scan { .. } => "Scan",
         KvCommand::Analyse { .. } => "Analyse",
         KvCommand::Health => "Health",
@@ -198,6 +199,7 @@ fn ship_header(
                 ttl,
                 memory,
                 encoding: encoding.map(str::to_owned),
+                groups: Vec::new(),
                 read_at: std::time::Instant::now(),
             },
         })

@@ -97,6 +97,8 @@ impl Session {
             Event::ResultStarted { .. }
             | Event::KeyPage { .. }
             | Event::KeyHeader { .. }
+            | Event::KeyConsumers { .. }
+            | Event::KeyConsumersFailed { .. }
             | Event::Paused { .. }
             | Event::Explored { .. }
             | Event::ExploreFailed { .. }

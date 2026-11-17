@@ -17,11 +17,11 @@ use crate::engine::{Handle, Uplink};
 use crate::kv::command::{escape_bytes, is_comment, parse_line, unescape, words};
 use crate::kv::health;
 use crate::kv::memory::{self, KeyUsage};
-use crate::kv::protocol::{KeyCursor, KeyHeader, KvCommand, KvConfig};
+use crate::kv::protocol::{KeyCursor, KeyHeader, KvCommand, KvConfig, StreamConsumer};
 use crate::kv::readonly::check_read_only;
 use crate::kv::reply::{
-    count_of, header_commands, key_header, length_command, next_page, page_command, page_entries,
-    shape, string_read,
+    consumers_command, count_of, groups_command, header_commands, key_header, length_command,
+    next_page, page_command, page_entries, shape, stream_consumers, string_read, timeline,
 };
 use crate::model::result::ResultSet;
 
@@ -180,6 +180,7 @@ fn reopens(cmd: &KvCommand) -> bool {
         cmd,
         KvCommand::Execute { .. }
             | KvCommand::ReadKey { .. }
+            | KvCommand::KeyConsumers { .. }
             | KvCommand::Scan { .. }
             | KvCommand::Analyse { .. }
     )
@@ -204,6 +205,13 @@ fn failure_of(cmd: &KvCommand, message: String) -> Option<Event> {
         KvCommand::Scan { request_id, prefix } => Some(Event::ScanFailed {
             request_id: *request_id,
             prefix: prefix.clone(),
+            message,
+        }),
+        KvCommand::KeyConsumers {
+            request_id, group, ..
+        } => Some(Event::KeyConsumersFailed {
+            request_id: *request_id,
+            group: group.clone(),
             message,
         }),
         KvCommand::Connect(_) | KvCommand::Health | KvCommand::Disconnect | KvCommand::Shutdown => {
@@ -341,9 +349,9 @@ fn handle(cmd: KvCommand, slot: &mut Slot, uplink: Uplink<'_>) -> bool {
             }
         }
         KvCommand::Scan { request_id, prefix } => {
+            uplink.cancel.store(false, Ordering::Relaxed);
             // A scan is cancellable too, and a flag left over from the query before it may not stop
             // this one before its first round goes out.
-            uplink.cancel.store(false, Ordering::Relaxed);
             let answer = match slot.open() {
                 None => Err(Failure::kept(NOT_CONNECTED.to_owned())),
                 Some(open) => scan(open, &prefix, uplink),
@@ -362,6 +370,35 @@ fn handle(cmd: KvCommand, slot: &mut Slot, uplink: Uplink<'_>) -> bool {
                     Event::ScanFailed {
                         request_id,
                         prefix,
+                        message: failure.message,
+                    }
+                }
+            })
+        }
+        // Who reads one group of a stream: a read the app built itself, like the header of the key,
+        // answered to the tab that asked for it and never a query of its own.
+        KvCommand::KeyConsumers {
+            request_id,
+            key,
+            group,
+        } => {
+            let answer = match slot.open() {
+                None => Err(Failure::kept(NOT_CONNECTED.to_owned())),
+                Some(open) => consumers(open, &key, &group),
+            };
+            uplink.send(match answer {
+                Ok(consumers) => Event::KeyConsumers {
+                    request_id,
+                    group,
+                    consumers,
+                },
+                Err(failure) => {
+                    if failure.lost {
+                        slot.lose();
+                    }
+                    Event::KeyConsumersFailed {
+                        request_id,
+                        group,
                         message: failure.message,
                     }
                 }
@@ -733,7 +770,13 @@ fn read_page(
     let entries = page_entries(&kind, &reply);
     let next = next_page(&kind, &from, &reply, size, entries);
     Ok(Page {
-        set: shape(&words, &reply),
+        // a stream reads as a timeline of its entries, every other collection as the rows its reply
+        // lays out field by field
+        set: if kind == "stream" {
+            timeline(&reply)
+        } else {
+            shape(&words, &reply)
+        },
         entries,
         total: size,
         next,
@@ -750,16 +793,30 @@ fn read_header(open: &mut Connection, key: &str, kind: &str) -> Result<KeyHeader
 }
 
 /// The header reads of `key` as one pipeline: the count of its value when its type has one, then
-/// `PTTL`, `MEMORY USAGE` and `OBJECT ENCODING`. Errors stay replies in their own slot, so one
-/// command the login may not run costs only its own figure instead of the whole header.
+/// `PTTL`, `MEMORY USAGE` and `OBJECT ENCODING`, and for a stream the groups that read it. Errors
+/// stay replies in their own slot, so one command the login may not run costs only its own figure
+/// instead of the whole header.
 fn header_pipeline(key: &str, kind: &str) -> Result<redis::Pipeline, Failure> {
     let mut pipeline = redis::pipe();
     pipeline.ignore_errors();
-    for line in header_commands(key, kind) {
+    for line in header_commands(key, kind)
+        .into_iter()
+        .chain(groups_command(key, kind))
+    {
         let args = parse_line(&line).map_err(Failure::kept)?;
         pipeline.add_command(command_of(&args));
     }
     Ok(pipeline)
+}
+
+/// The consumers of one group of a stream key, as `XINFO CONSUMERS` names them.
+fn consumers(
+    open: &mut Connection,
+    key: &str,
+    group: &str,
+) -> Result<Vec<StreamConsumer>, Failure> {
+    let (_, reply) = run_line(open, &consumers_command(key, group))?;
+    Ok(stream_consumers(&reply))
 }
 
 /// Runs one command line the app built itself; the words are what [`shape`] classifies the reply by.

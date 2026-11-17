@@ -22,7 +22,7 @@ use crate::ui::plan_view::show_plan;
 use crate::ui::profiles::profile_color;
 use crate::ui::run_gate::ConfirmKind;
 use crate::ui::session::Status;
-use crate::ui::tabs::{Tab, TabSource};
+use crate::ui::tabs::{GroupReaders, Tab, TabSource};
 use crate::ui::theme;
 use crate::ui::topic_view;
 use crate::ui::tree::TreeLook;
@@ -1347,6 +1347,31 @@ impl App {
             self.apply_grid_action(ui.ctx(), slot, asked);
         }
         self.track_aggregate(ui.ctx(), slot);
+        self.show_stream_groups(ui, slot);
+    }
+    /// The groups that read the stream on screen, under its timeline: whether their readers keep up
+    /// is read against the entries above them. A click asks the server who reads that group.
+    fn show_stream_groups(&mut self, ui: &mut egui::Ui, slot: ResultsTab) {
+        if slot != ResultsTab::Set(0) {
+            return;
+        }
+        let Some(profile_id) = self.tabs.active().profile_id else {
+            return;
+        };
+        let Some(key) = self.tabs.active().key_tab() else {
+            return;
+        };
+        let Some(header) = key.header.as_ref() else {
+            return;
+        };
+        if header.groups.is_empty() {
+            return;
+        }
+        let picked = key.readers.as_ref().map(GroupReaders::group);
+        let clicked = key_view::show_groups(ui, &header.groups, picked);
+        if let Some(index) = clicked {
+            self.read_group_readers(profile_id, index);
+        }
     }
     /// The body the key tab on screen draws for `slot`: the grid for every tab that shows no key,
     /// and for a key whose read did not come in the shape a body draws.
@@ -1449,6 +1474,16 @@ impl App {
                 fold = theme::icon_button(ui, icons::CARET_RIGHT, HIDE_VALUE).clicked();
             });
         });
+        // the readers of the group the user clicked stand above the cell the grid holds picked:
+        // the group is what the pane was asked for
+        if let Some(readers) = self
+            .tabs
+            .active()
+            .key_tab()
+            .and_then(|key| key.readers.as_ref())
+        {
+            key_view::show_readers(ui, readers);
+        }
         if let Some((_, value)) = &shown {
             value_view::show(ui, value);
         }

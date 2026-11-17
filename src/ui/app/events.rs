@@ -2,6 +2,7 @@
 
 use crate::kv::protocol::{KeyCursor, KeyHeader};
 use crate::pulsar::tree::TopicStats;
+use crate::ui::tabs::GroupReaders;
 
 use super::*;
 
@@ -197,6 +198,24 @@ impl App {
             // figures and asks for no more of them.
             Event::KeyHeader { query_id, header } => {
                 self.file_key_header(profile_id, query_id, header);
+                return;
+            }
+            // Who reads one group of a stream belongs to the tab whose pill was clicked: the answer
+            // of a group since replaced, or of a tab since closed, is dropped.
+            Event::KeyConsumers {
+                request_id,
+                group,
+                consumers,
+            } => {
+                self.file_readers(request_id, GroupReaders::Ready { group, consumers });
+                return;
+            }
+            Event::KeyConsumersFailed {
+                request_id,
+                group,
+                message,
+            } => {
+                self.file_readers(request_id, GroupReaders::Failed { group, message });
                 return;
             }
             // The plans belong to the tab that asked for them: one of a query the user replaced
@@ -433,12 +452,14 @@ impl App {
         let limit = self.append_limit;
         let received = rows.row_count() as u64;
         if let Some(tab) = self.streaming(profile_id, query_id) {
+            // a later page of a stream can hold a field the page that opened the set never had
+            let keyed = tab.key_tab().is_some();
             let set = set_at(tab, set_index);
             if set.columns().is_empty() {
                 // A chunk that arrived without a `ResultStarted` brings its own columns, where
                 // `append` would shift its offsets against a column count that is not its own.
                 *set = rows;
-            } else if let Err(CapacityError) = append_rows(set, rows, limit) {
+            } else if let Err(CapacityError) = append_page(set, rows, limit, keyed) {
                 let message = "result too large".to_owned();
                 tab.status = Status::Failed(message.clone());
                 if let Some(link) = self.link_mut(profile_id) {
@@ -501,6 +522,13 @@ impl App {
             .and_then(Tab::topic_tab_mut)
         {
             topic.stats = Some(stats);
+        }
+    }
+
+    /// Files the readers of a consumer group in the key tab that asked for them.
+    pub(super) fn file_readers(&mut self, request_id: u64, readers: GroupReaders) {
+        if let Some(key) = self.tabs.awaiting_readers(request_id) {
+            key.readers = Some(readers);
         }
     }
 
@@ -568,6 +596,71 @@ pub(super) fn append_rows(
         return Err(CapacityError);
     }
     set.append(rows)
+}
+
+/// Ships one page of a key read into the set on screen: over the same columns it goes straight in,
+/// and over more of them the set grows to hold both without moving a cell out of its column.
+pub(super) fn append_page(
+    set: &mut ResultSet,
+    rows: ResultSet,
+    limit: usize,
+    keyed: bool,
+) -> Result<(), CapacityError> {
+    if !keyed {
+        return append_rows(set, rows, limit);
+    }
+    let Some(merged) = merge_columns(set, &rows) else {
+        return append_rows(set, rows, limit);
+    };
+    if set.text_bytes() + rows.text_bytes() > limit {
+        return Err(CapacityError);
+    }
+    *set = merged;
+    Ok(())
+}
+
+/// `older` and `newer` in one set over the columns of both, matched by name: a later page of a
+/// stream can hold a field the page that opened the set never had, and appending its cells under the
+/// columns already on screen would slide every one of them into another column. None when both came
+/// with the same columns, which is every other read.
+pub(super) fn merge_columns(older: &ResultSet, newer: &ResultSet) -> Option<ResultSet> {
+    if older.columns() == newer.columns() {
+        return None;
+    }
+    let mut spec: Vec<ColumnMeta> = older.columns().to_vec();
+    for column in newer.columns() {
+        if !spec.iter().any(|held| held.name == column.name) {
+            spec.push(column.clone());
+        }
+    }
+    let mut merged = ResultSet::new(spec.clone());
+    for set in [older, newer] {
+        // where every column of this page lands in the merged set
+        let places: Vec<usize> = set
+            .columns()
+            .iter()
+            .map(|column| {
+                spec.iter()
+                    .position(|held| held.name == column.name)
+                    .unwrap_or_default()
+            })
+            .collect();
+        for row in 0..set.row_count() {
+            let mut cells: Vec<Option<&str>> = vec![None; spec.len()];
+            for (column, place) in places.iter().enumerate() {
+                cells[*place] = set.cell(row, column);
+            }
+            for cell in cells {
+                let _ = merged.push_cell(|out| {
+                    cell.is_some_and(|cell| {
+                        out.push_str(cell);
+                        true
+                    })
+                });
+            }
+        }
+    }
+    Some(merged)
 }
 
 /// The set at `set_index` of `tab`, filling any gap before it with empty sets.

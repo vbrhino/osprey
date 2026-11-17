@@ -6,7 +6,7 @@ use std::time::Instant;
 use redis::Value;
 
 use crate::kv::command::{quote_arg, quote_escaped};
-use crate::kv::protocol::{KeyCursor, KeyHeader, Ttl};
+use crate::kv::protocol::{KeyCursor, KeyHeader, StreamConsumer, StreamGroup, Ttl};
 use crate::model::result::{ColumnMeta, ResultSet};
 
 /// Columns of a flat field/value reply: `HGETALL`, `HSCAN`, `CONFIG GET`, a map.
@@ -19,6 +19,10 @@ const MEMBER: [(&str, &str); 1] = [("member", "")];
 const INDEX_VALUE: [(&str, &str); 2] = [("index", "int"), ("value", "")];
 /// Columns of an array that is not a list window: a 1-based number, then the element.
 const NUMBER_VALUE: [(&str, &str); 2] = [("#", "int"), ("value", "")];
+/// The column of a stream entry's time, read from the milliseconds its id carries.
+const TIME: &str = "time";
+/// The column of a stream entry's id.
+const ID: &str = "id";
 
 /// Entries one page of a collection holds: the `COUNT` of a scan, the width of an index window.
 pub const PAGE_ENTRIES: usize = 1_000;
@@ -143,24 +147,118 @@ pub fn header_commands(key: &str, kind: &str) -> Vec<String> {
     lines
 }
 
-/// The header of `key` of `kind` from the replies to [`header_commands`], in that order, stamped
-/// with the moment they were read — the clock the TTL countdown runs on. A reply the server refused
-/// leaves its figure out, which shows that one pill as `n/a` and leaves the others as the server
-/// answered them.
+/// The read of the consumer groups of a stream key, asked in the pipeline of its header; None for a
+/// key that is not a stream.
+pub fn groups_command(key: &str, kind: &str) -> Option<String> {
+    kind.eq_ignore_ascii_case("stream")
+        .then(|| format!("XINFO GROUPS {}", quote_escaped(key)))
+}
+
+/// The read of the consumers of one group of a stream key.
+pub fn consumers_command(key: &str, group: &str) -> String {
+    format!(
+        "XINFO CONSUMERS {} {}",
+        quote_escaped(key),
+        quote_arg(group)
+    )
+}
+
+/// The header of `key` of `kind` from the replies to [`header_commands`] and, for a stream, the
+/// [`groups_command`] that follows them, in that order, stamped with the moment they were read — the
+/// clock the TTL countdown runs on. A reply the server refused leaves its figure out, which shows
+/// that one pill as `n/a` and leaves the others as the server answered them.
 pub fn key_header(key: &str, kind: &str, replies: &[Value]) -> KeyHeader {
-    // The count leads the replies only for a type that has one; the three other reads follow it.
+    // The count leads the replies only for a type that has one; the three other reads follow it, and
+    // a stream ends with the groups that read it.
     let (length, rest) = match (length_command(key, kind).is_some(), replies.split_first()) {
         (true, Some((count, rest))) => (count_of(count), rest),
         _ => (None, replies),
+    };
+    let (figures, groups) = match groups_command(key, kind) {
+        None => (rest, None),
+        Some(_) => {
+            let (figures, groups) = rest.split_at(rest.len().saturating_sub(1));
+            (figures, groups.first())
+        }
     };
     KeyHeader {
         key: key.to_owned(),
         kind: kind.to_owned(),
         length,
-        ttl: ttl_of(rest.first()),
-        memory: rest.get(1).and_then(count_of),
-        encoding: encoding_of(rest.get(2)),
+        ttl: ttl_of(figures.first()),
+        memory: figures.get(1).and_then(count_of),
+        encoding: encoding_of(figures.get(2)),
+        groups: groups.map(stream_groups).unwrap_or_default(),
         read_at: Instant::now(),
+    }
+}
+
+/// The groups an `XINFO GROUPS` reply names, in the order the server listed them: a server older
+/// than 7 says no lag, and a reply that names no group says nothing.
+pub fn stream_groups(reply: &Value) -> Vec<StreamGroup> {
+    entries_of(reply)
+        .iter()
+        .filter_map(|entry| {
+            let fields = info_fields(entry);
+            let field = |wanted: &str| {
+                fields
+                    .iter()
+                    .find(|(name, _)| name == wanted)
+                    .map(|(_, value)| *value)
+            };
+            Some(StreamGroup {
+                name: text_of(field("name")?),
+                pending: count_of(field("pending")?).unwrap_or_default(),
+                consumers: count_of(field("consumers")?).unwrap_or_default(),
+                lag: field("lag").and_then(count_of),
+            })
+        })
+        .collect()
+}
+
+/// The consumers an `XINFO CONSUMERS` reply names, in the order the server listed them.
+pub fn stream_consumers(reply: &Value) -> Vec<StreamConsumer> {
+    entries_of(reply)
+        .iter()
+        .filter_map(|entry| {
+            let fields = info_fields(entry);
+            let field = |wanted: &str| {
+                fields
+                    .iter()
+                    .find(|(name, _)| name == wanted)
+                    .map(|(_, value)| *value)
+            };
+            Some(StreamConsumer {
+                name: text_of(field("name")?),
+                pending: count_of(field("pending")?).unwrap_or_default(),
+                idle_ms: count_of(field("idle")?).unwrap_or_default(),
+            })
+        })
+        .collect()
+}
+
+/// The entries an `XINFO` reply carries behind its outer array.
+fn entries_of(reply: &Value) -> &[Value] {
+    match reply {
+        Value::Array(items) => items.as_slice(),
+        Value::Set(items) => items.as_slice(),
+        _ => &[],
+    }
+}
+
+/// The `name value` pairs of one `XINFO` entry: a map as RESP3 sends it, a flat array as RESP2
+/// does.
+fn info_fields(entry: &Value) -> Vec<(String, &Value)> {
+    match entry {
+        Value::Map(pairs) => pairs
+            .iter()
+            .map(|(name, value)| (text_of(name), value))
+            .collect(),
+        Value::Array(items) => items
+            .chunks(2)
+            .map(|pair| (text_of(&pair[0]), pair.get(1).unwrap_or(&Value::Nil)))
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -556,6 +654,65 @@ fn text_of(value: &Value) -> String {
     let mut out = String::new();
     write_value(&mut out, value);
     out
+}
+
+/// The entries of an `XREVRANGE` page as the timeline of a stream key: one row per entry, its time
+/// from the milliseconds its id carries, its id, then every field name the page holds in the order
+/// they first appear. An entry without one of those fields leaves its cell empty rather than
+/// shifting the fields it does hold.
+pub fn timeline(reply: &Value) -> ResultSet {
+    let entries = entries_of(reply);
+    let mut fields: Vec<String> = Vec::new();
+    for entry in entries {
+        for pair in stream_entry(entry).1.chunks(2) {
+            let name = text_of(&pair[0]);
+            if !fields.contains(&name) {
+                fields.push(name);
+            }
+        }
+    }
+    let mut spec: Vec<(&str, &str)> = vec![(TIME, ""), (ID, "")];
+    spec.extend(fields.iter().map(|name| (name.as_str(), "")));
+    let mut set = ResultSet::new(columns(&spec));
+    for entry in entries {
+        let (id, pairs) = stream_entry(entry);
+        let id = text_of(id);
+        let _ = set.push_cell(|out| write_time(out, &id));
+        let _ = set.push_cell(|out| {
+            out.push_str(&id);
+            true
+        });
+        for name in &fields {
+            let value = pairs
+                .chunks(2)
+                .find(|pair| text_of(&pair[0]) == *name)
+                .and_then(|pair| pair.get(1));
+            push_cell(&mut set, value);
+        }
+    }
+    set
+}
+
+/// The time cell of a stream entry: the milliseconds its `ms-seq` id carries, as a local
+/// `2026-11-17 09:12:30.120`; false, an empty cell, for an id that carries no time.
+fn write_time(out: &mut String, id: &str) -> bool {
+    let Some(ms) = id.split('-').next().and_then(|ms| ms.parse::<i64>().ok()) else {
+        return false;
+    };
+    let Some(stamp) = chrono::DateTime::from_timestamp(
+        ms.div_euclid(1_000),
+        u32::try_from(ms.rem_euclid(1_000) * 1_000_000).unwrap_or_default(),
+    ) else {
+        return false;
+    };
+    write!(
+        out,
+        "{}",
+        stamp
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M:%S%.3f")
+    )
+    .is_ok()
 }
 
 /// XRANGE/XREVRANGE: every entry `[id, [field, value, …]]` gives one row per field.

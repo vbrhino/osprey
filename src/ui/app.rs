@@ -252,6 +252,8 @@ pub struct App {
     editor_selection: Option<(usize, usize)>,
     /// Id of the table details the app last asked for.
     details_id: u64,
+    /// Id of the readers of a stream's consumer group the app last asked for.
+    readers_id: u64,
     /// Id of the definition the app last asked for; an answer under another id is stale.
     definition_id: u64,
     /// The script the app last asked for under `definition_id`: which script, and the database it names.
@@ -581,6 +583,7 @@ impl App {
             insert_at: 0,
             editor_selection: None,
             details_id: 0,
+            readers_id: 0,
             script_request: None,
             definition_id: 0,
             definition_title: None,
