@@ -1,6 +1,7 @@
 //! The events the connections report: applied to the tree and to the tab that ran the query.
 
 use crate::kv::protocol::{KeyCursor, KeyHeader};
+use crate::pulsar::messages::{self, Message};
 use crate::pulsar::tree::TopicStats;
 
 use super::*;
@@ -353,6 +354,11 @@ impl App {
                 self.file_topic_stats(profile_id, query_id, stats);
                 return;
             }
+            // A message of a topic walk belongs to the tab that read it, and is listed as it comes.
+            Event::PulsarMessage { query_id, message } => {
+                self.file_topic_message(profile_id, query_id, message);
+                return;
+            }
             Event::Health(_) | Event::HealthFailed(_) => {
                 self.apply_health(profile_id, event);
                 return;
@@ -501,6 +507,18 @@ impl App {
             .and_then(Tab::topic_tab_mut)
         {
             topic.stats = Some(stats);
+        }
+    }
+
+    /// Files one message of a topic walk in the tab that read it, in the order that read lists
+    /// them: an answer of a read the tab replaced never reaches the page.
+    pub(super) fn file_topic_message(&mut self, profile_id: i64, query_id: u64, message: Message) {
+        if let Some(topic) = self
+            .tabs
+            .running(profile_id, query_id)
+            .and_then(Tab::topic_tab_mut)
+        {
+            messages::file(&mut topic.messages, message, topic.ask);
         }
     }
 

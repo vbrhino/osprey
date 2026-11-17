@@ -1,12 +1,16 @@
-//! The page a Pulsar topic opens as: its figures in a row on top, its subscriptions below them.
+//! The page a Pulsar topic opens as: its figures in a row on top, its subscriptions or its
+//! messages below them.
 
-use egui::{Color32, Frame, Margin, Rect, RichText, Stroke, Ui};
+use egui::{Color32, Frame, Label, Margin, Rect, RichText, Stroke, TextEdit, Ui};
 
 use crate::engine::health::bytes;
+use crate::pulsar::messages::{self, Ask, MAX_MESSAGES, Message};
 use crate::pulsar::tree::{Subscription, TopicStats};
+use crate::ui::explorer::branch_row_height;
 use crate::ui::icons;
 use crate::ui::tabs::TopicTab;
 use crate::ui::theme;
+use crate::ui::value_view;
 
 /// What the page says where the broker gave no figure for it.
 pub const NOT_SHOWN: &str = "n/a";
@@ -22,6 +26,42 @@ const PILL_MARGIN_Y: i8 = 2;
 
 /// Width of the bar that sets a subscription's backlog against the largest one on the page.
 const BAR_WIDTH: f32 = 90.0;
+
+/// Shown on the Messages tab before it has read any message.
+const NO_MESSAGES: &str = "no messages read";
+
+/// Shown on the Messages tab while its read is still bringing messages.
+const READING: &str = "reading messages…";
+
+/// Shown on the Messages tab when the grep leaves no message of the list.
+const NO_MATCH: &str = "no message holds";
+
+/// Shown where a message's payload is when the list holds no message picked.
+const NO_MESSAGE: &str = "no message picked";
+
+/// The label of the Messages tab's read button for the newest messages.
+const LATEST: &str = "Latest";
+/// The label of the Messages tab's read button for the oldest messages.
+const EARLIEST: &str = "Earliest";
+/// The label of the Messages tab's read button for the messages from the typed time on.
+const FROM: &str = "From";
+/// What the Messages tab calls the field it greps the payloads with.
+const GREP: &str = "grep";
+
+/// Width of the Messages tab's columns: publish time, key, size, and the message id weak.
+const TIME_WIDTH: f32 = 150.0;
+const KEY_WIDTH: f32 = 130.0;
+const SIZE_WIDTH: f32 = 80.0;
+const ID_WIDTH: f32 = 90.0;
+
+/// Width of the fields of the Messages tab's controls.
+const TIME_FIELD_WIDTH: f32 = 150.0;
+const GREP_FIELD_WIDTH: f32 = 150.0;
+
+/// The shape the Messages tab's `From` field takes, and the shorter one that still names a minute.
+/// How the page writes a moment: the message list, the `From` field and the tab's default time.
+pub const MOMENT: &str = "%Y-%m-%d %H:%M:%S";
+const MINUTE: &str = "%Y-%m-%d %H:%M";
 
 /// The sub-tabs of a topic page, in the order they are drawn.
 const PAGES: [(&str, TopicPage); 3] = [
@@ -42,8 +82,19 @@ pub enum TopicPage {
     Schema,
 }
 
-/// The topic page: its header, its sub-tabs, and the body of the one on screen.
-pub fn show(ui: &mut Ui, tab: &mut TopicTab) {
+/// What one frame of a topic page asks the app to do of the broker.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TopicAction {
+    /// Read the topic's messages as the page asks for them.
+    Read(Ask),
+    /// Stop the message read that is on its way.
+    Stop,
+}
+
+/// The topic page: its header, its sub-tabs, and the body of the one on screen. `reading` says
+/// whether the tab's query is still going, which is what the Messages tab offers Stop for; what the
+/// frame asks the broker for comes back as actions.
+pub fn show(ui: &mut Ui, tab: &mut TopicTab, reading: bool) -> Vec<TopicAction> {
     show_header(ui, &tab.topic, tab.stats.as_ref());
     ui.horizontal(|ui| {
         for (label, page) in PAGES {
@@ -53,6 +104,7 @@ pub fn show(ui: &mut Ui, tab: &mut TopicTab) {
         }
     });
     ui.separator();
+    let mut actions = Vec::new();
     match tab.page {
         TopicPage::Overview => match tab.stats.as_ref() {
             Some(stats) => show_overview(ui, stats),
@@ -60,13 +112,12 @@ pub fn show(ui: &mut Ui, tab: &mut TopicTab) {
                 ui.spinner();
             }
         },
-        TopicPage::Messages => {
-            ui.weak("no messages read");
-        }
+        TopicPage::Messages => show_messages(ui, tab, reading, &mut actions),
         TopicPage::Schema => {
             ui.weak("no schema read");
         }
     }
+    actions
 }
 
 /// The row above the page: the topic the broker answered, then pills for what its stats say of it.
@@ -221,6 +272,186 @@ fn backlog_bar(ui: &mut Ui, backlog: u64, largest: u64, warning: bool) {
     );
 }
 
+/// The Messages body: the controls of the read, the messages it brought, and beside them the
+/// payload of the one picked and the headers the broker answered it with.
+fn show_messages(ui: &mut Ui, tab: &mut TopicTab, reading: bool, actions: &mut Vec<TopicAction>) {
+    show_controls(ui, tab, reading, actions);
+    if tab.messages.is_empty() {
+        ui.weak(if reading { READING } else { NO_MESSAGES });
+        return;
+    }
+    let kept = tab.filter.rows(&tab.messages, &tab.grep);
+    if kept.is_empty() {
+        ui.weak(format!("{NO_MATCH} {}", tab.grep));
+        return;
+    }
+    // The pane shows a message the list holds: a pick the grep filtered out is replaced by the first
+    // row that survived it, so the payload beside the list is one the user can also see above it.
+    let first = kept[0];
+    if !tab.selected.is_some_and(|picked| kept.contains(&picked)) {
+        tab.selected = Some(first);
+    }
+    ui.columns(2, |columns| {
+        show_list(&mut columns[0], &tab.messages, kept, &mut tab.selected);
+        show_payload(&mut columns[1], &tab.messages, tab.selected);
+    });
+}
+
+/// The controls of the Messages tab: how many messages the read asks for, from where, what the list
+/// greps their payloads for, and Stop while a read is on its way. A `From` field that is no time
+/// says so and asks the broker for nothing.
+fn show_controls(ui: &mut Ui, tab: &mut TopicTab, reading: bool, actions: &mut Vec<TopicAction>) {
+    let mut refused = None;
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::DragValue::new(&mut tab.count)
+                .range(1..=MAX_MESSAGES)
+                .suffix(" messages"),
+        );
+        if ui.button(LATEST).clicked() {
+            actions.push(TopicAction::Read(Ask::Latest(tab.count)));
+        }
+        if ui.button(EARLIEST).clicked() {
+            actions.push(TopicAction::Read(Ask::Earliest(tab.count)));
+        }
+        ui.add(
+            TextEdit::singleline(&mut tab.from)
+                .desired_width(TIME_FIELD_WIDTH)
+                .hint_text("YYYY-MM-DD HH:MM:SS"),
+        );
+        if ui.button(FROM).clicked() {
+            match time_ms(&tab.from) {
+                Some(at) => actions.push(TopicAction::Read(Ask::From {
+                    at,
+                    count: tab.count,
+                })),
+                None => refused = Some(format!("{} is no time", tab.from)),
+            }
+        }
+        ui.separator();
+        ui.label(GREP);
+        ui.add(
+            TextEdit::singleline(&mut tab.grep)
+                .desired_width(GREP_FIELD_WIDTH)
+                .hint_text("payload"),
+        );
+        if reading && theme::icon_button(ui, icons::STOP, "stop this read").clicked() {
+            actions.push(TopicAction::Stop);
+        }
+    });
+    if let Some(refused) = refused {
+        ui.colored_label(ui.visuals().error_fg_color, refused);
+    }
+}
+
+/// The messages a read brought, one row each, in the order that read lists them: the rows outside
+/// the viewport are the space they would take, so a thousand of them cost what is on screen.
+fn show_list(ui: &mut Ui, messages: &[Message], kept: &[usize], picked: &mut Option<usize>) {
+    let height = branch_row_height(ui);
+    egui::ScrollArea::vertical()
+        .id_salt("topic messages")
+        .auto_shrink([false, false])
+        .show_rows(ui, height, kept.len(), |ui, rows| {
+            for row in rows {
+                let index = kept[row];
+                if show_row(ui, &messages[index], index, *picked == Some(index), height) {
+                    *picked = Some(index);
+                }
+            }
+        });
+}
+
+/// One row of the message list: when it was published, its key, its size, and where the broker
+/// keeps it weak behind them; true when the row was clicked. The row is one fixed height, which is
+/// what the virtualised list counts on.
+fn show_row(ui: &mut Ui, message: &Message, index: usize, selected: bool, height: f32) -> bool {
+    let rect = Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), height));
+    if selected {
+        ui.painter().rect_filled(
+            rect,
+            0.0,
+            ui.visuals().selection.bg_fill.gamma_multiply(0.35),
+        );
+    }
+    ui.horizontal(|ui| {
+        let when = publish_text(message.published_at);
+        let size = bytes(message.size);
+        for (text, width, weak) in [
+            (when.as_str(), TIME_WIDTH, false),
+            (message.key.as_str(), KEY_WIDTH, false),
+            (size.as_str(), SIZE_WIDTH, false),
+            (message.id.as_str(), ID_WIDTH, true),
+        ] {
+            let text = if weak {
+                RichText::new(text).weak()
+            } else {
+                RichText::new(text)
+            };
+            ui.add_sized([width, height], Label::new(text).truncate());
+        }
+    });
+    ui.interact(
+        rect,
+        ui.scope_id().with(("topic message", index)),
+        egui::Sense::click(),
+    )
+    .clicked()
+}
+
+/// The payload of the picked message in the shape it has — a JSON tree, text, a hex dump — and the
+/// broker's `X-Pulsar-*` headers of it under that. A payload the walk cut short says how much of it
+/// the broker holds.
+fn show_payload(ui: &mut Ui, messages: &[Message], picked: Option<usize>) {
+    let Some(index) = picked.filter(|index| *index < messages.len()) else {
+        ui.weak(NO_MESSAGE);
+        return;
+    };
+    let message = &messages[index];
+    // The pane's value is kept under where the broker keeps the message, not under its row in the
+    // list: a read streams its messages in, rows shift, and two payloads of the same length are not
+    // the same message.
+    let (ledger, entry) = match messages::header_position(&message.id) {
+        Some(at) => (at.ledger as usize, at.entry as usize),
+        None => (index, 0),
+    };
+    let value = value_view::cached(ui, (ledger, entry, 0), &message.payload);
+    ui.label(RichText::new(value.label()).strong());
+    if (message.size as usize) > message.payload.len() {
+        ui.weak(format!(
+            "payload cut at {} of {}",
+            bytes(message.payload.len() as u64),
+            bytes(message.size)
+        ));
+    }
+    value_view::show(ui, &value);
+    ui.separator();
+    ui.weak("properties");
+    for (name, held) in &message.properties {
+        ui.add(Label::new(RichText::new(format!("{name}={held}")).monospace()).truncate());
+    }
+}
+
+/// What the message list says of a message published at `at` milliseconds since the epoch: its local
+/// date and time, and `n/a` for a moment the page cannot place.
+pub fn publish_text(at: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(at).map_or_else(
+        || NOT_SHOWN.to_owned(),
+        |at| at.with_timezone(&chrono::Local).format(MOMENT).to_string(),
+    )
+}
+
+/// The milliseconds since the epoch the `From` field's time names, in the zone the app runs in; a
+/// time that names no moment, or names one twice across a change of zone, is no time at all.
+pub fn time_ms(text: &str) -> Option<i64> {
+    let text = text.trim();
+    let at = chrono::NaiveDateTime::parse_from_str(text, MOMENT)
+        .or_else(|_| chrono::NaiveDateTime::parse_from_str(text, MINUTE))
+        .ok()?;
+    chrono::TimeZone::from_local_datetime(&chrono::Local, &at)
+        .single()
+        .map(|at| at.timestamp_millis())
+}
+
 /// One pill of the header row: `text` in a frame outlined in `color`.
 fn pill(ui: &mut Ui, text: &str, color: Color32) {
     Frame::new()
@@ -235,38 +466,104 @@ fn pill(ui: &mut Ui, text: &str, color: Color32) {
 
 #[cfg(test)]
 mod tests {
+    use crate::pulsar::messages::{DEFAULT_MESSAGES, Filter};
+
     use super::*;
 
     /// The text a page drew, in the order it drew it.
     fn painted(tab: &TopicTab) -> Vec<String> {
-        text_of(&shapes(tab))
-    }
-
-    /// The shapes a frame of `tab` painted.
-    fn shapes(tab: &TopicTab) -> Vec<egui::epaint::ClippedShape> {
-        let ctx = egui::Context::default();
         let mut tab = tab.clone();
-        let output = ctx.run_ui(egui::RawInput::default(), |ui| show(ui, &mut tab));
-        let shapes = output.shapes.clone();
-        output.drop_without_applying_deltas();
-        shapes
+        frame(&egui::Context::default(), &mut tab, false, Vec::new()).texts()
     }
 
-    /// The text painted in `shapes`.
-    fn text_of(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
-        shapes
+    /// What one frame of a page did: the actions it asked the app for, and the text it painted
+    /// where.
+    struct Drawn {
+        actions: Vec<TopicAction>,
+        painted: Vec<(String, egui::Rect)>,
+    }
+
+    impl Drawn {
+        /// The text the page painted, in the order it painted it.
+        fn texts(&self) -> Vec<String> {
+            self.painted.iter().map(|(text, _)| text.clone()).collect()
+        }
+
+        /// True when some text the page painted is `wanted`.
+        fn has(&self, wanted: &str) -> bool {
+            self.painted.iter().any(|(text, _)| text == wanted)
+        }
+
+        /// The centre of `wanted`: a click there lands on what painted it.
+        fn at(&self, wanted: &str) -> egui::Pos2 {
+            self.painted
+                .iter()
+                .find(|(text, _)| text == wanted)
+                .unwrap_or_else(|| panic!("{wanted} is drawn: {:?}", self.texts()))
+                .1
+                .center()
+        }
+    }
+
+    /// One frame of `tab` with `reading` as the state of its query and `events` as its only input.
+    fn frame(
+        ctx: &egui::Context,
+        tab: &mut TopicTab,
+        reading: bool,
+        events: Vec<egui::Event>,
+    ) -> Drawn {
+        let mut actions = Vec::new();
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 700.0),
+                )),
+                focused: true,
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                actions = show(ui, tab, reading);
+            },
+        );
+        let painted = output
+            .shapes
             .iter()
             .filter_map(|clipped| match &clipped.shape {
-                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                egui::Shape::Text(text) => Some((
+                    text.galley.text().to_owned(),
+                    clipped.shape.visual_bounding_rect(),
+                )),
                 _ => None,
             })
-            .collect()
+            .collect();
+        output.drop_without_applying_deltas();
+        Drawn { actions, painted }
+    }
+
+    /// A press and a release of the primary button at `pos`.
+    fn click_at(pos: egui::Pos2) -> Vec<egui::Event> {
+        let pressed = |pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        vec![pressed(true), pressed(false)]
     }
 
     /// The widths of the backlog bars a page painted, in the order it painted them.
     fn bars(tab: &TopicTab) -> Vec<f32> {
         let fill = theme::tone_color(theme::Tone::Number);
-        shapes(tab)
+        let ctx = egui::Context::default();
+        let mut tab = tab.clone();
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            show(ui, &mut tab, false);
+        });
+        let shapes = output.shapes.clone();
+        output.drop_without_applying_deltas();
+        shapes
             .iter()
             .filter_map(|clipped| match &clipped.shape {
                 egui::Shape::Rect(rect) if rect.fill == fill => Some(rect.rect.width()),
@@ -292,6 +589,42 @@ mod tests {
                 subscriptions,
                 read_at: 1_700_000_000_000,
             }),
+            ask: Ask::default(),
+            count: DEFAULT_MESSAGES,
+            from: "2026-11-17 07:00:00".to_owned(),
+            grep: String::new(),
+            messages: Vec::new(),
+            selected: None,
+            filter: Filter::default(),
+        }
+    }
+
+    /// The Messages tab of the same topic, holding `messages` with the first of them picked.
+    fn messages_page(messages: Vec<Message>) -> TopicTab {
+        TopicTab {
+            page: TopicPage::Messages,
+            selected: (!messages.is_empty()).then_some(0),
+            messages,
+            ..page(Vec::new())
+        }
+    }
+
+    /// The message the broker keeps at `id`: published at `at`, keyed by its number, holding
+    /// `agreement` in its payload and answered with the headers of itself.
+    fn held(id: &str, at: i64, agreement: &str) -> Message {
+        Message {
+            id: id.to_owned(),
+            published_at: at,
+            key: format!("key-{}", id.trim_start_matches("247:")),
+            size: 28,
+            payload: format!("{{\"agreement\":\"{agreement}\"}}").into_bytes(),
+            properties: vec![
+                ("x-pulsar-message-id".to_owned(), id.to_owned()),
+                (
+                    "x-pulsar-producer-name".to_owned(),
+                    format!("producer-{id}"),
+                ),
+            ],
         }
     }
 
@@ -471,5 +804,257 @@ mod tests {
             }),
             format!("stats {NOT_SHOWN}")
         );
+    }
+
+    // The row of a message is what tells one of a thousand from the next, and the pane beside the
+    // list shows the payload of the one picked: a row without its time, key, size or id is a list of
+    // messages that all read the same, and a pane that keeps the message picked before shows a
+    // payload the user is not looking at.
+    #[test]
+    fn a_message_row_names_the_message_and_the_picked_one_shows_its_payload() {
+        let ctx = egui::Context::default();
+        let newest = held("247:4", 1_700_000_001_000, "agreement-42");
+        let older = held("247:3", 1_700_000_000_000, "agreement-7");
+        let mut tab = messages_page(vec![newest.clone(), older]);
+        let drawn = frame(&ctx, &mut tab, false, Vec::new());
+        for wanted in [
+            &publish_text(newest.published_at),
+            "key-4",
+            "28 B",
+            "247:4",
+            "json · 28 B",
+            "x-pulsar-producer-name=producer-247:4",
+        ] {
+            assert!(
+                drawn.has(wanted),
+                "{wanted} is not drawn: {:?}",
+                drawn.texts()
+            );
+        }
+        assert!(
+            !drawn.has("x-pulsar-producer-name=producer-247:3"),
+            "the pane shows the picked message: {:?}",
+            drawn.texts()
+        );
+
+        let drawn = frame(&ctx, &mut tab, false, click_at(drawn.at("key-3")));
+        assert_eq!(
+            tab.selected,
+            Some(1),
+            "the row of the older message was clicked"
+        );
+        assert!(
+            drawn.has("x-pulsar-producer-name=producer-247:3"),
+            "the pane followed the click: {:?}",
+            drawn.texts()
+        );
+    }
+
+    // Grep is what finds the one message of an agreement in a window of five hundred: the list keeps
+    // the messages whose payload holds it, and a grep that holds nothing says so rather than drawing
+    // an empty list that reads as a topic without messages.
+    #[test]
+    fn a_grep_keeps_the_messages_whose_payload_holds_it() {
+        let ctx = egui::Context::default();
+        let mut tab = messages_page(vec![
+            held("247:4", 1_700_000_001_000, "agreement-42"),
+            held("247:3", 1_700_000_000_000, "agreement-7"),
+        ]);
+        tab.grep = "agreement-42".to_owned();
+        let drawn = frame(&ctx, &mut tab, false, Vec::new());
+        assert!(drawn.has("key-4"), "the match stays: {:?}", drawn.texts());
+        assert!(
+            !drawn.has("key-3"),
+            "the message that does not hold it is gone: {:?}",
+            drawn.texts()
+        );
+        assert!(
+            drawn.has("\"agreement-42\""),
+            "and the payload beside the list is the message the list holds: {:?}",
+            drawn.texts()
+        );
+
+        tab.grep = "agreement-43".to_owned();
+        let drawn = frame(&ctx, &mut tab, false, Vec::new());
+        assert!(
+            drawn.has(&format!("{NO_MATCH} agreement-43")),
+            "a grep that holds nothing says so: {:?}",
+            drawn.texts()
+        );
+    }
+
+    // A payload that is no text is shown as the bytes it is: a pane that ran it through a lossy
+    // string would draw replacement characters and hide what the producer sent.
+    #[test]
+    fn a_payload_that_is_no_text_is_shown_as_a_hex_dump() {
+        let ctx = egui::Context::default();
+        let mut binary = held("247:4", 1_700_000_001_000, "x");
+        binary.payload = vec![0xff, 0x00, 0x42, 0x80, 0x01];
+        binary.size = 5;
+        let mut tab = messages_page(vec![binary]);
+        let drawn = frame(&ctx, &mut tab, false, Vec::new());
+        assert!(
+            drawn.has("hex · 5 B"),
+            "the pane names the shape of the payload: {:?}",
+            drawn.texts()
+        );
+    }
+
+    // A grep that stays while a running read streams in more messages still finds the new ones: a
+    // filter kept between frames without noticing the list grew shows a page that stopped growing.
+    #[test]
+    fn a_grep_finds_the_messages_a_running_read_streams_in() {
+        let ctx = egui::Context::default();
+        let mut tab = messages_page(vec![held("247:4", 1_700_000_001_000, "agreement-42")]);
+        tab.grep = "agreement".to_owned();
+        let drawn = frame(&ctx, &mut tab, false, Vec::new());
+        assert!(
+            drawn.has("key-4"),
+            "the first message is listed: {:?}",
+            drawn.texts()
+        );
+
+        tab.messages
+            .push(held("247:3", 1_700_000_000_000, "agreement-7"));
+        let drawn = frame(&ctx, &mut tab, false, Vec::new());
+        assert!(
+            drawn.has("key-3"),
+            "the message that arrived under the grep is listed too: {:?}",
+            drawn.texts()
+        );
+    }
+
+    // A message filed into a window that is already full replaces the one that falls off its end:
+    // a grep that only notices how many messages the list holds keeps listing the message that is
+    // gone — what every part of a partitioned topic does to a page whose window the first part
+    // already filled.
+    #[test]
+    fn a_grep_follows_the_message_that_replaces_a_full_window() {
+        let ctx = egui::Context::default();
+        let mut tab = messages_page(vec![held("247:4", 1_700_000_001_000, "agreement-42")]);
+        tab.grep = "agreement-42".to_owned();
+        let drawn = frame(&ctx, &mut tab, false, Vec::new());
+        assert!(
+            drawn.has("key-4"),
+            "the window holds one: {:?}",
+            drawn.texts()
+        );
+
+        messages::file(
+            &mut tab.messages,
+            held("247:5", 1_700_000_002_000, "agreement-7"),
+            Ask::Latest(1),
+        );
+        assert_eq!(tab.messages.len(), 1, "the window is still one message");
+        let drawn = frame(&ctx, &mut tab, false, Vec::new());
+        assert!(
+            !drawn.has("key-5"),
+            "the message that replaced it does not hold the grep: {:?}",
+            drawn.texts()
+        );
+        assert!(
+            drawn.has(&format!("{NO_MATCH} agreement-42")),
+            "and the page says its list holds no match: {:?}",
+            drawn.texts()
+        );
+    }
+
+    // The read the page asks for is the read its controls name, with the count on the control: a
+    // Latest read that asks for the count of the read before shows a window the user did not ask
+    // for, and a `From` field that is no time would walk the topic from a moment nobody typed.
+    #[test]
+    fn the_page_asks_for_the_read_its_controls_name() {
+        let ctx = egui::Context::default();
+        let mut tab = messages_page(Vec::new());
+        let drawn = frame(&ctx, &mut tab, false, Vec::new());
+        assert!(
+            drawn.has(NO_MESSAGES),
+            "a page that read nothing says so: {:?}",
+            drawn.texts()
+        );
+
+        let drawn = frame(&ctx, &mut tab, false, click_at(drawn.at(LATEST)));
+        assert_eq!(
+            drawn.actions,
+            [TopicAction::Read(Ask::Latest(DEFAULT_MESSAGES))],
+            "{:?}",
+            drawn.texts()
+        );
+
+        let mut tab = messages_page(Vec::new());
+        tab.count = 3;
+        let at_earliest = frame(&ctx, &mut tab, false, Vec::new()).at(EARLIEST);
+        let drawn = frame(&ctx, &mut tab, false, click_at(at_earliest));
+        assert_eq!(drawn.actions, [TopicAction::Read(Ask::Earliest(3))]);
+
+        let mut tab = messages_page(Vec::new());
+        tab.count = 3;
+        tab.from = "2026-11-17 07:24:58".to_owned();
+        let at = time_ms(&tab.from).expect("a time");
+        let at_from = frame(&ctx, &mut tab, false, Vec::new()).at(FROM);
+        let drawn = frame(&ctx, &mut tab, false, click_at(at_from));
+        assert_eq!(
+            drawn.actions,
+            [TopicAction::Read(Ask::From { at, count: 3 })]
+        );
+
+        let mut tab = messages_page(Vec::new());
+        tab.from = "yesterday".to_owned();
+        let at_from = frame(&ctx, &mut tab, false, Vec::new()).at(FROM);
+        let drawn = frame(&ctx, &mut tab, false, click_at(at_from));
+        assert!(
+            drawn.actions.is_empty(),
+            "no time asks the broker for nothing"
+        );
+        assert!(
+            drawn.has("yesterday is no time"),
+            "and says so: {:?}",
+            drawn.texts()
+        );
+    }
+
+    // Stop is only there while a read is on its way: a Stop drawn over a list that is already there
+    // asks nothing, and a read the user cannot stop walks a topic for minutes after they gave up.
+    #[test]
+    fn stop_is_offered_while_a_read_is_on_its_way() {
+        let ctx = egui::Context::default();
+        let mut tab = messages_page(vec![held("247:4", 1_700_000_000_000, "agreement-42")]);
+        let idle = frame(&ctx, &mut tab, false, Vec::new());
+        assert!(!idle.has(icons::STOP), "nothing runs: {:?}", idle.texts());
+
+        let running = frame(&ctx, &mut tab, true, Vec::new());
+        assert!(running.has(icons::STOP), "a read is on its way");
+        let stopped = frame(&ctx, &mut tab, true, click_at(running.at(icons::STOP)));
+        assert_eq!(stopped.actions, [TopicAction::Stop]);
+    }
+
+    // A payload the walk cut short has to say how much of it the broker holds: a pane that shows a
+    // mebibyte of a three-mebibyte message as if it were the whole thing is a message read wrong.
+    #[test]
+    fn a_payload_cut_short_says_how_much_the_broker_holds() {
+        let ctx = egui::Context::default();
+        let mut big = held("247:4", 1_700_000_000_000, "agreement-42");
+        big.size = 3 << 20;
+        big.payload = vec![b'x'; 1 << 20];
+        let mut tab = messages_page(vec![big]);
+        let drawn = frame(&ctx, &mut tab, false, Vec::new());
+        assert!(
+            drawn.has("payload cut at 1,0 MB of 3,0 MB"),
+            "{:?}",
+            drawn.texts()
+        );
+    }
+
+    // The time the page sends has to be the moment the user typed in the zone the app runs in, and a
+    // message's row has to say that same moment: read as UTC the walk starts an hour off and every
+    // row is dated an hour wrong, and a time the page cannot place is no time at all.
+    #[test]
+    fn a_moment_is_the_same_moment_in_the_field_and_in_the_row() {
+        let at = time_ms("2026-11-17 07:24:58").expect("a time");
+        assert_eq!(publish_text(at), "2026-11-17 07:24:58");
+        assert_eq!(time_ms("2026-11-17 07:24"), time_ms("2026-11-17 07:24:00"));
+        assert_eq!(time_ms("yesterday"), None);
+        assert_eq!(time_ms(""), None);
+        assert_eq!(publish_text(i64::MAX), NOT_SHOWN);
     }
 }

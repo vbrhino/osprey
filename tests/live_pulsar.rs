@@ -153,6 +153,40 @@ impl TestTopic {
         assert_eq!(status, 200, "publishing to {path}");
     }
 
+    /// Puts `payloads` on the topic exactly as the broker will hold them: a test that greps a
+    /// payload or reads it as JSON names the bytes it wants back.
+    fn publish_payloads(&self, payloads: &[&str]) {
+        let body = format!(
+            "{{\"messages\":[{}]}}",
+            payloads
+                .iter()
+                .map(|payload| format!(
+                    "{{\"payload\":{}}}",
+                    serde_json::to_string(payload).expect("a payload that is text")
+                ))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let path = self.path.clone();
+        let status = self.post(&format!("/topics/{path}"), &body);
+        assert_eq!(status, 200, "publishing to {path}");
+    }
+
+    /// Puts `count` messages on the topic, each with a partition key of its own: the broker spreads
+    /// them over the parts of a topic it split, which is how a test knows every part holds some.
+    fn publish_spread(&self, count: u32) {
+        let body = format!(
+            "{{\"messages\":[{}]}}",
+            (0..count)
+                .map(|n| format!(r#"{{"payload":"bXNn","partitionKey":"osprey-{n}"}}"#))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let path = self.path.clone();
+        let status = self.post(&format!("/topics/{path}"), &body);
+        assert_eq!(status, 200, "publishing to {path}");
+    }
+
     /// The topic as the object tree names it: without the `persistent/` an admin path starts with.
     fn topic(&self) -> String {
         self.path.trim_start_matches("persistent/").to_owned()
@@ -728,6 +762,7 @@ mod tree_walk {
 // for itself, and the page painted out of them.
 mod topic_page {
     use super::*;
+    use osprey::pulsar::messages::{Ask, DEFAULT_MESSAGES, Filter};
     use osprey::pulsar::tree::TopicStats;
     use osprey::ui::icons;
     use osprey::ui::tabs::TopicTab;
@@ -735,7 +770,7 @@ mod topic_page {
 
     /// The figures the page reads for `topic`: the one stats command the app sends, answered by the
     /// broker.
-    fn page_stats(worker: &PulsarHandle, topic: &str, partitioned: bool) -> TopicStats {
+    pub(super) fn page_stats(worker: &PulsarHandle, topic: &str, partitioned: bool) -> TopicStats {
         worker
             .commands
             .send(PulsarCommand::Stats {
@@ -758,11 +793,11 @@ mod topic_page {
     }
 
     /// The text one frame of the page of `tab` paints.
-    fn painted(tab: &TopicTab) -> Vec<String> {
+    pub(super) fn painted(tab: &TopicTab) -> Vec<String> {
         let ctx = egui::Context::default();
         let mut tab = tab.clone();
         let output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            topic_view::show(ui, &mut tab);
+            topic_view::show(ui, &mut tab, false);
         });
         let shapes = output.shapes.clone();
         output.drop_without_applying_deltas();
@@ -776,12 +811,19 @@ mod topic_page {
     }
 
     /// The page of `topic` as the app would open it on the broker's figures.
-    fn tab(topic: &str, partitioned: bool, stats: TopicStats) -> TopicTab {
+    pub(super) fn tab(topic: &str, partitioned: bool, stats: TopicStats) -> TopicTab {
         TopicTab {
             topic: topic.to_owned(),
             partitioned,
             page: TopicPage::Overview,
             stats: Some(stats),
+            ask: Ask::default(),
+            count: DEFAULT_MESSAGES,
+            from: "2026-11-17 07:00:00".to_owned(),
+            grep: String::new(),
+            messages: Vec::new(),
+            selected: None,
+            filter: Filter::default(),
         }
     }
 
@@ -848,5 +890,328 @@ mod topic_page {
             drawn.iter().any(|text| text == "3 partitions"),
             "the page names the partition count: {drawn:?}"
         );
+    }
+}
+
+// A topic's messages, walked off the broker itself: what a walk returns, in what order, where it
+// stops, and what a stopped walk keeps.
+mod topic_messages {
+    use super::*;
+    use osprey::pulsar::messages::{Ask, Message};
+    use std::sync::atomic::Ordering;
+
+    /// The payload the broker keeps for a message the test publishes: the produce endpoint stores
+    /// the text it is given, so this is what a walk reads back.
+    const PAYLOAD: &str = "bXNn";
+
+    /// Walks `topic` with `ask` and returns the messages it read, in the order they arrived, with
+    /// the event the walk ended on.
+    pub(super) fn walk(
+        worker: &PulsarHandle,
+        topic: &str,
+        partitioned: bool,
+        ask: Ask,
+    ) -> (Vec<Message>, Event) {
+        worker
+            .commands
+            .send(PulsarCommand::Messages {
+                query_id: 1,
+                topic: topic.to_owned(),
+                partitioned,
+                ask,
+            })
+            .unwrap();
+        let mut messages = Vec::new();
+        loop {
+            let event = worker
+                .events
+                .recv_timeout(ANSWER_WITHIN)
+                .expect("an answer");
+            match event {
+                Event::PulsarMessage { message, .. } => messages.push(message),
+                Event::QueryDone { .. } | Event::QueryFailed { .. } => return (messages, event),
+                other => panic!("a walk sends its messages and its end: {other:?}"),
+            }
+        }
+    }
+
+    /// The ids a walk read, in the order it read them.
+    pub(super) fn ids(messages: &[Message]) -> Vec<String> {
+        messages.iter().map(|message| message.id.clone()).collect()
+    }
+
+    /// Whether `ids` rise from one to the next.
+    fn rising(ids: &[String]) -> bool {
+        ids.windows(2).all(|pair| {
+            let left: Vec<u64> = pair[0]
+                .split(':')
+                .filter_map(|part| part.parse().ok())
+                .collect();
+            let right: Vec<u64> = pair[1]
+                .split(':')
+                .filter_map(|part| part.parse().ok())
+                .collect();
+            left.len() == 2 && right.len() == 2 && (left[0], left[1]) < (right[0], right[1])
+        })
+    }
+
+    // The newest messages of a topic are the last ones written to it, newest first: a walk that
+    // starts at the newest position and counts on gives the page the messages the user just sent.
+    #[test]
+    #[ignore]
+    fn the_latest_messages_of_a_topic_come_newest_first() {
+        let Some(config) = live_broker() else { return };
+        let topic = TestTopic::new(&config, "messages-latest", 0);
+        topic.publish(5);
+        let (worker, _) = connected(&config);
+
+        let (all, end) = walk(&worker, &topic.topic(), false, Ask::Earliest(10));
+        assert!(
+            matches!(end, Event::QueryDone { total_rows: 5, .. }),
+            "the whole topic: {end:?}"
+        );
+        assert!(rising(&ids(&all)), "oldest first: {:?}", ids(&all));
+
+        let (latest, end) = walk(&worker, &topic.topic(), false, Ask::Latest(3));
+        assert!(
+            matches!(end, Event::QueryDone { total_rows: 3, .. }),
+            "{end:?}"
+        );
+        assert_eq!(
+            ids(&latest),
+            [all[4].id.clone(), all[3].id.clone(), all[2].id.clone()],
+            "the three newest, newest first"
+        );
+        for message in &latest {
+            assert_eq!(
+                String::from_utf8_lossy(&message.payload),
+                PAYLOAD,
+                "the payload comes off the wire: {message:?}"
+            );
+            assert!(
+                message.published_at > 0,
+                "the broker names when: {message:?}"
+            );
+        }
+    }
+
+    // A walk asked for more messages than the topic holds ends where the topic ends: a broker that
+    // answers a position before the first message with an error is the end of the walk, and a page
+    // that shows it as a failed read tells the user nothing read when everything there was read.
+    #[test]
+    #[ignore]
+    fn a_walk_of_more_messages_than_the_topic_holds_ends_with_what_it_holds() {
+        let Some(config) = live_broker() else { return };
+        let topic = TestTopic::new(&config, "messages-short", 0);
+        topic.publish(2);
+        let (worker, _) = connected(&config);
+
+        let (messages, end) = walk(&worker, &topic.topic(), false, Ask::Latest(10));
+        assert_eq!(ids(&messages).len(), 2, "{end:?}");
+        assert!(
+            matches!(end, Event::QueryDone { total_rows: 2, .. }),
+            "the end of the topic is not a failure: {end:?}"
+        );
+    }
+
+    // A read from a time starts at the first message published at or after that time: a walk that
+    // started at the oldest message of the topic would read a day of traffic to reach the minute the
+    // user typed.
+    #[test]
+    #[ignore]
+    fn a_walk_from_a_time_starts_at_the_message_at_that_time() {
+        let Some(config) = live_broker() else { return };
+        let topic = TestTopic::new(&config, "messages-from", 0);
+        topic.publish(2);
+        std::thread::sleep(Duration::from_millis(100));
+        let at = chrono::Utc::now().timestamp_millis();
+        topic.publish(3);
+        let (worker, _) = connected(&config);
+
+        let (before, _) = walk(&worker, &topic.topic(), false, Ask::Earliest(10));
+        let (messages, end) = walk(&worker, &topic.topic(), false, Ask::From { at, count: 10 });
+        assert!(
+            matches!(end, Event::QueryDone { total_rows: 3, .. }),
+            "{end:?}"
+        );
+        assert_eq!(
+            ids(&messages),
+            ids(&before[2..]),
+            "the messages published after {at}, oldest first"
+        );
+        assert!(rising(&ids(&messages)), "{:?}", ids(&messages));
+    }
+
+    // A topic split over partitions holds no messages of its own: a walk of its name reads a topic
+    // the broker answers with nothing, so it asks how many parts there are and reads each of them —
+    // a part holding no messages ends that part's walk without failing the read of the whole topic.
+    #[test]
+    #[ignore]
+    fn a_partitioned_topic_is_walked_over_its_parts() {
+        let Some(config) = live_broker() else { return };
+        let topic = TestTopic::new(&config, "messages-parts", 2);
+        topic.publish_spread(6);
+        let (worker, _) = connected(&config);
+
+        let (messages, end) = walk(&worker, &topic.topic(), true, Ask::Earliest(2));
+        assert!(matches!(end, Event::QueryDone { .. }), "{end:?}");
+
+        let mut from_parts = Vec::new();
+        for part in topic.readable() {
+            let (held, part_end) = walk(
+                &worker,
+                part.trim_start_matches("persistent/"),
+                false,
+                Ask::Earliest(2),
+            );
+            assert!(
+                matches!(part_end, Event::QueryDone { .. }),
+                "reading {part} on its own: {part_end:?}"
+            );
+            from_parts.extend(held);
+        }
+        assert!(
+            !from_parts.is_empty(),
+            "the broker kept none of the messages the test published"
+        );
+        let mut walked = ids(&messages);
+        walked.sort();
+        let mut parts = ids(&from_parts);
+        parts.sort();
+        assert_eq!(
+            walked, parts,
+            "a walk of the topic reads what each of its parts holds"
+        );
+    }
+
+    // Stop is honoured between two requests of a walk: the messages already read stay on the page
+    // and the walk asks for no more — a walk that runs to its end after the user pressed Stop keeps
+    // the page busy long after they gave up.
+    #[test]
+    #[ignore]
+    fn stopping_a_walk_keeps_the_messages_already_read() {
+        let Some(config) = live_broker() else { return };
+        let topic = TestTopic::new(&config, "messages-stop", 0);
+        topic.publish(40);
+        let (worker, _) = connected(&config);
+        worker
+            .commands
+            .send(PulsarCommand::Messages {
+                query_id: 1,
+                topic: topic.topic(),
+                partitioned: false,
+                ask: Ask::Latest(40),
+            })
+            .unwrap();
+
+        let first = worker
+            .events
+            .recv_timeout(ANSWER_WITHIN)
+            .expect("an answer");
+        assert!(
+            matches!(first, Event::PulsarMessage { .. }),
+            "the first message of the walk: {first:?}"
+        );
+        worker.cancel.store(true, Ordering::Relaxed);
+
+        let mut read = 1;
+        let end = loop {
+            let event = worker
+                .events
+                .recv_timeout(ANSWER_WITHIN)
+                .expect("an answer");
+            match event {
+                Event::PulsarMessage { .. } => read += 1,
+                Event::QueryDone { .. } | Event::QueryFailed { .. } => break event,
+                other => panic!("a walk sends its messages and its end: {other:?}"),
+            }
+        };
+        assert!(
+            matches!(&end, Event::QueryFailed { message, .. } if message.contains("cancel")),
+            "the walk stopped: {end:?}"
+        );
+        assert!(read < 40, "the walk stopped after {read} of 40 messages");
+    }
+}
+
+// The page of a topic painted out of what a walk read off the broker: the newest messages first,
+// the payload of the one picked as the JSON it is, and the grep box keeping one message.
+mod topic_message_page {
+    use super::topic_messages::walk;
+    use super::topic_page::{page_stats, painted, tab};
+    use super::*;
+    use osprey::pulsar::messages::Ask;
+    use osprey::ui::topic_view::TopicPage;
+
+    // Five JSON messages go on the topic; the page reads the three newest and paints them newest
+    // first, the payload of the one picked as a JSON tree, and the grep box keeps only the message
+    // whose payload holds the text — a page that lists what the broker did not send, or greps the
+    // message id instead of the payload, is a page a developer cannot trust.
+    #[test]
+    #[ignore]
+    fn the_page_shows_the_newest_messages_and_grep_keeps_the_one_holding_it() {
+        let Some(config) = live_broker() else { return };
+        let topic = TestTopic::new(&config, "messages-page", 0);
+        topic.publish_payloads(&[
+            r#"{"agreement":"agreement-40"}"#,
+            r#"{"agreement":"agreement-41"}"#,
+            r#"{"agreement":"agreement-42"}"#,
+            r#"{"agreement":"agreement-43"}"#,
+            r#"{"agreement":"agreement-44"}"#,
+        ]);
+        let (worker, _) = connected(&config);
+        let name = topic.topic();
+
+        let (messages, end) = walk(&worker, &name, false, Ask::Latest(3));
+        assert!(
+            matches!(end, Event::QueryDone { total_rows: 3, .. }),
+            "{end:?}"
+        );
+        let payloads: Vec<String> = messages
+            .iter()
+            .map(|message| String::from_utf8_lossy(&message.payload).into_owned())
+            .collect();
+        assert_eq!(
+            payloads,
+            [
+                r#"{"agreement":"agreement-44"}"#,
+                r#"{"agreement":"agreement-43"}"#,
+                r#"{"agreement":"agreement-42"}"#,
+            ],
+            "the three newest, newest first"
+        );
+
+        let mut page = tab(&name, false, page_stats(&worker, &name, false));
+        page.page = TopicPage::Messages;
+        page.messages = messages;
+        page.selected = Some(0);
+        let drawn = painted(&page);
+        assert!(
+            drawn.iter().any(|shown| shown == "agreement:"),
+            "the payload of the picked message is drawn as a JSON tree: {drawn:?}"
+        );
+        assert!(
+            drawn.iter().any(|shown| shown == "\"agreement-44\""),
+            "the tree names the value of the picked message: {drawn:?}"
+        );
+
+        page.grep = "agreement-42".to_owned();
+        let drawn = painted(&page);
+        let matched = page.messages[2].id.clone();
+        assert!(
+            drawn.contains(&matched),
+            "the row of the message whose payload holds it stays: {drawn:?}"
+        );
+        assert!(
+            drawn.iter().any(|shown| shown == "\"agreement-42\""),
+            "and the payload beside the list is that message's: {drawn:?}"
+        );
+        for message in page.messages.iter().filter(|held| held.id != matched) {
+            assert!(
+                !drawn.contains(&message.id),
+                "the row of {} is gone under the grep: {drawn:?}",
+                message.id
+            );
+        }
     }
 }

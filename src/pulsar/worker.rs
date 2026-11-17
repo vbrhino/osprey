@@ -17,6 +17,7 @@ use crate::engine::event::Event;
 use crate::engine::http::{encode_non_ascii, excerpt};
 use crate::engine::{Handle, Uplink};
 use crate::pulsar::console::parse_console;
+use crate::pulsar::messages::{self, Ask, Message, Position};
 use crate::pulsar::protocol::{Method, PulsarCommand, PulsarConfig, PulsarRequest};
 use crate::pulsar::readonly::check;
 use crate::pulsar::reply::shape;
@@ -94,10 +95,25 @@ impl Broker {
     }
 }
 
-/// One HTTP answer: its status and its body as read, within [`BODY_LIMIT`].
+/// One HTTP answer: its status, the `X-Pulsar-*` headers it came with, and its body as read,
+/// within [`BODY_LIMIT`]. The body is kept as bytes because a message payload is not required to be
+/// text; the JSON answers are read out of the same bytes.
 struct Answer {
     status: u16,
-    body: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Answer {
+    /// Whether the broker answered with a 2xx.
+    fn ok(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+
+    /// Its body as the text a JSON answer is.
+    fn text(&self) -> std::borrow::Cow<'_, str> {
+        String::from_utf8_lossy(&self.body)
+    }
 }
 
 /// Handles one command; false means the UI dropped its receiver and the thread should end.
@@ -172,6 +188,28 @@ fn handle(cmd: PulsarCommand, broker: &mut Option<Broker>, uplink: Uplink<'_>) -
                             total_rows: 0,
                         })
                 }
+                Err(message) => uplink.send(Event::QueryFailed { query_id, message }),
+            }
+        }
+        PulsarCommand::Messages {
+            query_id,
+            topic,
+            partitioned,
+            ask,
+        } => {
+            // A flag set for a query that already ended, or for none at all, may not eat this one.
+            uplink.cancel.store(false, Ordering::Relaxed);
+            let started = Instant::now();
+            let read = match broker.as_mut() {
+                None => Err(NOT_CONNECTED.to_owned()),
+                Some(open) => read_messages(open, &topic, partitioned, ask, query_id, &uplink),
+            };
+            match read {
+                Ok(messages) => uplink.send(Event::QueryDone {
+                    query_id,
+                    elapsed: started.elapsed(),
+                    total_rows: messages,
+                }),
                 Err(message) => uplink.send(Event::QueryFailed { query_id, message }),
             }
         }
@@ -342,14 +380,15 @@ fn request(open: &mut Broker, req: &PulsarRequest) -> Result<Answer, String> {
     if again.status == 401 {
         return Err(format!(
             "401: the broker refused this service account: {}",
-            excerpt(&again.body)
+            excerpt(&again.text())
         ));
     }
     Ok(again)
 }
 
 /// One GET on the broker: the token minted when the profile has a service account and none is in
-/// hand, the body read within [`BODY_LIMIT`], any transport failure worded for the user.
+/// hand, the body read within [`BODY_LIMIT`], the `X-Pulsar-*` headers a message is read from, and
+/// any transport failure worded for the user.
 fn send_once(open: &mut Broker, url: &str) -> Result<Answer, String> {
     let mut builder = http::Request::builder().method(http::Method::GET).uri(url);
     if open.config.service_account() {
@@ -366,16 +405,31 @@ fn send_once(open: &mut Broker, url: &str) -> Result<Answer, String> {
             other => format!("cannot reach {}: {other}", open.config.base_url),
         })?;
     let status = response.status().as_u16();
+    let headers = response
+        .headers()
+        .iter()
+        .filter(|(name, _)| name.as_str().starts_with("x-pulsar-"))
+        .map(|(name, value)| {
+            (
+                name.as_str().to_owned(),
+                value.to_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
     let body = response
         .body_mut()
         .with_config()
         .limit(BODY_LIMIT)
-        .read_to_string()
+        .read_to_vec()
         .map_err(|error| match error {
             ureq::Error::BodyExceedsLimit(_) => TOO_LARGE.to_owned(),
             other => other.to_string(),
         })?;
-    Ok(Answer { status, body })
+    Ok(Answer {
+        status,
+        headers,
+        body,
+    })
 }
 
 /// The `Authorization` header for one broker request: the token in hand while it is usable, a
@@ -394,22 +448,220 @@ fn authorize(open: &mut Broker) -> Result<String, String> {
     Ok(header)
 }
 
-/// The body of a 2xx answer as JSON (an empty body is `null`, text that is not JSON a string);
-/// any other status as the message the user reads: the broker's `reason`, else the status and the
-/// start of the body.
+/// The body of a 2xx answer as JSON (an empty body is `null`, text that is not JSON a string); any
+/// other status as the message the user reads.
 fn success_json(answer: &Answer) -> Result<Value, String> {
-    let parsed: Option<Value> = serde_json::from_str(&answer.body).ok();
-    if (200..300).contains(&answer.status) {
-        return Ok(match parsed {
+    if answer.ok() {
+        let text = answer.text();
+        return Ok(match serde_json::from_str(&text).ok() {
             Some(value) => value,
-            None if answer.body.trim().is_empty() => Value::Null,
-            None => Value::String(answer.body.clone()),
+            None if answer.body.is_empty() => Value::Null,
+            None => Value::String(text.into_owned()),
         });
     }
-    if let Some(reason) = parsed.as_ref().and_then(|body| body["reason"].as_str()) {
-        return Err(format!("{}: {reason}", answer.status));
+    Err(failure(answer))
+}
+
+/// What the user reads of an answer that is not a 2xx: the broker's `reason`, else the status and
+/// the start of the body.
+fn failure(answer: &Answer) -> String {
+    let text = answer.text();
+    if let Ok(body) = serde_json::from_str::<Value>(&text)
+        && let Some(reason) = body["reason"].as_str()
+    {
+        return format!("{}: {reason}", answer.status);
     }
-    Err(format!("{}: {}", answer.status, excerpt(&answer.body)))
+    format!("{}: {}", answer.status, excerpt(&text))
+}
+
+/// Reads the messages of one topic's page: the parts it is split over, and in each of them the walk
+/// the page asked for. A broker hands out one message per request, so the walk is a request per
+/// message and every message reaches the page while the ones behind it are still being read.
+fn read_messages(
+    open: &mut Broker,
+    topic: &str,
+    partitioned: bool,
+    ask: Ask,
+    query_id: u64,
+    uplink: &Uplink<'_>,
+) -> Result<u64, String> {
+    let parts = if partitioned {
+        body(open, &messages::partitions_request(topic))?["partitions"]
+            .as_u64()
+            .unwrap_or_default()
+    } else {
+        0
+    };
+    let mut read = 0;
+    for part in messages::readable(topic, parts) {
+        read += walk(open, &part, ask, query_id, uplink)?;
+    }
+    Ok(read)
+}
+
+/// One walk of one readable topic: at most `count` requests, each answer sent on its way, ending
+/// where the topic ends, where the user stops the read, or where the broker refuses what the walk
+/// did not expect. The cancel flag is read between requests, never in the middle of one.
+fn walk(
+    open: &mut Broker,
+    topic: &str,
+    ask: Ask,
+    query_id: u64,
+    uplink: &Uplink<'_>,
+) -> Result<u64, String> {
+    match ask {
+        Ask::Latest(_) => walk_back(open, topic, ask.count(), query_id, uplink),
+        Ask::Earliest(_) => walk_front(open, topic, ask.count(), query_id, uplink),
+        Ask::From { at, .. } => walk_from(open, topic, at, ask.count(), query_id, uplink),
+    }
+}
+
+/// The newest `count` messages of `topic`, counted back from its end: the broker answers its last
+/// message for 1 and its one before for 2, and refuses a count before the topic's first message.
+fn walk_back(
+    open: &mut Broker,
+    topic: &str,
+    count: u32,
+    query_id: u64,
+    uplink: &Uplink<'_>,
+) -> Result<u64, String> {
+    let mut read = 0;
+    for position in 1..=count {
+        stopped(uplink)?;
+        let Some(message) = step(open, &messages::latest_request(topic, position))? else {
+            break;
+        };
+        if !ship(message, query_id, uplink) {
+            return Ok(read);
+        }
+        read += 1;
+    }
+    Ok(read)
+}
+
+/// The oldest `count` messages of `topic`, counted forward from its start.
+fn walk_front(
+    open: &mut Broker,
+    topic: &str,
+    count: u32,
+    query_id: u64,
+    uplink: &Uplink<'_>,
+) -> Result<u64, String> {
+    let mut read = 0;
+    let mut last: Option<Position> = None;
+    for position in 1..=count {
+        stopped(uplink)?;
+        let Some(message) = step(open, &messages::earliest_request(topic, position))? else {
+            break;
+        };
+        // Past its last message the broker keeps answering the same one: the walk is over when a
+        // request brings the message the one before it brought.
+        let at = messages::header_position(&message.id);
+        if at.is_some() && at == last {
+            break;
+        }
+        last = at;
+        if !ship(message, query_id, uplink) {
+            return Ok(read);
+        }
+        read += 1;
+    }
+    Ok(read)
+}
+
+/// The `count` messages of `topic` from `ms` on: the walk starts at the message the broker names for
+/// that time and goes on entry by entry, hopping to the next ledger when the entries of this one run
+/// out — a topic writes a new ledger long before it is read to its end.
+fn walk_from(
+    open: &mut Broker,
+    topic: &str,
+    ms: i64,
+    count: u32,
+    query_id: u64,
+    uplink: &Uplink<'_>,
+) -> Result<u64, String> {
+    let mut at = position(open, &messages::start_request(topic, ms), "at that time")?;
+    let end = position(open, &messages::end_request(topic), "as its last message")?;
+    let mut read: u64 = 0;
+    let mut published = ms;
+    let mut last: Option<Position> = None;
+    while read < count as u64 {
+        stopped(uplink)?;
+        let answer = request(open, &messages::entry_request(topic, at))?;
+        if answer.ok() {
+            let message = messages::message(&answer.headers, &answer.body);
+            published = message.published_at.max(0);
+            last = Some(at);
+            at.entry += 1;
+            read += 1;
+            if !ship(message, query_id, uplink) {
+                return Ok(read);
+            }
+            continue;
+        }
+        // A refused entry is not in this ledger. Asked at or after the topic's last message, that is
+        // the end of the topic; asked in an earlier one, the topic rolls on to the next ledger, whose
+        // first message at or after the last one read is where the walk goes on.
+        if at.at_or_after(end) {
+            break;
+        }
+        let hop = request(open, &messages::start_request(topic, published + 1))?;
+        if !hop.ok() {
+            if ended(&hop) {
+                break;
+            }
+            return Err(failure(&hop));
+        }
+        match success_json(&hop)
+            .ok()
+            .and_then(|next| messages::answer_position(&next))
+        {
+            Some(next) if Some(next) != last && next.ledger > at.ledger => at = next,
+            // A hop that names the ledger the walk just left, or one behind it, would walk the same
+            // entries again: the read ends where it is.
+            _ => break,
+        }
+    }
+    Ok(read)
+}
+
+/// One request of a walk as the message it brings: None when the broker has no message at that
+/// position, which is the end of the walk; any other refusal is the failure the user reads.
+fn step(open: &mut Broker, req: &PulsarRequest) -> Result<Option<Message>, String> {
+    let answer = request(open, req)?;
+    if answer.ok() {
+        return Ok(Some(messages::message(&answer.headers, &answer.body)));
+    }
+    if ended(&answer) {
+        return Ok(None);
+    }
+    Err(failure(&answer))
+}
+
+/// The ledger and entry a `messageid` or `lastMessageId` answer names; a broker that names none has
+/// no such message and the read says so.
+fn position(open: &mut Broker, req: &PulsarRequest, why: &str) -> Result<Position, String> {
+    let answer = body(open, req)?;
+    messages::answer_position(&answer).ok_or_else(|| format!("the broker names no message {why}"))
+}
+
+/// The end of a walk: the broker has no message at the position it was asked for.
+fn ended(answer: &Answer) -> bool {
+    messages::past_the_end(answer.status, &answer.text())
+}
+
+/// One message as the event the page lists it under; false when the UI stopped listening.
+fn ship(message: Message, query_id: u64, uplink: &Uplink<'_>) -> bool {
+    uplink.send(Event::PulsarMessage { query_id, message })
+}
+
+/// The reason a walk stops where the user asked it to.
+fn stopped(uplink: &Uplink<'_>) -> Result<(), String> {
+    if uplink.cancel.load(Ordering::Relaxed) {
+        Err(CANCELLED.to_owned())
+    } else {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -417,6 +669,7 @@ mod tests {
     use super::*;
     use crate::engine::event::Item;
     use crate::engine::http::base64;
+    use crate::pulsar::messages::MAX_PAYLOAD_BYTES;
     use crate::pulsar::tree::TopicDetail;
     use std::io::{Read as _, Write as _};
     use std::net::TcpListener;
@@ -425,14 +678,42 @@ mod tests {
     /// How long the Pulsar thread may take to answer a command that needs no broker.
     const ANSWER_WITHIN: Duration = Duration::from_secs(5);
 
-    /// A one-shot broker on a loopback port answering every request with `status` and `body`, in
-    /// order; the requests it read come back over the returned channel.
+    /// One answer of a fake broker: its status, its body, and the headers it answers with.
+    type Reply = (u16, String, Vec<(String, String)>);
+
+    /// A one-shot broker answering every request with `status` and `body`, in order; the requests it
+    /// read come back over the returned channel.
     fn fake_broker(answers: Vec<(u16, String)>) -> (PulsarConfig, mpsc::Receiver<String>) {
+        let (config, seen, _) = broker(
+            answers
+                .into_iter()
+                .map(|(status, body)| (status, body, Vec::new()))
+                .collect(),
+            false,
+        );
+        (config, seen)
+    }
+
+    /// A broker that answers each request only once the test sends on the returned channel: this is
+    /// how a test stops a walk between two of its requests rather than in the middle of one.
+    fn gated_broker(
+        answers: Vec<Reply>,
+    ) -> (PulsarConfig, mpsc::Receiver<String>, mpsc::Sender<()>) {
+        broker(answers, true)
+    }
+
+    /// The broker behind both: one connection per answer, in order, each answer sent after the
+    /// request that asked for it was read whole — and, when `gated`, after the test said so.
+    fn broker(
+        answers: Vec<Reply>,
+        gated: bool,
+    ) -> (PulsarConfig, mpsc::Receiver<String>, mpsc::Sender<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("free port");
         let port = listener.local_addr().expect("address").port();
         let (seen_tx, seen) = mpsc::channel();
+        let (release_tx, release) = mpsc::channel();
         std::thread::spawn(move || {
-            for (status, body) in answers {
+            for (status, body, headers) in answers {
                 let (mut stream, _) = listener.accept().expect("connection");
                 let mut request = Vec::new();
                 let mut buffer = [0u8; 4096];
@@ -458,10 +739,17 @@ mod tests {
                     }
                 }
                 let _ = seen_tx.send(String::from_utf8_lossy(&request).into_owned());
-                let head = format!(
-                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                if gated && release.recv().is_err() {
+                    break;
+                }
+                let mut head = format!("HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n");
+                for (name, value) in &headers {
+                    head.push_str(&format!("{name}: {value}\r\n"));
+                }
+                head.push_str(&format!(
+                    "Content-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
-                );
+                ));
                 let _ = stream
                     .write_all(head.as_bytes())
                     .and_then(|()| stream.write_all(body.as_bytes()));
@@ -473,6 +761,7 @@ mod tests {
                 ..PulsarConfig::default()
             },
             seen,
+            release_tx,
         )
     }
 
@@ -548,13 +837,24 @@ mod tests {
 
     /// A worker connected to a fake broker that first answers the version request, then `answers`.
     fn connected(answers: Vec<(u16, &str)>) -> (PulsarHandle, mpsc::Receiver<String>) {
-        let mut all = vec![(200, "4.0.4".to_owned())];
-        all.extend(
+        let (worker, seen) = connected_with(
             answers
                 .into_iter()
-                .map(|(status, body)| (status, body.to_owned())),
+                .map(|(status, body)| (status, body.to_owned(), Vec::new()))
+                .collect(),
         );
-        let (config, seen) = fake_broker(all);
+        (worker, seen)
+    }
+
+    /// [`connected`] with each answer's headers, which is how a message answer names its id and its
+    /// publish time.
+    fn connected_with(answers: Vec<Reply>) -> (PulsarHandle, mpsc::Receiver<String>) {
+        let mut all = vec![(200, "4.0.4".to_owned(), Vec::new())];
+        all.extend(answers);
+        let (config, seen) = {
+            let (config, seen, _) = broker(all, false);
+            (config, seen)
+        };
         let worker = spawn(|| {});
         worker
             .commands
@@ -563,6 +863,32 @@ mod tests {
         events_until(&worker, |e| matches!(e, Event::ContextChanged(_)));
         seen.recv_timeout(ANSWER_WITHIN).expect("version request");
         (worker, seen)
+    }
+
+    /// The answer of one message: `body` with the headers a broker answers a message with.
+    fn message(id: &str, at: &str, body: &str) -> Reply {
+        (
+            200,
+            body.to_owned(),
+            vec![
+                ("x-pulsar-message-id".to_owned(), id.to_owned()),
+                ("x-pulsar-publish-time".to_owned(), at.to_owned()),
+            ],
+        )
+    }
+
+    /// The path of each request the broker was asked for, in the order it was asked.
+    fn paths(seen: &mpsc::Receiver<String>, count: usize) -> Vec<String> {
+        (0..count)
+            .map(|_| {
+                seen.recv_timeout(ANSWER_WITHIN)
+                    .expect("a request")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or_default()
+                    .to_owned()
+            })
+            .collect()
     }
 
     // The connection bar names the broker's version and the context is its URL with the tenant and
@@ -1237,6 +1563,532 @@ mod tests {
         assert!(
             seen.recv_timeout(Duration::from_millis(200)).is_err(),
             "one stats request, not one per partition"
+        );
+    }
+
+    // A walk of a topic's messages is one request per message on the endpoints the read-only list
+    // names — never the subscription peek, which can create a subscription — and every message
+    // reaches the page while the ones behind it are still being read.
+    #[test]
+    fn a_message_read_asks_one_request_per_message_and_streams_each_back() {
+        let (worker, seen) = connected_with(vec![
+            message("247:4", "2026-11-17T07:24:58.105Z", "agreement-5"),
+            message("247:3", "2026-11-17T07:24:58.104Z", "agreement-4"),
+            message("247:2", "2026-11-17T07:24:58.103Z", "agreement-3"),
+        ]);
+        worker
+            .commands
+            .send(PulsarCommand::Messages {
+                query_id: 1,
+                topic: "public/default/orders".to_owned(),
+                partitioned: false,
+                ask: Ask::Latest(3),
+            })
+            .unwrap();
+
+        let events = events_until(&worker, ended);
+        let held: Vec<(String, String, i64)> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::PulsarMessage { message, .. } => Some((
+                    message.id.clone(),
+                    String::from_utf8_lossy(&message.payload).into_owned(),
+                    message.published_at,
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            held,
+            [
+                (
+                    "247:4".to_owned(),
+                    "agreement-5".to_owned(),
+                    1_794_900_298_105
+                ),
+                (
+                    "247:3".to_owned(),
+                    "agreement-4".to_owned(),
+                    1_794_900_298_104
+                ),
+                (
+                    "247:2".to_owned(),
+                    "agreement-3".to_owned(),
+                    1_794_900_298_103
+                ),
+            ]
+        );
+        assert!(
+            matches!(
+                events.last().unwrap(),
+                Event::QueryDone { total_rows: 3, .. }
+            ),
+            "{events:?}"
+        );
+        assert_eq!(
+            paths(&seen, 3),
+            [
+                "/admin/v2/persistent/public/default/orders/examinemessage?initialPosition=latest&messagePosition=1",
+                "/admin/v2/persistent/public/default/orders/examinemessage?initialPosition=latest&messagePosition=2",
+                "/admin/v2/persistent/public/default/orders/examinemessage?initialPosition=latest&messagePosition=3",
+            ]
+        );
+    }
+
+    // A walk stops where the topic stops: the broker answers a position before its first message
+    // with an error that is the end of the walk, not a failure the user reads — a topic of two
+    // messages asked for five is a page of two, not a failed read.
+    #[test]
+    fn a_walk_stops_where_the_broker_has_no_more_messages() {
+        let (worker, seen) = connected_with(vec![
+            message("247:1", "2026-11-17T07:24:58.104Z", "b"),
+            message("247:0", "2026-11-17T07:24:58.103Z", "a"),
+            (
+                500,
+                r#"{"reason":"Incorrect parameter input error code: -14"}"#.to_owned(),
+                Vec::new(),
+            ),
+        ]);
+        worker
+            .commands
+            .send(PulsarCommand::Messages {
+                query_id: 1,
+                topic: "public/default/orders".to_owned(),
+                partitioned: false,
+                ask: Ask::Latest(5),
+            })
+            .unwrap();
+
+        let events = events_until(&worker, ended);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, Event::PulsarMessage { .. }))
+                .count(),
+            2,
+            "{events:?}"
+        );
+        assert!(
+            matches!(
+                events.last().unwrap(),
+                Event::QueryDone { total_rows: 2, .. }
+            ),
+            "the end of the topic is not a failure: {events:?}"
+        );
+        assert_eq!(paths(&seen, 3).len(), 3);
+    }
+
+    // Stop is honoured between two requests: the message already read stays on the page and the next
+    // request never goes out — a walk that only stops once its current request ended would have the
+    // user wait for a broker that is already answering.
+    #[test]
+    fn stop_between_two_requests_keeps_what_was_already_read() {
+        let (config, seen, release) = gated_broker(vec![
+            (200, "4.0.4".to_owned(), Vec::new()),
+            message("247:4", "2026-11-17T07:24:58.105Z", "agreement-5"),
+            message("247:3", "2026-11-17T07:24:58.104Z", "agreement-4"),
+        ]);
+        let worker = spawn(|| {});
+        worker
+            .commands
+            .send(PulsarCommand::Connect(config))
+            .unwrap();
+        seen.recv_timeout(ANSWER_WITHIN).expect("the version ask");
+        release.send(()).expect("the version answer");
+        events_until(&worker, |e| matches!(e, Event::ContextChanged(_)));
+
+        worker
+            .commands
+            .send(PulsarCommand::Messages {
+                query_id: 1,
+                topic: "public/default/orders".to_owned(),
+                partitioned: false,
+                ask: Ask::Latest(2),
+            })
+            .unwrap();
+        seen.recv_timeout(ANSWER_WITHIN)
+            .expect("the first message ask");
+        worker.cancel.store(true, Ordering::Relaxed);
+        release.send(()).expect("the answer goes out");
+
+        let events = events_until(&worker, ended);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, Event::PulsarMessage { .. }))
+                .count(),
+            1,
+            "the message already read is on the page: {events:?}"
+        );
+        assert!(
+            matches!(&events.last().unwrap(), Event::QueryFailed { message, .. }
+                if message == CANCELLED),
+            "{events:?}"
+        );
+        assert!(
+            seen.recv_timeout(Duration::from_millis(200)).is_err(),
+            "the next request never went out"
+        );
+    }
+
+    // A read from a time starts where the broker says that time is, and walks forward from there: a
+    // walk that started at the topic's first message would read a topic of a thousand messages to
+    // reach the hundred the user asked for.
+    #[test]
+    fn a_read_from_a_time_walks_forward_from_the_message_the_broker_names() {
+        let (worker, seen) = connected_with(vec![
+            (
+                200,
+                r#"{"ledgerId":247,"entryId":3}"#.to_owned(),
+                Vec::new(),
+            ),
+            (
+                200,
+                r#"{"ledgerId":247,"entryId":5}"#.to_owned(),
+                Vec::new(),
+            ),
+            message("247:3", "2026-11-17T07:24:58.003Z", "c"),
+            message("247:4", "2026-11-17T07:24:58.004Z", "d"),
+            message("247:5", "2026-11-17T07:24:58.005Z", "e"),
+        ]);
+        worker
+            .commands
+            .send(PulsarCommand::Messages {
+                query_id: 1,
+                topic: "public/default/orders".to_owned(),
+                partitioned: false,
+                ask: Ask::From {
+                    at: 1_794_900_298_003,
+                    count: 5,
+                },
+            })
+            .unwrap();
+
+        let events = events_until(&worker, ended);
+        let ids: Vec<String> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::PulsarMessage { message, .. } => Some(message.id.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            ids,
+            ["247:3".to_owned(), "247:4".to_owned(), "247:5".to_owned()]
+        );
+        assert_eq!(
+            paths(&seen, 5),
+            [
+                "/admin/v2/persistent/public/default/orders/messageid/1794900298003",
+                "/admin/v2/persistent/public/default/orders/lastMessageId",
+                "/admin/v2/persistent/public/default/orders/ledger/247/entry/3",
+                "/admin/v2/persistent/public/default/orders/ledger/247/entry/4",
+                "/admin/v2/persistent/public/default/orders/ledger/247/entry/5",
+            ]
+        );
+    }
+
+    // A topic writes a new ledger long before it is read to its end: a walk forward that stops at
+    // the last entry of the ledger it started in leaves every message after that ledger unread, so
+    // it hops to the ledger the broker names for the moment just after the last message it read.
+    #[test]
+    fn a_read_from_a_time_walks_on_into_the_next_ledger() {
+        let (worker, seen) = connected_with(vec![
+            (
+                200,
+                r#"{"ledgerId":247,"entryId":4}"#.to_owned(),
+                Vec::new(),
+            ),
+            (
+                200,
+                r#"{"ledgerId":248,"entryId":1}"#.to_owned(),
+                Vec::new(),
+            ),
+            message("247:4", "2026-11-17T07:24:58.004Z", "d"),
+            (
+                404,
+                r#"{"reason":"Topic persistent://public/default/orders not found"}"#.to_owned(),
+                Vec::new(),
+            ),
+            (
+                200,
+                r#"{"ledgerId":248,"entryId":0}"#.to_owned(),
+                Vec::new(),
+            ),
+            message("248:0", "2026-11-17T07:24:59.000Z", "f"),
+            message("248:1", "2026-11-17T07:24:59.001Z", "g"),
+        ]);
+        worker
+            .commands
+            .send(PulsarCommand::Messages {
+                query_id: 1,
+                topic: "public/default/orders".to_owned(),
+                partitioned: false,
+                ask: Ask::From {
+                    at: 1_794_900_298_004,
+                    count: 5,
+                },
+            })
+            .unwrap();
+
+        let events = events_until(&worker, ended);
+        let ids: Vec<String> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::PulsarMessage { message, .. } => Some(message.id.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            ids,
+            ["247:4".to_owned(), "248:0".to_owned(), "248:1".to_owned(),]
+        );
+        assert_eq!(
+            paths(&seen, 7),
+            [
+                "/admin/v2/persistent/public/default/orders/messageid/1794900298004",
+                "/admin/v2/persistent/public/default/orders/lastMessageId",
+                "/admin/v2/persistent/public/default/orders/ledger/247/entry/4",
+                "/admin/v2/persistent/public/default/orders/ledger/247/entry/5",
+                "/admin/v2/persistent/public/default/orders/messageid/1794900298005",
+                "/admin/v2/persistent/public/default/orders/ledger/248/entry/0",
+                "/admin/v2/persistent/public/default/orders/ledger/248/entry/1",
+            ]
+        );
+    }
+
+    // Past its last message the broker keeps answering the same one: a walk from the start that
+    // counted only its requests lists that last message again and again in the page.
+    #[test]
+    fn a_walk_from_the_start_stops_when_the_broker_repeats_its_last_message() {
+        let (worker, seen) = connected_with(vec![
+            message("247:0", "2026-11-17T07:24:58.001Z", "a"),
+            message("247:1", "2026-11-17T07:24:58.002Z", "b"),
+            message("247:1", "2026-11-17T07:24:58.002Z", "b"),
+        ]);
+        worker
+            .commands
+            .send(PulsarCommand::Messages {
+                query_id: 1,
+                topic: "public/default/orders".to_owned(),
+                partitioned: false,
+                ask: Ask::Earliest(5),
+            })
+            .unwrap();
+
+        let events = events_until(&worker, ended);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, Event::PulsarMessage { .. }))
+                .count(),
+            2,
+            "{events:?}"
+        );
+        assert!(
+            matches!(
+                events.last().unwrap(),
+                Event::QueryDone { total_rows: 2, .. }
+            ),
+            "{events:?}"
+        );
+        assert_eq!(paths(&seen, 3).len(), 3);
+    }
+
+    // A walk forward stops where the topic's last message is: a refused entry in the ledger that
+    // holds it is the end of the topic, and a walk that asked the broker for one more entry would
+    // never end on a topic that is still being written to.
+    #[test]
+    fn a_walk_from_a_time_stops_at_the_entry_the_topic_ends_with() {
+        let (worker, seen) = connected_with(vec![
+            (
+                200,
+                r#"{"ledgerId":247,"entryId":2}"#.to_owned(),
+                Vec::new(),
+            ),
+            (
+                200,
+                r#"{"ledgerId":247,"entryId":3}"#.to_owned(),
+                Vec::new(),
+            ),
+            message("247:2", "2026-11-17T07:24:58.002Z", "c"),
+            (
+                500,
+                r#"{"reason":"Incorrect parameter input error code: -14"}"#.to_owned(),
+                Vec::new(),
+            ),
+        ]);
+        worker
+            .commands
+            .send(PulsarCommand::Messages {
+                query_id: 1,
+                topic: "public/default/orders".to_owned(),
+                partitioned: false,
+                ask: Ask::From {
+                    at: 1_794_900_298_002,
+                    count: 5,
+                },
+            })
+            .unwrap();
+
+        let events = events_until(&worker, ended);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, Event::PulsarMessage { .. }))
+                .count(),
+            1,
+            "{events:?}"
+        );
+        assert!(
+            matches!(
+                events.last().unwrap(),
+                Event::QueryDone { total_rows: 1, .. }
+            ),
+            "{events:?}"
+        );
+        assert_eq!(
+            paths(&seen, 4),
+            [
+                "/admin/v2/persistent/public/default/orders/messageid/1794900298002",
+                "/admin/v2/persistent/public/default/orders/lastMessageId",
+                "/admin/v2/persistent/public/default/orders/ledger/247/entry/2",
+                "/admin/v2/persistent/public/default/orders/ledger/247/entry/3",
+            ],
+            "the walk stops at the topic's last message and asks for no ledger after it"
+        );
+    }
+
+    // A hop to the next ledger that names the ledger the walk just left would walk the same entries
+    // again: the broker's `messageid` answer for the moment after the last message read can be that
+    // very message, and a walk that followed it would never end.
+    #[test]
+    fn a_walk_from_a_time_stops_when_the_next_ledger_never_comes() {
+        let (worker, seen) = connected_with(vec![
+            (
+                200,
+                r#"{"ledgerId":247,"entryId":2}"#.to_owned(),
+                Vec::new(),
+            ),
+            (
+                200,
+                r#"{"ledgerId":249,"entryId":0}"#.to_owned(),
+                Vec::new(),
+            ),
+            message("247:2", "2026-11-17T07:24:58.002Z", "c"),
+            (
+                404,
+                r#"{"reason":"Topic persistent://public/default/orders not found"}"#.to_owned(),
+                Vec::new(),
+            ),
+            (
+                200,
+                r#"{"ledgerId":247,"entryId":3}"#.to_owned(),
+                Vec::new(),
+            ),
+        ]);
+        worker
+            .commands
+            .send(PulsarCommand::Messages {
+                query_id: 1,
+                topic: "public/default/orders".to_owned(),
+                partitioned: false,
+                ask: Ask::From {
+                    at: 1_794_900_298_002,
+                    count: 5,
+                },
+            })
+            .unwrap();
+
+        let events = events_until(&worker, ended);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, Event::PulsarMessage { .. }))
+                .count(),
+            1,
+            "{events:?}"
+        );
+        assert!(
+            matches!(
+                events.last().unwrap(),
+                Event::QueryDone { total_rows: 1, .. }
+            ),
+            "{events:?}"
+        );
+        assert_eq!(paths(&seen, 5).len(), 5);
+        assert!(
+            seen.recv_timeout(Duration::from_millis(200)).is_err(),
+            "the walk ends rather than walking the same ledger again"
+        );
+    }
+
+    // A payload bigger than the walk keeps has to reach the page as what it is: the broker answers
+    // the whole body, the walk cuts it at its own limit and names the size it read — a walk that cut
+    // the body before measuring it shows a megabyte of a three-megabyte message as a whole one.
+    #[test]
+    fn a_walk_cuts_a_payload_the_broker_handed_whole() {
+        let body = "x".repeat(2 * MAX_PAYLOAD_BYTES);
+        let (worker, _seen) =
+            connected_with(vec![message("247:0", "2026-11-17T07:24:58.001Z", &body)]);
+        worker
+            .commands
+            .send(PulsarCommand::Messages {
+                query_id: 1,
+                topic: "public/default/orders".to_owned(),
+                partitioned: false,
+                ask: Ask::Earliest(1),
+            })
+            .unwrap();
+
+        let events = events_until(&worker, ended);
+        let held = events.iter().find_map(|event| match event {
+            Event::PulsarMessage { message, .. } => Some(message),
+            _ => None,
+        });
+        let Some(held) = held else {
+            panic!("the message reaches the page: {events:?}")
+        };
+        assert_eq!(held.payload.len(), MAX_PAYLOAD_BYTES);
+        assert_eq!(held.size, body.len() as u64, "the broker's whole body");
+    }
+
+    // A topic split over partitions holds no messages of its own: a walk of its name reads a topic
+    // the broker answers with "not found", so the walk asks how many parts there are and then each
+    // one of them.
+    #[test]
+    fn a_partitioned_topic_is_walked_part_by_part() {
+        let (worker, seen) = connected_with(vec![
+            (200, r#"{"partitions":2}"#.to_owned(), Vec::new()),
+            message("247:0", "2026-11-17T07:24:58.001Z", "p0"),
+            message("247:1", "2026-11-17T07:24:58.002Z", "p1"),
+        ]);
+        worker
+            .commands
+            .send(PulsarCommand::Messages {
+                query_id: 1,
+                topic: "public/default/orders".to_owned(),
+                partitioned: true,
+                ask: Ask::Earliest(1),
+            })
+            .unwrap();
+
+        let events = events_until(&worker, ended);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, Event::PulsarMessage { .. }))
+                .count(),
+            2,
+            "{events:?}"
+        );
+        assert_eq!(
+            paths(&seen, 3),
+            [
+                "/admin/v2/persistent/public/default/orders/partitions",
+                "/admin/v2/persistent/public/default/orders-partition-0/examinemessage?initialPosition=earliest&messagePosition=1",
+                "/admin/v2/persistent/public/default/orders-partition-1/examinemessage?initialPosition=earliest&messagePosition=1",
+            ]
         );
     }
 }
