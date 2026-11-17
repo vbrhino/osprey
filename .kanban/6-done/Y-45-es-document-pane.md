@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [Y-44]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -28,9 +28,9 @@ As a user browsing an index, I want the selected hit shown as a whole document b
 
 ## Acceptance criteria
 
-- [ ] kittest: selecting the first hit of a seeded result shows `created`, `customer_id`, `status`, `total` and a `lines` subtable with columns `sku qty`
-- [ ] kittest: Down moves the pane to the next hit
-- [ ] test: `Copy as JSON` gives exactly the `_source` object
+- [x] kittest: selecting the first hit of a seeded result shows `created`, `customer_id`, `status`, `total` and a `lines` subtable with columns `sku qty`
+- [x] kittest: Down moves the pane to the next hit
+- [x] test: `Copy as JSON` gives exactly the `_source` object
 
 ## Artifacts
 
@@ -46,3 +46,4 @@ As a user browsing an index, I want the selected hit shown as a whole document b
 - 2026-11-16 `3-review-plan` — accept.
 - 2026-11-17 13:24 kanban-flow: implement on local
 - 2026-11-17 13:48 kanban-flow: facets accept after 1 round(s) on local; merged; functional review: overseer
+- 2026-11-17 14:01 overseer: functional accept — functional accept: document pane beside ES hits (fields in mapping order, nested arrays as subtables, scalars via value_view), follows arrow keys, Copy as JSON gives the _source; live ES 23 green, 1971 unit green. → 6-done
