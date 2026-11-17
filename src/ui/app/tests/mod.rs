@@ -1036,3 +1036,4 @@ mod tabs;
 mod test_connection;
 mod transfer;
 mod tree;
+mod value_pane;

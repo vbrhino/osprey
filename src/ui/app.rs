@@ -27,7 +27,7 @@ use crate::store::favorites::TableRef;
 use crate::store::history::DEFAULT_RETENTION_DAYS;
 use crate::store::profiles::Profile;
 use crate::store::secrets::{self, SecretError};
-use crate::store::settings::{DEFAULT_ROW_LIMIT, Preferences};
+use crate::store::settings::{DEFAULT_ROW_LIMIT, DEFAULT_VALUE_PANE_WIDTH, Preferences};
 use crate::store::tabs::SavedTab;
 use crate::ui::ai_panel::AiPanel;
 use crate::ui::details_view::Details;
@@ -46,7 +46,7 @@ use crate::ui::tabs::{Tab, TabMessage, Tabs};
 use crate::ui::theme;
 
 use panels::{hold_keys_for_modal, release_keys};
-use view::{CONNECTIONS_PANEL, SIDE_PANEL};
+use view::{CONNECTIONS_PANEL, SIDE_PANEL, VALUE_PANEL};
 
 /// How long the app waits between two looks at the open tabs.
 const TABS_SAVED_AFTER: Duration = Duration::from_secs(30);
@@ -235,6 +235,10 @@ pub struct App {
     connections_folded: bool,
     /// Whether the side panel is folded away to its strip.
     side_folded: bool,
+    /// Whether the value pane beside the grid is folded away to its strip.
+    value_folded: bool,
+    /// Width of the value pane, the one the store saved and the user drags.
+    value_width: f32,
     /// The quick object search of Ctrl+P.
     palette: Palette,
     /// Where the user's diagnostic scripts live: `<data dir>/diagnostics`; None reads only the
@@ -493,6 +497,11 @@ impl App {
                 .unwrap_or(false)
         };
         let (connections_folded, side_folded) = (folded(CONNECTIONS_PANEL), folded(SIDE_PANEL));
+        let value_folded = folded(VALUE_PANEL);
+        let value_width = store
+            .as_ref()
+            .and_then(|store| store.value_pane_width().ok())
+            .unwrap_or(DEFAULT_VALUE_PANE_WIDTH);
         let preferences = store
             .as_ref()
             .and_then(|store| store.preferences().ok())
@@ -562,6 +571,8 @@ impl App {
             side: Side::default(),
             connections_folded,
             side_folded,
+            value_folded,
+            value_width,
             palette: Palette::new(),
             diagnostics_dir: None,
             insert_at: 0,

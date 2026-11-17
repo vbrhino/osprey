@@ -1393,10 +1393,7 @@ mod tests {
         let rs = table(&["payload"], &[Some(stored)]);
         let drawn = frame(&ctx, &rs, &mut [300.0], None, &[]);
         assert!(
-            drawn
-                .texts()
-                .iter()
-                .any(|text| *text == r#"{"city":"Antwerpen","id":7}"#),
+            drawn.texts().contains(&r#"{"city":"Antwerpen","id":7}"#),
             "{:?}",
             drawn.texts()
         );
