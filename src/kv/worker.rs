@@ -317,14 +317,7 @@ fn handle(cmd: KvCommand, slot: &mut Slot, uplink: Uplink<'_>) -> bool {
                 // the connection itself allows.
                 Some(open) => execute(open, query_id, &script, allow_write, uplink),
             };
-            match ended {
-                Ended::Reported => true,
-                Ended::Lost => {
-                    slot.lose();
-                    true
-                }
-                Ended::Gone => false,
-            }
+            carry_on(ended, slot)
         }
         KvCommand::ReadKey {
             query_id,
@@ -345,14 +338,7 @@ fn handle(cmd: KvCommand, slot: &mut Slot, uplink: Uplink<'_>) -> bool {
                 }
                 Some(open) => read_key(open, query_id, &key, &kind, from, &filter, uplink),
             };
-            match ended {
-                Ended::Reported => true,
-                Ended::Lost => {
-                    slot.lose();
-                    true
-                }
-                Ended::Gone => false,
-            }
+            carry_on(ended, slot)
         }
         KvCommand::FolderTable { query_id, keys } => {
             // As for a page of one key: a cancel flag left over from the query before it may not
@@ -367,14 +353,7 @@ fn handle(cmd: KvCommand, slot: &mut Slot, uplink: Uplink<'_>) -> bool {
                 }
                 Some(open) => read_folder(open, query_id, &keys, uplink),
             };
-            match ended {
-                Ended::Reported => true,
-                Ended::Lost => {
-                    slot.lose();
-                    true
-                }
-                Ended::Gone => false,
-            }
+            carry_on(ended, slot)
         }
         KvCommand::Scan { request_id, prefix } => {
             uplink.cancel.store(false, Ordering::Relaxed);
@@ -671,6 +650,19 @@ enum Ended {
     Lost,
     /// The UI went away; the Redis thread ends.
     Gone,
+}
+
+/// Whether the command loop goes on after a query ended: a connection that broke on the way is
+/// marked lost for the next command to reopen, and only a UI that went away ends the loop.
+fn carry_on(ended: Ended, slot: &mut Slot) -> bool {
+    match ended {
+        Ended::Reported => true,
+        Ended::Lost => {
+            slot.lose();
+            true
+        }
+        Ended::Gone => false,
+    }
 }
 
 /// One page of a key's value: its rows, how many entries of the key they are, what the key holds,
