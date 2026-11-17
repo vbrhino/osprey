@@ -43,3 +43,4 @@ As a user with many tabs and connections, I want the tab bar to cost a lookup pe
 - 2026-11-17 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-17 `3-review-plan` — accept.
 - 2026-11-17 16:43 kanban-flow: implement on local
+- 2026-11-17 17:08 kanban-flow: facets accept after 2 round(s) on local; merged; functional review: overseer
