@@ -38,7 +38,7 @@ use super::transfer::{EXPORT_PROFILES, IMPORT_PROFILES};
 use super::{App, Asked, ResultsTab, Side, link_id, set_of, slot_count, slot_index};
 
 /// Button under the grid of a key tab that reads the next page of its value.
-const LOAD_MORE: &str = "Load more";
+pub(super) const LOAD_MORE: &str = "Load more";
 
 /// Rows of a result set sampled once for its column widths.
 const SAMPLE_ROWS: usize = 200;

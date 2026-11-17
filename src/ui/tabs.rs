@@ -1695,11 +1695,11 @@ mod tests {
     #[test]
     fn open_key_reuses_the_key_tab_of_its_connection_only() {
         let mut tabs = Tabs::new(Vec::new());
-        let first = tabs.open_key(PROFILE, "cache:user:1");
+        let first = tabs.open_key(PROFILE, "cache:user:1", "hash");
 
-        let again = tabs.open_key(PROFILE, "cache:user:1");
-        let other_key = tabs.open_key(PROFILE, "cache:user:2");
-        let other_connection = tabs.open_key(OTHER, "cache:user:1");
+        let again = tabs.open_key(PROFILE, "cache:user:1", "hash");
+        let other_key = tabs.open_key(PROFILE, "cache:user:2", "hash");
+        let other_connection = tabs.open_key(OTHER, "cache:user:1", "hash");
 
         assert_eq!(again, first);
         assert_ne!(other_key, first);
@@ -1709,6 +1709,30 @@ mod tests {
         assert_eq!(tabs.active().title, "cache:user:1");
         assert_eq!(tabs.active().key(), Some("cache:user:1"));
         assert_eq!(tabs.active().profile_id, Some(OTHER));
+    }
+
+    // `Load more` runs on top of the rows the tab shows; a run that starts the query over throws
+    // away the page already read, and a run that clears the paging state leaves a cursor behind
+    // that appends the old second page to the new first one.
+    #[test]
+    fn a_key_page_run_keeps_its_rows_and_its_cursor_and_a_fresh_run_neither() {
+        let mut tabs = Tabs::new(Vec::new());
+        tabs.open_key(PROFILE, "cache:user:1", "hash");
+        let index = tabs.active;
+        let set = ResultSet::new(Vec::new());
+        tabs.tabs[index].sets.push(Arc::new(set));
+        let key = tabs.tabs[index].key_tab_mut().unwrap();
+        key.shown = 1_000;
+        key.total = Some(2_500);
+        key.next = Some(KeyCursor::Scan(42));
+
+        assert!(tabs.continue_run(PROFILE, 2));
+        assert_eq!(tabs.tabs[index].sets.len(), 1, "the page on screen stays");
+        assert_eq!(tabs.tabs[index].key_tab().unwrap().next, Some(KeyCursor::Scan(42)));
+
+        assert!(tabs.start(PROFILE, 3));
+        assert!(tabs.tabs[index].sets.is_empty(), "a fresh run starts a new result");
+        assert_eq!(tabs.tabs[index].key_tab().unwrap().next, None);
     }
 
     // A table tab that survived its SQL being edited by hand re-runs the generated query over what

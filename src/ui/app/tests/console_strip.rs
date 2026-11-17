@@ -116,7 +116,10 @@ fn a_key_tab_draws_one_strip_and_no_editor() {
     let mut harness = window(on_key_tab_with_rows());
     harness.run_steps(2);
 
-    assert_eq!(strip_line(&harness), "HGETALL shop:customer:1");
+    assert_eq!(
+        strip_line(&harness),
+        "HSCAN shop:customer:1 0 COUNT 1000"
+    );
     assert!(
         harness.query_by_label(CONSOLE).is_some(),
         "the strip is one button named {CONSOLE}"
@@ -327,10 +330,10 @@ fn a_long_command_is_cut_in_the_middle_of_the_strip() {
     let mut harness = window(app);
     harness.run_steps(2);
 
-    let command = format!("HGETALL {key}");
+    let command = format!("HSCAN {key} 0 COUNT 1000");
     let shown = strip_line(&harness);
     let tail: String = command.chars().skip(command.chars().count() - 8).collect();
-    assert!(shown.starts_with("HGETALL "), "{shown} is not the command");
+    assert!(shown.starts_with("HSCAN "), "{shown} is not the command");
     assert!(shown.contains('…'), "{shown} is not cut in the middle");
     assert!(!shown.ends_with('…'), "{shown} is cut at the end");
     assert!(shown.ends_with(&tail), "{shown} loses the end of {command}");

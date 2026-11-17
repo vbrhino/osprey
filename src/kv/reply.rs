@@ -1057,7 +1057,10 @@ mod tests {
         );
         // A window counted from the end has no first index to continue from.
         let shaped = shape(&args("LRANGE k -2 -1"), &reply);
-        assert_eq!(rows(&shaped), [vec![Some("1"), Some("x")]]);
+        assert_eq!(
+            rows(&shaped),
+            [vec![Some("1"), Some("x")], vec![Some("2"), Some("y")]]
+        );
     }
 
     // What one page shipped, in entries: a stream row is one field of an entry, so counting rows
