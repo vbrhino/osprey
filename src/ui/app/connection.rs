@@ -273,9 +273,13 @@ impl App {
     }
 
     /// Closes the connection of `profile_id`: its tabs stay with the results they have, a query it
-    /// was still running ends as disconnected, and its thread is not asked anything else.
+    /// was still running ends as disconnected, and its thread is not asked anything else. A count
+    /// running on a connection of its own is raised the cancel flag too, so it goes the same way.
     pub(super) fn close_link(&mut self, profile_id: i64) {
         if let Some(index) = self.link_index(profile_id) {
+            self.links[index]
+                .cancel_flag()
+                .store(true, std::sync::atomic::Ordering::Relaxed);
             self.links.remove(index);
         }
         self.save_when_open.remove(&profile_id);

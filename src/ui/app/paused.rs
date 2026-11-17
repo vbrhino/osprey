@@ -1,6 +1,7 @@
 //! A run held at its row allowance: the bar that offers more rows, all of them, or a stop.
 
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 
 use crate::conn::config::ConnConfig;
@@ -25,10 +26,11 @@ pub(super) const LOAD_ALL_ASK: &str = "The total is unknown. Load all?";
 /// What the bar says while the rows are being counted.
 pub(super) const COUNTING: &str = "Counting rows…";
 
-/// Starts a count: the connection settings, the `COUNT_BIG` query and the window to repaint when the
-/// answer is in.
-pub(super) type CountRows =
-    Box<dyn Fn(ConnConfig, String, egui::Context) -> Receiver<Result<u64, String>>>;
+/// Starts a count: the connection settings, the `COUNT_BIG` query, the flag its link raises when
+/// it closes, and the window to repaint when the answer is in.
+pub(super) type CountRows = Box<
+    dyn Fn(ConnConfig, String, Arc<AtomicBool>, egui::Context) -> Receiver<Result<u64, String>>,
+>;
 
 /// Answer of the question that lifts the allowance.
 pub(super) const YES: &str = "Yes";
@@ -248,7 +250,12 @@ impl App {
         if let Some(context) = &link.session.context {
             cfg.database = Some(context.database.clone());
         }
-        Some((self.count_rows)(cfg, query, ctx.clone()))
+        Some((self.count_rows)(
+            cfg,
+            query,
+            Arc::clone(link.cancel_flag()),
+            ctx.clone(),
+        ))
     }
 
     /// Takes in the answer of a count that has arrived.

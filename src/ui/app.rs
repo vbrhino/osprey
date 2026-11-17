@@ -616,8 +616,8 @@ impl App {
             width_formats: preferences.cell_format(),
             append_limit: ARENA_LIMIT,
             paused: BTreeMap::new(),
-            count_rows: Box::new(|cfg, query, ctx| {
-                crate::db::count::spawn(cfg, query, move || ctx.request_repaint())
+            count_rows: Box::new(|cfg, query, cancel, ctx| {
+                crate::db::count::spawn(cfg, query, cancel, move || ctx.request_repaint())
             }),
             io_time: false,
             plan_error: None,

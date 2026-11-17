@@ -46,6 +46,18 @@ const CANCEL_DISCONNECT_LOGIN: &str = "osprey_live_cancel_disconnect";
 const DETAILS_LOGIN: &str = "osprey_live_details";
 /// The login the reconnect test shuts out of the database its query ran in.
 const CANCEL_CONTEXT_LOGIN: &str = "osprey_live_cancel_context";
+/// The login the count tests open their own connection with, so the sessions they look for on the
+/// server are exactly the count's.
+const COUNT_LOGIN: &str = "osprey_live_count";
+/// A count the server sits on for half a minute: far past the second a cancel is given, so a
+/// session that goes early went because the count was stopped, not because it finished.
+const SLOW_COUNT: &str =
+    "WAITFOR DELAY '00:00:30'; SELECT COUNT_BIG(*) FROM (SELECT 1 AS one) AS q";
+/// What `db::count` answers for a count the link cancelled.
+const COUNT_CANCELLED: &str = "the count was cancelled";
+/// How long the server is given to come to the same number of sessions a test expects for a login.
+const SESSIONS_WITHIN: Duration = Duration::from_secs(5);
+const SESSIONS_PAUSE: Duration = Duration::from_millis(200);
 /// The chunk size the worker batches at, `CHUNK_ROWS` in `db::worker`.
 const CHUNK_ROWS: usize = 2_000;
 /// The database the explorer tests walk: created by the test that needs it, on a server that has
@@ -1632,9 +1644,14 @@ fn the_count_of_a_paused_run_runs_on_its_own_connection() {
     let first = collect_until_paused(&worker);
     let query = count_query(&format!("{FIFTY_THOUSAND_ROWS} ORDER BY 1")).unwrap();
 
-    let total = count_rows(live_server(), query, || {})
-        .recv_timeout(QUERY_WITHIN)
-        .unwrap();
+    let total = count_rows(
+        live_server(),
+        query,
+        Arc::new(AtomicBool::new(false)),
+        || {},
+    )
+    .recv_timeout(QUERY_WITHIN)
+    .unwrap();
 
     assert_eq!(total, Ok(50_000));
     assert_eq!(
@@ -1652,6 +1669,46 @@ fn the_count_of_a_paused_run_runs_on_its_own_connection() {
     worker.allowance.store(u64::MAX, Ordering::Relaxed);
     let rest = collect(&worker, QUERY_WITHIN);
     assert_eq!(rows_in(&first) + rows_in(&rest), 50_000);
+}
+
+// A count that outlives the link that asked for it keeps a thread and a session talking to the
+// server after the user disconnected. The cancel flag the link closes has to end the count within
+// a second and take its connection with it, so the server stops holding that session.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn closing_the_link_ends_a_running_count_and_its_session() {
+    let keeper = connected_worker();
+    scratch_login(&keeper, COUNT_LOGIN);
+    let cancel = Arc::new(AtomicBool::new(false));
+    // The count thread's last act is its notify: the moment it sends on this channel is the moment
+    // the thread is over and its connection is closed.
+    let (thread_over, over) = std::sync::mpsc::channel();
+    let answer = count_rows(
+        ConnConfig {
+            user: COUNT_LOGIN.to_owned(),
+            ..live_server()
+        },
+        SLOW_COUNT.to_owned(),
+        Arc::clone(&cancel),
+        move || {
+            let _ = thread_over.send(());
+        },
+    );
+
+    // The count is on the server before the link closes.
+    sessions_of(&keeper, COUNT_LOGIN, 1);
+    cancel.store(true, Ordering::Relaxed);
+
+    over.recv_timeout(CANCEL_WITHIN)
+        .expect("the count thread was still running a second after the cancel");
+    assert_eq!(
+        answer.recv_timeout(SILENCE),
+        Ok(Err(COUNT_CANCELLED.to_owned())),
+        "the count answered instead of stopping"
+    );
+    // The server stopped holding the count's session: its socket went with the thread.
+    sessions_of(&keeper, COUNT_LOGIN, 0);
+    drop_scratch_login(&keeper, COUNT_LOGIN);
 }
 
 // Stop on a paused run must end it like any cancel and leave a connection that runs the next query:
@@ -3159,6 +3216,33 @@ fn diagnostic(title: &str) -> String {
         .find(|script| script.title == title)
         .map(|script| script.text)
         .unwrap_or_else(|| panic!("no bundled diagnostic titled {title}"))
+}
+
+/// The sessions the server holds for `login`, waiting up to [`SESSIONS_WITHIN`] for `wanted` of
+/// them; a server that never gets there is named with what it does hold.
+fn sessions_of(worker: &WorkerHandle, login: &str, wanted: usize) -> Vec<String> {
+    let deadline = Instant::now() + SESSIONS_WITHIN;
+    loop {
+        let sessions = rows_of(&run_query(
+            worker,
+            &format!(
+                "SELECT CAST(session_id AS varchar(20)) AS session_id FROM sys.dm_exec_sessions \
+                 WHERE login_name = {}",
+                sql_literal(login)
+            ),
+        ))
+        .iter()
+        .map(|row| value(row, "session_id").unwrap_or_default().to_owned())
+        .collect::<Vec<_>>();
+        if sessions.len() == wanted {
+            return sessions;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{login} never held {wanted} session(s): {sessions:?}"
+        );
+        std::thread::sleep(SESSIONS_PAUSE);
+    }
 }
 
 /// The session id the server gave `worker`'s connection.
