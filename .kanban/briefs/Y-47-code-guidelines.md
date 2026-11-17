@@ -1,16 +1,8 @@
----
-id: Y-47
-title: Pulsar schema tab and schema-aware payloads
-type: build
-complexity: standard
-depends_on: [Y-35]
-reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
----
+# Review brief Y-47 — facet: code-guidelines
 
+You review ONE facet of card Y-47. You do not fix anything; you do not commit.
+
+## The card
 ## Story
 
 As a CE developer, I want the topic's schema shown and payloads decoded with it, so that Avro and JSON-schema messages read as fields.
@@ -32,16 +24,17 @@ As a CE developer, I want the topic's schema shown and payloads decoded with it,
 - [ ] test: an Avro record payload with a known schema decodes to the expected JSON; a corrupt one shows raw + error
 - [ ] test: the schema GET passes the read-only gate and happens once per topic per link
 
-## Artifacts
 
-- brief (= plan): `.kanban/briefs/Y-47.md`
-- design: `.kanban/architecture.md` (section "Middle panel")
-- renders: https://claude.ai/artifact/KuFBX2pwuprEaj9xB4C8rR
-- reports: `.kanban/reports/Y-47-*.md`
+## What to judge (only this facet)
 
-## Log
+Judge only this card's commits: `git diff build...HEAD`, against `## Standards` above and the brief's
+Standards section. Idiomatic Rust: borrow instead of clone, no needless `String` allocation on hot paths,
+`match` over chains of `if let`, no dead code, no `#[allow(..)]` to silence clippy.
 
-- 2026-11-16 `1-requirement` — owner 2026-11-16 after the middle-panel options page (renders at claude.ai/artifact/KuFBX2pwuprEaj9xB4C8rR): "R:A S:B P:A + RX1 RX2 RX3 SX3 PX2".
-- 2026-11-16 `2-plan` — brief written by the overseer (plan = brief).
-- 2026-11-16 `3-review-plan` — accept.
-- 2026-11-17 14:26 kanban-flow: implement on local
+## How
+- The change is on this branch: `git log --oneline -5`, `git diff main...HEAD`.
+- You may run `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test -q`.
+
+## Report
+Findings as a short list: file:line — problem — why it matters. Only actionable findings; no praise.
+Then one line exactly: `VERDICT: accept` or `VERDICT: rework` (rework only for real defects in this facet, not taste).
