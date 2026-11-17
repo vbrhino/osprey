@@ -32,16 +32,20 @@ pub struct Document {
 
 impl Document {
     /// The document of `row` of `set`: the hit's `_id` and the fields its columns carry, read back
-    /// into the shape they had in `_source`. None when the set has no such row.
+    /// into the shape they had in `_source`. None for a row there is no such row of, and for a set
+    /// that names no document at all — an aggregation or a `_cat` answer is no hit.
     pub fn of(set: &ResultSet, row: usize) -> Option<Self> {
+        let id_of = set
+            .columns()
+            .iter()
+            .position(|column| column.name == ID_COLUMN)?;
         if row >= set.row_count() {
             return None;
         }
-        let mut id = String::new();
+        let id = set.cell(row, id_of).unwrap_or_default().to_owned();
         let mut fields: Vec<Entry> = Vec::new();
         for (col, column) in set.columns().iter().enumerate() {
-            if column.name == ID_COLUMN {
-                id = set.cell(row, col).unwrap_or_default().to_owned();
+            if col == id_of {
                 continue;
             }
             if META_COLUMNS.contains(&column.name.as_str()) {
@@ -599,5 +603,16 @@ mod tests {
             harness.query_by_label("… 200 more items").is_some(),
             "the rest is named"
         );
+    }
+
+    // a set that names no document — an aggregation, a `_cat` answer — is no hit: a pane that drew
+    // its columns as fields would title itself with nothing and call a bucket a document.
+    #[test]
+    fn a_set_that_names_no_id_is_no_document() {
+        let set = hit(
+            &[("key", "keyword"), ("doc_count", "long")],
+            &["paid", "12"],
+        );
+        assert!(Document::of(&set, 0).is_none());
     }
 }
