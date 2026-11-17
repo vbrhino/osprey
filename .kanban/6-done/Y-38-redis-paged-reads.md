@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: [Y-37]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -29,11 +29,11 @@ As a user on a shared production Redis, I want opening a big key to read it in p
 
 ## Acceptance criteria
 
-- [ ] test: `view_command` for each type gives the paged command above; nothing sends `HGETALL`, `SMEMBERS` or an unbounded `GET`
-- [ ] live: a hash of 2 500 fields made by the test shows 1 000-ish rows (HSCAN COUNT is a hint: assert ≥ 1 and that `Load more` until the cursor is 0 yields all 2 500 distinct fields exactly once)
-- [ ] live: a 3 MiB string shows its first 1 MiB and the status names 3 MiB
-- [ ] live: a list of 2 500 shows 1 000, `Load more` twice reaches 2 500 and the button disappears
-- [ ] the read-only gate still classifies every command used as a read (they are on the list)
+- [x] test: `view_command` for each type gives the paged command above; nothing sends `HGETALL`, `SMEMBERS` or an unbounded `GET`
+- [x] live: a hash of 2 500 fields made by the test shows 1 000-ish rows (HSCAN COUNT is a hint: assert ≥ 1 and that `Load more` until the cursor is 0 yields all 2 500 distinct fields exactly once)
+- [x] live: a 3 MiB string shows its first 1 MiB and the status names 3 MiB
+- [x] live: a list of 2 500 shows 1 000, `Load more` twice reaches 2 500 and the button disappears
+- [x] the read-only gate still classifies every command used as a read (they are on the list)
 
 ## Artifacts
 
@@ -49,3 +49,4 @@ As a user on a shared production Redis, I want opening a big key to read it in p
 - 2026-11-16 `3-review-plan` — accept.
 - 2026-11-17 00:48 kanban-flow: implement on local
 - 2026-11-17 01:26 kanban-flow: facets accept after 2 round(s) on local; merged; functional review: overseer
+- 2026-11-17 01:40 overseer: functional accept — functional accept: key reads paged (HSCAN/SSCAN COUNT 1000, LRANGE/ZRANGE windows, XREVRANGE, STRLEN then GET <= 1 MiB else GETRANGE), Load more until the cursor ends, '<shown> of <total>'; live Redis 38 green (2 500-field hash, 3 MiB string, big list/set/zset/stream), 1833 unit green. → 6-done
