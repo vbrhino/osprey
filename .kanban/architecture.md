@@ -972,7 +972,8 @@ impl Panel {
     pub fn show(&mut self, ui: &mut egui::Ui, ctx: Ctx<'_>, look: &mut TreeLook<'_>) -> Vec<TreeAction>;
 }
 /// What the panel is given to draw one frame: `profiles` and the `revision` they were read at, the
-/// open `links`, the `filter` box, why a connection `failed`, and the database each profile is on.
+/// open `links` — each carrying the database it is on — the `filter` box, and why a connection
+/// `failed`.
 pub struct Ctx<'a> { .. }
 
 // kv/command.rs
