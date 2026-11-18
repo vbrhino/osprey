@@ -2060,13 +2060,13 @@ fn append_name(
     };
     let Range { start, end } = match_in.unwrap_or(0..0);
     if start == end {
-        job.append(name, MARK_GAP, format(egui::Color32::PLACEHOLDER));
+        job.append(name, MARK_GAP, format(egui::Color32::TRANSPARENT));
         return;
     }
-    job.append(&name[..start], MARK_GAP, format(egui::Color32::PLACEHOLDER));
+    job.append(&name[..start], MARK_GAP, format(egui::Color32::TRANSPARENT));
     job.append(&name[start..end], 0.0, format(theme::bracket_fill()));
     if end < name.len() {
-        job.append(&name[end..], 0.0, format(egui::Color32::PLACEHOLDER));
+        job.append(&name[end..], 0.0, format(egui::Color32::TRANSPARENT));
     }
 }
 
@@ -2458,7 +2458,7 @@ mod tests {
                     let highlights = job
                         .sections
                         .iter()
-                        .filter(|section| section.format.background == theme::bracket_fill())
+                        .filter(|section| section.format.background != egui::Color32::TRANSPARENT)
                         .map(|section| {
                             job.text[section.byte_range.start.0..section.byte_range.end.0]
                                 .to_owned()
