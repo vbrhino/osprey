@@ -598,8 +598,8 @@ fn name_and_detail(
     } else {
         (text_width(ui, &font, name) + NAME_SLACK).min(room)
     };
-    let response = ui
-        .allocate_ui_with_layout(
+    let response = theme::clickable(
+        ui.allocate_ui_with_layout(
             egui::vec2(name_width, height),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
@@ -609,11 +609,13 @@ fn name_and_detail(
                 ui.add(
                     egui::Label::new(shown.as_ref())
                         .truncate()
+                        .selectable(false)
                         .sense(egui::Sense::click()),
                 )
             },
         )
-        .inner;
+        .inner,
+    );
     if !detail.is_empty() && ui.available_width() > NAME_SLACK {
         ui.add(egui::Label::new(egui::RichText::new(detail).weak()).truncate());
     }

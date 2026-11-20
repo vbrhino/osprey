@@ -833,12 +833,14 @@ impl Explorer {
             }
             Some(Loaded::Failed(message)) => {
                 let color = ui.visuals().error_fg_color;
-                clicked = ui
-                    .add(
+                clicked = theme::clickable(
+                    ui.add(
                         egui::Label::new(egui::WidgetText::from(message).color(color))
+                            .selectable(false)
                             .sense(egui::Sense::click()),
-                    )
-                    .clicked();
+                    ),
+                )
+                .clicked();
             }
             Some(Loaded::Ready(items)) => self.show_children_rows(ui, node, items, frame),
             Some(Loaded::Contents(contents)) => {
@@ -933,8 +935,9 @@ impl Explorer {
                 }
                 self.show_children(ui, &contents, frame);
             });
+        let header = theme::clickable(response.header_response);
 
-        response.header_response.context_menu(|ui| {
+        header.context_menu(|ui| {
             if ui.button(NEW_QUERY).clicked() {
                 frame.actions.push(new_query(name, None, None));
                 ui.close();
@@ -955,10 +958,10 @@ impl Explorer {
             }
             view_menu(ui, frame);
         });
-        self.retry_toggled(response.header_response.changed(), &contents, frame);
+        self.retry_toggled(header.changed(), &contents, frame);
         self.headers.push(StickyHeader {
             label,
-            rect: response.header_response.rect,
+            rect: header.rect,
             database: true,
         });
     }
@@ -971,7 +974,7 @@ impl Explorer {
         starred: &[TableRef],
         frame: &mut Frame<'_>,
     ) {
-        egui::CollapsingHeader::new(format!("{} {FAVORITES}", icons::STAR))
+        let starred = egui::CollapsingHeader::new(format!("{} {FAVORITES}", icons::STAR))
             .id_salt(("favorites", database))
             .show(ui, |ui| {
                 let (rows, kept) = self.picked(starred, |table| table.name.as_str());
@@ -988,6 +991,7 @@ impl Explorer {
                     );
                 });
             });
+        theme::clickable(starred.header_response);
     }
 
     /// The tables and views of a database the user opened last, above its starred tables: newest
@@ -999,15 +1003,17 @@ impl Explorer {
         recent: &[RecentObject],
         frame: &mut Frame<'_>,
     ) {
-        egui::CollapsingHeader::new(format!("{} {RECENT}", icons::CLOCK_COUNTER_CLOCKWISE))
-            .id_salt(("recent", database))
-            .show(ui, |ui| {
-                let (rows, kept) = self.picked(recent, |object| object.name.as_str());
-                show_rows(ui, tree_row_height(ui), rows, None, |ui, row| {
-                    let object = row_at(recent, &kept, row);
-                    show_recent_row(ui, database, object, &self.filter, frame);
+        let recent =
+            egui::CollapsingHeader::new(format!("{} {RECENT}", icons::CLOCK_COUNTER_CLOCKWISE))
+                .id_salt(("recent", database))
+                .show(ui, |ui| {
+                    let (rows, kept) = self.picked(recent, |object| object.name.as_str());
+                    show_rows(ui, tree_row_height(ui), rows, None, |ui, row| {
+                        let object = row_at(recent, &kept, row);
+                        show_recent_row(ui, database, object, &self.filter, frame);
+                    });
                 });
-            });
+        theme::clickable(recent.header_response);
     }
 
     /// The schemas of a database, in the order the user works in them: favourites first with their
@@ -1053,7 +1059,7 @@ impl Explorer {
             }
         } else if !other.is_empty() {
             let forced = self.reveals_group(database, &other);
-            egui::CollapsingHeader::new(format!("{OTHER_SCHEMAS} ({})", other.len()))
+            let group = egui::CollapsingHeader::new(format!("{OTHER_SCHEMAS} ({})", other.len()))
                 .id_salt(("other", database))
                 .default_open(false)
                 .open(forced.then_some(true))
@@ -1062,10 +1068,11 @@ impl Explorer {
                         self.show_schema(ui, database, schema, None, contents, frame);
                     }
                 });
+            theme::clickable(group.header_response);
         }
         if !hidden.is_empty() {
             let forced = self.reveals_group(database, &hidden);
-            egui::CollapsingHeader::new(format!("{HIDDEN_SCHEMAS} ({})", hidden.len()))
+            let group = egui::CollapsingHeader::new(format!("{HIDDEN_SCHEMAS} ({})", hidden.len()))
                 .id_salt(("hidden", database))
                 .default_open(false)
                 .open(forced.then_some(true))
@@ -1081,6 +1088,7 @@ impl Explorer {
                         );
                     }
                 });
+            theme::clickable(group.header_response);
         }
     }
 
@@ -1138,8 +1146,9 @@ impl Explorer {
         if clicked {
             header.toggle();
         }
-        let (_arrow, row, _body) =
+        let (arrow, row, _body) =
             header.body(|ui| self.show_schema_objects(ui, database, schema, contents, frame));
+        theme::clickable(arrow);
         row.response
             .container_context_menu(|ui| schema_menu(ui, database, &schema.name, mark, frame));
         self.headers.push(StickyHeader {
@@ -1189,7 +1198,13 @@ impl Explorer {
         chips: bool,
     ) -> egui::Response {
         if !chips {
-            return ui.add(egui::Label::new(label).sense(egui::Sense::click()));
+            return theme::clickable(
+                ui.add(
+                    egui::Label::new(label)
+                        .selectable(false)
+                        .sense(egui::Sense::click()),
+                ),
+            );
         }
 
         let left = ui.cursor().min.x;
@@ -1199,14 +1214,17 @@ impl Explorer {
         let room = (shown.response.rect.left() - MARK_GAP - left).max(0.0);
         let height = ui.text_style_height(&egui::TextStyle::Body);
         let center = shown.response.rect.center().y;
-        ui.put(
-            egui::Rect::from_min_size(
-                egui::pos2(left, center - height / 2.0),
-                egui::vec2(room, height),
+        theme::clickable(
+            ui.put(
+                egui::Rect::from_min_size(
+                    egui::pos2(left, center - height / 2.0),
+                    egui::vec2(room, height),
+                ),
+                egui::Label::new(label)
+                    .truncate()
+                    .selectable(false)
+                    .sense(egui::Sense::click()),
             ),
-            egui::Label::new(label)
-                .truncate()
-                .sense(egui::Sense::click()),
         )
     }
 
@@ -1375,9 +1393,12 @@ impl Explorer {
                     ui.ctx().animate_bool_with_time(id, wants, 0.0);
                 }
                 let branch = state.show_header(ui, |ui| {
-                    let label = ui.add(
-                        egui::Label::new(object_label(ui, kind, name, starred, &self.filter))
-                            .sense(egui::Sense::click()),
+                    let label = theme::clickable(
+                        ui.add(
+                            egui::Label::new(object_label(ui, kind, name, starred, &self.filter))
+                                .selectable(false)
+                                .sense(egui::Sense::click()),
+                        ),
                     );
                     // the count is the rows of the table itself; a view has no rows of its
                     // own to count, whatever the metadata brought back for it.
@@ -1392,6 +1413,7 @@ impl Explorer {
                 let open = branch.is_open();
                 let (arrow, header, _body) =
                     branch.body(|ui| self.show_children(ui, &columns, frame));
+                let arrow = theme::clickable(arrow);
                 if arrow.clicked() {
                     // the state behind the arrow answers, not the body: while a table tweens, its
                     // body is drawn on the way in and on the way out, and reading that back would
@@ -1415,12 +1437,17 @@ impl Explorer {
                 let label = labelled(ui, glyph, tone, name, false, Name::Plain);
                 // the row keeps the arrow column of a table row empty, so its glyph lines up with
                 // theirs and the row is as tall as the rest of the list.
-                let response = ui
-                    .horizontal(|ui| {
+                let response = theme::clickable(
+                    ui.horizontal(|ui| {
                         ui.add_space(ui.spacing().indent);
-                        ui.add(egui::Label::new(label).sense(egui::Sense::click()))
+                        ui.add(
+                            egui::Label::new(label)
+                                .selectable(false)
+                                .sense(egui::Sense::click()),
+                        )
                     })
-                    .inner;
+                    .inner,
+                );
                 response.context_menu(|ui| {
                     if ui.button(SCRIPT_DEFINITION).clicked() {
                         frame
@@ -1598,9 +1625,12 @@ fn show_row(
     filter: &str,
     frame: &mut Frame<'_>,
 ) {
-    let response = ui.add(
-        egui::Label::new(object_label(ui, ObjectKind::Table, name, starred, filter))
-            .sense(egui::Sense::click()),
+    let response = theme::clickable(
+        ui.add(
+            egui::Label::new(object_label(ui, ObjectKind::Table, name, starred, filter))
+                .selectable(false)
+                .sense(egui::Sense::click()),
+        ),
     );
     if response.clicked() {
         frame.actions.push(open_table(database, schema, name));
@@ -1619,14 +1649,15 @@ fn show_recent_row(
 ) {
     let starred = is_favorite(frame.favorites, database, &object.schema, &object.name);
     let label = object_label(ui, ObjectKind::Table, &object.name, starred, filter);
-    let response = ui
-        .horizontal(|ui| {
+    let response = theme::clickable(
+        ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.weak(age_text(frame.now_ms, object.last_used));
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.add(
                         egui::Label::new(label)
                             .truncate()
+                            .selectable(false)
                             .sense(egui::Sense::click()),
                     )
                 })
@@ -1634,7 +1665,8 @@ fn show_recent_row(
             })
             .inner
         })
-        .inner;
+        .inner,
+    );
     if response.clicked() {
         frame
             .actions

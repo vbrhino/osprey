@@ -465,11 +465,11 @@ fn show_row(ui: &mut Ui, message: &Message, index: usize, selected: bool, height
             ui.add_sized([width, height], Label::new(text).truncate());
         }
     });
-    ui.interact(
+    theme::clickable(ui.interact(
         rect,
         ui.scope_id().with(("topic message", index)),
         egui::Sense::click(),
-    )
+    ))
     .clicked()
 }
 

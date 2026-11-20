@@ -1002,6 +1002,7 @@ mod catalog;
 mod connection;
 mod console_strip;
 mod ctrl_a;
+mod cursors;
 mod details;
 mod diag;
 mod env;

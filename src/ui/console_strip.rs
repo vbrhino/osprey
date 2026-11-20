@@ -2,6 +2,7 @@
 
 use crate::ui::icons;
 use crate::ui::text_fit::{elide_middle, text_width};
+use crate::ui::theme;
 
 /// What the strip's button is called: in the accessibility tree, on hover, and as the word drawn at
 /// its right end.
@@ -25,9 +26,7 @@ pub fn show_strip(ui: &mut egui::Ui, command: &str, font: &egui::FontId) -> bool
         egui::vec2(ui.available_width(), row + 2.0 * VERTICAL_MARGIN),
         egui::Sense::click(),
     );
-    let response = response
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(CONSOLE);
+    let response = theme::clickable(response).on_hover_text(CONSOLE);
     response
         .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), CONSOLE));
 

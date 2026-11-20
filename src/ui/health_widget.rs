@@ -49,7 +49,7 @@ pub fn show_health(ui: &mut Ui, health: Option<&Health>) -> Response {
             theme::pill(ui, &text, color(level))
         })
         .inner;
-    let response = pill.interact(Sense::click());
+    let response = theme::clickable(pill.interact(Sense::click()));
     response.widget_info(|| WidgetInfo::labeled(egui::Role::Button, true, label.clone()));
     if let Some(health) = health {
         Popup::menu(&response).show(|ui| {

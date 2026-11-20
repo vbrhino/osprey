@@ -348,10 +348,13 @@ fn name_and_detail(ui: &mut egui::Ui, height: f32, name: &str, full: &str, detai
             let shown = elide_middle(name, name_width - NAME_SLACK, |text| {
                 text_width(ui, &font, text)
             });
-            let response = ui.add(
-                egui::Label::new(shown.as_ref())
-                    .truncate()
-                    .sense(egui::Sense::click()),
+            let response = theme::clickable(
+                ui.add(
+                    egui::Label::new(shown.as_ref())
+                        .truncate()
+                        .selectable(false)
+                        .sense(egui::Sense::click()),
+                ),
             );
             clicked = response.on_hover_text(full).clicked();
         },

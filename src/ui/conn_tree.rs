@@ -380,10 +380,13 @@ fn sticky_path(
                     if at > 0 {
                         ui.weak(icons::CARET_RIGHT);
                     }
-                    let response = ui.add(
-                        egui::Label::new(part.label.clone())
-                            .truncate()
-                            .sense(egui::Sense::click()),
+                    let response = theme::clickable(
+                        ui.add(
+                            egui::Label::new(part.label.clone())
+                                .truncate()
+                                .selectable(false)
+                                .sense(egui::Sense::click()),
+                        ),
                     );
                     if response.clicked() {
                         scrolled_to = Some(part.rect);
@@ -473,17 +476,23 @@ fn show_profile(
     let header = state.show_header(ui, |ui| {
         colour_dot(ui, profile_color(profile));
         kind_glyph(ui, profile.kind);
-        let name = ui.add(egui::Label::new(&profile.name).sense(egui::Sense::click()));
+        let name = theme::clickable(
+            ui.add(
+                egui::Label::new(&profile.name)
+                    .selectable(false)
+                    .sense(egui::Sense::click()),
+            ),
+        );
         theme::pill(ui, profile.environment.label(), profile_color(profile));
         if profile.cfg.read_only {
-            theme::icon_label(ui, icons::LOCK, "Read only");
+            theme::glyph(ui, icons::LOCK, "Read only");
         }
         let (plugs, state) = if open {
             (icons::PLUGS_CONNECTED, "Connected")
         } else {
             (icons::PLUGS, "Not connected")
         };
-        theme::icon_label(ui, plugs, state);
+        theme::glyph(ui, plugs, state);
         name
     });
 
@@ -527,6 +536,8 @@ fn show_profile(
                 }),
         );
     });
+    // the arrow of a closed profile connects it like its name does, so it asks for the hand too
+    let arrow = theme::clickable(arrow);
 
     if header.inner.double_clicked() {
         actions.push(TreeAction::NewQuery(id));
@@ -584,7 +595,7 @@ fn colour_dot(ui: &mut egui::Ui, color: egui::Color32) {
 
 /// The glyph a profile row carries for the kind of datasource it points at, named after the kind.
 fn kind_glyph(ui: &mut egui::Ui, kind: Kind) {
-    theme::icon_label(ui, icons::kind_icon(kind), kind.display());
+    theme::glyph(ui, icons::kind_icon(kind), kind.display());
 }
 
 /// The profile a connection was made from, None for a connection the store has no profile for.
