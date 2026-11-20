@@ -756,6 +756,38 @@ mod tests {
         );
     }
 
+    // one tier, two names of equal length in one schema: without a tiebreak on the name, the order
+    // the server listed the objects decides which of two tables the user lands on.
+    #[test]
+    fn equal_names_rank_by_name() {
+        let catalog = [
+            object("dbo", "GBVPAA52", ObjectKind::Table),
+            object("dbo", "GBVPAA51", ObjectKind::Table),
+        ];
+        assert_eq!(names(&rank("paa5", &catalog, 20)), ["GBVPAA51", "GBVPAA52"]);
+    }
+
+    // a query holding a `.` names `schema.name`: typing the schema of a table the bare name would
+    // miss has to find it, and one naming another schema has to hit nothing.
+    #[test]
+    fn a_dotted_query_names_the_schema_and_the_name() {
+        let catalog = [
+            object("dbo", "GBVPAA51", ObjectKind::Table),
+            object("pay", "GBVPAA52", ObjectKind::Table),
+        ];
+        assert_eq!(names(&rank("pay.paa", &catalog, 20)), ["GBVPAA52"]);
+        assert!(rank("sales.paa", &catalog, 20).is_empty());
+    }
+
+    // the span a query marks is in the name, not in the schema: taken from the wrong side of the `.`,
+    // the row lights the wrong letters or none of them.
+    #[test]
+    fn a_query_marks_the_letters_of_the_name_it_hits() {
+        assert_eq!(matched_span("paa", "dbo", "GBVPAA51"), Some(3..6));
+        assert_eq!(matched_span("pay.paa", "pay", "GBVPAA51"), Some(3..6));
+        assert_eq!(matched_span("dbo.paa", "pay", "GBVPAA51"), None);
+    }
+
     // a common letter in a large database has to cost twenty rows, not thousands.
     #[test]
     fn rank_stops_at_the_limit() {
