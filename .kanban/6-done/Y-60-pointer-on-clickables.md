@@ -5,10 +5,10 @@ type: build
 complexity: standard
 depends_on: []
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -29,10 +29,10 @@ As a user, I want the cursor to turn into a hand over anything I can click and n
 
 ## Acceptance criteria
 
-- [ ] kittest: hovering the SQL grid column header, an explorer table row, a key-tree key, a collapse arrow and the health pill reports `CursorIcon::PointingHand` (`ctx.output(|o| o.cursor_icon)`)
-- [ ] kittest: hovering an explorer table row never reports `CursorIcon::Text`
-- [ ] kittest: hovering a grid cell and a decorative glyph (lock in the connection tree) reports `Default`; the column resize edge `ResizeColumn`
-- [ ] existing UAT and unit tests pass unedited
+- [x] kittest: hovering the SQL grid column header, an explorer table row, a key-tree key, a collapse arrow and the health pill reports `CursorIcon::PointingHand` (`ctx.output(|o| o.cursor_icon)`)
+- [x] kittest: hovering an explorer table row never reports `CursorIcon::Text`
+- [x] kittest: hovering a grid cell and a decorative glyph (lock in the connection tree) reports `Default`; the column resize edge `ResizeColumn`
+- [x] existing UAT and unit tests pass unedited
 
 ## Artifacts
 
@@ -51,3 +51,4 @@ As a user, I want the cursor to turn into a hand over anything I can click and n
 - 2026-11-20 overseer: implement timed out at 90 min (local); work committed on the branch, compiles, 2047 unit green; continue note in the brief, back to `4-implement`.
 - 2026-11-20 10:36 kanban-flow: implement on local
 - 2026-11-20 10:54 kanban-flow: facets accept after 1 round(s) on local; merged; functional review: overseer
+- 2026-11-20 10:55 overseer: functional accept — functional accept: interact_cursor hand for buttons/header/chips; theme::clickable on 33 label/rect/pill/arrow sites; 19 tree rows selectable(false); theme::glyph for decorative lock/plug/kind/funnel glyphs, icon_label kept for carets; kittests: table row, database arrow, health pill, Redis key = hand; tree row never Text; header hand, cell Default, edge ResizeColumn; lock Default. 2047 unit green. → 6-done
