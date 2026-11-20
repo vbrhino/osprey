@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use egui::text::LayoutJob;
 use egui::{
-    Button, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Response, Sense,
-    Stroke, StrokeKind, TextStyle, Ui, WidgetInfo, vec2,
+    Button, Color32, CornerRadius, CursorIcon, FontData, FontDefinitions, FontFamily, FontId,
+    Response, Sense, Stroke, StrokeKind, TextStyle, Ui, WidgetInfo, vec2,
 };
 
 use crate::store::settings::TextSize;
@@ -147,6 +147,9 @@ pub fn apply_style(style: &mut egui::Style) {
     visuals.code_bg_color = INK;
     visuals.faint_bg_color = FAINT;
     visuals.hyperlink_color = ACCENT;
+    // egui leaves this None, so only a hand tells the user that a button, a selectable label, a
+    // menu item or a grid header takes a click.
+    visuals.interact_cursor = Some(CursorIcon::PointingHand);
     visuals.window_corner_radius = CornerRadius::same(RADIUS);
     visuals.menu_corner_radius = CornerRadius::same(RADIUS);
     visuals.selection.bg_fill =
@@ -208,11 +211,33 @@ pub fn icon_button(ui: &mut Ui, icon: &str, name: &str) -> Response {
 /// A label showing only `icon`, named `name` for screen readers and tests, with `name` as hover
 /// text; it takes clicks, so a caret can toggle a row.
 pub fn icon_label(ui: &mut Ui, icon: &str, name: &str) -> Response {
+    let response = clickable(
+        ui.add(
+            egui::Label::new(icon)
+                .selectable(false)
+                .sense(Sense::click()),
+        )
+        .on_hover_text(name),
+    );
+    response.widget_info(|| WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), name));
+    response
+}
+
+/// A label showing only `icon`, named `name` for screen readers and tests, with `name` as hover
+/// text; it senses hover only, so it takes no click and asks for no hand.
+pub fn glyph(ui: &mut Ui, icon: &str, name: &str) -> Response {
     let response = ui
-        .add(egui::Label::new(icon).sense(Sense::click()))
+        .add(egui::Label::new(icon).selectable(false))
         .on_hover_text(name);
     response.widget_info(|| WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), name));
     response
+}
+
+/// The hand over `response`: for a widget that takes a click without being a button, which egui
+/// would otherwise leave an arrow or an I-beam on. Add it after the widget, so it wins the cursor
+/// from a label's text selection.
+pub fn clickable(response: Response) -> Response {
+    response.on_hover_cursor(CursorIcon::PointingHand)
 }
 
 /// A rounded label with a fill tinted from `color` and text readable on it.
@@ -633,6 +658,63 @@ mod tests {
         assert!(
             shown.iter().any(|text| text == "Read only"),
             "the name is the hover text: {shown:?}"
+        );
+    }
+
+    // A glyph label that senses clicks steals the click from the row it sits in: the lock of a
+    // connection row is not a thing to click, and clicking it would toggle nothing.
+    #[test]
+    fn glyph_is_named_but_takes_no_click() {
+        let mut harness = egui_kittest::Harness::builder()
+            .with_context_setup(install)
+            .build_ui(|ui| {
+                let taken = glyph(ui, icons::LOCK, "Read only").clicked();
+                ui.label(format!("clicked {taken}"));
+            });
+        harness.run_steps(2);
+        harness
+            .get_by_role_and_label(egui::Role::Label, "Read only")
+            .click();
+        harness.run_steps(2);
+        let shown = drawn_texts(harness.output());
+        assert!(
+            shown.iter().any(|text| text == "clicked false"),
+            "the glyph took no click: {shown:?}"
+        );
+    }
+
+    // egui leaves `interact_cursor` None: every button, selectable label, menu item and grid header
+    // of the app would sit under the arrow it shows for a widget nobody can click.
+    #[test]
+    fn apply_style_hands_the_cursor_of_every_button() {
+        let mut style = egui::Style::default();
+        apply_style(&mut style);
+        assert_eq!(
+            style.visuals.interact_cursor,
+            Some(CursorIcon::PointingHand),
+            "a button says it takes a click"
+        );
+    }
+
+    // A label that senses clicks is still selectable text, and egui sets the I-beam while it paints
+    // it: the hand only wins the cursor when it is set after the label is added.
+    #[test]
+    fn clickable_replaces_the_text_cursor_of_a_clickable_label() {
+        let mut harness = egui_kittest::Harness::builder()
+            .with_context_setup(install)
+            .build_ui(|ui| {
+                clickable(ui.add(egui::Label::new("open it").sense(Sense::click())));
+            });
+        harness.run_steps(2);
+        let plain = harness
+            .get_by_role_and_label(egui::Role::Label, "open it")
+            .rect();
+        harness.hover_at(plain.center());
+        harness.run_steps(1);
+        assert_eq!(
+            harness.output().platform_output.cursor_icon,
+            CursorIcon::PointingHand,
+            "the hand wins the cursor from the label's I-beam"
         );
     }
 
