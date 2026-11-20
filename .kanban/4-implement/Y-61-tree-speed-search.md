@@ -50,3 +50,4 @@ As a user of a database with thousands of tables, I want to click in the tree an
 - 2026-11-20 `1-requirement` — owner 2026-11-20 on the options page https://claude.ai/artifact/6zagTYnHF4w8J5a5HwkWji (4 explorer agents; notes `~/Agent/ce/mssql-ui/design-type-to-find.md`, `design-slow-query-guard.md`, `audit-cursors.md`): "Ik volg de aanraders" = cursor (always), T:A speed search, Q:A metadata slow guard, QX3 measure cancel first.
 - 2026-11-20 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-20 `3-review-plan` — accept.
+- 2026-11-20 10:54 kanban-flow: implement on local
