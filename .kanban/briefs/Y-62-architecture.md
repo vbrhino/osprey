@@ -1,16 +1,8 @@
----
-id: Y-62
-title: Ask before a table-tab sort or filter that scans a big table
-type: build
-complexity: hard
-depends_on: [Y-61]
-reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
----
+# Review brief Y-62 — facet: architecture
 
+You review ONE facet of card Y-62. You do not fix anything; you do not commit.
+
+## The card
 ## Story
 
 As a user on a large production table, I want Osprey to warn me before a sort or filter that reads the whole table, so that one click does not start a minutes-long scan on a shared server.
@@ -38,19 +30,19 @@ As a user on a large production table, I want Osprey to warn me before a sort or
 - [ ] live (14330): on a seeded `guard.dbo.big` (2 000 000 rows, PK on id) the index facts list `id` only; sorting on `note` asks, on `id` does not
 - [ ] index facts are one query per opened tab (counter), none per click
 
-## Artifacts
 
-- brief (= plan): `.kanban/briefs/Y-62.md`
-- design: `.kanban/architecture.md` (section "Slow query guard")
-- renders: https://claude.ai/artifact/6zagTYnHF4w8J5a5HwkWji
-- reports: `.kanban/reports/Y-62-*.md`
+## What to judge (only this facet)
 
-## Log
+Judge only this card's commits: `git diff build...HEAD`. The card fills the file(s) `architecture.md`
+assigns to it and implements the exact public signatures listed there; nothing else changes (no other
+module, no `Cargo.toml`, no `lib.rs`/`mod.rs` beyond what the card names). Threading rules hold: the UI
+never blocks, the DB thread owns the client, channels are `std::sync::mpsc`. Over-engineering (extra
+abstractions, traits, generics nobody needs) is a finding as much as a gap.
 
-- 2026-11-20 `1-requirement` — owner 2026-11-20 on the options page https://claude.ai/artifact/6zagTYnHF4w8J5a5HwkWji (4 explorer agents; notes `~/Agent/ce/mssql-ui/design-type-to-find.md`, `design-slow-query-guard.md`, `audit-cursors.md`): "Ik volg de aanraders" = cursor (always), T:A speed search, Q:A metadata slow guard, QX3 measure cancel first.
-- 2026-11-20 `2-plan` — brief written by the overseer (plan = brief).
-- 2026-11-20 `3-review-plan` — accept.
-- 2026-11-20 12:35 kanban-flow: implement on local
-- 2026-11-20 12:35 kanban-flow: STOPPED for the overseer: implement ended rc=1 (no report)
-- 2026-11-20 overseer: start failed (herdr pane busy, agent_pane_busy), no work done; restarted.
-- 2026-11-20 12:36 kanban-flow: implement on local
+## How
+- The change is on this branch: `git log --oneline -5`, `git diff main...HEAD`.
+- You may run `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test -q`.
+
+## Report
+Findings as a short list: file:line — problem — why it matters. Only actionable findings; no praise.
+Then one line exactly: `VERDICT: accept` or `VERDICT: rework` (rework only for real defects in this facet, not taste).
