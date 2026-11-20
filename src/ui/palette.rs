@@ -779,6 +779,29 @@ mod tests {
         assert!(rank("sales.paa", &catalog, 20).is_empty());
     }
 
+    // mid-typing a qualified name the query is only half there: `dbo.` names a schema and no name
+    // yet, so it hits every object of that schema and marks no letters; `.paa` names only the name.
+    // A span taken from the schema side, or a half query hitting nothing, fails here.
+    #[test]
+    fn a_half_typed_qualified_name_hits_the_schema_or_the_name() {
+        let catalog = [
+            object("dbo", "GBVPAA51", ObjectKind::Table),
+            object("pay", "GBVPAA52", ObjectKind::Table),
+        ];
+        assert_eq!(names(&rank("dbo.", &catalog, 20)), ["GBVPAA51"]);
+        assert_eq!(
+            matched_span("dbo.", "dbo", "GBVPAA51"),
+            None,
+            "no letter of the name was typed, so nothing is marked"
+        );
+        assert_eq!(
+            names(&rank(".paa", &catalog, 20)),
+            ["GBVPAA51", "GBVPAA52"],
+            "a query starting in `.` names the name in every schema"
+        );
+        assert_eq!(matched_span(".paa", "pay", "GBVPAA52"), Some(3..6));
+    }
+
     // the span a query marks is in the name, not in the schema: taken from the wrong side of the `.`,
     // the row lights the wrong letters or none of them.
     #[test]

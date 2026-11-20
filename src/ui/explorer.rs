@@ -606,15 +606,17 @@ impl Explorer {
     /// first and the rest in the order the server listed them: what speed search ranks its hits
     /// over. A database the user never expanded holds nothing to rank.
     pub fn loaded_objects(&self, current: Option<&str>) -> Vec<(&str, &[DbObject])> {
-        let mut listed = self.databases();
+        let listed = self.databases();
+        let mut order: Vec<&String> = Vec::with_capacity(listed.len());
         if let Some(at) = listed
             .iter()
             .position(|name| Some(name.as_str()) == current)
         {
-            listed.rotate_left(at);
+            order.push(&listed[at]);
         }
-        listed
-            .iter()
+        order.extend(listed.iter().filter(|name| Some(name.as_str()) != current));
+        order
+            .into_iter()
             .filter_map(|database| {
                 match self.loaded.get(&Node::Contents {
                     database: database.clone(),
@@ -3128,6 +3130,53 @@ mod tests {
         assert!(explorer.apply(&second_failure));
         let (again, _) = explore(explorer.retry(&node));
         assert_ne!(again, retry);
+    }
+
+    // speed search ranks over what the tree has listed: the database its queries run in first, the
+    // rest in the order the server listed them, and a database the user never expanded holds nothing
+    // to rank. Rotating the list instead of moving one database puts the databases that came before
+    // the current one behind it, so a table the user opens first outranks the one they work in.
+    #[test]
+    fn loaded_objects_lists_the_current_database_first_and_the_rest_as_the_server_listed_them() {
+        let mut explorer = Explorer::new();
+        let (id, node) = explore(explorer.request(Node::Databases));
+        assert!(explorer.apply(&Event::Explored {
+            request_id: id,
+            node,
+            items: vec![item("A"), item("B"), item("C"), item("D")],
+        }));
+        for name in ["A", "B", "C"] {
+            let (id, _) = explore(explorer.request(Node::Contents {
+                database: name.to_owned(),
+            }));
+            assert!(explorer.apply(&Event::Contents {
+                request_id: id,
+                database: name.to_owned(),
+                objects: vec![object("dbo", name, ObjectKind::Table, None)],
+            }));
+        }
+        let listed = |current: Option<&str>| -> Vec<&str> {
+            explorer
+                .loaded_objects(current)
+                .iter()
+                .map(|(database, _)| *database)
+                .collect()
+        };
+        assert_eq!(
+            listed(Some("B")),
+            ["B", "A", "C"],
+            "the current database first, the rest as the server listed them, and D never expanded"
+        );
+        assert_eq!(
+            listed(None),
+            ["A", "B", "C"],
+            "without a current database the server's order stands"
+        );
+        assert_eq!(
+            listed(Some("gone")),
+            ["A", "B", "C"],
+            "a current database the server does not list changes nothing"
+        );
     }
 
     // the cache is keyed by node, not by connection: after a disconnect the next server would be

@@ -138,8 +138,8 @@ fn typing_in_the_tree_after_a_click_finds_the_object() {
     );
 }
 
-// the editor owns the keys while it has the keyboard: the same letters typed there are SQL, and a
-// panel that took them anyway would search the tree behind the script.
+// the editor owns the keys while it has the keyboard: the same letters typed there are SQL, and the
+// tree behind them is not searched.
 #[test]
 fn typing_with_the_editor_focused_does_not_search_the_tree() {
     let mut harness = harness();
@@ -149,6 +149,11 @@ fn typing_with_the_editor_focused_does_not_search_the_tree() {
     harness.get_by_role(egui::Role::MultilineTextInput).click();
     harness.run_steps(2);
     type_text(&mut harness, "paa5");
+    let text = harness.state_mut().tabs.active().editor.text.clone();
+    assert!(
+        text.contains("paa5"),
+        "the editor took the letters as SQL: {text:?}"
+    );
     assert!(!searching(&harness), "no overlay: {:?}", drawn(&harness));
 }
 

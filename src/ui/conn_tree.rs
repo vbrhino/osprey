@@ -1006,6 +1006,9 @@ mod tests {
         /// The parts of painted text carried on a background, as the search marks the letters it
         /// hit.
         marks: Vec<(String, egui::Color32)>,
+        /// The input events the panel left for the rest of the app: a key the panel has no use for
+        /// stays where the next widget can take it.
+        left: Vec<egui::Event>,
     }
 
     impl Drawn {
@@ -1250,6 +1253,7 @@ mod tests {
             revision,
         } = at;
         let mut actions = Vec::new();
+        let mut left = Vec::new();
         let output = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
@@ -1279,7 +1283,8 @@ mod tests {
                         active: pane.active,
                     },
                     &mut look,
-                )
+                );
+                left = ui.input(|input| input.events.clone());
             },
         );
         let painted = output
@@ -1395,6 +1400,7 @@ mod tests {
             runs,
             bands,
             marks,
+            left,
         }
     }
 
@@ -3124,6 +3130,11 @@ mod tests {
         }]
     }
 
+    /// A press of Backspace, the key that shortens a query.
+    fn backspace() -> Vec<egui::Event> {
+        key(egui::Key::Backspace, egui::Modifiers::NONE)
+    }
+
     /// The colour a revealed row is lit in the frame that found it: the fixture's frames all stand at
     /// the same moment, so the light has not started fading.
     fn lit_fill(ctx: &egui::Context) -> egui::Color32 {
@@ -3135,11 +3146,12 @@ mod tests {
             .gamma_multiply(0.35)
     }
 
-    /// The tables of one schema the speed search tests type at: `paa5` hits two of them and misses
-    /// the third.
-    const PAA: [(&str, &str, ObjectKind); 3] = [
+    /// The tables of one schema the speed search tests type at: `paa5` hits three of them and misses
+    /// GBVPAA01, and the three rank by their name.
+    const PAA: [(&str, &str, ObjectKind); 4] = [
         ("dbo", "GBVPAA01", ObjectKind::Table),
         ("dbo", "GBVPAA52", ObjectKind::Table),
+        ("dbo", "GBVPAA53", ObjectKind::Table),
         ("dbo", "GBVPAA51", ObjectKind::Table),
     ];
 
@@ -3175,48 +3187,62 @@ mod tests {
             drawn.marks
         );
         assert!(
-            drawn.texts().contains(&"1 / 2"),
+            drawn.texts().contains(&"1 / 3"),
             "the overlay counts the hits: {:?}",
             drawn.texts()
         );
     }
 
-    // Enter walks the hits and wraps at the end, Shift+Enter walks back: without the wrap the last hit
-    // is a dead end, and a walk that leaves the light behind lands the user on a row they cannot see.
+    // Enter walks the hits and wraps at both ends, Shift+Enter walks back: with three hits the place
+    // the walk lands on tells the two directions apart, so a Shift the moves ignore or a step that
+    // counts the same way both ways fails here. Without the wrap the last hit is a dead end.
     #[test]
     fn enter_walks_the_hits_and_wraps_at_both_ends() {
         let mut tree = paa_panel();
         tree.step(typed("paa5"));
+        let enter = key(egui::Key::Enter, egui::Modifiers::NONE);
+        let back = key(egui::Key::Enter, egui::Modifiers::SHIFT);
         let drawn = tree.settle();
         assert!(
             drawn.lit_at(drawn.rect("GBVPAA51").center(), lit_fill(&tree.ctx)),
             "the first hit is the one the name ranks first"
         );
-        let enter = key(egui::Key::Enter, egui::Modifiers::NONE);
-        tree.step(enter.clone());
-        let drawn = tree.settle();
-        assert!(
-            drawn.texts().contains(&"2 / 2")
-                && drawn.lit_at(drawn.rect("GBVPAA52").center(), lit_fill(&tree.ctx)),
-            "Enter moves to the next hit: {:?}",
-            drawn.texts()
-        );
-        tree.step(enter);
-        let drawn = tree.settle();
-        assert!(
-            drawn.texts().contains(&"1 / 2")
-                && drawn.lit_at(drawn.rect("GBVPAA51").center(), lit_fill(&tree.ctx)),
-            "Enter past the last hit wraps to the first: {:?}",
-            drawn.texts()
-        );
-        tree.step(key(egui::Key::Enter, egui::Modifiers::SHIFT));
-        let drawn = tree.settle();
-        assert!(
-            drawn.texts().contains(&"2 / 2")
-                && drawn.lit_at(drawn.rect("GBVPAA52").center(), lit_fill(&tree.ctx)),
-            "Shift+Enter goes back: {:?}",
-            drawn.texts()
-        );
+        for (step, wanted, counter, what) in [
+            (
+                enter.clone(),
+                "GBVPAA52",
+                "2 / 3",
+                "Enter moves to the next hit",
+            ),
+            (enter.clone(), "GBVPAA53", "3 / 3", "and on to the last one"),
+            (
+                enter,
+                "GBVPAA51",
+                "1 / 3",
+                "Enter past the last hit wraps to the first",
+            ),
+            (
+                back.clone(),
+                "GBVPAA53",
+                "3 / 3",
+                "Shift+Enter before the first wraps to the last",
+            ),
+            (
+                back,
+                "GBVPAA52",
+                "2 / 3",
+                "and from the middle it goes back",
+            ),
+        ] {
+            tree.step(step);
+            let drawn = tree.settle();
+            assert!(
+                drawn.texts().contains(&counter)
+                    && drawn.lit_at(drawn.rect(wanted).center(), lit_fill(&tree.ctx)),
+                "{what}: {:?}",
+                drawn.texts()
+            );
+        }
     }
 
     // the database the queries run in is searched before the other loaded ones, and a query holding a
@@ -3283,25 +3309,20 @@ mod tests {
         );
     }
 
-    // Esc ends the search: the overlay goes and the row stops being lit. A query hitting nothing in
-    // the loaded databases says so, names the search that reaches the rest, and lights nothing.
+    // a query that stops hitting has to let go of the row it lit before: typing one letter past a hit
+    // (`paa5` then `z`) shows what reaches the rest and leaves no row glowing. Esc ends the search
+    // outright, overlay and light gone.
     #[test]
-    fn esc_ends_the_search_and_a_query_hitting_nothing_lights_nothing() {
+    fn a_query_that_stops_hitting_lets_go_of_the_row_and_esc_ends_the_search() {
         let mut tree = paa_panel();
         tree.step(typed("paa5"));
-        tree.settle();
-        tree.step(key(egui::Key::Escape, egui::Modifiers::NONE));
         let drawn = tree.settle();
         assert!(
-            !drawn.texts().contains(&"1 / 2") && !drawn.texts().contains(&"paa5"),
-            "the overlay is gone: {:?}",
+            drawn.lit_at(drawn.rect("GBVPAA51").center(), lit_fill(&tree.ctx)),
+            "the query hits: {:?}",
             drawn.texts()
         );
-        assert!(
-            !drawn.lit_at(drawn.rect("GBVPAA51").center(), lit_fill(&tree.ctx)),
-            "and nothing is lit any more"
-        );
-        tree.step(typed("zzz"));
+        tree.step(typed("z"));
         let drawn = tree.settle();
         assert!(
             drawn.texts().contains(&NO_MATCH),
@@ -3309,9 +3330,190 @@ mod tests {
             drawn.texts()
         );
         assert!(
-            drawn.marks.is_empty(),
-            "and lights nothing: {:?}",
-            drawn.marks
+            !drawn.lit_at(drawn.rect("GBVPAA51").center(), lit_fill(&tree.ctx))
+                && drawn.marks.is_empty(),
+            "and the row the shorter query lit is let go: {:?}",
+            drawn.bands
+        );
+        tree.step(key(egui::Key::Escape, egui::Modifiers::NONE));
+        let drawn = tree.settle();
+        assert!(
+            !drawn.texts().contains(&NO_MATCH) && !drawn.texts().contains(&"paa5z"),
+            "Esc ends the search and its overlay: {:?}",
+            drawn.texts()
+        );
+    }
+
+    // Backspace shortens the query and ranks again, and Backspaces down to nothing end the search:
+    // from `paa51` one Backspace widens one hit to three, and an empty query leaves no overlay and no
+    // lit row behind. A search that keeps its last hit lit after its query is gone lights a row for
+    // text the user deleted.
+    #[test]
+    fn backspace_shortens_the_query_and_an_empty_one_ends_the_search() {
+        let mut tree = paa_panel();
+        tree.step(typed("paa51"));
+        let drawn = tree.settle();
+        assert!(
+            drawn.texts().contains(&"1 / 1"),
+            "the longer query hits one table: {:?}",
+            drawn.texts()
+        );
+        tree.step(backspace());
+        let drawn = tree.settle();
+        assert!(
+            drawn.texts().contains(&"1 / 3"),
+            "one Backspace widens the hits: {:?}",
+            drawn.texts()
+        );
+        for _ in 0..4 {
+            tree.step(backspace());
+        }
+        let drawn = tree.settle();
+        assert!(
+            !drawn.texts().contains(&"1 / 3") && !drawn.texts().contains(&"paa5"),
+            "an empty query ends the search: {:?}",
+            drawn.texts()
+        );
+        assert!(
+            !drawn.lit_at(drawn.rect("GBVPAA51").center(), lit_fill(&tree.ctx)),
+            "and no row stays lit for it"
+        );
+    }
+
+    // while no search runs the panel leaves Esc and Backspace where the rest of the app can take
+    // them; once one runs, the same keys end it and are gone from the input. A panel that ate them
+    // always closes nothing and deletes nothing; one that never ate them leaves the query standing.
+    #[test]
+    fn esc_and_backspace_are_taken_only_while_a_search_runs() {
+        let pressed = |event: &egui::Event, which: egui::Key| {
+            matches!(
+                event,
+                egui::Event::Key {
+                    key: got,
+                    pressed: true,
+                    ..
+                } if *got == which
+            )
+        };
+        let mut tree = paa_panel();
+        for which in [egui::Key::Escape, egui::Key::Backspace] {
+            let drawn = tree.step(key(which, egui::Modifiers::NONE));
+            assert!(
+                drawn.left.iter().any(|event| pressed(event, which)),
+                "{which:?} with no query running is left for the rest of the app: {:?}",
+                drawn.left
+            );
+        }
+        tree.step(typed("paa5"));
+        let drawn = tree.step(key(egui::Key::Backspace, egui::Modifiers::NONE));
+        assert!(
+            !drawn
+                .left
+                .iter()
+                .any(|event| pressed(event, egui::Key::Backspace)),
+            "with a query running Backspace shortens it and is taken: {:?}",
+            drawn.left
+        );
+        let drawn = tree.step(key(egui::Key::Escape, egui::Modifiers::NONE));
+        assert!(
+            !drawn
+                .left
+                .iter()
+                .any(|event| pressed(event, egui::Key::Escape)),
+            "and Esc ends the search and is taken: {:?}",
+            drawn.left
+        );
+    }
+
+    // a click on the panel's empty space picks no connection, and the search then runs on the one the
+    // tab on screen uses: with two open, typing after such a click finds the objects of the connection
+    // the user is working on, not the first the tree happens to hold.
+    #[test]
+    fn a_click_on_the_panels_empty_space_searches_the_connection_the_tab_runs_on() {
+        let first = [("First", &[("dbo", "GBVPAA01", ObjectKind::Table)][..])];
+        let second = [("Second", &[("dbo", "GBVPAA02", ObjectKind::Table)][..])];
+        let (mut tree, _) = tree(&[
+            Held {
+                current: "First",
+                listed: &first,
+            },
+            Held {
+                current: "Second",
+                listed: &second,
+            },
+        ]);
+        // the fixture's last click was a row of the second connection; this one lands on the empty
+        // space under the rows and leaves no connection picked
+        tree.step(click_at(egui::pos2(200.0, 700.0)));
+        tree.step(typed("paa"));
+        let drawn = tree.settle();
+        assert!(
+            drawn.lit_at(drawn.rect("GBVPAA01").center(), lit_fill(&tree.ctx)),
+            "the connection the tab runs on is searched: {:?}",
+            drawn.texts()
+        );
+    }
+
+    // a tree that lists no objects has nothing for the speed search to land on: typing in the panel of
+    // a Redis connection starts no search, so no overlay counts hits that tree can never show.
+    #[test]
+    fn typing_in_a_tree_that_lists_no_objects_starts_no_search() {
+        let listed = [("Sales", &PAA[..])];
+        let (mut tree, _) = tree(&[Held {
+            current: "Sales",
+            listed: &listed,
+        }]);
+        tree.links[0].tree = Tree::new(Kind::Redis);
+        tree.step(click_at(egui::pos2(200.0, 600.0)));
+        tree.step(typed("paa5"));
+        let drawn = tree.settle();
+        assert!(
+            !drawn.texts().contains(&NO_MATCH)
+                && !drawn.texts().iter().any(|text| text.contains(" / ")),
+            "typing in a tree without objects starts no search: {:?}",
+            drawn.texts()
+        );
+    }
+
+    // the box that filters an object tree says what typing in the tree does: under the pointer it
+    // carries `type to find`. A user who never finds the box has no way to learn the tree answers keys.
+    #[test]
+    fn the_object_filter_box_hints_at_the_speed_search() {
+        let mut tree = paa_panel();
+        let box_at = tree.step(Vec::new()).center("filter objects");
+        tree.step(vec![egui::Event::PointerMoved(box_at)]);
+        // egui shows a tooltip once the pointer has stood still for its delay
+        for _ in 0..40 {
+            tree.step(Vec::new());
+        }
+        let drawn = tree.step(Vec::new());
+        assert!(
+            drawn.texts().contains(&"type to find"),
+            "hovering the box says what the tree answers: {:?}",
+            drawn.texts()
+        );
+    }
+
+    // the box that filters the tree takes the typed text itself: with the panel tree-active, typing
+    // into it hides the rows it misses and starts no search. A search reading the same keys lights a
+    // row the box just hid, and the user sees two answers to one text.
+    #[test]
+    fn typing_in_the_object_filter_box_filters_rows_and_starts_no_search() {
+        let mut tree = paa_panel();
+        let box_at = tree.step(Vec::new()).center("filter objects");
+        tree.step(click_at(box_at));
+        tree.step(typed("paa51"));
+        let drawn = tree.settle();
+        assert!(
+            !drawn.texts().contains(&"1 / 3") && !drawn.texts().contains(&NO_MATCH),
+            "the box took the keys, so no search started: {:?}",
+            drawn.texts()
+        );
+        let named = |wanted: &str| drawn.texts().iter().any(|text| name_of(text) == wanted);
+        assert!(
+            named("GBVPAA51") && !named("GBVPAA52"),
+            "and the box filtered the rows: {:?}",
+            drawn.texts()
         );
     }
 
@@ -3335,9 +3537,12 @@ mod tests {
         for _ in 0..5 {
             tree.step(Vec::new());
         }
+        tree.step(key(egui::Key::Enter, egui::Modifiers::NONE));
+        tree.step(key(egui::Key::Enter, egui::Modifiers::SHIFT));
         assert_eq!(
             tree.panel.search.ranks, 2,
-            "one ranking per keystroke, none for the frames that only draw what was ranked"
+            "one ranking per keystroke: the frames that only draw the search, and the ones that only \
+             move between its hits, rank nothing"
         );
     }
 }
