@@ -2,8 +2,8 @@
 
 use egui_kittest::kittest::{NodeT, Queryable};
 
-use super::*;
 use super::redis::{answer_first_scan, open_redis, redis_profile};
+use super::*;
 use crate::ui::theme;
 
 /// The table the object tree of the fixture holds: one schema, one table, so one row of the object
@@ -25,7 +25,10 @@ fn next_explore(sent: &Receiver<Command>) -> (u64, Node) {
 fn settle(app: &mut App, ctx: &egui::Context, wanted: &str) {
     for _ in 0..40 {
         let drawn = frame(app, ctx, Vec::new());
-        if drawn.iter().any(|text| text == wanted || name_of(text) == wanted) {
+        if drawn
+            .iter()
+            .any(|text| text == wanted || name_of(text) == wanted)
+        {
             return;
         }
     }
@@ -47,7 +50,10 @@ fn sql_window(cc: &mut eframe::CreationContext<'_>) -> App {
     );
 
     let (request_id, node) = next_explore(&sent);
-    assert!(matches!(node, Node::Databases), "the tree asks its databases");
+    assert!(
+        matches!(node, Node::Databases),
+        "the tree asks its databases"
+    );
     events
         .send(Event::Explored {
             request_id,
@@ -156,7 +162,10 @@ fn the_tree_and_the_bar_hand_the_cursor_to_what_they_let_you_click() {
     for (what, at) in [
         ("the table row", row),
         // the arrow is what the header draws at the left of its row, and the whole row toggles it
-        ("the arrow of its database", egui::pos2(database.min.x + 4.0, database.center().y)),
+        (
+            "the arrow of its database",
+            egui::pos2(database.min.x + 4.0, database.center().y),
+        ),
         ("the health pill", pill),
     ] {
         assert_eq!(
