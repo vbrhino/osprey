@@ -1,16 +1,8 @@
----
-id: Y-61
-title: Type in the tree to jump to an object
-type: build
-complexity: hard
-depends_on: [Y-60]
-reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
----
+# Review brief Y-61 — facet: architecture
 
+You review ONE facet of card Y-61. You do not fix anything; you do not commit.
+
+## The card
 ## Story
 
 As a user of a database with thousands of tables, I want to click in the tree and type `paa5` to land on `GBVPAA51`, highlighted, so that I find a table without scrolling or a filter box.
@@ -38,16 +30,19 @@ As a user of a database with thousands of tables, I want to click in the tree an
 - [ ] kittest: Esc ends the search and the overlay; a query without hits shows the no-match line and lights nothing
 - [ ] perf: typing a character with 10 000 loaded objects costs one ranking (counter), not one per frame; frame p95 within the tree budget
 
-## Artifacts
 
-- brief (= plan): `.kanban/briefs/Y-61.md`
-- design: `.kanban/architecture.md` (section "Pointer and speed search")
-- renders: https://claude.ai/artifact/6zagTYnHF4w8J5a5HwkWji
-- reports: `.kanban/reports/Y-61-*.md`
+## What to judge (only this facet)
 
-## Log
+Judge only this card's commits: `git diff build...HEAD`. The card fills the file(s) `architecture.md`
+assigns to it and implements the exact public signatures listed there; nothing else changes (no other
+module, no `Cargo.toml`, no `lib.rs`/`mod.rs` beyond what the card names). Threading rules hold: the UI
+never blocks, the DB thread owns the client, channels are `std::sync::mpsc`. Over-engineering (extra
+abstractions, traits, generics nobody needs) is a finding as much as a gap.
 
-- 2026-11-20 `1-requirement` — owner 2026-11-20 on the options page https://claude.ai/artifact/6zagTYnHF4w8J5a5HwkWji (4 explorer agents; notes `~/Agent/ce/mssql-ui/design-type-to-find.md`, `design-slow-query-guard.md`, `audit-cursors.md`): "Ik volg de aanraders" = cursor (always), T:A speed search, Q:A metadata slow guard, QX3 measure cancel first.
-- 2026-11-20 `2-plan` — brief written by the overseer (plan = brief).
-- 2026-11-20 `3-review-plan` — accept.
-- 2026-11-20 10:54 kanban-flow: implement on local
+## How
+- The change is on this branch: `git log --oneline -5`, `git diff main...HEAD`.
+- You may run `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test -q`.
+
+## Report
+Findings as a short list: file:line — problem — why it matters. Only actionable findings; no praise.
+Then one line exactly: `VERDICT: accept` or `VERDICT: rework` (rework only for real defects in this facet, not taste).
