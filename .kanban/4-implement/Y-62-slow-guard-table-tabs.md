@@ -52,3 +52,4 @@ As a user on a large production table, I want Osprey to warn me before a sort or
 - 2026-11-20 `3-review-plan` — accept.
 - 2026-11-20 12:35 kanban-flow: implement on local
 - 2026-11-20 12:35 kanban-flow: STOPPED for the overseer: implement ended rc=1 (no report)
+- 2026-11-20 overseer: start failed (herdr pane busy, agent_pane_busy), no work done; restarted.
