@@ -1,8 +1,10 @@
 //! Quick search over the objects of the current database: a few letters, then the object.
 
-use crate::db::catalog::{CatalogObject, MatchIn, ObjectKind, SearchHit, quote_ident};
+use std::ops::Range;
+
+use crate::db::catalog::{CatalogObject, DbObject, MatchIn, ObjectKind, SearchHit, quote_ident};
 use crate::ui::complete::kind_name;
-use crate::ui::explorer::mark_kind;
+use crate::ui::explorer::{find_ignore_case, mark_kind};
 use crate::ui::icons;
 use crate::ui::theme;
 
@@ -398,22 +400,96 @@ impl Default for Palette {
     }
 }
 
+/// One object a search ranks: the name it is matched on, and the schema a `schema.name` query
+/// matches against.
+pub trait Searched {
+    /// The object's own name.
+    fn name(&self) -> &str;
+    /// The schema the object lives in.
+    fn schema(&self) -> &str;
+}
+
+impl Searched for CatalogObject {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn schema(&self) -> &str {
+        &self.schema
+    }
+}
+
+impl Searched for DbObject {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn schema(&self) -> &str {
+        &self.schema
+    }
+}
+
 /// Objects matching `query` best first: exact name, prefix, word-start ("ord li" → order_lines),
-/// substring; ties by shorter name, then schema. At most `limit`.
-pub fn rank<'a>(query: &str, catalog: &'a [CatalogObject], limit: usize) -> Vec<&'a CatalogObject> {
+/// substring; a query holding a `.` matches `schema.name`. Ties by shorter name, then schema, then
+/// name. At most `limit`.
+pub fn rank<'a, T: Searched>(query: &str, objects: &'a [T], limit: usize) -> Vec<&'a T> {
     let query = query.trim();
     let words: Vec<&str> = query.split_whitespace().collect();
-    let mut found: Vec<(Match, &CatalogObject)> = catalog
+    let qualified = Qualified::new(query);
+    let mut found: Vec<(Match, &T)> = objects
         .iter()
-        .filter_map(|object| classify(&object.name, query, &words).map(|m| (m, object)))
+        .filter_map(|object| {
+            classify(object.name(), query, &words)
+                .or_else(|| {
+                    let qualified = qualified.as_ref()?;
+                    starts_with(object.schema(), qualified.schema)
+                        .then(|| classify(object.name(), qualified.name, &qualified.words))
+                        .flatten()
+                })
+                .map(|matched| (matched, object))
+        })
         .collect();
     found.sort_by(|(left, object), (right, other)| {
         left.cmp(right)
-            .then(object.name.len().cmp(&other.name.len()))
-            .then(object.schema.cmp(&other.schema))
+            .then(object.name().len().cmp(&other.name().len()))
+            .then(object.schema().cmp(other.schema()))
+            .then(object.name().cmp(other.name()))
     });
     found.truncate(limit);
     found.into_iter().map(|(_, object)| object).collect()
+}
+
+/// Where `query` hits the object `name` of `schema`, as byte offsets in `name`: in the name itself,
+/// or, for a `schema.name` query, in the part of the name after its `.`; `None` when it misses.
+pub fn matched_span(query: &str, schema: &str, name: &str) -> Option<Range<usize>> {
+    let query = query.trim();
+    find_ignore_case(name, query).or_else(|| {
+        let qualified = Qualified::new(query)?;
+        starts_with(schema, qualified.schema).then(|| find_ignore_case(name, qualified.name))?
+    })
+}
+
+/// A query holding a `.`: the schema its objects live in, and the name searched there.
+struct Qualified<'a> {
+    /// What the schema has to start with.
+    schema: &'a str,
+    /// What the name is matched on.
+    name: &'a str,
+    /// The words of `name`.
+    words: Vec<&'a str>,
+}
+
+impl<'a> Qualified<'a> {
+    /// The query split at its last `.`; `None` when it holds none.
+    fn new(query: &'a str) -> Option<Self> {
+        let (schema, name) = query.rsplit_once('.')?;
+        let name = name.trim();
+        Some(Self {
+            schema: schema.trim(),
+            words: name.split_whitespace().collect(),
+            name,
+        })
+    }
 }
 
 /// Whether the palette stays open after `action`: asking for a search, or cancelling it, leaves the
