@@ -32,17 +32,6 @@ pub struct TableFacts {
     pub leads: IndexLeads,
 }
 
-/// What the guard knows of a table tab, from the one reading taken when that tab opened.
-#[derive(Clone, Debug, PartialEq)]
-pub enum SlowFacts {
-    /// Asked for under this request id; the answer has not come back.
-    Loading(u64),
-    /// What the server said of the table.
-    Ready(TableFacts),
-    /// The facts could not be read: the guard asks nothing of this table.
-    Unknown,
-}
-
 /// Why `query` on a table of `rows` rows whose index-leading columns are `leads` may scan it all;
 /// None when it can seek, the table is small, or `threshold` is 0.
 pub fn slow_reason(
@@ -54,19 +43,18 @@ pub fn slow_reason(
     if threshold == 0 || leads.columnstore || !rows.is_some_and(|rows| rows >= threshold) {
         return None;
     }
-    let filters = query
-        .filters
-        .iter()
-        .filter(|filter| filter.in_query())
-        .collect::<Vec<&Filter>>();
-    if query.order.is_none() && filters.is_empty() {
+    let filtering = query.filters.iter().any(|filter| filter.in_query());
+    if query.order.is_none() && !filtering {
         return None;
     }
     let seeking = query
         .order
         .as_ref()
         .is_some_and(|(column, _)| leads.leads(column))
-        || filters.iter().any(|filter| filter.seekable(leads));
+        || query
+            .filters
+            .iter()
+            .any(|filter| filter.in_query() && filter.seekable(leads));
     if seeking {
         return None;
     }
@@ -77,7 +65,7 @@ pub fn slow_reason(
         quote_ident(&query.table)
     );
     let why = match &query.order {
-        Some((column, _)) if filters.is_empty() => {
+        Some((column, _)) if !filtering => {
             let column = quote_ident(column);
             format!("sorting on {column} reads all of them: no index starts with {column}")
         }
@@ -206,6 +194,28 @@ mod tests {
             None,
             "the order runs over the thousand rows the seek already found"
         );
+    }
+
+    // `IS NULL` reaches its rows through an index on its own column and through no index on another
+    // one: judging it like `IS NOT NULL`, which can only scan, stays silent about the scan it cannot
+    // avoid and asks about the seek it can.
+    #[test]
+    fn is_null_asks_only_where_its_column_leads_no_index() {
+        let mut query = query(None);
+        for (op, column, asks) in [
+            (FilterOp::IsNull, "id", false),
+            (FilterOp::IsNull, "note", true),
+            (FilterOp::IsNotNull, "id", true),
+        ] {
+            let mut chip = filter(column, "int", "");
+            chip.op = op;
+            query.filters = vec![chip];
+            assert_eq!(
+                reason(&query, Some(2_000_000), &leads(&["id"])).is_some(),
+                asks,
+                "{op:?} on {column}"
+            );
+        }
     }
 
     // a filter that is still being typed is not in the query: counting it as a reason asks about

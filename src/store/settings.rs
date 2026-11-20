@@ -1162,4 +1162,27 @@ mod tests {
         drop(again);
         std::fs::remove_dir_all(&dir).expect("clean up");
     }
+
+    // a threshold that comes back as the default after a restart, or a 0 read as "unset", asks on
+    // every run of the user who turned the guard off; a key written under another name never comes
+    // back at all.
+    #[test]
+    fn the_slow_row_threshold_survives_a_reopen_and_zero_stays_zero() {
+        let dir = std::env::temp_dir().join(format!("osprey-slow-rows-{}", std::process::id()));
+        let path = dir.join("store.sqlite3");
+        {
+            let store = Store::open(&path).expect("open");
+            assert_eq!(store.slow_rows().expect("never set"), DEFAULT_SLOW_ROWS);
+            store.set_slow_rows(250).expect("set");
+        }
+        let reopened = Store::open(&path).expect("reopen");
+        assert_eq!(reopened.slow_rows().expect("read"), 250);
+        reopened.set_slow_rows(0).expect("off");
+        drop(reopened);
+
+        let again = Store::open(&path).expect("reopen");
+        assert_eq!(again.slow_rows().expect("read"), 0, "off stays off");
+        drop(again);
+        std::fs::remove_dir_all(&dir).expect("clean up");
+    }
 }

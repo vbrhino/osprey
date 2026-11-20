@@ -420,6 +420,8 @@ fn create_guard_database(worker: &WorkerHandle) {
              INSERT INTO dbo.big (id, note) SELECT id + @n, CONCAT('row ', id + @n) FROM dbo.big; \
              SET @n = @n * 2 END"
         ),
+        "IF OBJECT_ID('dbo.shaped') IS NULL BEGIN CREATE TABLE dbo.shaped (a bigint not null, b bigint not null, c bigint not null); CREATE INDEX ix_shaped_a ON dbo.shaped (a); CREATE INDEX ix_shaped_b ON dbo.shaped (b); ALTER INDEX ix_shaped_b ON dbo.shaped DISABLE; CREATE INDEX ix_shaped_c ON dbo.shaped (c) WHERE c > 0 END",
+        "IF OBJECT_ID('dbo.stored') IS NULL BEGIN CREATE TABLE dbo.stored (a bigint not null, b bigint not null); CREATE CLUSTERED COLUMNSTORE INDEX cs_stored ON dbo.stored END",
         &format!(
             "IF (SELECT COUNT_BIG(*) FROM dbo.big) > {GUARD_ROWS} \
              BEGIN DELETE FROM dbo.big WHERE id > {GUARD_ROWS} END"
@@ -449,6 +451,7 @@ fn slow_facts(
             database: database.to_owned(),
             schema: schema.to_owned(),
             table: table.to_owned(),
+            rows: None,
         })
         .unwrap();
     match worker.events.recv_timeout(QUERY_WITHIN).unwrap() {
@@ -4046,6 +4049,32 @@ fn a_composite_key_keeps_every_pair_and_a_login_without_database_state_still_get
     drop_scratch_login(&worker, DETAILS_LOGIN);
 }
 
+// a disabled index, a filtered one and an included column are no way in: listing their column keeps
+// the guard quiet about the scan it should warn for, and a columnstore it misses asks about the read
+// that storage was chosen for.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn the_index_facts_leave_out_a_disabled_or_filtered_index_and_name_a_columnstore() {
+    let worker = connected_worker();
+    create_guard_database(&worker);
+
+    let shaped = slow_facts(&worker, 1, GUARD_DATABASE, "dbo", "shaped");
+    assert_eq!(
+        shaped.leads.columns,
+        ["a"],
+        "the disabled index on b and the filtered index on c lead nothing"
+    );
+    assert!(!shaped.leads.columnstore, "a heap is not a columnstore");
+
+    let stored = slow_facts(&worker, 2, GUARD_DATABASE, "dbo", "stored");
+    assert!(
+        stored.leads.columns.is_empty(),
+        "a clustered columnstore has no leading key column: {:?}",
+        stored.leads.columns
+    );
+    assert!(stored.leads.columnstore, "the columnstore is named");
+}
+
 // the guard's verdict comes down to two facts read from the server: how many rows the table holds
 // and which columns an index leads with. Read either wrong and either every sort of a production
 // table warns or none of them does.
@@ -5066,6 +5095,7 @@ fn every_command_that_waits_on_the_server_can_be_cancelled() {
             database: database.clone(),
             schema: "sys".to_owned(),
             table: "objects".to_owned(),
+            rows: None,
         },
         Command::Search {
             request_id: 1,
@@ -5096,14 +5126,18 @@ fn every_command_that_waits_on_the_server_can_be_cancelled() {
             Event::DefinitionFailed { message, .. }
             | Event::TableDetailsFailed { message, .. }
             | Event::ScriptSubjectFailed { message, .. }
-            | Event::SlowFactsFailed { message, .. }
             | Event::SearchFailed { message, .. }
             | Event::SchemaFailed { message, .. }
             | Event::UseFailed { message, .. }
-            | Event::HealthFailed(message) => message,
+            | Event::HealthFailed(message) => Some(message),
+            // the guard's answer carries no message: a table the user browses is no error, so its
+            // arrival within the second is all this can say about the cancel.
+            Event::SlowFactsFailed { .. } => None,
             other => panic!("{name} was not cancelled: {other:?}"),
         };
-        assert_eq!(message, "cancelled", "{name}");
+        if let Some(message) = message {
+            assert_eq!(message, "cancelled", "{name}");
+        }
         assert!(started.elapsed() < Duration::from_secs(1), "{name}");
     }
 }

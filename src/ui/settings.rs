@@ -5,8 +5,7 @@ use std::sync::Arc;
 use crate::engine::Kind;
 use crate::store::ai::AiProvider;
 use crate::store::history::DEFAULT_RETENTION_DAYS;
-use crate::store::settings::{DEFAULT_ROW_LIMIT, DEFAULT_SLOW_ROWS};
-use crate::store::settings::{SecretStore, Snippet};
+use crate::store::settings::{DEFAULT_ROW_LIMIT, DEFAULT_SLOW_ROWS, SecretStore, Snippet};
 use crate::ui::icons;
 
 /// Width of the text fields in the provider form.

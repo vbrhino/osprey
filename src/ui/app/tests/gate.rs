@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui::run_gate::DONT_ASK;
 
 // the override is spent by the run it was asked for: a toggle that stayed on would let every
 // later script of that connection write, after the user said yes to one.
@@ -784,4 +785,41 @@ fn two_production_profiles_with_one_server_name_each_store_their_default() {
             "profile {id} stores its own default"
         );
     }
+}
+
+// the checkbox is the slow guard's own: a write or override dialog that grew one would offer to
+// stop being asked about a table, which is not what those questions ask about.
+#[test]
+fn only_the_slow_question_offers_to_stop_being_asked() {
+    let (mut app, _sent, events) = app_on_test_channels();
+    connect_as(&mut app, Environment::Production, false, "reporting");
+    events
+        .send(Event::ContextChanged(test_key("reporting")))
+        .unwrap();
+    app.drain_events();
+
+    let ctx = egui::Context::default();
+    app.run("UPDATE t SET a = 1".to_owned());
+    let drawn = asked_texts(&mut app, &ctx);
+    assert!(names(&drawn, "Confirm"), "a write question: {drawn:?}");
+    assert!(
+        !names(&drawn, DONT_ASK),
+        "a write question offers no checkbox: {drawn:?}"
+    );
+    frame_of(|ui| app.show_confirm(ui), &ctx, vec![esc()]);
+
+    link_mut(&mut app).override_on = true;
+    app.run("INSERT INTO t VALUES (1)".to_owned());
+    let drawn = asked_texts(&mut app, &ctx);
+    assert!(names(&drawn, "Confirm"), "an override question: {drawn:?}");
+    assert!(
+        !names(&drawn, DONT_ASK),
+        "an override question offers no checkbox: {drawn:?}"
+    );
+}
+
+/// The text the open question draws, on the frame that lays it out.
+fn asked_texts(app: &mut App, ctx: &egui::Context) -> Vec<String> {
+    frame_of(|ui| app.show_confirm(ui), ctx, Vec::new());
+    frame_of(|ui| app.show_confirm(ui), ctx, Vec::new())
 }

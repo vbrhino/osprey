@@ -10,11 +10,12 @@ use crate::engine::Kind;
 use crate::es::profile::with_profile;
 use crate::kv::memory::DEFAULT_SAMPLE;
 use crate::kv::protocol::KvCommand;
-use crate::sql::slow::{SlowFacts, TableFacts, slow_reason};
+use crate::sql::slow::{TableFacts, slow_reason};
 use crate::sql::table_query::{Filter, TableQuery};
 use crate::store::profiles::{Environment, Profile};
 use crate::ui::link::Backend;
 use crate::ui::run_gate::{ConfirmDialog, ConfirmKind, Gate, decide};
+use crate::ui::tabs::SlowFacts;
 
 use super::now_ms;
 use super::paused::starting_allowance;
@@ -557,14 +558,15 @@ impl App {
     /// None while the tab has no facts or is still waiting for them, None when the guard finds the
     /// run cheap, and None when the user already said not to ask about this table.
     fn slow_question(&mut self, table: &TableQuery) -> Option<(String, String)> {
-        let facts = match self.tabs.active().slow.as_ref()? {
-            SlowFacts::Ready(facts) => facts.clone(),
-            SlowFacts::Loading(_) | SlowFacts::Unknown => return None,
-        };
+        let threshold = self.settings.slow_rows;
         if self.slow_asked(table) {
             return None;
         }
-        let reason = slow_reason(table, facts.rows, &facts.leads, self.settings.slow_rows)?;
+        let facts = match self.tabs.active().slow.as_ref()? {
+            SlowFacts::Ready(facts) => facts,
+            SlowFacts::Loading(_) | SlowFacts::Unknown => return None,
+        };
+        let reason = slow_reason(table, facts.rows, &facts.leads, threshold)?;
         Some((reason, table.database.clone()))
     }
     /// Whether the user asked not to be asked about `table` again this session, on the connection
@@ -598,7 +600,8 @@ impl App {
     }
     /// Asks the DB thread what the table of the tab on screen holds and how it is indexed, unless
     /// that tab has its facts, is waiting for them, or was told they cannot be read: one reading
-    /// per opened tab, none per click.
+    /// per opened tab, none per click. The row count the tree already lists travels with the ask, so
+    /// a table whose row was opened there is not counted a second time.
     pub(super) fn load_slow_facts(&mut self) {
         let tab = self.tabs.active();
         let (Some(profile_id), Some(table)) = (tab.profile_id, tab.table()) else {
@@ -612,6 +615,10 @@ impl App {
             table.schema.clone(),
             table.table.clone(),
         );
+        let rows = self
+            .link_mut(profile_id)
+            .and_then(|link| link.tree.explorer_mut())
+            .and_then(|explorer| explorer.object_rows(&database, &schema, &table));
         self.slow_id += 1;
         let request_id = self.slow_id;
         self.tabs.active().slow = Some(SlowFacts::Loading(request_id));
@@ -622,6 +629,7 @@ impl App {
                 database,
                 schema,
                 table,
+                rows,
             },
         );
     }

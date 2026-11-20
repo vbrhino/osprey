@@ -3,6 +3,7 @@ use super::table_tabs::{click_in_results, typed_set};
 use super::*;
 use crate::sql::slow::{IndexLeads, TableFacts};
 use crate::ui::run_gate::{DONT_ASK, RUN_ANYWAY};
+use crate::ui::tabs::SlowFacts;
 
 /// The sort these tests click: the table tab's query, ordered on `qty`.
 const SORT_SQL: &str = "SELECT TOP (1000) * FROM [reporting].[dbo].[Invoice] ORDER BY [qty];";
@@ -83,12 +84,7 @@ fn tab_without_facts(app: &mut App, sent: &Receiver<Command>, events: &Sender<Ev
     let request_id = facts_request(sent);
     rows_of(app, events, grid_rows());
     finish_query(app, events);
-    events
-        .send(Event::SlowFactsFailed {
-            request_id,
-            message: "the server refuses".to_owned(),
-        })
-        .unwrap();
+    events.send(Event::SlowFactsFailed { request_id }).unwrap();
     app.drain_events();
 }
 
@@ -287,5 +283,201 @@ fn the_question_names_its_table_and_its_database() {
             .iter()
             .any(|text| text.contains("[reporting].[dbo].[Invoice]")),
         "the body names the table: {drawn:?}"
+    );
+}
+
+// the threshold is a preference: an app that reads a fixed number keeps asking the user who turned
+// the guard off, and never asks the one who lowered it to a few hundred rows.
+#[test]
+fn the_guard_asks_at_the_threshold_the_settings_hold() {
+    for (rows, threshold, asks) in [
+        (2_000_000, 0, false),
+        (2_000_000, 5_000_000, false),
+        (500, 250, true),
+    ] {
+        let (mut app, sent, events) = app_on_test_channels();
+        app.settings.slow_rows = threshold;
+        app.apply_settings_action(SettingsAction::SlowRows(threshold));
+        assert_eq!(
+            store(&app).slow_rows().expect("stored"),
+            threshold,
+            "the setting went to the store"
+        );
+        tab_with_facts(&mut app, &sent, &events, rows, &["naam"]);
+
+        let ctx = egui::Context::default();
+        click_in_results(&mut app, &ctx, "qty");
+
+        assert_eq!(
+            asking(&mut app),
+            asks,
+            "{rows} rows at a threshold of {threshold}"
+        );
+        if !asks {
+            assert_eq!(sent_execute(&sent).0, SORT_SQL, "and it runs");
+        }
+    }
+}
+
+// a threshold the store holds is read when the app starts: an app that builds its settings from
+// defaults asks the same question every session, whatever the user set last.
+#[test]
+fn the_stored_threshold_carries_into_the_next_session() {
+    let store = Store::open_in_memory().expect("in memory store");
+    store.set_slow_rows(0).expect("guard off");
+    let (mut app, sent, events) = app_on_channels(Some(store), None);
+    tab_with_facts(&mut app, &sent, &events, 2_000_000, &["naam"]);
+
+    let ctx = egui::Context::default();
+    click_in_results(&mut app, &ctx, "qty");
+
+    assert!(
+        !asking(&mut app),
+        "the guard the store turned off stays off"
+    );
+    assert_eq!(sent_execute(&sent).0, SORT_SQL);
+}
+
+// the filter bar reaches the same guard as a header click: a guard wired to the order only lets an
+// equality over two million unindexed rows through on a click that costs the server the same.
+#[test]
+fn a_filter_asks_when_its_column_leads_no_index_and_not_when_it_can_seek() {
+    for (column, asks) in [("note", true), ("id", false)] {
+        let (mut app, sent, events) = app_on_test_channels();
+        tab_with_facts(&mut app, &sent, &events, 2_000_000, &["id"]);
+
+        app.add_value_filter(column, "nvarchar", Some("ab"), false);
+
+        assert_eq!(asking(&mut app), asks, "a filter on {column}");
+        if asks {
+            assert!(no_run_sent(&sent), "the filtered run waits for the answer");
+        } else {
+            let (sql, _) = sent_execute(&sent);
+            assert!(sql.contains("WHERE"), "the seek runs: {sql}");
+        }
+    }
+}
+
+// a click in the first second of a tab, before its facts came back, runs unasked: the guard has
+// nothing to ask with, and holding the run would hold the grid the user opened the tab for.
+#[test]
+fn a_sort_clicked_before_the_facts_came_back_runs_unasked() {
+    let (mut app, sent, events) = app_on_test_channels();
+    connect_to(&mut app, "example.test", "shop");
+    open_table(&mut app, "Invoice");
+    let _request_id = facts_request(&sent);
+    rows_of(&mut app, &events, grid_rows());
+    finish_query(&mut app, &events);
+
+    let ctx = egui::Context::default();
+    click_in_results(&mut app, &ctx, "qty");
+
+    assert!(!asking(&mut app), "facts still on their way: no question");
+    assert_eq!(sent_execute(&sent).0, SORT_SQL);
+}
+
+// an answer no tab waits for changes no tab: filed under the one on screen, the facts of a table
+// the user closed decide whether a sort of another one is asked about.
+#[test]
+fn a_facts_answer_nobody_waits_for_changes_no_tab() {
+    let (mut app, sent, events) = app_on_test_channels();
+    connect_to(&mut app, "example.test", "shop");
+    open_table(&mut app, "Invoice");
+    let _request_id = facts_request(&sent);
+    rows_of(&mut app, &events, grid_rows());
+    finish_query(&mut app, &events);
+
+    events
+        .send(Event::SlowFacts {
+            request_id: 999,
+            facts: Box::new(facts(2_000_000, &["naam"])),
+        })
+        .unwrap();
+    app.drain_events();
+
+    assert!(
+        matches!(app.tabs.active().slow, Some(SlowFacts::Loading(_))),
+        "the tab still waits for its own answer: {:?}",
+        app.tabs.active().slow
+    );
+
+    let ctx = egui::Context::default();
+    click_in_results(&mut app, &ctx, "qty");
+    assert!(!asking(&mut app), "and it runs unasked");
+}
+
+// the tick belongs to the answer: a ticked box followed by Cancel never said run, and remembering
+// the table there stops the guard asking about one the user never let through.
+#[test]
+fn a_ticked_box_that_was_cancelled_remembers_nothing() {
+    let (mut app, sent, events) = app_on_test_channels();
+    tab_with_facts(&mut app, &sent, &events, 2_000_000, &["naam"]);
+
+    let ctx = egui::Context::default();
+    click_in_results(&mut app, &ctx, "qty");
+    answer(&mut app, &ctx, DONT_ASK);
+    answer(&mut app, &ctx, "Cancel");
+    assert!(no_run_sent(&sent), "a cancelled tick sends nothing");
+
+    click_header(&mut app, &ctx, &format!("{} qty", icons::SORT_ASCENDING));
+    assert!(asking(&mut app), "and the next sort is asked about again");
+}
+
+/// The `Explore` on the channel, stepping over what the tree sends beside it.
+fn explore_on(sent: &Receiver<Command>) -> (u64, Node) {
+    sent.try_iter()
+        .find_map(|command| match command {
+            Command::Explore { request_id, node } => Some((request_id, node)),
+            _ => None,
+        })
+        .expect("the tree asks what it holds")
+}
+
+// the tree already counts the table whose row it shows: asking for that count again reads the
+// server's partition metadata once more for every tab the user opens, on the server they are trying
+// to keep fast.
+#[test]
+fn the_row_count_the_tree_lists_travels_with_the_facts_ask() {
+    let (mut app, sent, events) = app_on_test_channels();
+    connect_to(&mut app, "example.test", "shop");
+
+    let ctx = egui::Context::default();
+    frame(&mut app, &ctx, Vec::new());
+    let (request_id, node) = explore_on(&sent);
+    events
+        .send(Event::Explored {
+            request_id,
+            node,
+            items: vec![item("reporting")],
+        })
+        .unwrap();
+    app.drain_events();
+    frame(&mut app, &ctx, Vec::new());
+    let database = text_center(&ctx, |ui| app.show_panels(ui), "reporting");
+    frame(&mut app, &ctx, press_and_release(database));
+    let (request_id, _node) = explore_on(&sent);
+    events
+        .send(Event::Contents {
+            request_id,
+            database: "reporting".to_owned(),
+            objects: vec![DbObject {
+                schema: "dbo".to_owned(),
+                name: "Invoice".to_owned(),
+                kind: ObjectKind::Table,
+                rows: Some(2_000_000),
+            }],
+        })
+        .unwrap();
+    app.drain_events();
+
+    open_table(&mut app, "Invoice");
+    let asked = sent.try_iter().find_map(|command| match command {
+        Command::SlowFacts { rows, .. } => Some(rows),
+        _ => None,
+    });
+    assert_eq!(
+        asked,
+        Some(Some(2_000_000)),
+        "the count the tree already lists travels with the ask"
     );
 }

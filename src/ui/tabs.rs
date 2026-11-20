@@ -10,7 +10,7 @@ use crate::model::result::ResultSet;
 use crate::pulsar::messages::{Ask, DEFAULT_MESSAGES, Filter, Message};
 use crate::pulsar::schema::Schema;
 use crate::pulsar::tree::{TopicStats, page_request};
-use crate::sql::slow::SlowFacts;
+use crate::sql::slow::TableFacts;
 use crate::sql::table_query::TableQuery;
 use crate::store::profiles::{Environment, Kind, Profile};
 use crate::store::tabs::SavedTab;
@@ -120,6 +120,17 @@ pub enum TabSource {
     Index(IndexQuery),
     /// One topic of a Pulsar broker and the page it opens as.
     Topic(TopicTab),
+}
+
+/// What the slow query guard knows of a table tab, from the one reading taken when it opened.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SlowFacts {
+    /// Asked for under this request id; the answer has not come back.
+    Loading(u64),
+    /// What the server said of the table.
+    Ready(TableFacts),
+    /// The facts could not be read: the guard asks nothing of this table.
+    Unknown,
 }
 
 /// One key of a key-value store as its tab shows it: the name, the type the server reported, and

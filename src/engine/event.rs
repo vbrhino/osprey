@@ -217,12 +217,10 @@ pub enum Event {
         facts: Box<TableFacts>,
     },
     /// Asking what one table holds and how it is indexed failed: the slow query guard asks nothing
-    /// of that table.
+    /// of that table, and says nothing of it either — a table the user is browsing is not an error.
     SlowFactsFailed {
         /// Request this answers.
         request_id: u64,
-        /// Message the worker has for the failure.
-        message: String,
     },
     /// What a script of one object is generated from.
     ScriptSubject {

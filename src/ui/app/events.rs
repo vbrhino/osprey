@@ -173,7 +173,7 @@ impl App {
                 self.file_slow_facts(request_id, Some(*facts));
                 return;
             }
-            Event::SlowFactsFailed { request_id, .. } => {
+            Event::SlowFactsFailed { request_id } => {
                 self.file_slow_facts(request_id, None);
                 return;
             }

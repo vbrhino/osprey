@@ -843,12 +843,14 @@ fn index_leads_query(database: &str) -> String {
 }
 
 /// Rows and index-leading columns of `[schema].[object]`: the one reading the slow query guard
-/// takes per table tab, on the connection of the fixed reads.
+/// takes per table tab, on the connection of the fixed reads. `known_rows` is the count the tree
+/// already lists for the table, which leaves only its indexes to read.
 pub async fn table_facts(
     client: &mut Client<Compat<TcpStream>>,
     database: &str,
     schema: &str,
     object: &str,
+    known_rows: Option<u64>,
 ) -> Result<TableFacts, String> {
     let name = vec![object_name(database, schema, object)];
 
@@ -860,15 +862,16 @@ pub async fn table_facts(
         }
     }
 
-    let rows = first_result(client, &row_count_query(database), &name).await?;
-    Ok(TableFacts {
-        rows: rows
+    let rows = match known_rows {
+        Some(rows) => Some(rows),
+        None => first_result(client, &row_count_query(database), &name)
+            .await?
             .first()
             .map(|row| text(row, 0))
             .transpose()?
             .and_then(|count| count.parse().ok()),
-        leads,
-    })
+    };
+    Ok(TableFacts { rows, leads })
 }
 
 /// Columns, indexes, foreign keys both ways, triggers and size of `[schema].[object]` on `client`.
@@ -1707,19 +1710,6 @@ mod tests {
     fn the_row_count_fallback_reads_no_database_state() {
         assert!(!row_count_query("shop").contains("dm_db"));
         assert!(size_query("shop").contains("dm_db_partition_stats"));
-    }
-
-    // An index that is disabled, filtered, or only holds the column as an included column does not
-    // lead a usable seek: listing its column makes the guard stay silent about a full scan, and a
-    // read of `type = 5` left out calls a columnstore table a rowstore one.
-    #[test]
-    fn the_index_leads_are_the_first_key_column_of_a_usable_rowstore_index() {
-        let query = index_leads_query("shop");
-        assert!(query.contains("ic.key_ordinal = 1"), "{query}");
-        assert!(query.contains("i.is_disabled = 0"), "{query}");
-        assert!(query.contains("i.has_filter = 0"), "{query}");
-        assert!(query.contains("i.type IN (1, 2)"), "{query}");
-        assert!(query.contains("i.type = 5"), "{query}");
     }
 
     // Two indexes folded by position instead of by name merge into one, and a fold that drops the

@@ -74,6 +74,8 @@ pub enum Command {
         schema: String,
         /// The table itself.
         table: String,
+        /// Rows as the tree already lists them; the worker counts them only when this is None.
+        rows: Option<u64>,
     },
     /// Ask for what a script of one object is generated from, answered under `request_id`.
     ScriptSubject {
