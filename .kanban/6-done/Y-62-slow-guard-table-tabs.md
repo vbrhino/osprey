@@ -5,10 +5,10 @@ type: build
 complexity: hard
 depends_on: [Y-61]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -32,11 +32,11 @@ As a user on a large production table, I want Osprey to warn me before a sort or
 
 ## Acceptance criteria
 
-- [ ] unit (`slow_reason`): sort on a column no index leads → reason; sort on a leading column → none; `Like` on an indexed column → reason; one seekable AND-ed filter → none; columnstore → none; rows under threshold, unknown rows, threshold 0 → none
-- [ ] kittest: a header click on a 2 000 000-row table with no index on the column shows the dialog; Cancel sends nothing; Run anyway sends the sort; with the checkbox the next sort on that table runs without asking
-- [ ] kittest: a header click on a small table or an indexed column runs at once (no dialog)
-- [ ] live (14330): on a seeded `guard.dbo.big` (2 000 000 rows, PK on id) the index facts list `id` only; sorting on `note` asks, on `id` does not
-- [ ] index facts are one query per opened tab (counter), none per click
+- [x] unit (`slow_reason`): sort on a column no index leads → reason; sort on a leading column → none; `Like` on an indexed column → reason; one seekable AND-ed filter → none; columnstore → none; rows under threshold, unknown rows, threshold 0 → none
+- [x] kittest: a header click on a 2 000 000-row table with no index on the column shows the dialog; Cancel sends nothing; Run anyway sends the sort; with the checkbox the next sort on that table runs without asking
+- [x] kittest: a header click on a small table or an indexed column runs at once (no dialog)
+- [x] live (14330): on a seeded `guard.dbo.big` (2 000 000 rows, PK on id) the index facts list `id` only; sorting on `note` asks, on `id` does not
+- [x] index facts are one query per opened tab (counter), none per click
 
 ## Artifacts
 
@@ -55,3 +55,4 @@ As a user on a large production table, I want Osprey to warn me before a sort or
 - 2026-11-20 overseer: start failed (herdr pane busy, agent_pane_busy), no work done; restarted.
 - 2026-11-20 12:36 kanban-flow: implement on local
 - 2026-11-20 13:39 kanban-flow: facets accept after 2 round(s) on local; merged; functional review: overseer
+- 2026-11-20 13:43 overseer: functional accept — functional accept: table-tab sort/filter asks 'This may run long' (table, rows, reason; Run anyway / Cancel / Don't ask again for this table, session memory) when rows ≥ slow_rows (Preferences, default 1 000 000, 0 off) and no index leads the sort/filter column or the op is Like/<>/IS NOT NULL; facts read once per tab, fail open (no facts, facts late); live 14330: guard.dbo.big 2 000 000 rows, leads = id. 26 slow unit + 18 kittests green. → 6-done
