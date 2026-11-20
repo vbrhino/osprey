@@ -5,10 +5,10 @@ type: build
 complexity: hard
 depends_on: [Y-60]
 reviews:
-  architecture: pending
-  code-guidelines: pending
-  functional: pending
-  test-coverage: pending
+  architecture: accept
+  code-guidelines: accept
+  functional: accept
+  test-coverage: accept
 ---
 
 ## Story
@@ -31,12 +31,12 @@ As a user of a database with thousands of tables, I want to click in the tree an
 
 ## Acceptance criteria
 
-- [ ] kittest: with `GBVPAA01`, `GBVPAA51`, `GBVPAA52` loaded, a click in the tree then typing `paa5` reveals and lights `GBVPAA51`, and its label highlights `PAA5`
-- [ ] kittest: Enter moves to `GBVPAA52`, Enter again wraps to `GBVPAA51`; Shift+Enter goes back; the overlay shows `1 / 2`
-- [ ] kittest: `dbo.paa` matches by `schema.name`; a hit in the current database comes before an equal hit in another loaded database
-- [ ] kittest: with the editor focused, typing does not start a search; after a click in the grid, typing does not either
-- [ ] kittest: Esc ends the search and the overlay; a query without hits shows the no-match line and lights nothing
-- [ ] perf: typing a character with 10 000 loaded objects costs one ranking (counter), not one per frame; frame p95 within the tree budget
+- [x] kittest: with `GBVPAA01`, `GBVPAA51`, `GBVPAA52` loaded, a click in the tree then typing `paa5` reveals and lights `GBVPAA51`, and its label highlights `PAA5`
+- [x] kittest: Enter moves to `GBVPAA52`, Enter again wraps to `GBVPAA51`; Shift+Enter goes back; the overlay shows `1 / 2`
+- [x] kittest: `dbo.paa` matches by `schema.name`; a hit in the current database comes before an equal hit in another loaded database
+- [x] kittest: with the editor focused, typing does not start a search; after a click in the grid, typing does not either
+- [x] kittest: Esc ends the search and the overlay; a query without hits shows the no-match line and lights nothing
+- [x] perf: typing a character with 10 000 loaded objects costs one ranking (counter), not one per frame; frame p95 within the tree budget
 
 ## Artifacts
 
@@ -52,3 +52,4 @@ As a user of a database with thousands of tables, I want to click in the tree an
 - 2026-11-20 `3-review-plan` — accept.
 - 2026-11-20 10:54 kanban-flow: implement on local
 - 2026-11-20 12:35 kanban-flow: facets accept after 2 round(s) on local; merged; functional review: overseer
+- 2026-11-20 12:36 overseer: functional accept — functional accept: click in the left panel then type → hits of the last-clicked link (else the tab's), current database first, palette::rank with name tiebreak, dot names the schema; reveal lights the hit and marks the letters; Enter/F3/Down next, Shift+Enter/Shift+F3/Up previous, wraps; overlay 'q  n / m' or the no-match line; Esc/empty ends; editor, grid and panel text boxes keep their keys; one ranking per keystroke; 'type to find' hint on the object filter box. 46 targeted tests green. → 6-done
