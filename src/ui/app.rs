@@ -796,7 +796,7 @@ impl App {
                     .link_mut(profile_id)
                     .and_then(|link| link.tree.explorer_mut())
                 {
-                    explorer.reveal(&database, &schema, kind, &name);
+                    explorer.reveal(&database, &schema, kind, &name, None);
                 }
             }
         }

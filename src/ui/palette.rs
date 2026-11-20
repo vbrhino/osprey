@@ -1,8 +1,10 @@
 //! Quick search over the objects of the current database: a few letters, then the object.
 
-use crate::db::catalog::{CatalogObject, MatchIn, ObjectKind, SearchHit, quote_ident};
+use std::ops::Range;
+
+use crate::db::catalog::{CatalogObject, DbObject, MatchIn, ObjectKind, SearchHit, quote_ident};
 use crate::ui::complete::kind_name;
-use crate::ui::explorer::mark_kind;
+use crate::ui::explorer::{find_ignore_case, mark_kind};
 use crate::ui::icons;
 use crate::ui::theme;
 
@@ -398,22 +400,96 @@ impl Default for Palette {
     }
 }
 
+/// One object a search ranks: the name it is matched on, and the schema a `schema.name` query
+/// matches against.
+pub trait Searched {
+    /// The object's own name.
+    fn name(&self) -> &str;
+    /// The schema the object lives in.
+    fn schema(&self) -> &str;
+}
+
+impl Searched for CatalogObject {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn schema(&self) -> &str {
+        &self.schema
+    }
+}
+
+impl Searched for DbObject {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn schema(&self) -> &str {
+        &self.schema
+    }
+}
+
 /// Objects matching `query` best first: exact name, prefix, word-start ("ord li" → order_lines),
-/// substring; ties by shorter name, then schema. At most `limit`.
-pub fn rank<'a>(query: &str, catalog: &'a [CatalogObject], limit: usize) -> Vec<&'a CatalogObject> {
+/// substring; a query holding a `.` matches `schema.name`. Ties by shorter name, then schema, then
+/// name. At most `limit`.
+pub fn rank<'a, T: Searched>(query: &str, objects: &'a [T], limit: usize) -> Vec<&'a T> {
     let query = query.trim();
     let words: Vec<&str> = query.split_whitespace().collect();
-    let mut found: Vec<(Match, &CatalogObject)> = catalog
+    let qualified = Qualified::new(query);
+    let mut found: Vec<(Match, &T)> = objects
         .iter()
-        .filter_map(|object| classify(&object.name, query, &words).map(|m| (m, object)))
+        .filter_map(|object| {
+            classify(object.name(), query, &words)
+                .or_else(|| {
+                    let qualified = qualified.as_ref()?;
+                    starts_with(object.schema(), qualified.schema)
+                        .then(|| classify(object.name(), qualified.name, &qualified.words))
+                        .flatten()
+                })
+                .map(|matched| (matched, object))
+        })
         .collect();
     found.sort_by(|(left, object), (right, other)| {
         left.cmp(right)
-            .then(object.name.len().cmp(&other.name.len()))
-            .then(object.schema.cmp(&other.schema))
+            .then(object.name().len().cmp(&other.name().len()))
+            .then(object.schema().cmp(other.schema()))
+            .then(object.name().cmp(other.name()))
     });
     found.truncate(limit);
     found.into_iter().map(|(_, object)| object).collect()
+}
+
+/// Where `query` hits the object `name` of `schema`, as byte offsets in `name`: in the name itself,
+/// or, for a `schema.name` query, in the part of the name after its `.`; `None` when it misses.
+pub fn matched_span(query: &str, schema: &str, name: &str) -> Option<Range<usize>> {
+    let query = query.trim();
+    find_ignore_case(name, query).or_else(|| {
+        let qualified = Qualified::new(query)?;
+        starts_with(schema, qualified.schema).then(|| find_ignore_case(name, qualified.name))?
+    })
+}
+
+/// A query holding a `.`: the schema its objects live in, and the name searched there.
+struct Qualified<'a> {
+    /// What the schema has to start with.
+    schema: &'a str,
+    /// What the name is matched on.
+    name: &'a str,
+    /// The words of `name`.
+    words: Vec<&'a str>,
+}
+
+impl<'a> Qualified<'a> {
+    /// The query split at its last `.`; `None` when it holds none.
+    fn new(query: &'a str) -> Option<Self> {
+        let (schema, name) = query.rsplit_once('.')?;
+        let name = name.trim();
+        Some(Self {
+            schema: schema.trim(),
+            words: name.split_whitespace().collect(),
+            name,
+        })
+    }
 }
 
 /// Whether the palette stays open after `action`: asking for a search, or cancelling it, leaves the
@@ -678,6 +754,61 @@ mod tests {
             names(&rank("ord", &catalog, 20)),
             ["orders", "orders", "orders_x"]
         );
+    }
+
+    // one tier, two names of equal length in one schema: without a tiebreak on the name, the order
+    // the server listed the objects decides which of two tables the user lands on.
+    #[test]
+    fn equal_names_rank_by_name() {
+        let catalog = [
+            object("dbo", "GBVPAA52", ObjectKind::Table),
+            object("dbo", "GBVPAA51", ObjectKind::Table),
+        ];
+        assert_eq!(names(&rank("paa5", &catalog, 20)), ["GBVPAA51", "GBVPAA52"]);
+    }
+
+    // a query holding a `.` names `schema.name`: typing the schema of a table the bare name would
+    // miss has to find it, and one naming another schema has to hit nothing.
+    #[test]
+    fn a_dotted_query_names_the_schema_and_the_name() {
+        let catalog = [
+            object("dbo", "GBVPAA51", ObjectKind::Table),
+            object("pay", "GBVPAA52", ObjectKind::Table),
+        ];
+        assert_eq!(names(&rank("pay.paa", &catalog, 20)), ["GBVPAA52"]);
+        assert!(rank("sales.paa", &catalog, 20).is_empty());
+    }
+
+    // mid-typing a qualified name the query is only half there: `dbo.` names a schema and no name
+    // yet, so it hits every object of that schema and marks no letters; `.paa` names only the name.
+    // A span taken from the schema side, or a half query hitting nothing, fails here.
+    #[test]
+    fn a_half_typed_qualified_name_hits_the_schema_or_the_name() {
+        let catalog = [
+            object("dbo", "GBVPAA51", ObjectKind::Table),
+            object("pay", "GBVPAA52", ObjectKind::Table),
+        ];
+        assert_eq!(names(&rank("dbo.", &catalog, 20)), ["GBVPAA51"]);
+        assert_eq!(
+            matched_span("dbo.", "dbo", "GBVPAA51"),
+            None,
+            "no letter of the name was typed, so nothing is marked"
+        );
+        assert_eq!(
+            names(&rank(".paa", &catalog, 20)),
+            ["GBVPAA51", "GBVPAA52"],
+            "a query starting in `.` names the name in every schema"
+        );
+        assert_eq!(matched_span(".paa", "pay", "GBVPAA52"), Some(3..6));
+    }
+
+    // the span a query marks is in the name, not in the schema: taken from the wrong side of the `.`,
+    // the row lights the wrong letters or none of them.
+    #[test]
+    fn a_query_marks_the_letters_of_the_name_it_hits() {
+        assert_eq!(matched_span("paa", "dbo", "GBVPAA51"), Some(3..6));
+        assert_eq!(matched_span("pay.paa", "pay", "GBVPAA51"), Some(3..6));
+        assert_eq!(matched_span("dbo.paa", "pay", "GBVPAA51"), None);
     }
 
     // a common letter in a large database has to cost twenty rows, not thousands.

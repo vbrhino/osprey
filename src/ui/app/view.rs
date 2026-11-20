@@ -898,6 +898,7 @@ impl App {
                         tree_kinds,
                         connections,
                         profiles_revision,
+                        active,
                         ..
                     } = self;
                     let preferences = *preferences;
@@ -917,6 +918,7 @@ impl App {
                             links,
                             filter: tree_filter,
                             failed: connect_error,
+                            active: *active,
                         },
                         &mut look,
                     );

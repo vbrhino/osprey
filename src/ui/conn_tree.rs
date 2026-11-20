@@ -1,14 +1,17 @@
 //! The connections panel: saved profiles by folder, and below every open one its object tree.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
+use crate::db::catalog::ObjectKind;
 use crate::store::profiles::{Kind, Profile};
-use crate::ui::explorer::{StickyPath, branch_row_height};
+use crate::ui::explorer::{Explorer, StickyPath, branch_row_height};
 use crate::ui::icons;
 use crate::ui::link::Link;
+use crate::ui::palette;
 use crate::ui::profiles::{folder_label, list_order, profile_color};
 use crate::ui::theme;
-use crate::ui::tree::{TreeAsk, TreeCtx, TreeLook};
+use crate::ui::tree::{Tree, TreeAsk, TreeCtx, TreeLook};
 use egui::collapsing_header::CollapsingState;
 
 /// Hint of the box that narrows the panel down to the profiles it names.
@@ -54,6 +57,24 @@ const PATH_INSET: f32 = 8.0;
 /// scroll area that can take it is already closed when the click lands.
 const SCROLLED_TO: &str = "sticky path scroll";
 
+/// What the speed search overlay says when the query hits nothing among the databases that are
+/// loaded: the search that reaches the rest is the one it names.
+const NO_MATCH: &str = "no match in loaded databases — Ctrl+Shift+F searches all";
+
+/// How far the speed search overlay stands above the bottom edge of the panel.
+const OVERLAY_INSET: f32 = 8.0;
+
+/// The keys that move the current hit of the speed search, most specific first: `consume_key`
+/// ignores a Shift it was not told about, so the Shift pairs are asked before the plain ones.
+const MOVES: [(egui::Modifiers, egui::Key, i8); 6] = [
+    (egui::Modifiers::SHIFT, egui::Key::Enter, -1),
+    (egui::Modifiers::SHIFT, egui::Key::F3, -1),
+    (egui::Modifiers::NONE, egui::Key::Enter, 1),
+    (egui::Modifiers::NONE, egui::Key::F3, 1),
+    (egui::Modifiers::NONE, egui::Key::ArrowDown, 1),
+    (egui::Modifiers::NONE, egui::Key::ArrowUp, -1),
+];
+
 /// What the connections panel asks the app to do.
 pub enum TreeAction {
     /// Open a connection with this profile.
@@ -97,6 +118,9 @@ pub struct Ctx<'a> {
     pub filter: &'a mut String,
     /// Why the connection of a profile could not be opened, shown under its row.
     pub failed: &'a HashMap<i64, String>,
+    /// The connection the tab on screen runs on: what speed search searches when the user clicked no
+    /// profile row.
+    pub active: Option<i64>,
 }
 
 /// The saved profiles by folder, kept between frames, and below every open one the object tree of
@@ -105,6 +129,14 @@ pub struct Ctx<'a> {
 pub struct Panel {
     /// The folders and profiles the panel draws, as of the frame that last asked for them.
     listing: Listing,
+    /// Whether the plain keys of a frame go to the speed search: set by a click in the panel, cleared
+    /// by a click outside it.
+    tree_active: bool,
+    /// The profile whose row was clicked last in the panel: the connection speed search searches.
+    scope: Option<i64>,
+    /// The speed search of the object tree: what has been typed, what it hits, and which hit the tree
+    /// shows.
+    search: SpeedSearch,
 }
 
 impl Panel {
@@ -123,8 +155,34 @@ impl Panel {
             links,
             filter,
             failed,
+            active,
         } = ctx;
         self.listing.refresh(profiles, filter, revision);
+        // Where this frame's click lands decides what speed search does with the next keys, and the
+        // keys themselves are taken before the tree is drawn: the frame that asks the tree to show a
+        // hit is the frame that shows it.
+        let panel = ui.max_rect();
+        let pressed = pressed(ui);
+        let scope = speed_scope(links, self.scope.or(active));
+        let keys = self.take_keys(ui, scope.is_some());
+        if let Some(id) = scope
+            && let Some(link) = links.iter_mut().find(|link| link_profile(link) == Some(id))
+        {
+            let Link { session, tree, .. } = link;
+            let current = session
+                .context
+                .as_ref()
+                .map(|context| context.database.as_str());
+            if let Some(explorer) = tree.explorer_mut() {
+                if keys.query_changed {
+                    self.search.rank(explorer, current);
+                }
+                if keys.query_changed || keys.hit_changed {
+                    self.search.show(explorer);
+                }
+            }
+        }
+
         let folders = &self.listing.folders;
         // The connections whose row carries a tree of its own, and so a height of its own.
         let open: HashSet<i64> = links.iter().filter_map(link_profile).collect();
@@ -144,6 +202,8 @@ impl Panel {
         });
 
         ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+        // Every profile row, and the area it takes: where a click in the panel puts speed search.
+        let mut branches: Vec<(i64, egui::Rect)> = Vec::new();
         let scrolled = egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -178,7 +238,13 @@ impl Panel {
                                 &open,
                                 failed,
                                 |ui, id, profile| {
-                                    show_profile(ui, id, profile, links, look, &mut actions);
+                                    let branch =
+                                        show_profile(ui, id, profile, links, look, &mut actions);
+                                    // only the frame that was clicked wants to know where the rows
+                                    // of a profile sit
+                                    if pressed.is_some() {
+                                        branches.push((id, branch));
+                                    }
                                     // Why a connection the user asked for did not open, under the row
                                     // that asked for it.
                                     if let Some(message) = failed.get(&id) {
@@ -209,8 +275,211 @@ impl Panel {
             sticky_path(ui, &scrolled, &pinned_paths(links));
         }
 
+        // A click in the panel hands its keys to the speed search and says which connection they
+        // search; a click anywhere else takes them back.
+        if let Some(pos) = pressed {
+            self.tree_active = panel.contains(pos);
+            self.scope = branches
+                .iter()
+                .find(|(_, rect)| rect.contains(pos))
+                .map(|(id, _)| *id);
+        }
+        if !self.search.query.is_empty() {
+            speed_overlay(ui, &self.search);
+        }
+
         actions
     }
+
+    /// The keys this frame gives the speed search, applied to it: while the panel is tree-active, no
+    /// edit has the keyboard and an object tree is in scope, typed text builds the query, Backspace
+    /// shortens it, Enter, F3 and Down move to the next hit, Shift+Enter, Shift+F3 and Up to the one
+    /// before it, and Esc ends the search.
+    fn take_keys(&mut self, ui: &egui::Ui, searching: bool) -> SpeedKeys {
+        let mut keys = SpeedKeys::default();
+        if !searching || !self.tree_active || ui.ctx().text_edit_focused() {
+            return keys;
+        }
+        ui.input_mut(|input| {
+            let typed: String = input
+                .events
+                .iter()
+                .filter_map(|event| match event {
+                    egui::Event::Text(text) if !text.chars().any(char::is_control) => {
+                        Some(text.as_str())
+                    }
+                    _ => None,
+                })
+                .collect();
+            if !typed.is_empty() {
+                input
+                    .events
+                    .retain(|event| !matches!(event, egui::Event::Text(_)));
+                self.search.query.push_str(&typed);
+                keys.query_changed = true;
+            }
+            if self.search.query.is_empty() {
+                return;
+            }
+            if input.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
+                self.search.query.clear();
+                keys.query_changed = true;
+            } else if input.consume_key(egui::Modifiers::NONE, egui::Key::Backspace) {
+                self.search.query.pop();
+                keys.query_changed = true;
+            }
+            for (modifiers, key, step) in MOVES {
+                if input.consume_key(modifiers, key) {
+                    self.search.step(step);
+                    keys.hit_changed = true;
+                    break;
+                }
+            }
+        });
+        if self.search.query.is_empty() {
+            self.search.hits.clear();
+            self.search.at = 0;
+        }
+        keys
+    }
+}
+
+/// What the keys of one frame did to the speed search: whether its hits are no longer the ones the
+/// query hits, and whether the tree has to move to another hit.
+#[derive(Default)]
+struct SpeedKeys {
+    /// The query changed.
+    query_changed: bool,
+    /// The current hit moved.
+    hit_changed: bool,
+}
+
+/// The speed search of the object tree: what has been typed, the objects it hits, and which of them
+/// the tree shows.
+#[derive(Default)]
+struct SpeedSearch {
+    /// What has been typed so far; empty while no search runs.
+    query: String,
+    /// The objects the query hits, best first.
+    hits: Vec<Hit>,
+    /// Which hit the tree shows.
+    at: usize,
+    /// How often the hits were ranked: a frame that only scrolls, or only moves between hits, ranks
+    /// nothing.
+    ranks: u64,
+}
+
+/// One object the speed search can land on: where the tree keeps it, and the part of its name the
+/// query hits.
+struct Hit {
+    /// Database the object lives in, as the tree names it.
+    database: String,
+    /// Schema the object lives in.
+    schema: String,
+    /// Which kind of object it is: the tree only lists a kind whose chip is lit.
+    kind: ObjectKind,
+    /// The object to show.
+    name: String,
+    /// The part of its name the query hits.
+    matched: Option<Range<usize>>,
+}
+
+impl SpeedSearch {
+    /// The hits of `query` among the objects `explorer` has listed, best first: the database
+    /// `current` queries run in before the others, each of them ranked by [`palette::rank`]. An empty
+    /// query hits nothing, and a search costs one ranking however many frames it is drawn in.
+    fn rank(&mut self, explorer: &Explorer, current: Option<&str>) {
+        self.hits.clear();
+        self.at = 0;
+        if self.query.is_empty() {
+            return;
+        }
+        self.ranks += 1;
+        for (database, objects) in explorer.loaded_objects(current) {
+            for object in palette::rank(&self.query, objects, usize::MAX) {
+                self.hits.push(Hit {
+                    database: database.to_owned(),
+                    schema: object.schema.clone(),
+                    kind: object.kind,
+                    name: object.name.clone(),
+                    matched: palette::matched_span(&self.query, &object.schema, &object.name),
+                });
+            }
+        }
+    }
+
+    /// Moves the current hit `by` places, wrapping: the hit after the last one is the first.
+    fn step(&mut self, by: i8) {
+        if self.hits.is_empty() {
+            return;
+        }
+        self.at = (self.at as isize + by as isize).rem_euclid(self.hits.len() as isize) as usize;
+    }
+
+    /// Asks the tree to show the current hit, or to stop lighting one while the query hits nothing.
+    fn show(&self, explorer: &mut Explorer) {
+        match self.hits.get(self.at) {
+            Some(hit) => explorer.reveal(
+                &hit.database,
+                &hit.schema,
+                hit.kind,
+                &hit.name,
+                hit.matched.clone(),
+            ),
+            None => explorer.clear_reveal(),
+        }
+    }
+}
+
+/// Where the primary button was pressed this frame, if it was: the point that decides whether the
+/// panel is tree-active and which connection speed search searches.
+fn pressed(ui: &egui::Ui) -> Option<egui::Pos2> {
+    ui.input(|input| {
+        input.events.iter().find_map(|event| match event {
+            egui::Event::PointerButton {
+                pos,
+                pressed: true,
+                button: egui::PointerButton::Primary,
+                ..
+            } => Some(*pos),
+            _ => None,
+        })
+    })
+}
+
+/// The connection speed search searches: `wanted`, when it is open and browses an object tree.
+fn speed_scope(links: &[Link], wanted: Option<i64>) -> Option<i64> {
+    links
+        .iter()
+        .find(|link| {
+            wanted.is_some_and(|id| link_profile(link) == Some(id))
+                && matches!(link.tree, Tree::Objects(_))
+        })
+        .and_then(link_profile)
+}
+
+/// The overlay at the bottom of the panel: what has been typed and which hit of how many the tree
+/// shows; a query hitting nothing in what is loaded says so, and names the search that reaches the
+/// databases that are not.
+fn speed_overlay(ui: &egui::Ui, search: &SpeedSearch) {
+    let panel = ui.max_rect();
+    egui::Area::new(ui.make_persistent_id("speed search"))
+        .fixed_pos(egui::pos2(panel.center().x, panel.bottom() - OVERLAY_INSET))
+        .pivot(egui::Align2::CENTER_BOTTOM)
+        .order(egui::Order::Foreground)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(icons::MAGNIFYING_GLASS);
+                    if search.hits.is_empty() {
+                        ui.label(NO_MATCH);
+                    } else {
+                        ui.label(search.query.as_str());
+                        ui.weak(format!("{} / {}", search.at + 1, search.hits.len()));
+                    }
+                });
+            });
+        });
 }
 
 /// The folders and profiles the panel draws, as of the frame that last asked for them.
@@ -456,7 +725,8 @@ fn edge_hint(ui: &egui::Ui, view: egui::Rect, top: bool) {
 }
 
 /// One profile: its colour, kind, name, environment, lock and plugs; expanded, the object tree of
-/// a SQL connection or the key tree of a Redis one.
+/// a SQL connection or the key tree of a Redis one. Returns the area its rows take, which is where a
+/// click in the panel puts speed search.
 fn show_profile(
     ui: &mut egui::Ui,
     id: i64,
@@ -464,7 +734,7 @@ fn show_profile(
     links: &mut [Link],
     look: &mut TreeLook<'_>,
     actions: &mut Vec<TreeAction>,
-) {
+) -> egui::Rect {
     let open = links.iter().any(|link| link_profile(link) == Some(id));
     let row = ui.make_persistent_id(("profile", id));
 
@@ -496,7 +766,7 @@ fn show_profile(
         name
     });
 
-    let (arrow, header, _) = header.body(|ui| {
+    let (arrow, header, body) = header.body(|ui| {
         let Some(link) = links.iter_mut().find(|link| link_profile(link) == Some(id)) else {
             return;
         };
@@ -548,6 +818,11 @@ fn show_profile(
     header
         .response
         .container_context_menu(|ui| profile_menu(ui, id, open, actions));
+
+    header
+        .response
+        .rect
+        .union(body.map_or(egui::Rect::NOTHING, |body| body.response.rect))
 }
 
 /// What a profile offers in its context menu: a query on it, its connection, and its entry in the
@@ -639,7 +914,7 @@ mod tests {
     use std::sync::mpsc;
 
     use super::*;
-    use crate::conn::config::ConnConfig;
+    use crate::conn::config::{ConnConfig, DbKey};
     use crate::db::catalog::{DbObject, Item, Node, ObjectKind};
     use crate::db::protocol::{Command, Event};
     use crate::db::worker::WorkerHandle;
@@ -725,6 +1000,15 @@ mod tests {
         bars: Vec<egui::Rect>,
         strips: Vec<egui::Rect>,
         runs: Vec<(egui::Rect, Vec<(String, egui::Color32)>)>,
+        /// The rectangles the frame filled, with the colour it filled them in: a revealed row is lit
+        /// by one of them.
+        bands: Vec<(egui::Rect, egui::Color32)>,
+        /// The parts of painted text carried on a background, as the search marks the letters it
+        /// hit.
+        marks: Vec<(String, egui::Color32)>,
+        /// The input events the panel left for the rest of the app: a key the panel has no use for
+        /// stays where the next widget can take it.
+        left: Vec<egui::Event>,
     }
 
     impl Drawn {
@@ -793,6 +1077,21 @@ mod tests {
                 .find(|(at, _)| *at == rect)
                 .map(|(_, runs)| runs.as_slice())
                 .unwrap_or_else(|| panic!("{rect:?} is painted in parts"))
+        }
+
+        /// Whether this frame lit a band over `at` in `fill`: the reveal paints the whole width of
+        /// the row it shows.
+        fn lit_at(&self, at: egui::Pos2, fill: egui::Color32) -> bool {
+            self.bands
+                .iter()
+                .any(|(rect, got)| rect.contains(at) && *got == fill)
+        }
+
+        /// Whether this frame carried `part` on a background: the letters a search hits.
+        fn marked(&self, part: &str, background: egui::Color32) -> bool {
+            self.marks
+                .iter()
+                .any(|(text, got)| text == part && *got == background)
         }
 
         /// The profiles a frame asked a connection for.
@@ -937,6 +1236,7 @@ mod tests {
         links: &'a mut [Link],
         filter: &'a mut String,
         failed: &'a HashMap<i64, String>,
+        active: Option<i64>,
     }
 
     /// One frame of `pane` in `at`, with `events` as its only input.
@@ -953,6 +1253,7 @@ mod tests {
             revision,
         } = at;
         let mut actions = Vec::new();
+        let mut left = Vec::new();
         let output = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
@@ -979,9 +1280,11 @@ mod tests {
                         links: &mut *pane.links,
                         filter: &mut *pane.filter,
                         failed: pane.failed,
+                        active: pane.active,
                     },
                     &mut look,
-                )
+                );
+                left = ui.input(|input| input.events.clone());
             },
         );
         let painted = output
@@ -1063,6 +1366,30 @@ mod tests {
                 _ => None,
             })
             .collect();
+        let bands = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) if rect.fill.a() > 0 => Some((rect.rect, rect.fill)),
+                _ => None,
+            })
+            .collect();
+        let marks = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some(&text.galley.job),
+                _ => None,
+            })
+            .flat_map(|job| {
+                job.sections.iter().filter_map(|section| {
+                    (section.format.background != egui::Color32::TRANSPARENT).then_some((
+                        job.text[section.byte_range.start.0..section.byte_range.end.0].to_owned(),
+                        section.format.background,
+                    ))
+                })
+            })
+            .collect();
         output.drop_without_applying_deltas();
         Drawn {
             actions,
@@ -1071,6 +1398,9 @@ mod tests {
             bars,
             strips,
             runs,
+            bands,
+            marks,
+            left,
         }
     }
 
@@ -1094,6 +1424,7 @@ mod tests {
                 links,
                 filter,
                 failed: &failed,
+                active: None,
             },
             ctx,
             events,
@@ -1875,6 +2206,7 @@ mod tests {
             links: &mut links,
             filter: &mut filter,
             failed: &failed,
+            active: None,
         };
 
         let drawn = frame_pane(at, &mut pane, &ctx, Vec::new());
@@ -2379,6 +2711,7 @@ mod tests {
                 links,
                 filter: &mut filter,
                 failed: &failed,
+                active: None,
             },
             ctx,
             notches,
@@ -2613,5 +2946,603 @@ mod tests {
                 drawn.texts()
             );
         }
+    }
+
+    /// One object a fixture tree lists: its schema, its name and its kind.
+    type Object<'a> = (&'a str, &'a str, ObjectKind);
+
+    /// One database a fixture tree opens: its name and the objects it lists.
+    type Database<'a> = (&'a str, &'a [Object<'a>]);
+
+    /// One connection of the speed search fixture: the database its queries run in, and the
+    /// databases its object tree is opened down to with the objects they list.
+    #[derive(Clone, Copy)]
+    struct Held<'a> {
+        current: &'a str,
+        listed: &'a [Database<'a>],
+    }
+
+    /// The panel of `held` open connections, each with its object tree opened down to its objects,
+    /// and the tab on screen running on the first of them.
+    struct Fixture {
+        ctx: egui::Context,
+        profiles: Vec<Profile>,
+        links: Vec<Link>,
+        filter: String,
+        panel: Panel,
+        at: At,
+        active: Option<i64>,
+    }
+
+    impl Fixture {
+        /// One frame of the fixture with `events` as its only input.
+        fn step(&mut self, events: Vec<egui::Event>) -> Drawn {
+            let failed = HashMap::new();
+            let Fixture {
+                ctx,
+                profiles,
+                links,
+                filter,
+                panel,
+                at,
+                active,
+            } = self;
+            frame_pane(
+                *at,
+                &mut Pane {
+                    panel,
+                    profiles,
+                    links,
+                    filter,
+                    failed: &failed,
+                    active: *active,
+                },
+                ctx,
+                events,
+            )
+        }
+
+        /// The frames a reveal needs: one opens the branch it asks for, and egui lands a scroll
+        /// target two frames after it is set.
+        fn settle(&mut self) -> Drawn {
+            self.step(Vec::new());
+            self.step(Vec::new());
+            self.step(Vec::new())
+        }
+    }
+
+    /// The fixture of the speed search tests: `held` open connections whose trees are opened down to
+    /// the objects they list, the tab on screen on the first of them.
+    fn tree(held: &[Held<'_>]) -> (Fixture, Drawn) {
+        let profiles: Vec<Profile> = (1..=held.len() as i64)
+            .map(|id| profile(id, "clients", &format!("alpha {id}"), Environment::Test))
+            .collect();
+        let mut links: Vec<Link> = profiles.iter().map(link).collect();
+        for (link, held) in links.iter_mut().zip(held) {
+            link.session.context = Some(DbKey {
+                server_name: "example.test".to_owned(),
+                database: held.current.to_owned(),
+            });
+        }
+        let mut board = Fixture {
+            ctx: ctx_without_animation(),
+            profiles,
+            links,
+            filter: String::new(),
+            panel: Panel::default(),
+            at: At {
+                size: egui::vec2(400.0, 800.0),
+                dt: 1.0 / 60.0,
+                switches: Switches::ON,
+                revision: 0,
+            },
+            active: Some(1),
+        };
+        let mut drawn = board.step(Vec::new());
+        answer_held(&mut board.links, &drawn, held);
+        for connection in held {
+            for database in connection.listed.iter().map(|(name, _)| *name) {
+                drawn = board.step(Vec::new());
+                let header = drawn.center(database);
+                drawn = board.step(click_at(header));
+                answer_held(&mut board.links, &drawn, held);
+            }
+        }
+        let drawn = board.settle();
+        (board, drawn)
+    }
+
+    /// Answers what the trees of the fixture asked for: every connection lists the databases of its
+    /// own entry in `held`, and the objects of the database whose contents it asked for.
+    fn answer_held(links: &mut [Link], drawn: &Drawn, held: &[Held<'_>]) {
+        for action in &drawn.actions {
+            let TreeAction::Tree { profile_id, ask } = action else {
+                continue;
+            };
+            let TreeAsk::Objects(ExplorerAction::Send(Command::Explore { request_id, node })) = ask
+            else {
+                continue;
+            };
+            let Some(at) = links
+                .iter()
+                .position(|link| link_profile(link) == Some(*profile_id))
+            else {
+                continue;
+            };
+            let answer = match node {
+                Node::Databases => Event::Explored {
+                    request_id: *request_id,
+                    node: node.clone(),
+                    items: held[at]
+                        .listed
+                        .iter()
+                        .map(|(name, _)| Item {
+                            name: (*name).to_owned(),
+                            detail: String::new(),
+                        })
+                        .collect(),
+                },
+                Node::Contents { database } => Event::Contents {
+                    request_id: *request_id,
+                    database: database.clone(),
+                    objects: held[at]
+                        .listed
+                        .iter()
+                        .find(|(name, _)| name == database)
+                        .map_or_else(Vec::new, |(_, objects)| {
+                            objects
+                                .iter()
+                                .map(|(schema, name, kind)| DbObject {
+                                    schema: (*schema).to_owned(),
+                                    name: (*name).to_owned(),
+                                    kind: *kind,
+                                    rows: None,
+                                })
+                                .collect()
+                        }),
+                },
+                Node::Columns { .. } => Event::Explored {
+                    request_id: *request_id,
+                    node: node.clone(),
+                    items: Vec::new(),
+                },
+                Node::Schemas { .. } | Node::Objects { .. } => continue,
+            };
+            links[at].tree.apply(&answer);
+        }
+    }
+
+    /// The keys of `text` typed as text, the way a keyboard sends them.
+    fn typed(text: &str) -> Vec<egui::Event> {
+        text.chars()
+            .map(|letter| egui::Event::Text(letter.to_string()))
+            .collect()
+    }
+
+    /// A press of `key` with `modifiers`.
+    fn key(key: egui::Key, modifiers: egui::Modifiers) -> Vec<egui::Event> {
+        vec![egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }]
+    }
+
+    /// A press of Backspace, the key that shortens a query.
+    fn backspace() -> Vec<egui::Event> {
+        key(egui::Key::Backspace, egui::Modifiers::NONE)
+    }
+
+    /// The colour a revealed row is lit in the frame that found it: the fixture's frames all stand at
+    /// the same moment, so the light has not started fading.
+    fn lit_fill(ctx: &egui::Context) -> egui::Color32 {
+        ctx.global_style()
+            .visuals
+            .selection
+            .stroke
+            .color
+            .gamma_multiply(0.35)
+    }
+
+    /// The tables of one schema the speed search tests type at: `paa5` hits three of them and misses
+    /// GBVPAA01, and the three rank by their name.
+    const PAA: [(&str, &str, ObjectKind); 4] = [
+        ("dbo", "GBVPAA01", ObjectKind::Table),
+        ("dbo", "GBVPAA52", ObjectKind::Table),
+        ("dbo", "GBVPAA53", ObjectKind::Table),
+        ("dbo", "GBVPAA51", ObjectKind::Table),
+    ];
+
+    /// The panel of one open connection whose tree lists `PAA`, tree-active from the click that put
+    /// it there: what the speed search tests start from.
+    fn paa_panel() -> Fixture {
+        let listed = [("Sales", &PAA[..])];
+        let (mut tree, _) = tree(&[Held {
+            current: "Sales",
+            listed: &listed,
+        }]);
+        tree.step(click_at(egui::pos2(200.0, 600.0)));
+        tree
+    }
+
+    // typing `paa5` after a click in the panel has to land on GBVPAA51: its row lit, the letters that
+    // matched carried on the background that marks a hit, and the overlay counting the hits. A search
+    // that lights the first row of the list, marks nothing, or never shows what it found, fails here.
+    #[test]
+    fn typing_in_the_panel_lights_the_hit_and_marks_the_letters_it_hit() {
+        let mut tree = paa_panel();
+        tree.step(typed("paa5"));
+        let drawn = tree.settle();
+        let row = drawn.rect("GBVPAA51");
+        assert!(
+            drawn.lit_at(row.center(), lit_fill(&tree.ctx)),
+            "the hit is lit: {:?}",
+            drawn.bands
+        );
+        assert!(
+            drawn.marked("PAA5", theme::bracket_fill()),
+            "the letters the query hit are marked: {:?}",
+            drawn.marks
+        );
+        assert!(
+            drawn.texts().contains(&"1 / 3"),
+            "the overlay counts the hits: {:?}",
+            drawn.texts()
+        );
+    }
+
+    // Enter walks the hits and wraps at both ends, Shift+Enter walks back: with three hits the place
+    // the walk lands on tells the two directions apart, so a Shift the moves ignore or a step that
+    // counts the same way both ways fails here. Without the wrap the last hit is a dead end.
+    #[test]
+    fn enter_walks_the_hits_and_wraps_at_both_ends() {
+        let mut tree = paa_panel();
+        tree.step(typed("paa5"));
+        let enter = key(egui::Key::Enter, egui::Modifiers::NONE);
+        let back = key(egui::Key::Enter, egui::Modifiers::SHIFT);
+        let drawn = tree.settle();
+        assert!(
+            drawn.lit_at(drawn.rect("GBVPAA51").center(), lit_fill(&tree.ctx)),
+            "the first hit is the one the name ranks first"
+        );
+        for (step, wanted, counter, what) in [
+            (
+                enter.clone(),
+                "GBVPAA52",
+                "2 / 3",
+                "Enter moves to the next hit",
+            ),
+            (enter.clone(), "GBVPAA53", "3 / 3", "and on to the last one"),
+            (
+                enter,
+                "GBVPAA51",
+                "1 / 3",
+                "Enter past the last hit wraps to the first",
+            ),
+            (
+                back.clone(),
+                "GBVPAA53",
+                "3 / 3",
+                "Shift+Enter before the first wraps to the last",
+            ),
+            (
+                back,
+                "GBVPAA52",
+                "2 / 3",
+                "and from the middle it goes back",
+            ),
+        ] {
+            tree.step(step);
+            let drawn = tree.settle();
+            assert!(
+                drawn.texts().contains(&counter)
+                    && drawn.lit_at(drawn.rect(wanted).center(), lit_fill(&tree.ctx)),
+                "{what}: {:?}",
+                drawn.texts()
+            );
+        }
+    }
+
+    // the database the queries run in is searched before the other loaded ones, and a query holding a
+    // `.` names the schema as well as the name: typing the schema of a table has to find it, and Enter
+    // has to land on the table the user is working in first.
+    #[test]
+    fn the_current_database_comes_first_and_a_dot_names_the_schema() {
+        let listed = [
+            ("Sales", &[("pay", "GBVPAA51", ObjectKind::Table)][..]),
+            ("Archive", &[("dbo", "GBVPAA52", ObjectKind::Table)][..]),
+        ];
+        let (mut tree, _) = tree(&[Held {
+            current: "Archive",
+            listed: &listed,
+        }]);
+        tree.step(click_at(egui::pos2(200.0, 600.0)));
+        tree.step(typed("paa"));
+        let drawn = tree.settle();
+        assert!(
+            drawn.lit_at(drawn.rect("GBVPAA52").center(), lit_fill(&tree.ctx)),
+            "the current database is searched first: {:?}",
+            drawn.texts()
+        );
+        tree.step(key(egui::Key::Escape, egui::Modifiers::NONE));
+        tree.step(typed("pay.paa"));
+        let drawn = tree.settle();
+        assert!(
+            drawn.texts().contains(&"1 / 1")
+                && drawn.lit_at(drawn.rect("GBVPAA51").center(), lit_fill(&tree.ctx)),
+            "a query holding a `.` hits the object by its schema: {:?}",
+            drawn.texts()
+        );
+    }
+
+    // the search runs on the connection last clicked in the tree, not on the one the tab on screen
+    // runs on: with two connections open, typing after a click in the second one's rows finds objects
+    // the user never looked at.
+    #[test]
+    fn the_search_runs_on_the_connection_last_clicked_in_the_tree() {
+        let first = [("First", &[("dbo", "GBVPAA01", ObjectKind::Table)][..])];
+        let second = [("Second", &[("dbo", "GBVPAA02", ObjectKind::Table)][..])];
+        let (mut tree, _) = tree(&[
+            Held {
+                current: "First",
+                listed: &first,
+            },
+            Held {
+                current: "Second",
+                listed: &second,
+            },
+        ]);
+        // the fixture opened the trees by clicking their database rows, last the second connection's
+        tree.step(typed("paa"));
+        let drawn = tree.settle();
+        assert!(
+            drawn.texts().contains(&"1 / 1"),
+            "only the connection clicked in the tree is searched: {:?}",
+            drawn.texts()
+        );
+        assert!(
+            drawn.lit_at(drawn.rect("GBVPAA02").center(), lit_fill(&tree.ctx)),
+            "and the hit it finds is the one under that connection: {:?}",
+            drawn.texts()
+        );
+    }
+
+    // a query that stops hitting has to let go of the row it lit before: typing one letter past a hit
+    // (`paa5` then `z`) shows what reaches the rest and leaves no row glowing. Esc ends the search
+    // outright, overlay and light gone.
+    #[test]
+    fn a_query_that_stops_hitting_lets_go_of_the_row_and_esc_ends_the_search() {
+        let mut tree = paa_panel();
+        tree.step(typed("paa5"));
+        let drawn = tree.settle();
+        assert!(
+            drawn.lit_at(drawn.rect("GBVPAA51").center(), lit_fill(&tree.ctx)),
+            "the query hits: {:?}",
+            drawn.texts()
+        );
+        tree.step(typed("z"));
+        let drawn = tree.settle();
+        assert!(
+            drawn.texts().contains(&NO_MATCH),
+            "a query hitting nothing says what reaches the rest: {:?}",
+            drawn.texts()
+        );
+        assert!(
+            !drawn.lit_at(drawn.rect("GBVPAA51").center(), lit_fill(&tree.ctx))
+                && drawn.marks.is_empty(),
+            "and the row the shorter query lit is let go: {:?}",
+            drawn.bands
+        );
+        tree.step(key(egui::Key::Escape, egui::Modifiers::NONE));
+        let drawn = tree.settle();
+        assert!(
+            !drawn.texts().contains(&NO_MATCH) && !drawn.texts().contains(&"paa5z"),
+            "Esc ends the search and its overlay: {:?}",
+            drawn.texts()
+        );
+    }
+
+    // Backspace shortens the query and ranks again, and Backspaces down to nothing end the search:
+    // from `paa51` one Backspace widens one hit to three, and an empty query leaves no overlay and no
+    // lit row behind. A search that keeps its last hit lit after its query is gone lights a row for
+    // text the user deleted.
+    #[test]
+    fn backspace_shortens_the_query_and_an_empty_one_ends_the_search() {
+        let mut tree = paa_panel();
+        tree.step(typed("paa51"));
+        let drawn = tree.settle();
+        assert!(
+            drawn.texts().contains(&"1 / 1"),
+            "the longer query hits one table: {:?}",
+            drawn.texts()
+        );
+        tree.step(backspace());
+        let drawn = tree.settle();
+        assert!(
+            drawn.texts().contains(&"1 / 3"),
+            "one Backspace widens the hits: {:?}",
+            drawn.texts()
+        );
+        for _ in 0..4 {
+            tree.step(backspace());
+        }
+        let drawn = tree.settle();
+        assert!(
+            !drawn.texts().contains(&"1 / 3") && !drawn.texts().contains(&"paa5"),
+            "an empty query ends the search: {:?}",
+            drawn.texts()
+        );
+        assert!(
+            !drawn.lit_at(drawn.rect("GBVPAA51").center(), lit_fill(&tree.ctx)),
+            "and no row stays lit for it"
+        );
+    }
+
+    // while no search runs the panel leaves Esc and Backspace where the rest of the app can take
+    // them; once one runs, the same keys end it and are gone from the input. A panel that ate them
+    // always closes nothing and deletes nothing; one that never ate them leaves the query standing.
+    #[test]
+    fn esc_and_backspace_are_taken_only_while_a_search_runs() {
+        let pressed = |event: &egui::Event, which: egui::Key| {
+            matches!(
+                event,
+                egui::Event::Key {
+                    key: got,
+                    pressed: true,
+                    ..
+                } if *got == which
+            )
+        };
+        let mut tree = paa_panel();
+        for which in [egui::Key::Escape, egui::Key::Backspace] {
+            let drawn = tree.step(key(which, egui::Modifiers::NONE));
+            assert!(
+                drawn.left.iter().any(|event| pressed(event, which)),
+                "{which:?} with no query running is left for the rest of the app: {:?}",
+                drawn.left
+            );
+        }
+        tree.step(typed("paa5"));
+        let drawn = tree.step(key(egui::Key::Backspace, egui::Modifiers::NONE));
+        assert!(
+            !drawn
+                .left
+                .iter()
+                .any(|event| pressed(event, egui::Key::Backspace)),
+            "with a query running Backspace shortens it and is taken: {:?}",
+            drawn.left
+        );
+        let drawn = tree.step(key(egui::Key::Escape, egui::Modifiers::NONE));
+        assert!(
+            !drawn
+                .left
+                .iter()
+                .any(|event| pressed(event, egui::Key::Escape)),
+            "and Esc ends the search and is taken: {:?}",
+            drawn.left
+        );
+    }
+
+    // a click on the panel's empty space picks no connection, and the search then runs on the one the
+    // tab on screen uses: with two open, typing after such a click finds the objects of the connection
+    // the user is working on, not the first the tree happens to hold.
+    #[test]
+    fn a_click_on_the_panels_empty_space_searches_the_connection_the_tab_runs_on() {
+        let first = [("First", &[("dbo", "GBVPAA01", ObjectKind::Table)][..])];
+        let second = [("Second", &[("dbo", "GBVPAA02", ObjectKind::Table)][..])];
+        let (mut tree, _) = tree(&[
+            Held {
+                current: "First",
+                listed: &first,
+            },
+            Held {
+                current: "Second",
+                listed: &second,
+            },
+        ]);
+        // the fixture's last click was a row of the second connection; this one lands on the empty
+        // space under the rows and leaves no connection picked
+        tree.step(click_at(egui::pos2(200.0, 700.0)));
+        tree.step(typed("paa"));
+        let drawn = tree.settle();
+        assert!(
+            drawn.lit_at(drawn.rect("GBVPAA01").center(), lit_fill(&tree.ctx)),
+            "the connection the tab runs on is searched: {:?}",
+            drawn.texts()
+        );
+    }
+
+    // a tree that lists no objects has nothing for the speed search to land on: typing in the panel of
+    // a Redis connection starts no search, so no overlay counts hits that tree can never show.
+    #[test]
+    fn typing_in_a_tree_that_lists_no_objects_starts_no_search() {
+        let listed = [("Sales", &PAA[..])];
+        let (mut tree, _) = tree(&[Held {
+            current: "Sales",
+            listed: &listed,
+        }]);
+        tree.links[0].tree = Tree::new(Kind::Redis);
+        tree.step(click_at(egui::pos2(200.0, 600.0)));
+        tree.step(typed("paa5"));
+        let drawn = tree.settle();
+        assert!(
+            !drawn.texts().contains(&NO_MATCH)
+                && !drawn.texts().iter().any(|text| text.contains(" / ")),
+            "typing in a tree without objects starts no search: {:?}",
+            drawn.texts()
+        );
+    }
+
+    // the box that filters an object tree says what typing in the tree does: under the pointer it
+    // carries `type to find`. A user who never finds the box has no way to learn the tree answers keys.
+    #[test]
+    fn the_object_filter_box_hints_at_the_speed_search() {
+        let mut tree = paa_panel();
+        let box_at = tree.step(Vec::new()).center("filter objects");
+        tree.step(vec![egui::Event::PointerMoved(box_at)]);
+        // egui shows a tooltip once the pointer has stood still for its delay
+        for _ in 0..40 {
+            tree.step(Vec::new());
+        }
+        let drawn = tree.step(Vec::new());
+        assert!(
+            drawn.texts().contains(&"type to find"),
+            "hovering the box says what the tree answers: {:?}",
+            drawn.texts()
+        );
+    }
+
+    // the box that filters the tree takes the typed text itself: with the panel tree-active, typing
+    // into it hides the rows it misses and starts no search. A search reading the same keys lights a
+    // row the box just hid, and the user sees two answers to one text.
+    #[test]
+    fn typing_in_the_object_filter_box_filters_rows_and_starts_no_search() {
+        let mut tree = paa_panel();
+        let box_at = tree.step(Vec::new()).center("filter objects");
+        tree.step(click_at(box_at));
+        tree.step(typed("paa51"));
+        let drawn = tree.settle();
+        assert!(
+            !drawn.texts().contains(&"1 / 3") && !drawn.texts().contains(&NO_MATCH),
+            "the box took the keys, so no search started: {:?}",
+            drawn.texts()
+        );
+        let named = |wanted: &str| drawn.texts().iter().any(|text| name_of(text) == wanted);
+        assert!(
+            named("GBVPAA51") && !named("GBVPAA52"),
+            "and the box filtered the rows: {:?}",
+            drawn.texts()
+        );
+    }
+
+    // a search over ten thousand loaded objects ranks once per keystroke: a frame that only scrolls,
+    // or only moves between hits, ranks nothing again, or the panel pays a full ranking every frame.
+    #[test]
+    fn one_keystroke_ranks_once_however_many_frames_draw_the_search() {
+        let names: Vec<String> = (0..10_000).map(|at| format!("t{at:04}")).collect();
+        let objects: Vec<(&str, &str, ObjectKind)> = names
+            .iter()
+            .map(|name| ("dbo", name.as_str(), ObjectKind::Table))
+            .collect();
+        let listed = [("Sales", &objects[..])];
+        let (mut tree, _) = tree(&[Held {
+            current: "Sales",
+            listed: &listed,
+        }]);
+        tree.step(click_at(egui::pos2(200.0, 600.0)));
+        tree.step(typed("t"));
+        tree.step(typed("1"));
+        for _ in 0..5 {
+            tree.step(Vec::new());
+        }
+        tree.step(key(egui::Key::Enter, egui::Modifiers::NONE));
+        tree.step(key(egui::Key::Enter, egui::Modifiers::SHIFT));
+        assert_eq!(
+            tree.panel.search.ranks, 2,
+            "one ranking per keystroke: the frames that only draw the search, and the ones that only \
+             move between its hits, rank nothing"
+        );
     }
 }

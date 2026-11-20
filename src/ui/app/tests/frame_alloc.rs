@@ -32,6 +32,15 @@ const ROW_BLOCKS: usize = 425;
 /// database it names would cost ten more.
 const BAR_BLOCKS: usize = 705;
 
+/// Tables the measured tree lists: a query of two letters hits every one of them.
+const LOADED: usize = 10_000;
+
+/// Blocks the panel may take over `FRAMES` frames for drawing a speed search over `LOADED` listed
+/// tables, against the same list without one: its overlay and the row it lights cost 190 today. A
+/// frame that ranked its hits again, or rebuilt them to draw them, would pay a block for every one
+/// of the ten thousand it hits.
+const SEARCH_BLOCKS: usize = 400;
+
 /// The allocator of the test binary: the system allocator, counting the blocks it hands out on the
 /// thread it runs on.
 struct Counted;
@@ -197,6 +206,106 @@ fn the_panel_takes_no_block_per_connection_row_it_draws() {
         wide - narrow,
         ROW_BLOCKS
     );
+}
+
+// a frame that only draws a speed search ranks nothing: with {LOADED} listed tables the search costs
+// the panel its overlay and the row it lights, not a copy of every hit. Both counts draw the same
+// rows under the same pinned headers, so what is left is the search itself.
+#[test]
+fn a_frame_drawing_the_tree_search_costs_nothing_per_object_it_hit() {
+    let (mut app, ends) = app_with_links(1, 0);
+    list_tables(&mut app);
+    let ctx = context();
+    let frame = |app: &mut App, events: Vec<egui::Event>| {
+        ctx.run_ui(window_input(events), |ui| app.show_panels(ui))
+            .drop_without_applying_deltas();
+    };
+    let count = |app: &mut App, warm_up: usize| {
+        for _ in 0..warm_up {
+            frame(app, Vec::new());
+        }
+        start();
+        for _ in 0..FRAMES {
+            frame(app, Vec::new());
+        }
+        taken()
+    };
+
+    // the tree opened down to its tables, and tree-active from a click on one of them: what the
+    // search is measured against draws the same rows
+    for wanted in [MASTER, "dbo"] {
+        let at = text_center(&ctx, |ui| app.show_panels(ui), wanted);
+        frame(&mut app, press_and_release(at));
+        // a branch opens over a few frames: the next row to click is only drawn once it is
+        for _ in 0..8 {
+            frame(&mut app, Vec::new());
+        }
+    }
+    let row = text_center(&ctx, |ui| app.show_panels(ui), "t0000");
+    frame(&mut app, press_and_release(row));
+    frame(&mut app, typed("t1"));
+    let search = count(&mut app, 40);
+    // the search ends and the tree keeps the rows it jumped to: what is counted next is the same
+    // list without the search over it
+    frame(&mut app, vec![esc()]);
+    let idle = count(&mut app, WARM_UP);
+    drop(ends);
+    assert!(
+        search - idle <= SEARCH_BLOCKS,
+        "a speed search over {LOADED} listed tables costs {} blocks over {FRAMES} frames, over the \
+         pinned {SEARCH_BLOCKS}",
+        search - idle
+    );
+}
+
+/// The object tree of the first open connection, listed down to `LOADED` tables of one schema: what
+/// the measured search ranks over.
+fn list_tables(app: &mut App) {
+    let explorer = app.links[0]
+        .tree
+        .explorer_mut()
+        .expect("a connection browsing objects");
+    let Some(Command::Explore { request_id, node }) = explorer.request(Node::Databases) else {
+        panic!("the tree asks for its databases");
+    };
+    assert!(explorer.apply(&Event::Explored {
+        request_id,
+        node,
+        items: vec![Item {
+            name: MASTER.to_owned(),
+            detail: String::new(),
+        }],
+    }));
+    let Some(Command::Explore {
+        request_id,
+        node: _,
+    }) = explorer.request(Node::Contents {
+        database: MASTER.to_owned(),
+    })
+    else {
+        panic!("the tree asks what its database holds");
+    };
+    assert!(
+        explorer.apply(&Event::Contents {
+            request_id,
+            database: MASTER.to_owned(),
+            objects: (0..LOADED)
+                .map(|at| DbObject {
+                    schema: "dbo".to_owned(),
+                    name: format!("t{at:04}"),
+                    kind: ObjectKind::Table,
+                    rows: None,
+                })
+                .collect(),
+        })
+    );
+}
+
+/// The keys of `text`, as a keyboard sends them.
+fn typed(text: &str) -> Vec<egui::Event> {
+    text.chars()
+        .map(|letter| egui::Event::Text(letter.to_string()))
+        .collect()
 }
 
 // a bar that takes the server line or the database of its connection by copy rather than by borrow

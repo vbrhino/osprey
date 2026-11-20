@@ -460,6 +460,8 @@ struct Reveal {
     kind: ObjectKind,
     /// The object to show.
     name: String,
+    /// The part of its name the text that found it hits, drawn on the background that marks a hit.
+    matched: Option<Range<usize>>,
     /// The row was found and the tree asked to scroll to it; it is not asked again, so the user can
     /// scroll away from it.
     scrolled: bool,
@@ -573,16 +575,59 @@ impl Explorer {
     /// Shows `name` of `kind` in `schema` of `database` in this tree: the frames after the ask open
     /// the branches down to it, light the kind its row needs, scroll its row into view and light it
     /// for [`LIT_MS`]. A row the tree cannot list — a filter it misses, a database it cannot list —
-    /// leaves the branches open and the light unlit.
-    pub fn reveal(&mut self, database: &str, schema: &str, kind: ObjectKind, name: &str) {
+    /// leaves the branches open and the light unlit. `matched` is the part of the name the text that
+    /// found the object hits, drawn on the background that marks a hit; `None` lights the row
+    /// without marking a span.
+    pub fn reveal(
+        &mut self,
+        database: &str,
+        schema: &str,
+        kind: ObjectKind,
+        name: &str,
+        matched: Option<Range<usize>>,
+    ) {
         self.reveal = Some(Reveal {
             database: database.to_owned(),
             schema: schema.to_owned(),
             kind,
             name: name.to_owned(),
+            matched,
             scrolled: false,
             lit_from: None,
         });
+    }
+
+    /// Stops showing a row: the tree drops the ask to open a branch, scroll to a row and light one.
+    pub fn clear_reveal(&mut self) {
+        self.reveal = None;
+    }
+
+    /// The objects of every database this tree has listed, the database `current` queries run in
+    /// first and the rest in the order the server listed them: what speed search ranks its hits
+    /// over. A database the user never expanded holds nothing to rank.
+    pub fn loaded_objects(&self, current: Option<&str>) -> Vec<(&str, &[DbObject])> {
+        let listed = self.databases();
+        let mut order: Vec<&String> = Vec::with_capacity(listed.len());
+        if let Some(at) = listed
+            .iter()
+            .position(|name| Some(name.as_str()) == current)
+        {
+            order.push(&listed[at]);
+        }
+        order.extend(listed.iter().filter(|name| Some(name.as_str()) != current));
+        order
+            .into_iter()
+            .filter_map(|database| {
+                match self.loaded.get(&Node::Contents {
+                    database: database.clone(),
+                }) {
+                    Some(Loaded::Contents(contents)) => {
+                        Some((contents.database.as_str(), contents.objects.as_slice()))
+                    }
+                    _ => None,
+                }
+            })
+            .collect()
     }
 
     /// Stores the answer of an `Explored`, a `Contents` or an `ExploreFailed` this explorer awaits;
@@ -635,11 +680,16 @@ impl Explorer {
             actions: &mut actions,
         };
 
-        ui.add(
+        let filter_box = ui.add(
             egui::TextEdit::singleline(&mut self.filter)
                 .hint_text("filter objects")
                 .desired_width(f32::INFINITY),
         );
+        // the hint is asked for only under the pointer: egui keeps state per frame for every tooltip
+        // it is told about, and a tree per open connection would pay for it
+        if filter_box.hovered() {
+            filter_box.on_hover_text("type to find");
+        }
         // Every list is filtered before anything is drawn from it, so the chips that count a
         // database and the rows they count agree in the frame the text changed.
         for entry in self.loaded.values_mut() {
@@ -693,6 +743,16 @@ impl Explorer {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(LIT_STEP_MS));
         }
+    }
+
+    /// The part of `object`'s name to carry on a background: the span of the text that revealed the
+    /// row, else the part the filter box's text hits.
+    fn matched_of(&self, database: &str, schema: &str, object: &DbObject) -> Option<Range<usize>> {
+        self.reveal
+            .as_ref()
+            .filter(|wish| wish.is_row(database, schema, object))
+            .and_then(|wish| wish.matched.clone())
+            .or_else(|| find_ignore_case(&object.name, &self.filter))
     }
 
     /// Does the reveal still have to reach the header of the group `schemas` holds? Once its row is
@@ -1395,9 +1455,15 @@ impl Explorer {
                 let branch = state.show_header(ui, |ui| {
                     let label = theme::clickable(
                         ui.add(
-                            egui::Label::new(object_label(ui, kind, name, starred, &self.filter))
-                                .selectable(false)
-                                .sense(egui::Sense::click()),
+                            egui::Label::new(object_label(
+                                ui,
+                                kind,
+                                name,
+                                starred,
+                                self.matched_of(database, schema, object),
+                            ))
+                            .selectable(false)
+                            .sense(egui::Sense::click()),
                         ),
                     );
                     // the count is the rows of the table itself; a view has no rows of its
@@ -1627,9 +1693,15 @@ fn show_row(
 ) {
     let response = theme::clickable(
         ui.add(
-            egui::Label::new(object_label(ui, ObjectKind::Table, name, starred, filter))
-                .selectable(false)
-                .sense(egui::Sense::click()),
+            egui::Label::new(object_label(
+                ui,
+                ObjectKind::Table,
+                name,
+                starred,
+                find_ignore_case(name, filter),
+            ))
+            .selectable(false)
+            .sense(egui::Sense::click()),
         ),
     );
     if response.clicked() {
@@ -1648,7 +1720,13 @@ fn show_recent_row(
     frame: &mut Frame<'_>,
 ) {
     let starred = is_favorite(frame.favorites, database, &object.schema, &object.name);
-    let label = object_label(ui, ObjectKind::Table, &object.name, starred, filter);
+    let label = object_label(
+        ui,
+        ObjectKind::Table,
+        &object.name,
+        starred,
+        find_ignore_case(&object.name, filter),
+    );
     let response = theme::clickable(
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1921,24 +1999,18 @@ pub(crate) fn mark_kind(kind: ObjectKind) -> (&'static str, Tone) {
     }
 }
 
-/// The row label of an object: its marks, then its name with the part the filter matches carried on
-/// a background.
+/// The row label of an object: its marks, then its name with `matched` — the part of it a search
+/// hits — carried on a background.
 fn object_label(
     ui: &egui::Ui,
     kind: ObjectKind,
     name: &str,
     starred: bool,
-    filter: &str,
+    matched: Option<Range<usize>>,
 ) -> egui::WidgetText {
     let (glyph, tone) = mark_kind(kind);
     let mut job = mark_job(ui, glyph, tone, starred);
-    append_name(
-        ui,
-        &mut job,
-        name,
-        ui.visuals().text_color(),
-        find_ignore_case(name, filter),
-    );
+    append_name(ui, &mut job, name, ui.visuals().text_color(), matched);
     job.into()
 }
 
@@ -1994,7 +2066,7 @@ fn hit_window(hits: &[u32], range: &Range<u32>) -> Range<usize> {
 
 /// Where `needle` occurs in `haystack` ignoring case, as byte offsets; `None` where it does not, or
 /// where the needle is empty.
-fn find_ignore_case(haystack: &str, needle: &str) -> Option<Range<usize>> {
+pub(crate) fn find_ignore_case(haystack: &str, needle: &str) -> Option<Range<usize>> {
     if needle.is_empty() {
         return None;
     }
@@ -3060,6 +3132,53 @@ mod tests {
         assert_ne!(again, retry);
     }
 
+    // speed search ranks over what the tree has listed: the database its queries run in first, the
+    // rest in the order the server listed them, and a database the user never expanded holds nothing
+    // to rank. Rotating the list instead of moving one database puts the databases that came before
+    // the current one behind it, so a table the user opens first outranks the one they work in.
+    #[test]
+    fn loaded_objects_lists_the_current_database_first_and_the_rest_as_the_server_listed_them() {
+        let mut explorer = Explorer::new();
+        let (id, node) = explore(explorer.request(Node::Databases));
+        assert!(explorer.apply(&Event::Explored {
+            request_id: id,
+            node,
+            items: vec![item("A"), item("B"), item("C"), item("D")],
+        }));
+        for name in ["A", "B", "C"] {
+            let (id, _) = explore(explorer.request(Node::Contents {
+                database: name.to_owned(),
+            }));
+            assert!(explorer.apply(&Event::Contents {
+                request_id: id,
+                database: name.to_owned(),
+                objects: vec![object("dbo", name, ObjectKind::Table, None)],
+            }));
+        }
+        let listed = |current: Option<&str>| -> Vec<&str> {
+            explorer
+                .loaded_objects(current)
+                .iter()
+                .map(|(database, _)| *database)
+                .collect()
+        };
+        assert_eq!(
+            listed(Some("B")),
+            ["B", "A", "C"],
+            "the current database first, the rest as the server listed them, and D never expanded"
+        );
+        assert_eq!(
+            listed(None),
+            ["A", "B", "C"],
+            "without a current database the server's order stands"
+        );
+        assert_eq!(
+            listed(Some("gone")),
+            ["A", "B", "C"],
+            "a current database the server does not list changes nothing"
+        );
+    }
+
     // the cache is keyed by node, not by connection: after a disconnect the next server would be
     // drawn with the databases of the one just left, its answers dropped as stale, and a reveal still
     // holding a branch open would never land.
@@ -3082,7 +3201,7 @@ mod tests {
 
         assert_eq!(explorer.loaded.get(&loaded_node), None);
         assert_eq!(explorer.loaded.get(&pending_node), None);
-        explorer.reveal("Sales", "dbo", ObjectKind::Table, "orders");
+        explorer.reveal("Sales", "dbo", ObjectKind::Table, "orders", None);
         explorer.reset();
         assert!(
             explorer.reveal.is_none(),
@@ -4993,7 +5112,7 @@ mod tests {
             "the row is under a closed schema before it is revealed"
         );
 
-        explorer.reveal("Sales", "dbo", ObjectKind::Table, "table 999");
+        explorer.reveal("Sales", "dbo", ObjectKind::Table, "table 999", None);
         // the frame of the ask opens the branch; egui lands a scroll target two frames later.
         frame(&mut explorer, &ctx, &favorites, Vec::new());
         frame(&mut explorer, &ctx, &favorites, Vec::new());
@@ -5033,7 +5152,7 @@ mod tests {
             &[],
         );
 
-        explorer.reveal("Sales", "dbo", ObjectKind::Table, "table 999");
+        explorer.reveal("Sales", "dbo", ObjectKind::Table, "table 999", None);
         frame_look(&mut explorer, &ctx, &mut look, &favorites, Vec::new());
         frame_look(&mut explorer, &ctx, &mut look, &favorites, Vec::new());
         let drawn = frame_look(&mut explorer, &ctx, &mut look, &favorites, Vec::new());
@@ -5080,7 +5199,7 @@ mod tests {
             drawn.texts()
         );
 
-        explorer.reveal("Sales", "dbo", ObjectKind::View, "RecentOrders");
+        explorer.reveal("Sales", "dbo", ObjectKind::View, "RecentOrders", None);
         frame_look(&mut explorer, &ctx, &mut look, &favorites, Vec::new());
         let drawn = frame_look(&mut explorer, &ctx, &mut look, &favorites, Vec::new());
 
@@ -5121,7 +5240,7 @@ mod tests {
             drawn.texts()
         );
 
-        explorer.reveal("Sales", "hr", ObjectKind::Table, "Absence");
+        explorer.reveal("Sales", "hr", ObjectKind::Table, "Absence", None);
         frame_marked(
             &mut explorer,
             &ctx,
@@ -5173,7 +5292,7 @@ mod tests {
             drawn.texts()
         );
 
-        explorer.reveal("Sales", "dbo", ObjectKind::View, "vw_total");
+        explorer.reveal("Sales", "dbo", ObjectKind::View, "vw_total", None);
         frame_look(&mut explorer, &ctx, &mut look, &favorites, Vec::new());
         let drawn = frame_look(&mut explorer, &ctx, &mut look, &favorites, Vec::new());
         assert!(
@@ -5217,7 +5336,7 @@ mod tests {
             drawn.texts()
         );
 
-        explorer.reveal("Sales", "dbo", ObjectKind::Table, "table 1");
+        explorer.reveal("Sales", "dbo", ObjectKind::Table, "table 1", None);
         frame_look(&mut explorer, &ctx, &mut look, &favorites, Vec::new());
         let drawn = frame_look(&mut explorer, &ctx, &mut look, &favorites, Vec::new());
         assert!(
@@ -5251,7 +5370,7 @@ mod tests {
             drawn.texts()
         );
 
-        explorer.reveal("Sales", "hr", ObjectKind::Table, "Absence");
+        explorer.reveal("Sales", "hr", ObjectKind::Table, "Absence", None);
         frame_marked(
             &mut explorer,
             &ctx,
@@ -5286,7 +5405,7 @@ mod tests {
         let drawn = tree_at_rows(&ctx, &mut explorer, &favorites, &["Sales"], &tables, &[]);
         let schema = drawn.center("dbo");
 
-        explorer.reveal("Sales", "dbo", ObjectKind::Table, "table 19");
+        explorer.reveal("Sales", "dbo", ObjectKind::Table, "table 19", None);
         // the frame of the ask opens the branch; egui lands a scroll target two frames later.
         frame(&mut explorer, &ctx, &favorites, Vec::new());
         frame(&mut explorer, &ctx, &favorites, Vec::new());
@@ -5318,7 +5437,7 @@ mod tests {
         let drawn = tree_at_rows(&ctx, &mut explorer, &favorites, &["Sales"], &tables, &[]);
         let database = drawn.center("Sales");
 
-        explorer.reveal("Sales", "ghost", ObjectKind::Table, "missing");
+        explorer.reveal("Sales", "ghost", ObjectKind::Table, "missing", None);
         frame(&mut explorer, &ctx, &favorites, Vec::new());
         let drawn = frame(&mut explorer, &ctx, &favorites, click_at(database));
         assert!(

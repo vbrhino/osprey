@@ -1038,6 +1038,7 @@ mod run;
 mod run_on;
 mod schema_compare;
 mod sort;
+mod speed_search;
 mod table_tabs;
 mod tabs;
 mod test_connection;
