@@ -19,6 +19,13 @@ pub const DEFAULT_ROW_LIMIT: u64 = 100_000;
 /// The `app_settings` name of the row limit.
 const ROW_LIMIT_SETTING: &str = "row_limit";
 
+/// Rows at which a table-tab sort or filter that cannot use an index asks before it runs, when the
+/// user never set a threshold.
+pub const DEFAULT_SLOW_ROWS: u64 = 1_000_000;
+
+/// The `app_settings` name of the row count the slow query guard asks at.
+const SLOW_ROWS_SETTING: &str = "slow_rows";
+
 /// The `app_settings` name of the credential store choice.
 const SECRET_STORE_SETTING: &str = "secret_store";
 
@@ -493,6 +500,20 @@ impl Store {
     /// Stores how many rows a run reads before it pauses; 0 = no limit.
     pub fn set_row_limit(&self, rows: u64) -> Result<(), StoreError> {
         put_setting(self.conn(), ROW_LIMIT_SETTING, &rows.to_string())
+    }
+
+    /// Rows at which a table-tab sort or filter that cannot use an index asks before it runs; 0 =
+    /// the guard is off, [`DEFAULT_SLOW_ROWS`] when never set.
+    pub fn slow_rows(&self) -> Result<u64, StoreError> {
+        let stored = setting(self.conn(), SLOW_ROWS_SETTING)?;
+        Ok(stored
+            .and_then(|text| text.parse().ok())
+            .unwrap_or(DEFAULT_SLOW_ROWS))
+    }
+
+    /// Stores the row count the slow query guard asks at; 0 = off.
+    pub fn set_slow_rows(&self, rows: u64) -> Result<(), StoreError> {
+        put_setting(self.conn(), SLOW_ROWS_SETTING, &rows.to_string())
     }
 
     /// Where passwords are kept; None until the user chose, or when the stored text is unknown.
@@ -1138,6 +1159,29 @@ mod tests {
 
         let again = Store::open(&path).expect("reopen");
         assert_eq!(again.row_limit().expect("read"), 0);
+        drop(again);
+        std::fs::remove_dir_all(&dir).expect("clean up");
+    }
+
+    // a threshold that comes back as the default after a restart, or a 0 read as "unset", asks on
+    // every run of the user who turned the guard off; a key written under another name never comes
+    // back at all.
+    #[test]
+    fn the_slow_row_threshold_survives_a_reopen_and_zero_stays_zero() {
+        let dir = std::env::temp_dir().join(format!("osprey-slow-rows-{}", std::process::id()));
+        let path = dir.join("store.sqlite3");
+        {
+            let store = Store::open(&path).expect("open");
+            assert_eq!(store.slow_rows().expect("never set"), DEFAULT_SLOW_ROWS);
+            store.set_slow_rows(250).expect("set");
+        }
+        let reopened = Store::open(&path).expect("reopen");
+        assert_eq!(reopened.slow_rows().expect("read"), 250);
+        reopened.set_slow_rows(0).expect("off");
+        drop(reopened);
+
+        let again = Store::open(&path).expect("reopen");
+        assert_eq!(again.slow_rows().expect("read"), 0, "off stays off");
         drop(again);
         std::fs::remove_dir_all(&dir).expect("clean up");
     }

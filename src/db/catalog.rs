@@ -4,6 +4,7 @@
 use crate::sql::script_as::{
     ScriptColumn, ScriptForeignKey, ScriptKey, ScriptParameter, ScriptSubject,
 };
+use crate::sql::slow::{IndexLeads, TableFacts};
 use tiberius::{Client, Row, ToSql};
 use tokio::net::TcpStream;
 use tokio_util::compat::Compat;
@@ -820,6 +821,57 @@ fn row_count_query(database: &str) -> String {
         "SELECT CAST(SUM(p.rows) AS nvarchar(20)) FROM {db}.sys.partitions p \
          WHERE p.object_id = OBJECT_ID(@P1) AND p.index_id < 2"
     )
+}
+
+/// One row per column that leads a usable rowstore index of the object in `@P1`; the second arm
+/// answers one row with a NULL column when a clustered columnstore holds the table.
+fn index_leads_query(database: &str) -> String {
+    let db = quote_ident(database);
+    format!(
+        "SELECT c.name, i.type_desc \
+         FROM {db}.sys.indexes i \
+         JOIN {db}.sys.index_columns ic \
+              ON ic.object_id = i.object_id AND ic.index_id = i.index_id \
+         JOIN {db}.sys.columns c \
+              ON c.object_id = ic.object_id AND c.column_id = ic.column_id \
+         WHERE i.object_id = OBJECT_ID(@P1) AND ic.key_ordinal = 1 \
+           AND i.is_disabled = 0 AND i.has_filter = 0 AND i.type IN (1, 2) \
+         UNION ALL \
+         SELECT CAST(NULL AS sysname), i.type_desc FROM {db}.sys.indexes i \
+         WHERE i.object_id = OBJECT_ID(@P1) AND i.type = 5"
+    )
+}
+
+/// Rows and index-leading columns of `[schema].[object]`: the one reading the slow query guard
+/// takes per table tab, on the connection of the fixed reads. `known_rows` is the count the tree
+/// already lists for the table, which leaves only its indexes to read.
+pub async fn table_facts(
+    client: &mut Client<Compat<TcpStream>>,
+    database: &str,
+    schema: &str,
+    object: &str,
+    known_rows: Option<u64>,
+) -> Result<TableFacts, String> {
+    let name = vec![object_name(database, schema, object)];
+
+    let mut leads = IndexLeads::default();
+    for row in &first_result(client, &index_leads_query(database), &name).await? {
+        match text_opt(row, 0)? {
+            Some(column) => leads.columns.push(column),
+            None => leads.columnstore = true,
+        }
+    }
+
+    let rows = match known_rows {
+        Some(rows) => Some(rows),
+        None => first_result(client, &row_count_query(database), &name)
+            .await?
+            .first()
+            .map(|row| text(row, 0))
+            .transpose()?
+            .and_then(|count| count.parse().ok()),
+    };
+    Ok(TableFacts { rows, leads })
 }
 
 /// Columns, indexes, foreign keys both ways, triggers and size of `[schema].[object]` on `client`.

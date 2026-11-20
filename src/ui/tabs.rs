@@ -10,6 +10,7 @@ use crate::model::result::ResultSet;
 use crate::pulsar::messages::{Ask, DEFAULT_MESSAGES, Filter, Message};
 use crate::pulsar::schema::Schema;
 use crate::pulsar::tree::{TopicStats, page_request};
+use crate::sql::slow::TableFacts;
 use crate::sql::table_query::TableQuery;
 use crate::store::profiles::{Environment, Kind, Profile};
 use crate::store::tabs::SavedTab;
@@ -83,6 +84,8 @@ pub struct Tab {
     /// What the details view of this table tab holds; None until the view is opened for the first
     /// time.
     pub details: Option<Details>,
+    /// What the slow query guard knows of the table this tab browses; None until the tab opened.
+    pub slow: Option<SlowFacts>,
     /// What the server said while the query of this tab ran, in the order it said it.
     pub messages: Vec<TabMessage>,
     /// Whether this tab's console is folded to its one-line strip; only a generated tab has one, and
@@ -117,6 +120,17 @@ pub enum TabSource {
     Index(IndexQuery),
     /// One topic of a Pulsar broker and the page it opens as.
     Topic(TopicTab),
+}
+
+/// What the slow query guard knows of a table tab, from the one reading taken when it opened.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SlowFacts {
+    /// Asked for under this request id; the answer has not come back.
+    Loading(u64),
+    /// What the server said of the table.
+    Ready(TableFacts),
+    /// The facts could not be read: the guard asks nothing of this table.
+    Unknown,
 }
 
 /// One key of a key-value store as its tab shows it: the name, the type the server reported, and
@@ -673,6 +687,7 @@ impl Tabs {
             source: TabSource::Free,
             order: None,
             details: None,
+            slow: None,
             console_folded: false,
         }
     }
@@ -940,6 +955,13 @@ impl Tabs {
         self.tabs
             .iter_mut()
             .find(|tab| tab.details == Some(Details::Loading(request_id)))
+    }
+
+    /// The tab waiting for the facts its guard asked for under `request_id`.
+    pub fn awaiting_slow_facts(&mut self, request_id: u64) -> Option<&mut Tab> {
+        self.tabs
+            .iter_mut()
+            .find(|tab| tab.slow == Some(SlowFacts::Loading(request_id)))
     }
 
     /// The key tab waiting for the readers of a consumer group it asked for under `request_id`.

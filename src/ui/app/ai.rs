@@ -238,6 +238,7 @@ impl App {
                 Some(store.set_history_retention_days(*days))
             }
             (Some(store), SettingsAction::RowLimit(rows)) => Some(store.set_row_limit(*rows)),
+            (Some(store), SettingsAction::SlowRows(rows)) => Some(store.set_slow_rows(*rows)),
             (Some(store), SettingsAction::Snippets(snippets)) => Some(store.set_snippets(snippets)),
             (_, SettingsAction::PasswordStorage | SettingsAction::ChangeMasterPassword)
             | (None, _) => None,

@@ -260,6 +260,9 @@ fn failure_of(cmd: &Command, message: String) -> Option<Event> {
             request_id: *request_id,
             message,
         }),
+        Command::SlowFacts { request_id, .. } => Some(Event::SlowFactsFailed {
+            request_id: *request_id,
+        }),
         Command::ScriptSubject { request_id, .. } => Some(Event::ScriptSubjectFailed {
             request_id: *request_id,
             message,
@@ -673,6 +676,34 @@ async fn handle(
                     },
                 };
                 uplink.send(answer)
+            }
+        },
+        Command::SlowFacts {
+            request_id,
+            database,
+            schema,
+            table,
+            rows,
+        } => match slot.open() {
+            None => uplink.send(Event::SlowFactsFailed { request_id }),
+            Some(connection) => {
+                let read = read(connection, uplink.cancel, async |client| {
+                    catalog::table_facts(client, &database, &schema, &table, rows).await
+                })
+                .await;
+                forget_failed_reader(connection, &read);
+                uplink.send(match read {
+                    Ok(facts) => Event::SlowFacts {
+                        request_id,
+                        facts: Box::new(facts),
+                    },
+                    Err(message) => {
+                        // the connection is still drained: a facts read that died has to leave the
+                        // slot knowing it died, even though the guard keeps the reason to itself.
+                        checked(slot, message, uplink.cancel).await;
+                        Event::SlowFactsFailed { request_id }
+                    }
+                })
             }
         },
         Command::ScriptSubject {

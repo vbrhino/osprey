@@ -228,6 +228,7 @@ impl App {
         self.touch_recent(profile_id, database, schema, name);
         self.tabs
             .open_table(profile_id, TableQuery::new(database, schema, name));
+        self.load_slow_facts();
         self.run_table_query();
     }
     /// `New query` in the menu of a database, schema or table: a tab of their own bound to the

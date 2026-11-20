@@ -10,10 +10,12 @@ use crate::engine::Kind;
 use crate::es::profile::with_profile;
 use crate::kv::memory::DEFAULT_SAMPLE;
 use crate::kv::protocol::KvCommand;
-use crate::sql::table_query::Filter;
+use crate::sql::slow::{TableFacts, slow_reason};
+use crate::sql::table_query::{Filter, TableQuery};
 use crate::store::profiles::{Environment, Profile};
 use crate::ui::link::Backend;
 use crate::ui::run_gate::{ConfirmDialog, ConfirmKind, Gate, decide};
+use crate::ui::tabs::SlowFacts;
 
 use super::now_ms;
 use super::paused::starting_allowance;
@@ -43,6 +45,19 @@ pub(super) const NO_PLAN_FOR_REDIS: &str = "a Redis connection has no execution 
 
 /// The text the tab of a memory analysis shows as the query it ran.
 const ANALYSE_SCRIPT: &str = "-- memory analysis of a sample of keys";
+
+/// A table the user stopped asking about: the connection it was said on and the table's own name.
+pub(super) type SlowTable = (i64, String, String, String);
+
+/// The name `slow_ok` keeps such a table under.
+fn slow_table(profile_id: i64, database: &str, schema: &str, table: &str) -> SlowTable {
+    (
+        profile_id,
+        database.to_owned(),
+        schema.to_owned(),
+        table.to_owned(),
+    )
+}
 
 impl App {
     /// The run state a connection leaves behind when it opens again: its open question, the
@@ -175,6 +190,11 @@ impl App {
     /// connection and runs when it is there; while another query runs on it the run is refused with a
     /// word in the status line.
     pub(super) fn run(&mut self, sql: String) {
+        self.run_guarded(sql, None);
+    }
+    /// [`App::run`], with the slow guard's reason for `sql` and the database of the table it reads:
+    /// a run the guard has a reason for is asked about once the write gates have let it through.
+    fn run_guarded(&mut self, sql: String, slow: Option<(String, String)>) {
         let Some(profile_id) = self.sync_active_tab() else {
             return;
         };
@@ -195,7 +215,15 @@ impl App {
             return;
         }
         match self.gate_for(profile_id, &sql) {
-            (Gate::Run { allow_write }, _) => self.send_run(profile_id, sql, allow_write),
+            (Gate::Run { allow_write }, _) => match slow {
+                Some((reason, database)) => self.ask(
+                    profile_id,
+                    sql,
+                    (ConfirmKind::Slow, reason, database),
+                    Asked::Run,
+                ),
+                None => self.send_run(profile_id, sql, allow_write),
+            },
             (Gate::Confirm { kind, reason }, database) => {
                 self.ask(profile_id, sql, (kind, reason, database), Asked::Run)
             }
@@ -510,18 +538,110 @@ impl App {
         self.plan_compare = None;
     }
     /// Writes the SQL the table tab on screen stands for into its editor and runs it. The query is
-    /// a SELECT, so it goes through the same gate as typed SQL; a filter whose value the query will
-    /// not take says so in the status line and sends nothing.
+    /// a SELECT, so it goes through the same gate as typed SQL; a run the guard finds worth asking
+    /// about is asked about before it goes out, and a filter whose value the query will not take
+    /// says so in the status line and sends nothing.
     pub(super) fn run_table_query(&mut self) {
         let Some(table) = self.tabs.active().table().cloned() else {
             return;
         };
+        let slow = self.slow_question(&table);
         match table.sql() {
             Ok(sql) => {
                 self.tabs.active().editor.set_text(sql.clone());
-                self.run(sql);
+                self.run_guarded(sql, slow);
             }
             Err(message) => self.run_error = Some(message),
+        }
+    }
+    /// Why the query of `table` may read its whole table, and the database that table lives in:
+    /// None while the tab has no facts or is still waiting for them, None when the guard finds the
+    /// run cheap, and None when the user already said not to ask about this table.
+    fn slow_question(&mut self, table: &TableQuery) -> Option<(String, String)> {
+        let threshold = self.settings.slow_rows;
+        if self.slow_asked(table) {
+            return None;
+        }
+        let facts = match self.tabs.active().slow.as_ref()? {
+            SlowFacts::Ready(facts) => facts,
+            SlowFacts::Loading(_) | SlowFacts::Unknown => return None,
+        };
+        let reason = slow_reason(table, facts.rows, &facts.leads, threshold)?;
+        Some((reason, table.database.clone()))
+    }
+    /// Whether the user asked not to be asked about `table` again this session, on the connection
+    /// of the tab on screen.
+    fn slow_asked(&mut self, table: &TableQuery) -> bool {
+        let Some(profile_id) = self.tabs.active().profile_id else {
+            return false;
+        };
+        self.slow_ok.contains(&slow_table(
+            profile_id,
+            &table.database,
+            &table.schema,
+            &table.table,
+        ))
+    }
+    /// Remembers that the user asked not to be asked about the table of the tab on screen again
+    /// this session; it belongs to that connection, not to the next one opened to the same server.
+    pub(super) fn keep_slow_ok(&mut self) {
+        let (Some(profile_id), Some(table)) = (
+            self.tabs.active().profile_id,
+            self.tabs.active().table().cloned(),
+        ) else {
+            return;
+        };
+        self.slow_ok.insert(slow_table(
+            profile_id,
+            &table.database,
+            &table.schema,
+            &table.table,
+        ));
+    }
+    /// Asks the DB thread what the table of the tab on screen holds and how it is indexed, unless
+    /// that tab has its facts, is waiting for them, or was told they cannot be read: one reading
+    /// per opened tab, none per click. The row count the tree already lists travels with the ask, so
+    /// a table whose row was opened there is not counted a second time.
+    pub(super) fn load_slow_facts(&mut self) {
+        let tab = self.tabs.active();
+        let (Some(profile_id), Some(table)) = (tab.profile_id, tab.table()) else {
+            return;
+        };
+        if tab.slow.is_some() {
+            return;
+        }
+        let (database, schema, table) = (
+            table.database.clone(),
+            table.schema.clone(),
+            table.table.clone(),
+        );
+        let rows = self
+            .link_mut(profile_id)
+            .and_then(|link| link.tree.explorer_mut())
+            .and_then(|explorer| explorer.object_rows(&database, &schema, &table));
+        self.slow_id += 1;
+        let request_id = self.slow_id;
+        self.tabs.active().slow = Some(SlowFacts::Loading(request_id));
+        self.send_to(
+            profile_id,
+            Command::SlowFacts {
+                request_id,
+                database,
+                schema,
+                table,
+                rows,
+            },
+        );
+    }
+    /// Files what the server said of a table under the tab that asked for it; the answer to a tab
+    /// since closed is dropped. A reading that failed leaves the tab with nothing to ask with, so
+    /// its runs go out unasked.
+    pub(super) fn file_slow_facts(&mut self, request_id: u64, facts: Option<TableFacts>) {
+        if let Some(tab) = self.tabs.awaiting_slow_facts(request_id) {
+            tab.slow = Some(match facts {
+                Some(facts) => SlowFacts::Ready(facts),
+                None => SlowFacts::Unknown,
+            });
         }
     }
     /// A click on a column header of a table tab: the order cycles in its query and the tab runs

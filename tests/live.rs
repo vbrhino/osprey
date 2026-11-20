@@ -20,7 +20,9 @@ use osprey::engine::Kind;
 use osprey::model::result::{ColumnMeta, ResultSet};
 use osprey::sql::count::count_query;
 use osprey::sql::script_as::{ScriptAs, ScriptSubject, script};
+use osprey::sql::slow::{TableFacts, slow_reason};
 use osprey::sql::table_query::{Filter, TableQuery};
+use osprey::store::settings::DEFAULT_SLOW_ROWS;
 
 /// How long the server may take for one query, and how long it is given to stay silent.
 const QUERY_WITHIN: Duration = Duration::from_secs(30);
@@ -370,6 +372,98 @@ fn create_live_database(worker: &WorkerHandle) {
         matches!(events.last(), Some(Event::QueryDone { .. })),
         "{LIVE_DATABASE}.dbo.t could not be created: {events:?}"
     );
+}
+
+/// The database the slow query guard is checked against: one table of two million rows whose only
+/// index is the primary key on `id`, so a sort on `note` is the read the guard asks about.
+const GUARD_DATABASE: &str = "guard";
+/// Rows of [`GUARD_DATABASE`].dbo.big: over the guard's default threshold, so the count it compares
+/// with that threshold is what makes it ask.
+const GUARD_ROWS: u64 = 2_000_000;
+
+/// Creates [`GUARD_DATABASE`] and its `dbo.big` with [`GUARD_ROWS`] rows where they are missing. The
+/// rows double themselves out of one another, which is the one way to reach two million of them in the
+/// time one query is given, and the last statement cuts the doubling back to the number named: both
+/// are no-ops once the table holds it, so a second run of the suite does not pay for the rows again.
+fn create_guard_database(worker: &WorkerHandle) {
+    let _setup = LIVE_SETUP
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    let created = run_query(
+        worker,
+        &format!(
+            "IF DB_ID('{GUARD_DATABASE}') IS NULL \
+             BEGIN EXEC('CREATE DATABASE {GUARD_DATABASE}') END"
+        ),
+    );
+    assert!(
+        matches!(created.last(), Some(Event::QueryDone { .. })),
+        "{GUARD_DATABASE} could not be created: {created:?}"
+    );
+    // the table and its rows are made in that database: on a connection still in master, `dbo.big`
+    // would be built there and the guard would read an empty table.
+    assert!(
+        matches!(use_database(worker, GUARD_DATABASE), Event::ContextChanged(key)
+            if key.database == GUARD_DATABASE),
+        "the connection did not move into {GUARD_DATABASE}"
+    );
+
+    for sql in [
+        "IF OBJECT_ID('dbo.big') IS NULL BEGIN CREATE TABLE dbo.big \
+         (id bigint not null, note nvarchar(40) not null, \
+          CONSTRAINT pk_big PRIMARY KEY (id)) END",
+        &format!(
+            "DECLARE @n bigint = (SELECT COUNT_BIG(*) FROM dbo.big); \
+             IF @n = 0 BEGIN INSERT INTO dbo.big (id, note) VALUES (1, 'row 1'); SET @n = 1 END; \
+             WHILE @n < {GUARD_ROWS} BEGIN \
+             INSERT INTO dbo.big (id, note) SELECT id + @n, CONCAT('row ', id + @n) FROM dbo.big; \
+             SET @n = @n * 2 END"
+        ),
+        "IF OBJECT_ID('dbo.shaped') IS NULL BEGIN CREATE TABLE dbo.shaped (a bigint not null, b bigint not null, c bigint not null); CREATE INDEX ix_shaped_a ON dbo.shaped (a); CREATE INDEX ix_shaped_b ON dbo.shaped (b); ALTER INDEX ix_shaped_b ON dbo.shaped DISABLE; CREATE INDEX ix_shaped_c ON dbo.shaped (c) WHERE c > 0 END",
+        "IF OBJECT_ID('dbo.stored') IS NULL BEGIN CREATE TABLE dbo.stored (a bigint not null, b bigint not null); CREATE CLUSTERED COLUMNSTORE INDEX cs_stored ON dbo.stored END",
+        &format!(
+            "IF (SELECT COUNT_BIG(*) FROM dbo.big) > {GUARD_ROWS} \
+             BEGIN DELETE FROM dbo.big WHERE id > {GUARD_ROWS} END"
+        ),
+    ] {
+        let events = run_query(worker, sql);
+        assert!(
+            matches!(events.last(), Some(Event::QueryDone { .. })),
+            "{GUARD_DATABASE} could not be prepared: {sql}: {events:?}"
+        );
+    }
+}
+
+/// Sends one `SlowFacts` and returns what the server said of the table, failing on a reading it
+/// refused: the guard runs unasked on a refusal, which is exactly what this test rules out.
+fn slow_facts(
+    worker: &WorkerHandle,
+    request_id: u64,
+    database: &str,
+    schema: &str,
+    table: &str,
+) -> TableFacts {
+    worker
+        .commands
+        .send(Command::SlowFacts {
+            request_id,
+            database: database.to_owned(),
+            schema: schema.to_owned(),
+            table: table.to_owned(),
+            rows: None,
+        })
+        .unwrap();
+    match worker.events.recv_timeout(QUERY_WITHIN).unwrap() {
+        Event::SlowFacts {
+            request_id: id,
+            facts,
+        } => {
+            assert_eq!(id, request_id, "answered for another request");
+            *facts
+        }
+        other => panic!("expected SlowFacts, got {other:?}"),
+    }
 }
 
 /// Replaces the view `dbo.v` of [`LIVE_DATABASE`] with the source these tests read back, so the text
@@ -3955,6 +4049,73 @@ fn a_composite_key_keeps_every_pair_and_a_login_without_database_state_still_get
     drop_scratch_login(&worker, DETAILS_LOGIN);
 }
 
+// a disabled index, a filtered one and an included column are no way in: listing their column keeps
+// the guard quiet about the scan it should warn for, and a columnstore it misses asks about the read
+// that storage was chosen for.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn the_index_facts_leave_out_a_disabled_or_filtered_index_and_name_a_columnstore() {
+    let worker = connected_worker();
+    create_guard_database(&worker);
+
+    let shaped = slow_facts(&worker, 1, GUARD_DATABASE, "dbo", "shaped");
+    assert_eq!(
+        shaped.leads.columns,
+        ["a"],
+        "the disabled index on b and the filtered index on c lead nothing"
+    );
+    assert!(!shaped.leads.columnstore, "a heap is not a columnstore");
+
+    let stored = slow_facts(&worker, 2, GUARD_DATABASE, "dbo", "stored");
+    assert!(
+        stored.leads.columns.is_empty(),
+        "a clustered columnstore has no leading key column: {:?}",
+        stored.leads.columns
+    );
+    assert!(stored.leads.columnstore, "the columnstore is named");
+}
+
+// the guard's verdict comes down to two facts read from the server: how many rows the table holds
+// and which columns an index leads with. Read either wrong and either every sort of a production
+// table warns or none of them does.
+#[test]
+#[ignore = "needs MSSQL_TEST_HOST, MSSQL_TEST_PORT and MSSQL_TEST_PASSWORD"]
+fn the_slow_guard_reads_the_rows_and_index_leads_of_a_two_million_row_table() {
+    let worker = connected_worker();
+    create_guard_database(&worker);
+
+    let facts = slow_facts(&worker, 1, GUARD_DATABASE, "dbo", "big");
+
+    assert_eq!(
+        facts.rows,
+        Some(GUARD_ROWS),
+        "the count the threshold is compared with"
+    );
+    assert_eq!(
+        facts.leads.columns,
+        ["id"],
+        "only the primary key leads an index"
+    );
+    assert!(
+        !facts.leads.columnstore,
+        "a rowstore table is not a columnstore one"
+    );
+
+    let mut sorted = TableQuery::new(GUARD_DATABASE, "dbo", "big");
+    sorted.order = Some(("note".to_owned(), false));
+    let asked = slow_reason(&sorted, facts.rows, &facts.leads, DEFAULT_SLOW_ROWS)
+        .unwrap_or_else(|| panic!("a sort on an unindexed column of {GUARD_ROWS} rows is asked"));
+    assert!(asked.contains("[note]"), "{asked}");
+    assert!(asked.contains("2.0M rows"), "{asked}");
+
+    sorted.order = Some(("id".to_owned(), false));
+    assert_eq!(
+        slow_reason(&sorted, facts.rows, &facts.leads, DEFAULT_SLOW_ROWS),
+        None,
+        "the sort the primary key serves runs unasked"
+    );
+}
+
 // Following a key across schemas: the details name the schema of the table at the other end, and
 // the query built from them finds exactly the row both columns of the composite key point at.
 #[test]
@@ -4929,6 +5090,13 @@ fn every_command_that_waits_on_the_server_can_be_cancelled() {
             schema: "sys".to_owned(),
             object: "objects".to_owned(),
         },
+        Command::SlowFacts {
+            request_id: 1,
+            database: database.clone(),
+            schema: "sys".to_owned(),
+            table: "objects".to_owned(),
+            rows: None,
+        },
         Command::Search {
             request_id: 1,
             database: database.clone(),
@@ -4961,10 +5129,15 @@ fn every_command_that_waits_on_the_server_can_be_cancelled() {
             | Event::SearchFailed { message, .. }
             | Event::SchemaFailed { message, .. }
             | Event::UseFailed { message, .. }
-            | Event::HealthFailed(message) => message,
+            | Event::HealthFailed(message) => Some(message),
+            // the guard's answer carries no message: a table the user browses is no error, so its
+            // arrival within the second is all this can say about the cancel.
+            Event::SlowFactsFailed { .. } => None,
             other => panic!("{name} was not cancelled: {other:?}"),
         };
-        assert_eq!(message, "cancelled", "{name}");
+        if let Some(message) = message {
+            assert_eq!(message, "cancelled", "{name}");
+        }
         assert!(started.elapsed() < Duration::from_secs(1), "{name}");
     }
 }

@@ -602,6 +602,22 @@ impl Explorer {
         self.reveal = None;
     }
 
+    /// Rows of `[schema].[name]` of `database`, as the tree already lists them: the count the slow
+    /// query guard asks with, so a table whose row was opened in the tree is not counted again. None
+    /// when that database was never listed, holds no such row, or the server withheld the count.
+    pub fn object_rows(&self, database: &str, schema: &str, name: &str) -> Option<u64> {
+        match self.loaded.get(&Node::Contents {
+            database: database.to_owned(),
+        })? {
+            Loaded::Contents(contents) => contents
+                .objects
+                .iter()
+                .find(|object| object.schema == schema && object.name == name)
+                .and_then(|object| object.rows),
+            _ => None,
+        }
+    }
+
     /// The objects of every database this tree has listed, the database `current` queries run in
     /// first and the rest in the order the server listed them: what speed search ranks its hits
     /// over. A database the user never expanded holds nothing to rank.
