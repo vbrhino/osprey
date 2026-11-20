@@ -50,3 +50,4 @@ As a user, I want the cursor to turn into a hand over anything I can click and n
 - 2026-11-20 10:17 kanban-flow: STOPPED for the overseer: implement ended rc=3 (no report)
 - 2026-11-20 overseer: implement timed out at 90 min (local); work committed on the branch, compiles, 2047 unit green; continue note in the brief, back to `4-implement`.
 - 2026-11-20 10:36 kanban-flow: implement on local
+- 2026-11-20 10:54 kanban-flow: facets accept after 1 round(s) on local; merged; functional review: overseer
