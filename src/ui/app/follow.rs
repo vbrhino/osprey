@@ -116,6 +116,7 @@ impl App {
         if let Some(opened) = self.tabs.active().table_mut() {
             opened.filters = filters;
         }
+        self.load_slow_facts();
         self.run_table_query();
     }
 }

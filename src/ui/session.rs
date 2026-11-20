@@ -113,6 +113,8 @@ impl Session {
             | Event::DefinitionFailed { .. }
             | Event::TableDetails { .. }
             | Event::TableDetailsFailed { .. }
+            | Event::SlowFacts { .. }
+            | Event::SlowFactsFailed { .. }
             | Event::ScriptSubject { .. }
             | Event::ScriptSubjectFailed { .. }
             | Event::Schema { .. }

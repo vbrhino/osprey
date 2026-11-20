@@ -809,6 +809,11 @@ impl App {
                     self.continue_run_on();
                     return;
                 }
+                // A slow run the user stopped asking about: the tab that asked is on screen again,
+                // and its table is the one the checkbox named.
+                if question.dialog.kind() == ConfirmKind::Slow && question.dialog.dont_ask() {
+                    self.keep_slow_ok();
+                }
                 match question.asked {
                     Asked::Run => {
                         let allow_write = question.dialog.kind() == ConfirmKind::Override;

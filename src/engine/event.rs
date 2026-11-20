@@ -11,6 +11,7 @@ use crate::pulsar::messages::Message;
 use crate::pulsar::schema::TopicSchema;
 use crate::pulsar::tree::{TopicAnswer, TopicNode, TopicStats};
 use crate::sql::script_as::ScriptSubject;
+use crate::sql::slow::TableFacts;
 
 /// Something that happened on the DB thread.
 #[derive(Debug)]
@@ -206,6 +207,21 @@ pub enum Event {
         /// Request this answers.
         request_id: u64,
         /// Message to show the user.
+        message: String,
+    },
+    /// What one table holds and how it is indexed: the answer to the guard's facts request.
+    SlowFacts {
+        /// Request this answers.
+        request_id: u64,
+        /// Its rows and its index-leading columns.
+        facts: Box<TableFacts>,
+    },
+    /// Asking what one table holds and how it is indexed failed: the slow query guard asks nothing
+    /// of that table.
+    SlowFactsFailed {
+        /// Request this answers.
+        request_id: u64,
+        /// Message the worker has for the failure.
         message: String,
     },
     /// What a script of one object is generated from.

@@ -63,6 +63,18 @@ pub enum Command {
         /// The table itself.
         table: String,
     },
+    /// Ask how many rows one table holds and which of its columns lead an index, answered under
+    /// `request_id`: what the slow query guard asks once per table tab.
+    SlowFacts {
+        /// Identifies this request so the UI can match its answer to the tab that asked.
+        request_id: u64,
+        /// The database the table lives in, named the way the server names it.
+        database: String,
+        /// The schema of the table.
+        schema: String,
+        /// The table itself.
+        table: String,
+    },
     /// Ask for what a script of one object is generated from, answered under `request_id`.
     ScriptSubject {
         /// Identifies this request so the UI can match its answer to the script it asked for.

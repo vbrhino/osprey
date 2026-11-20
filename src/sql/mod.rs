@@ -6,5 +6,6 @@ pub mod lex;
 pub mod params;
 pub mod readonly;
 pub mod script_as;
+pub mod slow;
 pub mod statistics;
 pub mod table_query;

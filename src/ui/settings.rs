@@ -5,7 +5,7 @@ use std::sync::Arc;
 use crate::engine::Kind;
 use crate::store::ai::AiProvider;
 use crate::store::history::DEFAULT_RETENTION_DAYS;
-use crate::store::settings::DEFAULT_ROW_LIMIT;
+use crate::store::settings::{DEFAULT_ROW_LIMIT, DEFAULT_SLOW_ROWS};
 use crate::store::settings::{SecretStore, Snippet};
 use crate::ui::icons;
 
@@ -36,6 +36,8 @@ pub enum SettingsAction {
     HistoryRetention(u32),
     /// Pause a run after this many rows; 0 never pauses.
     RowLimit(u64),
+    /// Ask before a table-tab sort or filter over this many rows; 0 never asks.
+    SlowRows(u64),
     /// Keep exactly these snippets as the user's own.
     Snippets(Vec<Snippet>),
     /// Open the password storage dialog to choose another store.
@@ -73,6 +75,8 @@ pub struct Settings {
     pub history_retention_days: u32,
     /// Rows a run reads before it pauses; 0 reads without a pause.
     pub row_limit: u64,
+    /// Rows at which a table-tab sort or filter that cannot use an index asks first; 0 never asks.
+    pub slow_rows: u64,
     /// Where passwords are kept, as the app last chose; None before the first choice.
     pub secret_store: Option<SecretStore>,
     providers: Vec<AiProvider>,
@@ -87,6 +91,7 @@ impl Settings {
             server_health: true,
             history_retention_days: DEFAULT_RETENTION_DAYS,
             row_limit: DEFAULT_ROW_LIMIT,
+            slow_rows: DEFAULT_SLOW_ROWS,
             secret_store: None,
             providers,
             form: None,
@@ -218,6 +223,19 @@ impl Settings {
                 .on_hover_text("A run pauses after this many rows; 0 never pauses");
             if response.drag_stopped() || response.lost_focus() {
                 action = Some(SettingsAction::RowLimit(self.row_limit));
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Ask before a slow sort or filter");
+            let rows = egui::DragValue::new(&mut self.slow_rows)
+                .suffix(" rows")
+                .speed(1000.0);
+            let response = ui.add(rows).on_hover_text(
+                "A table-tab sort or filter that no index can serve asks above this many rows; \
+                 0 never asks",
+            );
+            if response.drag_stopped() || response.lost_focus() {
+                action = Some(SettingsAction::SlowRows(self.slow_rows));
             }
         });
         action = self.show_password_storage(ui).or(action);

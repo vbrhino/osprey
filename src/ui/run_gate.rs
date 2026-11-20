@@ -15,8 +15,17 @@ const OVERRIDE_TITLE: &str = "Run with writes allowed?";
 /// Question of a run confirmed because the database asks for it.
 const WRITE_TITLE: &str = "This script writes";
 
+/// Question of a run that may read a whole big table.
+const SLOW_TITLE: &str = "This may run long";
+
 /// Button that lets the run go ahead.
 const CONFIRM: &str = "Confirm";
+
+/// Button that lets a run the guard warned about go ahead.
+const RUN_ANYWAY: &str = "Run anyway";
+
+/// Checkbox that stops the guard asking about this table again this session.
+const DONT_ASK: &str = "Don't ask again for this table";
 
 /// Button that stops the run.
 const CANCEL: &str = "Cancel";
@@ -44,13 +53,15 @@ pub enum Gate {
     },
 }
 
-/// Which of the two confirmations a run needs.
+/// Which of the confirmations a run needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfirmKind {
     /// Writes on a read-only connection, allowed for this run only.
     Override,
     /// A write on a database that asks to be confirmed.
     Write,
+    /// A table-tab run that may read the whole table.
+    Slow,
 }
 
 /// What a run request does on an engine of `kind`: `read_only` and `override_on` of the connection,
@@ -93,6 +104,15 @@ fn title(kind: ConfirmKind) -> &'static str {
     match kind {
         ConfirmKind::Override => OVERRIDE_TITLE,
         ConfirmKind::Write => WRITE_TITLE,
+        ConfirmKind::Slow => SLOW_TITLE,
+    }
+}
+
+/// The button that lets a `kind`'s run go ahead, in the words a user expects for that question.
+fn confirm_label(kind: ConfirmKind) -> &'static str {
+    match kind {
+        ConfirmKind::Override | ConfirmKind::Write => CONFIRM,
+        ConfirmKind::Slow => RUN_ANYWAY,
     }
 }
 
@@ -113,6 +133,8 @@ pub struct ConfirmDialog {
     kind: ConfirmKind,
     reason: String,
     counts: String,
+    /// Whether the user ticked `Don't ask again for this table`; only a slow run offers it.
+    dont_ask: bool,
 }
 
 impl ConfirmDialog {
@@ -124,6 +146,7 @@ impl ConfirmDialog {
             database,
             kind,
             reason,
+            dont_ask: false,
         }
     }
 
@@ -147,8 +170,13 @@ impl ConfirmDialog {
         self.kind
     }
 
+    /// Whether the user asked not to be asked about this table again; only a slow run offers it.
+    pub fn dont_ask(&self) -> bool {
+        self.dont_ask
+    }
+
     /// The content of the modal: the question, its grounds, the script, and the two answers.
-    fn draw(&self, ui: &mut egui::Ui) -> Option<bool> {
+    fn draw(&mut self, ui: &mut egui::Ui) -> Option<bool> {
         ui.set_width(WIDTH);
         ui.heading(title(self.kind));
         ui.label(format!("Database: {}", self.database));
@@ -161,9 +189,12 @@ impl ConfirmDialog {
                 ui.label(egui::RichText::new(&self.sql).monospace().small());
             });
         ui.add_space(8.0);
+        if self.kind == ConfirmKind::Slow {
+            ui.checkbox(&mut self.dont_ask, DONT_ASK);
+        }
         let mut answer = None;
         ui.horizontal(|ui| {
-            if ui.button(CONFIRM).clicked() {
+            if ui.button(confirm_label(self.kind)).clicked() {
                 answer = Some(true);
             }
             if ui.button(CANCEL).clicked() {

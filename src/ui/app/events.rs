@@ -167,6 +167,16 @@ impl App {
                 self.file_details(request_id, Details::Failed(message));
                 return;
             }
+            // The guard's reading of a table: a tab that got none, or got a failure, runs its
+            // queries unasked.
+            Event::SlowFacts { request_id, facts } => {
+                self.file_slow_facts(request_id, Some(*facts));
+                return;
+            }
+            Event::SlowFactsFailed { request_id, .. } => {
+                self.file_slow_facts(request_id, None);
+                return;
+            }
             // A result set belongs to the tab that ran the query: it opens there whichever tab the
             // user is looking at, and a tab the user closed drops it.
             Event::ResultStarted {

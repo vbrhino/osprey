@@ -19,6 +19,13 @@ pub const DEFAULT_ROW_LIMIT: u64 = 100_000;
 /// The `app_settings` name of the row limit.
 const ROW_LIMIT_SETTING: &str = "row_limit";
 
+/// Rows at which a table-tab sort or filter that cannot use an index asks before it runs, when the
+/// user never set a threshold.
+pub const DEFAULT_SLOW_ROWS: u64 = 1_000_000;
+
+/// The `app_settings` name of the row count the slow query guard asks at.
+const SLOW_ROWS_SETTING: &str = "slow_rows";
+
 /// The `app_settings` name of the credential store choice.
 const SECRET_STORE_SETTING: &str = "secret_store";
 
@@ -493,6 +500,20 @@ impl Store {
     /// Stores how many rows a run reads before it pauses; 0 = no limit.
     pub fn set_row_limit(&self, rows: u64) -> Result<(), StoreError> {
         put_setting(self.conn(), ROW_LIMIT_SETTING, &rows.to_string())
+    }
+
+    /// Rows at which a table-tab sort or filter that cannot use an index asks before it runs; 0 =
+    /// the guard is off, [`DEFAULT_SLOW_ROWS`] when never set.
+    pub fn slow_rows(&self) -> Result<u64, StoreError> {
+        let stored = setting(self.conn(), SLOW_ROWS_SETTING)?;
+        Ok(stored
+            .and_then(|text| text.parse().ok())
+            .unwrap_or(DEFAULT_SLOW_ROWS))
+    }
+
+    /// Stores the row count the slow query guard asks at; 0 = off.
+    pub fn set_slow_rows(&self, rows: u64) -> Result<(), StoreError> {
+        put_setting(self.conn(), SLOW_ROWS_SETTING, &rows.to_string())
     }
 
     /// Where passwords are kept; None until the user chose, or when the stored text is unknown.

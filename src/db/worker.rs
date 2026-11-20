@@ -260,6 +260,10 @@ fn failure_of(cmd: &Command, message: String) -> Option<Event> {
             request_id: *request_id,
             message,
         }),
+        Command::SlowFacts { request_id, .. } => Some(Event::SlowFactsFailed {
+            request_id: *request_id,
+            message,
+        }),
         Command::ScriptSubject { request_id, .. } => Some(Event::ScriptSubjectFailed {
             request_id: *request_id,
             message,
@@ -673,6 +677,34 @@ async fn handle(
                     },
                 };
                 uplink.send(answer)
+            }
+        },
+        Command::SlowFacts {
+            request_id,
+            database,
+            schema,
+            table,
+        } => match slot.open() {
+            None => uplink.send(Event::SlowFactsFailed {
+                request_id,
+                message: "not connected".to_owned(),
+            }),
+            Some(connection) => {
+                let read = read(connection, uplink.cancel, async |client| {
+                    catalog::table_facts(client, &database, &schema, &table).await
+                })
+                .await;
+                forget_failed_reader(connection, &read);
+                uplink.send(match read {
+                    Ok(facts) => Event::SlowFacts {
+                        request_id,
+                        facts: Box::new(facts),
+                    },
+                    Err(message) => Event::SlowFactsFailed {
+                        request_id,
+                        message: checked(slot, message, uplink.cancel).await,
+                    },
+                })
             }
         },
         Command::ScriptSubject {

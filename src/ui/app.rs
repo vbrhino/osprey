@@ -28,7 +28,9 @@ use crate::store::favorites::TableRef;
 use crate::store::history::DEFAULT_RETENTION_DAYS;
 use crate::store::profiles::Profile;
 use crate::store::secrets::{self, SecretError};
-use crate::store::settings::{DEFAULT_ROW_LIMIT, DEFAULT_VALUE_PANE_WIDTH, Preferences};
+use crate::store::settings::{
+    DEFAULT_ROW_LIMIT, DEFAULT_SLOW_ROWS, DEFAULT_VALUE_PANE_WIDTH, Preferences,
+};
 use crate::store::tabs::SavedTab;
 use crate::ui::ai_panel::AiPanel;
 use crate::ui::conn_tree;
@@ -263,6 +265,10 @@ pub struct App {
     editor_selection: Option<(usize, usize)>,
     /// Id of the table details the app last asked for.
     details_id: u64,
+    /// Id of the table facts the slow guard last asked for.
+    slow_id: u64,
+    /// The tables the user asked not to be asked about again this session, by connection.
+    slow_ok: HashSet<run::SlowTable>,
     /// Id of the readers of a stream's consumer group the app last asked for.
     readers_id: u64,
     /// Id of the definition the app last asked for; an answer under another id is stale.
@@ -533,6 +539,10 @@ impl App {
             .as_ref()
             .and_then(|store| store.row_limit().ok())
             .unwrap_or(DEFAULT_ROW_LIMIT);
+        settings.slow_rows = store
+            .as_ref()
+            .and_then(|store| store.slow_rows().ok())
+            .unwrap_or(DEFAULT_SLOW_ROWS);
         settings.set_snippets(
             store
                 .as_ref()
@@ -600,6 +610,8 @@ impl App {
             insert_at: 0,
             editor_selection: None,
             details_id: 0,
+            slow_id: 0,
+            slow_ok: HashSet::new(),
             readers_id: 0,
             script_request: None,
             definition_id: 0,
