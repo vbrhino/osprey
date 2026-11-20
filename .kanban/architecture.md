@@ -1611,6 +1611,45 @@ typing makes a free console tab. SQL tabs keep the editor. Renders: claude.ai/ar
   (subscriptions with backlog bar and consumers; one `stats` GET on open/refresh), Messages (list + payload
   in the value pane), Schema (definition; payloads decoded by it).
 
+## Pointer and speed search
+
+- Cursor: `theme::apply_style` sets `visuals.interact_cursor = Some(CursorIcon::PointingHand)` (every Button,
+  selectable label, menu item, grid header). Every other click-sensing widget (Label with click sense,
+  `ui.interact` rect, pill, CollapsingState arrow) goes through `theme::clickable(response) -> Response`
+  (`on_hover_cursor(PointingHand)`). A clickable tree row is a Label with `.selectable(false)`: no I-beam.
+  Decorative glyphs sense hover only (`theme::glyph`), carets that toggle use `theme::icon_label`. Grid cells
+  and row numbers keep the arrow; the column edge keeps `ResizeColumn`; TextEdit keeps `Text`.
+- Speed search (SQL object tree): a click in the left panel makes it tree-active (cleared by a click outside
+  it). While tree-active and no TextEdit has focus, typed text builds a query; hits are the objects of the
+  scope link (the link last clicked in the tree, else the active tab's link), current database first, then
+  the other loaded databases, ranked by `palette::rank` (exact > prefix > word start > substring, then name
+  length, then name; a `.` matches `schema.name`). Recomputed on query change only. The current hit is shown
+  with `Explorer::reveal`; the matched span is drawn on `theme::bracket_fill()`. Enter / F3 / Down = next,
+  Shift+Enter / Shift+F3 / Up = previous (wraps); Backspace edits; Esc or an empty query ends it. An overlay
+  at the bottom of the panel shows `query  n / m`, or `no match in loaded databases — Ctrl+Shift+F searches
+  all`. Databases never expanded are not searched; nothing is loaded per keystroke. The connection filter and
+  the per-link filter boxes stay.
+
+## Slow query guard
+
+A table-tab run (`run_table_query`) asks before it runs when the table holds at least `slow_rows` rows
+(app setting, default 1 000 000, 0 = off) and neither its sort nor any AND-ed filter can use an index:
+the sort column or every filter column leads no rowstore index (`key_ordinal = 1`, not disabled, not
+filtered), or the operator is `Like` (`%v%`), `NotEquals` or `IsNotNull`. A clustered columnstore table, an
+unknown row count or missing index facts never ask (fail open). Index facts are read once per table tab on
+the reading connection when the tab opens; the row count is `DbObject.rows`, else `row_count_query`. The
+dialog is `ConfirmKind::Slow`: "This may run long", the table, its row count and the reason; `Run anyway` ·
+`Cancel` · checkbox `Don't ask again for this table` (session memory per profile, database, schema, table).
+Free query tabs and typed SQL are not guarded.
+
+```rust
+// src/sql/slow.rs
+/// Why `query` on a table of `rows` rows whose index-leading columns are `leads` may scan it all; None when it can seek, the table is small, or `threshold` is 0.
+pub fn slow_reason(query: &TableQuery, rows: Option<u64>, leads: &IndexLeads, threshold: u64) -> Option<String>;
+/// The columns that lead a usable rowstore index of one table, and whether it is a clustered columnstore.
+pub struct IndexLeads { pub columns: Vec<String>, pub columnstore: bool }
+```
+
 ## Performance rules
 
 - Cell text is formatted once on the DB thread (`write_cell` into the arena). The UI never formats a
