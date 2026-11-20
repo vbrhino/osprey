@@ -2,6 +2,7 @@
 
 use crate::store::history::HistoryEntry;
 use crate::ui::icons;
+use crate::ui::theme;
 
 /// What the star of a row that is not a favorite is called.
 const FAVORITE: &str = "Favorite";
@@ -144,10 +145,13 @@ fn show_row(ui: &mut egui::Ui, row: &Row, now_ms: i64) -> Option<HistoryAction> 
                 ui.weak(relative_time(now_ms, row.entry.last_run));
                 ui.weak(format!("{}×", row.entry.run_count));
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.add(
-                        egui::Label::new(&row.preview)
-                            .truncate()
-                            .sense(egui::Sense::click()),
+                    theme::clickable(
+                        ui.add(
+                            egui::Label::new(&row.preview)
+                                .truncate()
+                                .selectable(false)
+                                .sense(egui::Sense::click()),
+                        ),
                     )
                     .on_hover_ui(|ui| {
                         ui.set_max_width(HOVER_WIDTH);

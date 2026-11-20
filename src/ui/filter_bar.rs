@@ -88,7 +88,7 @@ pub fn show_filter_bar(
         if let Some(text) = search {
             asked = asked.or(search_box(ui, text));
         }
-        theme::icon_label(ui, icons::FUNNEL, "Filter");
+        theme::glyph(ui, icons::FUNNEL, "Filter");
         for (index, filter) in filters.iter_mut().enumerate() {
             asked = asked.or(chip(ui, index, filter, focus == Some(index)));
         }
@@ -105,7 +105,7 @@ pub fn show_filter_bar(
 /// Draws the search box; Enter in it asks to apply.
 fn search_box(ui: &mut egui::Ui, text: &mut String) -> Option<FilterBarAction> {
     let mut asked = None;
-    theme::icon_label(ui, icons::MAGNIFYING_GLASS, "");
+    theme::glyph(ui, icons::MAGNIFYING_GLASS, "");
     let typing = ui.add(
         egui::TextEdit::singleline(text)
             .hint_text(SEARCH_HINT)

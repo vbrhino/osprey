@@ -110,11 +110,11 @@ pub fn show_groups(ui: &mut Ui, groups: &[StreamGroup], picked: Option<&str>) ->
             };
             let area = pill.rect;
             pill.on_hover_text(WHO);
-            let hit = ui.interact(
+            let hit = theme::clickable(ui.interact(
                 area,
                 ui.scope_id().with(("stream-group", index)),
                 egui::Sense::click(),
-            );
+            ));
             if hit.clicked() {
                 clicked = Some(index);
             }

@@ -158,14 +158,12 @@ fn show_strip(ui: &mut egui::Ui, panel: egui::Panel, icon: &str, caret: &str, na
         .frame(egui::Frame::NONE.fill(fill))
         .show(ui, |ui| {
             let rect = ui.max_rect();
-            let response = ui
-                .interact(
-                    rect,
-                    ui.scope_id().with("strip button"),
-                    egui::Sense::click(),
-                )
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(name);
+            let response = theme::clickable(ui.interact(
+                rect,
+                ui.scope_id().with("strip button"),
+                egui::Sense::click(),
+            ))
+            .on_hover_text(name);
             response.widget_info(|| {
                 egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name)
             });
@@ -1798,7 +1796,7 @@ fn read_only_chip(ui: &mut egui::Ui, color: egui::Color32) {
         .inner_margin(egui::Margin::symmetric(CHIP_MARGIN_X, CHIP_MARGIN_Y))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                theme::icon_label(ui, icons::LOCK, "Read only");
+                theme::glyph(ui, icons::LOCK, "Read only");
                 ui.label(RichText::new(READ_ONLY).strong());
             });
         });

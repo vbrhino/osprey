@@ -1083,7 +1083,7 @@ impl Tabs {
                     } else {
                         theme::pill(ui, label, color)
                     };
-                    if pill.interact(egui::Sense::click()).clicked() {
+                    if theme::clickable(pill.interact(egui::Sense::click())).clicked() {
                         picked = Some(Picked::Environment(folder, environment));
                     }
                 }
@@ -1106,7 +1106,7 @@ impl Tabs {
                     self.draft_focused = true;
                 } else {
                     if let Some(owner) = owner {
-                        theme::icon_label(ui, icons::kind_icon(owner.kind), owner.kind.display());
+                        theme::glyph(ui, icons::kind_icon(owner.kind), owner.kind.display());
                     }
                     let weak = ui.visuals().weak_text_color();
                     colour_dot(ui, owner.map_or(weak, |owner| owner.color));

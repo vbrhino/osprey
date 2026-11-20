@@ -11,6 +11,7 @@ use crate::db::catalog::Item;
 use crate::db::protocol::Event;
 use crate::kv::protocol::KvCommand;
 use crate::ui::icons;
+use crate::ui::theme;
 
 /// Hint in the box that narrows the tree to one prefix.
 const NARROW: &str = "narrow the prefix";
@@ -463,10 +464,13 @@ fn show_node(
             }
             let mut clicked = false;
             let mut header = state.show_header(ui, |ui| {
-                let label = ui.add(
-                    egui::Label::new(folder_label(ui, name, *count))
-                        .truncate()
-                        .sense(egui::Sense::click()),
+                let label = theme::clickable(
+                    ui.add(
+                        egui::Label::new(folder_label(ui, name, *count))
+                            .truncate()
+                            .selectable(false)
+                            .sense(egui::Sense::click()),
+                    ),
                 );
                 clicked = label.clicked();
                 label
@@ -476,6 +480,7 @@ fn show_node(
             }
             let open = header.is_open();
             let (arrow, header_row, _body) = header.body(|ui| show_level(ui, scans, prefix, frame));
+            let arrow = theme::clickable(arrow);
             if open {
                 if !frame.open.contains(prefix.as_str()) {
                     frame.open.insert(prefix.clone());
@@ -515,10 +520,13 @@ fn show_node(
                     egui::vec2(name_width, row),
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
-                        let response = ui.add(
-                            egui::Label::new(name)
-                                .truncate()
-                                .sense(egui::Sense::click()),
+                        let response = theme::clickable(
+                            ui.add(
+                                egui::Label::new(name)
+                                    .truncate()
+                                    .selectable(false)
+                                    .sense(egui::Sense::click()),
+                            ),
                         );
                         if response.clicked() {
                             opened = Some(key);

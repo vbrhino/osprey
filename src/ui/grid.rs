@@ -12,6 +12,7 @@ use crate::model::format::{CellFormat, ColumnType};
 use crate::model::result::{ColumnMeta, MATCH_TYPE, MatchLine, ResultSet, match_lines, unmarked};
 use crate::ui::icons;
 use crate::ui::text_fit::{elide_middle, text_width};
+use crate::ui::theme;
 use crate::ui::value_view::{compact_json, moment_text};
 
 /// Narrowest column the grid accepts, for a column whose sampled content is empty.
@@ -949,7 +950,7 @@ pub fn show_grid(
                             }
                             // a cell that leads somewhere else says so with the cursor that waits on it
                             let response = if Some(col) == view.open {
-                                response.on_hover_cursor(egui::CursorIcon::PointingHand)
+                                theme::clickable(response)
                             } else {
                                 response
                             };

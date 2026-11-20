@@ -1001,6 +1001,7 @@ mod ai;
 mod catalog;
 mod connection;
 mod console_strip;
+mod cursors;
 mod ctrl_a;
 mod details;
 mod diag;
