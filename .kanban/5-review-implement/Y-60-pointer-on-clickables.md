@@ -47,3 +47,4 @@ As a user, I want the cursor to turn into a hand over anything I can click and n
 - 2026-11-20 `2-plan` — brief written by the overseer (plan = brief).
 - 2026-11-20 `3-review-plan` — accept.
 - 2026-11-20 08:47 kanban-flow: implement on local
+- 2026-11-20 10:17 kanban-flow: STOPPED for the overseer: implement ended rc=3 (no report)
