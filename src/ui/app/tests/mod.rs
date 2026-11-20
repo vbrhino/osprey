@@ -1037,6 +1037,7 @@ mod refresh;
 mod run;
 mod run_on;
 mod schema_compare;
+mod slow;
 mod sort;
 mod speed_search;
 mod table_tabs;

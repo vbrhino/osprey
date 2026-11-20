@@ -22,10 +22,10 @@ const SLOW_TITLE: &str = "This may run long";
 const CONFIRM: &str = "Confirm";
 
 /// Button that lets a run the guard warned about go ahead.
-const RUN_ANYWAY: &str = "Run anyway";
+pub(crate) const RUN_ANYWAY: &str = "Run anyway";
 
 /// Checkbox that stops the guard asking about this table again this session.
-const DONT_ASK: &str = "Don't ask again for this table";
+pub(crate) const DONT_ASK: &str = "Don't ask again for this table";
 
 /// Button that stops the run.
 const CANCEL: &str = "Cancel";
