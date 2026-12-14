@@ -1,15 +1,25 @@
 //! Binary entry point: opens the `osprey` window.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+use osprey::build_info;
 use osprey::ui::app::App;
 
 const ICON_PNG: &[u8] = include_bytes!("../assets/icon/icon-256.png");
 
 fn main() -> eframe::Result {
+    // A window carries its build in the title bar; from a terminal `--version` names it without
+    // opening one, which is how an installed binary is told apart from an older one.
+    if matches!(
+        std::env::args().nth(1).as_deref(),
+        Some("--version" | "-V" | "version")
+    ) {
+        println!("osprey {}", build_info::summary());
+        return Ok(());
+    }
     install_panic_hook(crash_log_path());
     install_crypto_provider();
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("Osprey")
+        .with_title(format!("Osprey {}", build_info::short()))
         // Wayland compositors (WSLg too) find the icon through `osprey.desktop` by this id.
         .with_app_id("osprey")
         .with_inner_size([1200.0, 800.0]);
@@ -51,7 +61,7 @@ fn append_crash(log: &std::path::Path, info: &std::panic::PanicHookInfo<'_>) {
     let entry = format!(
         "[{}] osprey {}\npanic: {}\nat {}\n{}\n\n",
         chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
-        env!("CARGO_PKG_VERSION"),
+        build_info::summary(),
         info.payload_as_str().unwrap_or("non-text panic payload"),
         location,
         std::backtrace::Backtrace::force_capture(),
@@ -86,6 +96,7 @@ fn install_crypto_provider() {
 #[cfg(test)]
 mod tests {
     use super::{ICON_PNG, install_crypto_provider, install_panic_hook};
+    use osprey::build_info::BUILD_ID;
     use osprey::db::protocol::Event;
     use osprey::kv::protocol::{KvCommand, KvConfig};
     use std::io::Write;
@@ -147,5 +158,10 @@ mod tests {
         assert!(text.contains("panic: second boom"), "{text}");
         assert!(text.contains("src/main.rs"), "location: {text}");
         assert!(text.contains("   0: "), "backtrace: {text}");
+        // A crash report that only says `osprey 0.1.0` names no build: every build says that.
+        assert!(
+            text.contains(&format!("osprey 0.1.0 · {BUILD_ID}")),
+            "{text}"
+        );
     }
 }

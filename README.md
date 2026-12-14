@@ -47,6 +47,20 @@ Installs to `%LOCALAPPDATA%\Programs\Osprey` with a Start-menu shortcut. If the 
 2. Check it: `sha256sum -c --ignore-missing SHA256SUMS` (macOS: `shasum -a 256 -c --ignore-missing SHA256SUMS`; Windows: `Get-FileHash`).
 3. Unpack. macOS: move `Osprey.app` to `~/Applications` and run `xattr -dr com.apple.quarantine ~/Applications/Osprey.app`. Linux: copy `osprey` somewhere on `PATH`. Windows: run `osprey.exe`.
 
+### Which build is this
+
+The window title, the bottom of `Settings`, and every `crash.log` entry carry the crate version, the
+commit the build came from, and when that commit was made. From a terminal:
+
+```sh
+osprey --version
+osprey 0.1.0 · 8b6c20e · 2026-11-20 13:43 +0100
+```
+
+`-dirty` behind the commit means the tree carried uncommitted changes. A release archive is named
+`osprey-<tag>-<target>`; an installed binary is matched to a release by its `sha256sum` against that
+release's `SHA256SUMS`.
+
 ## WSL
 
 - Windows 11 and current Windows 10 run Linux GUI apps through WSLg; run `osprey` from the WSL shell and the window appears on the Windows desktop.

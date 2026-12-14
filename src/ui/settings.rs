@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use crate::build_info;
 use crate::engine::Kind;
 use crate::store::ai::AiProvider;
 use crate::store::history::DEFAULT_RETENTION_DAYS;
@@ -244,6 +245,11 @@ impl Settings {
             self.show_list(&mut columns[0]);
             action = self.show_form(&mut columns[1]).or(action.take());
         });
+        // The build this window runs on, so a report can name it. The crate version alone cannot:
+        // every build says the same thing.
+        ui.separator();
+        ui.weak(format!("Osprey {}", build_info::short()))
+            .on_hover_text(build_info::summary());
         action
     }
 
@@ -1107,6 +1113,20 @@ mod tests {
         assert_eq!(
             press(&mut settings, &ctx, &mut open, "Delete"),
             Some(SettingsAction::Snippets(vec![snippet("two", "SELECT 2")]))
+        );
+    }
+
+    // The window has to name the build it runs on: the crate version is the same for every build,
+    // so a report that quotes only that says nothing about which one the user is looking at.
+    #[test]
+    fn the_window_names_the_build_it_runs_on() {
+        let ctx = egui::Context::default();
+        let mut open = true;
+        let mut settings = Settings::new(Vec::new());
+        let drawn = texts(&mut settings, &ctx, &mut open);
+        assert!(
+            drawn.iter().any(|text| text.contains(build_info::BUILD_ID)),
+            "{drawn:?}"
         );
     }
 }
