@@ -598,8 +598,8 @@ mod tests {
                 encrypt: false,
                 read_only: true,
                 auth: Auth::Password,
-                tenant: Some("acerta".into()),
-                namespace: Some("ce-calendar".into()),
+                tenant: Some("shop".into()),
+                namespace: Some("warehouse".into()),
                 issuer_url: Some("https://t-signin.example.test/am/oauth2".into()),
                 audience: Some("pulsar".into()),
             },
@@ -626,8 +626,8 @@ mod tests {
 
         assert_eq!(without_ids(&target), without_ids(&source));
         let imported = &without_ids(&target)[0];
-        assert_eq!(imported.cfg.tenant.as_deref(), Some("acerta"));
-        assert_eq!(imported.cfg.namespace.as_deref(), Some("ce-calendar"));
+        assert_eq!(imported.cfg.tenant.as_deref(), Some("shop"));
+        assert_eq!(imported.cfg.namespace.as_deref(), Some("warehouse"));
         assert_eq!(
             imported.cfg.issuer_url.as_deref(),
             Some("https://t-signin.example.test/am/oauth2")

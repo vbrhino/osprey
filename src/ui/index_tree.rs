@@ -528,8 +528,8 @@ mod tests {
         let ctx = ctx_without_animation();
         let mut tree = IndexTree::new();
         let id = list_id(tree.request());
-        let first = format!("{prefix}-backsync-link");
-        let second = format!("{prefix}-backsync-assigned-schedules");
+        let first = format!("{prefix}-sync-link");
+        let second = format!("{prefix}-sync-assigned-schedules");
         assert!(tree.apply(&indices_answer(id, &[item(&first, ""), item(&second, "")])));
         let output = ctx.run_ui(
             egui::RawInput {

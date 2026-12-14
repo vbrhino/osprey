@@ -2835,7 +2835,7 @@ mod tests {
     #[test]
     fn double_clicking_the_header_edge_widens_the_column_to_its_longest_value() {
         let ctx = egui::Context::default();
-        let long = "calendar-timespend-command-connect_acl-backsync-link";
+        let long = "calendar-timespend-command-connect_acl-sync-link";
         let rs = table(&["c0", "c1"], &[Some(long), Some("x")]);
         let mut widths = vec![100.0; 2];
         drag_first_edge(&ctx, &rs, &mut widths, -1000.0);

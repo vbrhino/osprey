@@ -1095,8 +1095,8 @@ mod tests {
                 user: "ce-pulsar-dashboard-service".into(),
                 encrypt: false,
                 auth: Auth::Password,
-                tenant: Some("acerta".into()),
-                namespace: Some("ce-calendar".into()),
+                tenant: Some("shop".into()),
+                namespace: Some("warehouse".into()),
                 issuer_url: Some("https://t-signin.example.test/am/oauth2".into()),
                 ..saved(id, "broker").cfg
             },

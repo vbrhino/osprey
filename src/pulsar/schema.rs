@@ -184,11 +184,8 @@ mod tests {
     // read-only connection.
     #[test]
     fn the_schema_read_is_one_get_on_a_path_the_list_names() {
-        let req = request("acerta/ce-calendar/payroll");
-        assert_eq!(
-            req.path,
-            "/admin/v2/schemas/acerta/ce-calendar/payroll/schema"
-        );
+        let req = request("shop/warehouse/payroll");
+        assert_eq!(req.path, "/admin/v2/schemas/shop/warehouse/payroll/schema");
         assert_eq!(check(&req), Ok(()), "{}", req.path);
     }
 

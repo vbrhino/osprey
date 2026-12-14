@@ -1,8 +1,8 @@
 //! Live tests against a Pulsar broker named entirely by the environment: run with
 //! `PULSAR_TEST_URL=http://127.0.0.1:18080` in front of `cargo test --test live_pulsar -- --ignored`.
 //! The URL is refused unless it points at this machine: these tests are for a broker of your own
-//! (`docker run -d --name mssql-ui-pulsar -p 18080:8080 apachepulsar/pulsar:4.0.4 bin/pulsar
-//! standalone`), never for a company one, and they never knock on an `*.acerta.io` host.
+//! (`docker run -d --name osprey-pulsar -p 18080:8080 apachepulsar/pulsar:4.0.4 bin/pulsar
+//! standalone`), never for a company one: the guard below refuses any host that is not this machine.
 
 use std::time::Duration;
 
@@ -32,7 +32,7 @@ fn live_broker() -> Option<PulsarConfig> {
     Some(config)
 }
 
-/// Whether `url` addresses this machine, and no company host among them.
+/// Whether `url` addresses this machine; every other host, a company broker among them, is refused.
 fn loopback(url: &str) -> bool {
     let host = url
         .split("://")
@@ -48,11 +48,10 @@ fn loopback(url: &str) -> bool {
         None => host.split(':').next().unwrap_or_default().to_owned(),
     };
     matches!(name.as_str(), "127.0.0.1" | "localhost" | "::1")
-        && !host.to_lowercase().contains(".acerta.io")
 }
 
 // The guard that keeps these tests off a company broker runs without a broker: a URL that is not this
-// machine is refused before a socket opens, an `*.acerta.io` host with it.
+// machine is refused before a socket opens, a company host among them.
 #[test]
 fn only_a_loopback_url_is_accepted() {
     for url in [
@@ -64,7 +63,7 @@ fn only_a_loopback_url_is_accepted() {
     }
     for url in [
         "http://pulsar.example.test:8080",
-        "http://pulsar-proxy.prd.acerta.io",
+        "http://pulsar-proxy.internal.example:8080",
         "http://10.0.0.5:8080",
         "http://[fd00::5]:8080",
         "not a url",

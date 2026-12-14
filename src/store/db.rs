@@ -975,15 +975,15 @@ mod tests {
         assert_eq!(broker.kind, Kind::Pulsar);
         assert_eq!(broker.cfg.tenant, None, "the new column starts empty");
 
-        broker.cfg.tenant = Some("acerta".to_owned());
-        broker.cfg.namespace = Some("ce-calendar".to_owned());
+        broker.cfg.tenant = Some("shop".to_owned());
+        broker.cfg.namespace = Some("warehouse".to_owned());
         broker.cfg.issuer_url = Some("https://t-signin.example.test/am/oauth2".to_owned());
         broker.cfg.audience = Some("pulsar".to_owned());
         store.save_profile(&broker).expect("save");
 
         let saved = &store.profiles().expect("profiles after the save")[0];
-        assert_eq!(saved.cfg.tenant.as_deref(), Some("acerta"));
-        assert_eq!(saved.cfg.namespace.as_deref(), Some("ce-calendar"));
+        assert_eq!(saved.cfg.tenant.as_deref(), Some("shop"));
+        assert_eq!(saved.cfg.namespace.as_deref(), Some("warehouse"));
         assert_eq!(
             saved.cfg.issuer_url.as_deref(),
             Some("https://t-signin.example.test/am/oauth2")

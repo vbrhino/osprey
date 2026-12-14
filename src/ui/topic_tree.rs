@@ -876,29 +876,29 @@ mod tests {
     #[test]
     fn the_scope_of_the_profile_is_where_the_tree_roots() {
         let mut tree = TopicTree::new();
-        let (_, node) = asked(tree.request("acerta"));
+        let (_, node) = asked(tree.request("shop"));
         assert_eq!(
             node,
             TopicNode::Namespaces {
-                tenant: "acerta".to_owned()
+                tenant: "shop".to_owned()
             }
         );
 
         let mut tree = TopicTree::new();
-        let (_, node) = asked(tree.request("acerta/ce-calendar"));
+        let (_, node) = asked(tree.request("shop/warehouse"));
         assert_eq!(
             node,
             TopicNode::Topics {
-                tenant: "acerta".to_owned(),
-                namespace: "ce-calendar".to_owned(),
+                tenant: "shop".to_owned(),
+                namespace: "warehouse".to_owned(),
             }
         );
 
         let mut tree = TopicTree::new();
         let (first, _) = asked(tree.request(""));
         assert!(tree.apply(&children_answer(first, &TopicNode::Tenants, &[])));
-        let (second, node) = asked(tree.request("acerta"));
-        assert_eq!(node.key(), "acerta", "the tree moved under the scope");
+        let (second, node) = asked(tree.request("shop"));
+        assert_eq!(node.key(), "shop", "the tree moved under the scope");
         assert_ne!(second, first, "and asked for it itself");
         assert!(
             !tree.apply(&children_answer(first, &TopicNode::Tenants, &[])),
@@ -906,10 +906,10 @@ mod tests {
         );
 
         let mut tree = TopicTree::new();
-        let (id, node) = asked(tree.request("acerta/ce-calendar"));
+        let (id, node) = asked(tree.request("shop/warehouse"));
         assert!(tree.apply(&children_answer(id, &node, &[])));
         assert!(
-            tree.request("acerta/ce-calendar").is_none(),
+            tree.request("shop/warehouse").is_none(),
             "a scoped root is listed once, not asked for again every frame"
         );
     }

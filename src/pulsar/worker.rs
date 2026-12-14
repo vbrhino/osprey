@@ -913,8 +913,8 @@ mod tests {
     #[test]
     fn connect_names_the_version_and_the_scope() {
         let (mut config, seen) = fake_broker(vec![(200, "\"4.0.4\"".to_owned())]);
-        config.tenant = "acerta".to_owned();
-        config.namespace = "ce-calendar".to_owned();
+        config.tenant = "shop".to_owned();
+        config.namespace = "warehouse".to_owned();
         let base = config.base_url.clone();
         let worker = spawn(|| {});
         worker
@@ -928,7 +928,7 @@ mod tests {
             "{events:?}"
         );
         assert!(matches!(&events[1], Event::ContextChanged(key)
-            if key.server_name == base && key.database == "acerta/ce-calendar"));
+            if key.server_name == base && key.database == "shop/warehouse"));
         assert!(
             seen.recv_timeout(ANSWER_WITHIN)
                 .expect("request")

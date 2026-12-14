@@ -360,14 +360,14 @@ mod tests {
         let nodes = [
             TopicNode::Tenants,
             TopicNode::Namespaces {
-                tenant: "acerta".to_owned(),
+                tenant: "shop".to_owned(),
             },
             TopicNode::Topics {
-                tenant: "acerta".to_owned(),
-                namespace: "ce-calendar".to_owned(),
+                tenant: "shop".to_owned(),
+                namespace: "warehouse".to_owned(),
             },
             TopicNode::Topic {
-                topic: "acerta/ce-calendar/orders".to_owned(),
+                topic: "shop/warehouse/orders".to_owned(),
             },
         ];
         for node in &nodes {
@@ -375,7 +375,7 @@ mod tests {
             assert!(verdicts.iter().all(Result::is_ok), "{node:?}: {verdicts:?}");
         }
 
-        let stats = TopicNode::stats_requests("acerta/ce-calendar/orders", 3);
+        let stats = TopicNode::stats_requests("shop/warehouse/orders", 3);
         let verdicts: Vec<Result<(), String>> = stats
             .iter()
             .map(|req| check(req).map_err(|refused| refused.to_string()))
@@ -387,8 +387,8 @@ mod tests {
             .flat_map(|node| node.requests())
             .chain(stats)
             .chain([
-                page_request("acerta/ce-calendar/orders", true),
-                page_request("acerta/ce-calendar/audit", false),
+                page_request("shop/warehouse/orders", true),
+                page_request("shop/warehouse/audit", false),
             ])
             .map(|req| req.path)
             .collect();
@@ -400,15 +400,15 @@ mod tests {
             paths,
             [
                 "/admin/v2/tenants",
-                "/admin/v2/namespaces/acerta",
-                "/admin/v2/persistent/acerta/ce-calendar",
-                "/admin/v2/persistent/acerta/ce-calendar/partitioned",
-                "/admin/v2/persistent/acerta/ce-calendar/orders/partitions",
-                "/admin/v2/persistent/acerta/ce-calendar/orders-partition-0/stats",
-                "/admin/v2/persistent/acerta/ce-calendar/orders-partition-1/stats",
-                "/admin/v2/persistent/acerta/ce-calendar/orders-partition-2/stats",
-                "/admin/v2/persistent/acerta/ce-calendar/orders/partitioned-stats",
-                "/admin/v2/persistent/acerta/ce-calendar/audit/stats",
+                "/admin/v2/namespaces/shop",
+                "/admin/v2/persistent/shop/warehouse",
+                "/admin/v2/persistent/shop/warehouse/partitioned",
+                "/admin/v2/persistent/shop/warehouse/orders/partitions",
+                "/admin/v2/persistent/shop/warehouse/orders-partition-0/stats",
+                "/admin/v2/persistent/shop/warehouse/orders-partition-1/stats",
+                "/admin/v2/persistent/shop/warehouse/orders-partition-2/stats",
+                "/admin/v2/persistent/shop/warehouse/orders/partitioned-stats",
+                "/admin/v2/persistent/shop/warehouse/audit/stats",
             ]
         );
     }

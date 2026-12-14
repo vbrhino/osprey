@@ -124,12 +124,12 @@ mod tests {
     #[test]
     fn a_list_of_names_gets_one_row_per_name() {
         assert_eq!(
-            cells(&shape(&json!(["public", "acerta"]))),
+            cells(&shape(&json!(["public", "shop"]))),
             vec![(
                 vec!["value".to_owned()],
                 vec![
                     vec![Some("public".to_owned())],
-                    vec![Some("acerta".to_owned())]
+                    vec![Some("shop".to_owned())]
                 ],
             )]
         );

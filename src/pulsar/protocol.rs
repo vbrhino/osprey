@@ -305,18 +305,18 @@ mod tests {
     #[test]
     fn the_scope_names_the_tenant_and_namespace_as_the_broker_names_them() {
         let both = ConnConfig {
-            tenant: Some(" acerta ".to_owned()),
-            namespace: Some(" ce-calendar ".to_owned()),
+            tenant: Some(" shop ".to_owned()),
+            namespace: Some(" warehouse ".to_owned()),
             ..conn("a.test")
         };
-        assert_eq!(PulsarConfig::from_conn(&both).scope(), "acerta/ce-calendar");
+        assert_eq!(PulsarConfig::from_conn(&both).scope(), "shop/warehouse");
         let tenant_only = ConnConfig {
-            tenant: Some("acerta".to_owned()),
+            tenant: Some("shop".to_owned()),
             ..conn("a.test")
         };
-        assert_eq!(PulsarConfig::from_conn(&tenant_only).scope(), "acerta");
+        assert_eq!(PulsarConfig::from_conn(&tenant_only).scope(), "shop");
         let namespace_only = ConnConfig {
-            namespace: Some("ce-calendar".to_owned()),
+            namespace: Some("warehouse".to_owned()),
             ..conn("a.test")
         };
         assert_eq!(PulsarConfig::from_conn(&namespace_only).scope(), "");

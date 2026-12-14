@@ -25,8 +25,8 @@ fn pulsar_profile(id: i64) -> Profile {
             encrypt: false,
             read_only: true,
             auth: Auth::Password,
-            tenant: Some("acerta".to_owned()),
-            namespace: Some("ce-calendar".to_owned()),
+            tenant: Some("shop".to_owned()),
+            namespace: Some("warehouse".to_owned()),
             issuer_url: Some("https://t-signin.example.test/am/oauth2".to_owned()),
             audience: None,
         },
@@ -105,8 +105,8 @@ fn a_pulsar_profile_opens_on_a_pulsar_thread_with_its_scope_and_secret() {
         panic!("a Pulsar connection starts with Connect");
     };
     assert_eq!(cfg.base_url, "http://pulsar-proxy.example.test");
-    assert_eq!(cfg.tenant, "acerta", "the tenant the profile browses");
-    assert_eq!(cfg.namespace, "ce-calendar", "and its namespace");
+    assert_eq!(cfg.tenant, "shop", "the tenant the profile browses");
+    assert_eq!(cfg.namespace, "warehouse", "and its namespace");
     assert_eq!(
         cfg.issuer_url, "https://t-signin.example.test/am/oauth2",
         "where its token is minted"
@@ -182,7 +182,7 @@ fn disconnect_and_cancel_reach_the_pulsar_thread() {
     events
         .send(Event::ContextChanged(DbKey {
             server_name: "http://pulsar-proxy.example.test".to_owned(),
-            database: "acerta/ce-calendar".to_owned(),
+            database: "shop/warehouse".to_owned(),
         }))
         .expect("the scope answer");
     app.drain_events();
@@ -227,7 +227,7 @@ fn the_topic_tree_asks_its_thread_for_its_scope_and_lists_what_it_answers() {
     events
         .send(Event::ContextChanged(DbKey {
             server_name: "http://pulsar-proxy.example.test".to_owned(),
-            database: "acerta/ce-calendar".to_owned(),
+            database: "shop/warehouse".to_owned(),
         }))
         .expect("the scope answer");
     app.drain_events();
@@ -242,8 +242,8 @@ fn the_topic_tree_asks_its_thread_for_its_scope_and_lists_what_it_answers() {
     assert_eq!(
         node,
         TopicNode::Topics {
-            tenant: "acerta".to_owned(),
-            namespace: "ce-calendar".to_owned(),
+            tenant: "shop".to_owned(),
+            namespace: "warehouse".to_owned(),
         },
         "the tree roots at the scope the profile browses"
     );
@@ -285,7 +285,7 @@ fn open_pulsar(app: &mut App, workers: &PulsarWorkers, id: i64) -> PulsarEnds {
     ends.1
         .send(Event::ContextChanged(DbKey {
             server_name: "http://pulsar-proxy.example.test".to_owned(),
-            database: "acerta/ce-calendar".to_owned(),
+            database: "shop/warehouse".to_owned(),
         }))
         .expect("the scope answer");
     app.drain_events();
@@ -448,7 +448,7 @@ fn opening_a_topic_asks_one_stats_read_and_opening_it_again_one_more() {
         &[("calendar-timespend", "partitioned"), ("audit", "")],
     );
 
-    open_topic(&mut app, 46, "acerta/ce-calendar/calendar-timespend");
+    open_topic(&mut app, 46, "shop/warehouse/calendar-timespend");
     let reads = stats_reads(&sent);
     assert_eq!(
         reads.len(),
@@ -457,13 +457,13 @@ fn opening_a_topic_asks_one_stats_read_and_opening_it_again_one_more() {
     );
     assert_eq!(
         (reads[0].1.as_str(), reads[0].2),
-        ("acerta/ce-calendar/calendar-timespend", true),
+        ("shop/warehouse/calendar-timespend", true),
         "the tree knows the topic is split"
     );
     let line = app.tabs.active().editor.text.clone();
     assert_eq!(
         line,
-        "GET /admin/v2/persistent/acerta/ce-calendar/calendar-timespend/partitioned-stats"
+        "GET /admin/v2/persistent/shop/warehouse/calendar-timespend/partitioned-stats"
     );
     assert!(
         !line.contains('?'),
@@ -479,7 +479,7 @@ fn opening_a_topic_asks_one_stats_read_and_opening_it_again_one_more() {
         .expect("the end of the read");
     app.drain_events();
 
-    open_topic(&mut app, 46, "acerta/ce-calendar/calendar-timespend");
+    open_topic(&mut app, 46, "shop/warehouse/calendar-timespend");
     assert_eq!(
         stats_reads(&sent).len(),
         1,
@@ -494,18 +494,18 @@ fn opening_a_topic_asks_one_stats_read_and_opening_it_again_one_more() {
         .expect("the end of the read");
     app.drain_events();
 
-    open_topic(&mut app, 46, "acerta/ce-calendar/audit");
+    open_topic(&mut app, 46, "shop/warehouse/audit");
     let reads = stats_reads(&sent);
     assert_eq!(
         reads
             .last()
             .map(|(_, topic, partitioned)| (topic.as_str(), *partitioned)),
-        Some(("acerta/ce-calendar/audit", false)),
+        Some(("shop/warehouse/audit", false)),
         "a whole topic is asked for its own stats: {reads:?}"
     );
     assert_eq!(
         app.tabs.active().editor.text,
-        "GET /admin/v2/persistent/acerta/ce-calendar/audit/stats"
+        "GET /admin/v2/persistent/shop/warehouse/audit/stats"
     );
 }
 
@@ -524,16 +524,16 @@ fn a_topic_schema_is_read_once_per_topic_per_connection() {
         &[("calendar-timespend", "partitioned"), ("audit", "")],
     );
 
-    open_topic(&mut app, 62, "acerta/ce-calendar/calendar-timespend");
+    open_topic(&mut app, 62, "shop/warehouse/calendar-timespend");
     assert_eq!(
         schema_reads(&sent),
-        ["acerta/ce-calendar/calendar-timespend"],
+        ["shop/warehouse/calendar-timespend"],
         "the page asks for the schema of the topic it opened"
     );
     events
         .send(Event::PulsarSchema {
-            topic: "acerta/ce-calendar/calendar-timespend".to_owned(),
-            schema: Some(topic_schema("acerta/ce-calendar/calendar-timespend")),
+            topic: "shop/warehouse/calendar-timespend".to_owned(),
+            schema: Some(topic_schema("shop/warehouse/calendar-timespend")),
         })
         .expect("the topic's schema");
     app.drain_events();
@@ -545,15 +545,15 @@ fn a_topic_schema_is_read_once_per_topic_per_connection() {
         "the page holds the schema the broker answered"
     );
 
-    open_topic(&mut app, 62, "acerta/ce-calendar/audit");
+    open_topic(&mut app, 62, "shop/warehouse/audit");
     assert_eq!(
         schema_reads(&sent),
-        ["acerta/ce-calendar/audit"],
+        ["shop/warehouse/audit"],
         "the next topic asks for its own schema, not the first one's again"
     );
     events
         .send(Event::PulsarSchema {
-            topic: "acerta/ce-calendar/audit".to_owned(),
+            topic: "shop/warehouse/audit".to_owned(),
             schema: None,
         })
         .expect("a topic without a schema");
@@ -567,7 +567,7 @@ fn a_topic_schema_is_read_once_per_topic_per_connection() {
     );
 
     app.tabs.close_active();
-    open_topic(&mut app, 62, "acerta/ce-calendar/calendar-timespend");
+    open_topic(&mut app, 62, "shop/warehouse/calendar-timespend");
     assert!(
         schema_reads(&sent).is_empty(),
         "the connection already read this topic's schema: {:?}",
@@ -595,12 +595,12 @@ fn the_topic_page_shows_its_figures_and_the_status_says_when_they_were_read() {
         &events,
         &[("calendar-timespend", "partitioned")],
     );
-    open_topic(&mut app, 47, "acerta/ce-calendar/calendar-timespend");
+    open_topic(&mut app, 47, "shop/warehouse/calendar-timespend");
     let query_id = link(&app).session.query_id;
 
     let waiting = texts(|ui| app.show_results(ui));
     for wanted in [
-        "acerta/ce-calendar/calendar-timespend",
+        "shop/warehouse/calendar-timespend",
         "Overview",
         "Messages",
         "Schema",
@@ -618,7 +618,7 @@ fn the_topic_page_shows_its_figures_and_the_status_says_when_they_were_read() {
     events
         .send(Event::PulsarStats {
             query_id,
-            stats: figures("acerta/ce-calendar/calendar-timespend"),
+            stats: figures("shop/warehouse/calendar-timespend"),
         })
         .expect("the topic's figures");
     events
@@ -643,7 +643,7 @@ fn the_topic_page_shows_its_figures_and_the_status_says_when_they_were_read() {
         "the status line says when the figures were read: {status:?}"
     );
 
-    open_topic(&mut app, 47, "acerta/ce-calendar/calendar-timespend");
+    open_topic(&mut app, 47, "shop/warehouse/calendar-timespend");
     assert_eq!(
         stats_reads(&sent).len(),
         2,
@@ -662,7 +662,7 @@ fn the_figures_of_a_read_the_tab_replaced_do_not_reach_the_page() {
     let (mut app, workers) = app_on_pulsar_workers();
     let (sent, events, _cancel) = open_pulsar(&mut app, &workers, 48);
     list_topics(&mut app, &sent, &events, &[("audit", "")]);
-    open_topic(&mut app, 48, "acerta/ce-calendar/audit");
+    open_topic(&mut app, 48, "shop/warehouse/audit");
     let replaced = link(&app).session.query_id;
     events
         .send(Event::QueryDone {
@@ -673,12 +673,12 @@ fn the_figures_of_a_read_the_tab_replaced_do_not_reach_the_page() {
         .expect("the end of the read");
     app.drain_events();
 
-    open_topic(&mut app, 48, "acerta/ce-calendar/audit");
+    open_topic(&mut app, 48, "shop/warehouse/audit");
     let current = link(&app).session.query_id;
     events
         .send(Event::PulsarStats {
             query_id: replaced,
-            stats: figures("acerta/ce-calendar/old-orders"),
+            stats: figures("shop/warehouse/old-orders"),
         })
         .expect("the answer of a read the tab replaced");
     app.drain_events();
@@ -697,7 +697,7 @@ fn the_figures_of_a_read_the_tab_replaced_do_not_reach_the_page() {
     events
         .send(Event::PulsarStats {
             query_id: current,
-            stats: figures("acerta/ce-calendar/audit"),
+            stats: figures("shop/warehouse/audit"),
         })
         .expect("the answer of the read still running");
     app.drain_events();
@@ -709,7 +709,7 @@ fn the_figures_of_a_read_the_tab_replaced_do_not_reach_the_page() {
             .stats
             .as_ref()
             .map(|stats| stats.topic.as_str()),
-        Some("acerta/ce-calendar/audit")
+        Some("shop/warehouse/audit")
     );
 }
 
@@ -726,7 +726,7 @@ fn running_a_topic_page_again_reads_its_figures_and_nothing_else() {
         &events,
         &[("calendar-timespend", "partitioned")],
     );
-    open_topic(&mut app, 49, "acerta/ce-calendar/calendar-timespend");
+    open_topic(&mut app, 49, "shop/warehouse/calendar-timespend");
     let line = app.tabs.active().editor.text.clone();
 
     app.run(line);
@@ -757,8 +757,8 @@ fn a_message_read_shows_its_messages_as_they_are_read_and_grep_keeps_the_ones_ho
     let (mut app, workers) = app_on_pulsar_workers();
     let (sent, events, _cancel) = open_pulsar(&mut app, &workers, 61);
     list_topics(&mut app, &sent, &events, &[("calendar-timespend", "")]);
-    open_topic(&mut app, 61, "acerta/ce-calendar/calendar-timespend");
-    finish_the_opening_read(&mut app, &events, "acerta/ce-calendar/calendar-timespend");
+    open_topic(&mut app, 61, "shop/warehouse/calendar-timespend");
+    finish_the_opening_read(&mut app, &events, "shop/warehouse/calendar-timespend");
     app.tabs.active().topic_tab_mut().unwrap().page = TopicPage::Messages;
 
     app.read_topic_messages(61, Ask::Latest(3));
@@ -768,7 +768,7 @@ fn a_message_read_shows_its_messages_as_they_are_read_and_grep_keeps_the_ones_ho
             .iter()
             .map(|(_, topic, ask)| (topic.as_str(), *ask))
             .collect::<Vec<_>>(),
-        [("acerta/ce-calendar/calendar-timespend", Ask::Latest(3))],
+        [("shop/warehouse/calendar-timespend", Ask::Latest(3))],
         "the page's read goes to the broker of its connection, with what the page asked for"
     );
     let query_id = reads[0].0;
@@ -831,8 +831,8 @@ fn the_messages_of_a_read_the_tab_replaced_do_not_reach_the_page() {
     let (mut app, workers) = app_on_pulsar_workers();
     let (sent, events, _cancel) = open_pulsar(&mut app, &workers, 62);
     list_topics(&mut app, &sent, &events, &[("audit", "")]);
-    open_topic(&mut app, 62, "acerta/ce-calendar/audit");
-    finish_the_opening_read(&mut app, &events, "acerta/ce-calendar/audit");
+    open_topic(&mut app, 62, "shop/warehouse/audit");
+    finish_the_opening_read(&mut app, &events, "shop/warehouse/audit");
     let replaced = link(&app).session.query_id;
     app.read_topic_messages(62, Ask::Latest(3));
     let current = link(&app).session.query_id;
@@ -876,8 +876,8 @@ fn the_pages_read_reaches_the_broker_and_stop_frees_the_tab() {
     let (mut app, workers) = app_on_pulsar_workers();
     let (sent, events, cancel) = open_pulsar(&mut app, &workers, 63);
     list_topics(&mut app, &sent, &events, &[("audit", "")]);
-    open_topic(&mut app, 63, "acerta/ce-calendar/audit");
-    finish_the_opening_read(&mut app, &events, "acerta/ce-calendar/audit");
+    open_topic(&mut app, 63, "shop/warehouse/audit");
+    finish_the_opening_read(&mut app, &events, "shop/warehouse/audit");
     app.tabs.active().topic_tab_mut().unwrap().page = TopicPage::Messages;
 
     let mut harness = egui_kittest::Harness::builder()
