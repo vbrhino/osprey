@@ -10,7 +10,7 @@ The Messages tab of P:A; analysis §3/§6 (`~/Agent/ce/mssql-ui/pulsar-analysis.
 - Local test broker: `apachepulsar/pulsar:4.0.4` standalone, container `mssql-ui-pulsar`, admin
   `http://127.0.0.1:18080` (no auth). Live tests in `tests/live_pulsar.rs`, `#[ignore]`, env
   `PULSAR_TEST_URL=http://127.0.0.1:18080`; they refuse any URL whose host is not loopback. Never contact an
-  `*.acerta.io` host.
+  `*.example.test` host.
 
 ## Boundaries
 `src/pulsar/*`, `src/ui/topic_view.rs`, `src/ui/app/*`, `tests/live_pulsar.rs`, tests.

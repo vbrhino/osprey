@@ -56,7 +56,7 @@ Findings:
 - AC1 "the bar uses the normal panel fill" — no test. The frame fill is `panel_fill`, and the old test (`..._filled_with_the_environment_colour`) is gone without a replacement that asserts the opposite. A regression back to the environment fill is caught only indirectly: the production test requires exactly one rect with `profile_color`, so it would fail for production, but not for other environments (the negative check is on Test, and it does catch it there). Low risk; mention only.
 - Removed `the_bar_text_stays_readable_on_every_environment_colour` together with `bar_text`. That is consistent with AC3 (the helper is gone, the bug is gone: text is no longer drawn on a coloured fill). No finding.
 - `the_bar_shows_the_server_line_in_weak_text` compares against `Style::default()` colours. This is fine for the test harness, but the strong-text assertion for the profile name is trivia-adjacent (it restates `.strong()`). Minor, not blocking.
-- `profile_label` changed (the environment suffix was dropped). It is covered through `names(&drawn, "clients / acerta")` and `names(&drawn, "acerta")`; the empty-folder case is covered. OK.
+- `profile_label` changed (the environment suffix was dropped). It is covered through `names(&drawn, "clients / example")` and `names(&drawn, "example")`; the empty-folder case is covered. OK.
 
 
 

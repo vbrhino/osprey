@@ -746,9 +746,9 @@ impl AiPanel {
 ```
 ┌ connection bar: (tst) profile · db ▾ · READ ONLY · confirm writes · server (weak) ── Disconnect ⚙ ┐
 ├ connections tree (left) ┬ tabs: ● Query 1 │ ● sales.orders × │ +                 ┬ History │ AI ┤
-│ ▾ Acerta                │ editor  [Run] [Explain]                                │ filter        │
+│ ▾ Shop                  │ editor  [Run] [Explain]                                │ filter        │
 │   ▸ ● CE (tst)          ├ filter bar (table tabs): [name LIKE %ab%] × … Apply    │ ★ SELECT …    │
-│   ▾ ● DICCO (prod) RO   ├ Result 1 (n rows) │ Plan │ …        Export  Copy       │   SELECT …    │
+│   ▾ ● ERP (prod) RO     ├ Result 1 (n rows) │ Plan │ …        Export  Copy       │   SELECT …    │
 │     ▸ db ▸ schema …     │ grid ▲▼ headers (visible rows only)                    │               │
 │ ▸ ● cache (redis)       │                                                        │               │
 ├─────────────────────────┴────────────────────────────────────────────────────────┴───────────────┤

@@ -23,7 +23,7 @@ gate, connect.
 - Local test broker: `apachepulsar/pulsar:4.0.4` standalone, container `mssql-ui-pulsar`, admin
   `http://127.0.0.1:18080` (no auth). Live tests in `tests/live_pulsar.rs`, `#[ignore]`, env
   `PULSAR_TEST_URL=http://127.0.0.1:18080`; they refuse any URL whose host is not loopback. Never contact an
-  `*.acerta.io` host.
+  `*.example.test` host.
 
 ## Boundaries
 New `src/pulsar/`, `src/engine/mod.rs`, `src/store/profiles.rs`, `src/store/transfer.rs`, `src/conn/config.rs` (if the

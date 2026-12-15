@@ -51,7 +51,7 @@ and a production line". Not pushed.
 Rewritten/added in `src/ui/app/tests/connection.rs`:
 
 - `the_bar_names_the_connected_profile_and_its_read_only_state` — pill label `acc`, `clients /
-  acerta`, chip text and LOCK glyph
+  example`, chip text and LOCK glyph
 - `a_writable_profile_without_a_folder_is_named_without_the_chip` — no chip/lock, server line,
   Disconnect and the GEAR button present
 - `the_bar_names_the_database_its_queries_run_in` (new) — nothing named before `ContextChanged`,

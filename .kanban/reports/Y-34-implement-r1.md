@@ -102,7 +102,7 @@ Commits on `kanban/Y-34`: `a9ce47b`, `30e57b5`, `1daeee4`, `9d950d6`. Not pushed
 
 Live fixtures are created by the test with plain `ureq` (`TestTopic::new`, `subscribe`), never
 through Osprey; `live_broker()` refuses any non-loopback `PULSAR_TEST_URL`, so no test can reach
-`*.acerta.io`. Osprey's own code still only ever sends GETs.
+`*.example.test`. Osprey's own code still only ever sends GETs.
 
 ## Verification
 

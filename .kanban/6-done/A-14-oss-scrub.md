@@ -17,7 +17,7 @@ As the owner, I want the code free of my client's and my own names, so that it c
 
 ## Scope
 
-- test profile names and fixtures renamed (`acerta` → `Shop`, `Rhino` → a neutral name); `examples/seed_fixtures.rs` comments without the owner's tunnel port story; AI runner tests gated per OS where unix-only
+- test profile names and fixtures renamed (`<client>` → `Shop`, `Rhino` → a neutral name); `examples/seed_fixtures.rs` comments without the owner's tunnel port story; AI runner tests gated per OS where unix-only
 
 ## Out of scope
 
@@ -25,7 +25,7 @@ As the owner, I want the code free of my client's and my own names, so that it c
 
 ## Acceptance criteria
 
-- [x] `git grep -il 'acerta\|dicco\|rhino\|/Users/' -- src tests examples assets Cargo.toml` is empty
+- [x] `git grep -il '<client>\|<system>\|<owner>\|/Users/' -- src tests examples assets Cargo.toml` is empty
 - [x] all tests green
 
 ## Artifacts

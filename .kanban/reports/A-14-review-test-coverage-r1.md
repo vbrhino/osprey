@@ -1,6 +1,6 @@
 # A-14 review — test-coverage r1
 
-Checked: `git diff build...HEAD` (one commit, bcf040e, 8 test/fixture files); `git grep -il 'acerta\|dicco\|rhino\|/Users/' -- src tests examples assets Cargo.toml` → empty (rc=1); `cargo test -q` → 1054 passed, 0 failed (ignored = engine tests that need a live DB).
+Checked: `git diff build...HEAD` (one commit, bcf040e, 8 test/fixture files); `git grep -il '<client>\|<system>\|<owner>\|/Users/' -- src tests examples assets Cargo.toml` → empty (rc=1); `cargo test -q` → 1054 passed, 0 failed (ignored = engine tests that need a live DB).
 
 Findings:
 - src/ui/app/tests/connection.rs, src/ui/conn_tree.rs, src/ui/profiles.rs — profile name is `example`, the card says `Shop` — cosmetic. The criteria only require the names to be gone, so this is not a defect.

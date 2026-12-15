@@ -7,7 +7,7 @@ Branch `kanban/Z-02`, worktree `/Users/rhino/Work/.worktrees/mssql-ui/Z-02`.
 
 `~/Agent/ce/mssql-ui/pulsar-analysis.md` (349 lines, outside the repo) — answers questions 1–7 plus
 "Open for the owner" and a "Method / commands" section listing every source (URL, `file:line`, or command +
-output excerpt). No credential file was opened or printed; no `*.acerta.io` / `*.acerta.be` host was
+output excerpt). No credential file was opened or printed; no `*.example.test` / `*.example.internal` host was
 contacted; no broker call was made.
 
 ## What changed in the repo
@@ -26,14 +26,14 @@ suites all `ok`, 0 failed (e.g. `3 passed; 13 ignored`, `2 passed`, `7 passed`, 
 ## Three most important findings
 
 1. **The dashboard's login is not the broker's identity.** CE has two OAuth identities for it:
-   `ce-pulsar-dashboard-ui` (a *login* client — `machine-client-decisions.md:39`) and
-   `ce-pulsar-dashboard-service` (a *Pulsar role* = ForgeRock client id, granted in the `ce-agreement`
+   `pulsar-dashboard-ui` (a *login* client — `machine-client-decisions.md:39`) and
+   `pulsar-dashboard-service` (a *Pulsar role* = ForgeRock client id, granted in the `warehouse`
    namespace — `scdf-client-pulsar-auth.md:68`). That is the normal shape: Dekaf hands one server-side
    credential to all users ("not recommended … in multi-user production environments"), and only the
    DataStax console's `openidconnect` mode carries the user's JWT to the broker. Per-user identity at the
    broker is therefore a **platform decision**, not a client feature: the broker maps the role from the
    token's `sub` (or `openIDRoleClaim`), so CIAM must issue tokens with `aud=pulsar` and a group-like role
-   claim, and the API team must grant that role in `acerta-integration-hub`.
+   claim, and the API team must grant that role in `shop-integration-hub`.
 2. **Admin REST v2 over the existing host answers the whole UI, and the read-only surface is small and
    provable.** 15 GET endpoints (tree, partitions, stats, subscriptions, backlog, `lastMessageId`,
    `messageid/{ts}`, `examinemessage`, `ledger/{l}/entry/{e}`, permissions, version) — each marked
@@ -71,13 +71,13 @@ P-9 own-identity login L · P-10 binary-protocol Reader L (park).
 4. Broker auth config: `AuthenticationProviderOpenID` (`openIDAllowedTokenIssuers`/`openIDAllowedAudiences`)
    vs `AuthenticationProviderToken` (`tokenAudienceClaim`/`tokenAudience`), and whether
    `authorizationEnabled=true`.
-5. Reach: does `pulsar-proxy.<env>.k8s.acerta.io` also expose 6650/6651 or https 8443? IP allow-list? TLS
+5. Reach: does `pulsar-proxy.<env>.example.test` also expose 6650/6651 or https 8443? IP allow-list? TLS
    chain? (Today the admin URL is plain HTTP — a token over it is a password over the wire.)
-6. Namespace ACLs in `acerta-integration-hub` and whether a per-user read role can be added (API team).
+6. Namespace ACLs in `shop-integration-hub` and whether a per-user read role can be added (API team).
 7. Owner decisions: shared service-account secret in an Osprey profile — allowed? which envs (prd in scope?);
    require https before the engine ships?
 
-No live check was run (`ce-pulsar` is not installed on this Mac; the live GET check waits for the owner's
+No live check was run (`pulsar-cli` is not installed on this Mac; the live GET check waits for the owner's
 go, on `tst` only).
 
 KANBAN-DONE Z-02

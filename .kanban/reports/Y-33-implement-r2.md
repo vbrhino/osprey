@@ -33,7 +33,7 @@ Five commits on `Y-33`, 19 files, +917 / −281.
 8. **duplicate non-GET guard** — removed (see architecture 5).
 9. **credentials.json** — `a_paste_that_is_not_a_credentials_json_changes_nothing` (six pastes: no JSON, `[]`, each of the three fields missing, an empty issuer) and `every_shape_of_credentials_json_fills_the_service_account` (camelCase, `token_url` with `/access_token` cut, trailing newline, audience left out). The useless `assert!(…, "{}", form.error.is_some())` is gone.
 10. **app wiring** — `src/ui/app/tests/pulsar.rs` now has four tests: scope + client secret from the credential store; `a_pulsar_profile_without_a_service_account_mints_nothing` (None on a machine whose keychain is broken: no prompt, no issuer, no secret on the wire); `a_pulsar_profile_audience_reaches_the_thread`; `disconnect_and_cancel_reach_the_pulsar_thread` (Execute, cancel flag, Disconnect, link gone).
-11. **live file** — `only_a_loopback_url_is_accepted` runs without a broker (not `#[ignore]`): loopback accepted, `pulsar.example.test`, `*.acerta.io`, `10.x`, `[fd00::5]` and junk refused; `loopback()` now handles a bracketed IPv6 host. `connect_shows_the_broker_version` asserts a dotted numeric version, not a bare prefix.
+11. **live file** — `only_a_loopback_url_is_accepted` runs without a broker (not `#[ignore]`): loopback accepted, `pulsar.example.test`, `pulsar-proxy.internal.example`, `10.x`, `[fd00::5]` and junk refused; `loopback()` now handles a bracketed IPv6 host. `connect_shows_the_broker_version` asserts a dotted numeric version, not a bare prefix.
 
 ## Found while testing
 

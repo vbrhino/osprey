@@ -40,7 +40,7 @@ rule and expect a test to fail). Group the allowed scripts in one table-driven t
 
 ## Pointers
 - `src/sql/lex.rs`, `src/sql/batch.rs` (done).
-- Prior art the user trusts: `~/Agent/ce/tools/dicco/dicco.js` lines 22–27 (strip comments, start with
+- Prior art the user trusts: `~/Agent/ce/tools/erp/erp.js` lines 22–27 (strip comments, start with
   SELECT/WITH, deny write keywords). This gate is the stricter, token-based version of it.
 
 ## Boundaries

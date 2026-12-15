@@ -5,7 +5,7 @@ You review ONE facet of card N-17. You do not fix anything; you do not commit.
 ## The card
 ## Story
 
-As a user with credentials for several clients and environments, I want a connection manager that groups my profiles by folder (e.g. `Acerta/DICCO`) and environment, colours each environment, and edits a profile with a password field and a read-only switch, so that I connect with one click and see at once how careful I must be.
+As a user with credentials for several clients and environments, I want a connection manager that groups my profiles by folder (e.g. `Shop/ERP`) and environment, colours each environment, and edits a profile with a password field and a read-only switch, so that I connect with one click and see at once how careful I must be.
 
 ## Scope
 
