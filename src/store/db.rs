@@ -382,13 +382,19 @@ mod tests {
     // A wrong app or file name opens an empty store elsewhere: every saved profile seems lost.
     #[test]
     fn the_default_store_path_is_the_app_data_dir_and_no_data_dir_is_no_data_dir() {
+        let dirs = project_dirs().expect("a data dir for the app");
         let path = default_path(project_dirs()).expect("default store path");
 
-        assert_eq!(
-            path.parent()
-                .and_then(Path::file_name)
-                .and_then(OsStr::to_str),
-            Some("osprey")
+        // The store sits in the app's own data dir, and that dir carries the app name. Where the
+        // name sits is the platform's choice: macOS and Linux end the data dir at `osprey`,
+        // Windows keeps a `data` dir under it.
+        assert_eq!(path.parent(), Some(dirs.data_dir()), "{path:?}");
+        assert!(
+            dirs.data_dir()
+                .components()
+                .any(|part| part.as_os_str() == "osprey"),
+            "the app name is in the path: {:?}",
+            dirs.data_dir()
         );
         assert_eq!(
             path.file_name().and_then(OsStr::to_str),

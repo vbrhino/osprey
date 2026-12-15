@@ -663,11 +663,13 @@ fn a_malformed_plan_file_shows_a_message_and_opens_no_tab() {
 
     let missing = plan_path("missing.sqlplan");
     app.open_plan_file(&missing);
+    // The app's own words are what is held: the OS words a missing file its own way per platform
+    // ("No such file or directory" on Linux, "The system cannot find the file specified" on
+    // Windows), and both arrive behind the same colon.
     assert!(
-        app.plan_error
-            .as_deref()
-            .is_some_and(|text| text.contains("missing.sqlplan")
-                && text.to_lowercase().contains("no such file")),
+        app.plan_error.as_deref().is_some_and(
+            |text| text.contains("missing.sqlplan") && text.contains("is not a readable plan")
+        ),
         "a file that cannot be read says so too: {:?}",
         app.plan_error
     );
