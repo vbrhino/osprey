@@ -156,7 +156,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(text.contains("panic: first boom"), "{text}");
         assert!(text.contains("panic: second boom"), "{text}");
-        assert!(text.contains("src/main.rs"), "location: {text}");
+        // The location arrives with the platform's own separators: `src/main.rs` on unix,
+        // `src\main.rs` on Windows. What is held is that a file and line were written down.
+        assert!(text.contains("main.rs:"), "location: {text}");
         assert!(text.contains("   0: "), "backtrace: {text}");
         // A crash report that only says `osprey 0.1.0` names no build: every build says that.
         assert!(
